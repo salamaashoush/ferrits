@@ -548,6 +548,7 @@ struct InitDefs<'a> {
     stmt_loc: Vec<Option<(BlockId, usize)>>,
     term_defs: Vec<u32>,
     term_callee: Vec<Option<&'a Callee>>,
+    term_loc: Vec<Option<BlockId>>,
 }
 
 impl<'a> InitDefs<'a> {
@@ -559,7 +560,8 @@ impl<'a> InitDefs<'a> {
         let mut term_defs = vec![0u32; n];
         let mut term_callee: Vec<Option<&'a Callee>> = vec![None; n];
         let mut term_bb: Vec<Option<BlockId>> = vec![None; n];
-        let mut entry_undef = vec![false; n];
+        let mut undef_count = vec![0u32; n];
+        let mut undef_loc: Vec<Option<(BlockId, usize)>> = vec![None; n];
         let mut real_stmt_defs = vec![0u32; n];
         let mut real_stmt_loc: Vec<Option<(BlockId, usize)>> = vec![None; n];
 
@@ -582,16 +584,20 @@ impl<'a> InitDefs<'a> {
                         } else {
                             stmt_loc[wi] = None;
                         }
-                        let is_entry_undef = bb == 0
-                            && matches!(
-                                &st.kind,
-                                StmtKind::Assign(
-                                    Place::Local(_),
-                                    RValue::Use(Operand::Const(Const::Undef))
-                                )
-                            );
-                        if is_entry_undef {
-                            entry_undef[wi] = true;
+                        let is_undef_init = matches!(
+                            &st.kind,
+                            StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Use(Operand::Const(Const::Undef))
+                            )
+                        );
+                        if is_undef_init {
+                            undef_count[wi] = undef_count[wi].saturating_add(1);
+                            if undef_count[wi] == 1 {
+                                undef_loc[wi] = Some((bb, si));
+                            } else {
+                                undef_loc[wi] = None;
+                            }
                         } else {
                             real_stmt_defs[wi] = real_stmt_defs[wi].saturating_add(1);
                             if real_stmt_defs[wi] == 1 {
@@ -620,13 +626,15 @@ impl<'a> InitDefs<'a> {
             }
         }
 
-        // Ignore `bb0: _l = undefined` entry initialisers whenever `_l` has a
+        // Ignore a single non-loop `_l = undefined` initialiser (whether in
+        // `bb0` or an inlined callee's entry block) whenever it dominates a
         // single real definition (stmt or term) that strictly dominates every
-        // reachable read.
+        // reachable read of `_l`.
         let mut need_dom = false;
         for l in 0..n {
             if !is_param[l]
-                && entry_undef[l]
+                && undef_count[l] == 1
+                && undef_loc[l].is_some()
                 && ((real_stmt_defs[l] == 1 && term_defs[l] == 0 && real_stmt_loc[l].is_some())
                     || (real_stmt_defs[l] == 0 && term_defs[l] == 1 && term_bb[l].is_some()))
             {
@@ -636,7 +644,29 @@ impl<'a> InitDefs<'a> {
         }
         if need_dom {
             let idom = crate::mir::immediate_dominators(body);
-            let mut dom_ok = vec![true; n];
+            let in_loop = loop_blocks(body);
+            let mut dom_ok = vec![false; n];
+            for l in 0..n {
+                if is_param[l] || undef_count[l] != 1 {
+                    continue;
+                }
+                let Some((ubb, usi)) = undef_loc[l] else { continue };
+                if ubb != 0 && in_loop.get(ubb as usize).copied().unwrap_or(true) {
+                    continue;
+                }
+                if real_stmt_defs[l] == 1
+                    && term_defs[l] == 0
+                    && let Some((dbb, dsi)) = real_stmt_loc[l]
+                {
+                    dom_ok[l] = (ubb == dbb && usi < dsi)
+                        || (ubb != dbb && crate::mir::dominates(&idom, ubb, dbb));
+                } else if real_stmt_defs[l] == 0
+                    && term_defs[l] == 1
+                    && let Some(dbb) = term_bb[l]
+                {
+                    dom_ok[l] = ubb == dbb || crate::mir::dominates(&idom, ubb, dbb);
+                }
+            }
             for (bi, blk) in body.blocks.iter().enumerate() {
                 let bb = bi as BlockId;
                 if bb != 0 && idom.get(bi).copied().flatten().is_none() {
@@ -645,7 +675,7 @@ impl<'a> InitDefs<'a> {
                 for (si, st) in blk.stmts.iter().enumerate() {
                     for r in crate::mir::statement_effects(&st.kind).0 {
                         let ri = r as usize;
-                        if ri >= n || !entry_undef[ri] || !dom_ok[ri] {
+                        if ri >= n || !dom_ok[ri] {
                             continue;
                         }
                         if real_stmt_defs[ri] == 1
@@ -671,7 +701,7 @@ impl<'a> InitDefs<'a> {
                 }
                 for r in crate::mir::terminator_reads(&blk.term) {
                     let ri = r as usize;
-                    if ri >= n || !entry_undef[ri] || !dom_ok[ri] {
+                    if ri >= n || !dom_ok[ri] {
                         continue;
                     }
                     if real_stmt_defs[ri] == 1
@@ -691,7 +721,7 @@ impl<'a> InitDefs<'a> {
                 }
             }
             for l in 0..n {
-                if !is_param[l] && entry_undef[l] && dom_ok[l] {
+                if !is_param[l] && dom_ok[l] {
                     if real_stmt_defs[l] == 1 && term_defs[l] == 0 && real_stmt_loc[l].is_some() {
                         stmt_defs[l] = 1;
                         stmt_loc[l] = real_stmt_loc[l];
@@ -703,7 +733,7 @@ impl<'a> InitDefs<'a> {
             }
         }
 
-        Self { stmt_defs, stmt_loc, term_defs, term_callee }
+        Self { stmt_defs, stmt_loc, term_defs, term_callee, term_loc: term_bb }
     }
 
     fn resolve_copy(&self, body: &Body, mut op: Operand) -> Operand {
@@ -717,7 +747,10 @@ impl<'a> InitDefs<'a> {
             }
             let Some((b, i)) = self.stmt_loc[li] else { break };
             match &body.blocks[b as usize].stmts[i].kind {
-                StmtKind::Assign(Place::Local(_), RValue::Use(inner)) => op = inner.clone(),
+                StmtKind::Assign(Place::Local(_), RValue::Use(inner))
+                | StmtKind::Assign(Place::Local(_), RValue::Recast { value: inner, .. }) => {
+                    op = inner.clone();
+                }
                 StmtKind::Assign(Place::Local(_), RValue::Load(Place::Local(src))) => {
                     op = Operand::Copy(Place::Local(*src));
                 }
@@ -1237,6 +1270,8 @@ fn env_slot_layout_matches(envs: &[Vec<EnvSlot>], read_es: u32, node_es: u32, k:
     };
     rs.len() == ns.len()
         && k < rs.len()
+        && (rs.len() != 1
+            || matches!(rs[0].ty.inner(), Ty::Fn(_)) == matches!(ns[0].ty.inner(), Ty::Fn(_)))
         && !rs[k].cell
         && !ns[k].cell
         && (0..=k).all(|i| rs[i].ll == ns[i].ll)
@@ -1307,10 +1342,11 @@ fn collect_const_global_closure_forest(
 
     let mut nodes: Vec<ConstClosureNode> = Vec::new();
     let mut intern_map: HashMap<ConstClosureNode, u32> = HashMap::default();
-    let intern = |nodes: &mut Vec<ConstClosureNode>,
-                  intern_map: &mut HashMap<ConstClosureNode, u32>,
-                  node: ConstClosureNode|
-     -> u32 {
+    fn intern_node(
+        nodes: &mut Vec<ConstClosureNode>,
+        intern_map: &mut HashMap<ConstClosureNode, u32>,
+        node: ConstClosureNode,
+    ) -> u32 {
         if let Some(&id) = intern_map.get(&node) {
             return id;
         }
@@ -1318,7 +1354,7 @@ fn collect_const_global_closure_forest(
         intern_map.insert(node.clone(), id);
         nodes.push(node);
         id
-    };
+    }
 
     let init_bodies: Vec<(usize, InitDefs<'_>)> = bodies
         .iter()
@@ -1329,8 +1365,11 @@ fn collect_const_global_closure_forest(
 
     let mut ret_cache: HashMap<u32, Option<String>> = HashMap::default();
     let mut visiting: HashSet<u32> = HashSet::default();
+    let mut call_visiting: HashSet<u32> = HashSet::default();
     let mut globals: HashMap<String, u32> = HashMap::default();
     let mut global_def_body: HashMap<String, usize> = HashMap::default();
+
+    type FactoryCallCache = HashMap<(u32, Option<u32>, Vec<Option<u32>>), Option<u32>>;
 
     struct ResolveCtx<'a, 'b> {
         bodies: &'a [Body],
@@ -1343,19 +1382,181 @@ fn collect_const_global_closure_forest(
         nodes: &'b mut Vec<ConstClosureNode>,
         intern_map: &'b mut HashMap<ConstClosureNode, u32>,
         ret_cache: &'b mut HashMap<u32, Option<String>>,
+        call_cache: &'b mut FactoryCallCache,
         visiting: &'b mut HashSet<u32>,
+        call_visiting: &'b mut HashSet<u32>,
         globals: &'b HashMap<String, u32>,
     }
 
-    fn resolve_rv_node(
-        rcx: &mut ResolveCtx<'_, '_>,
+    struct CallFrame<'a> {
+        param_nodes: &'a HashMap<LocalId, u32>,
+        env_node: Option<u32>,
+        call_depth: u8,
+    }
+
+    fn resolve_factory_call_node<'a>(
+        rcx: &mut ResolveCtx<'a, '_>,
+        cid: u32,
+        callee_env_node: Option<u32>,
+        arg_nodes: Vec<Option<u32>>,
+        call_depth: u8,
+    ) -> Option<u32> {
+        let cache_key = (cid, callee_env_node, arg_nodes);
+        if let Some(&cached) = rcx.call_cache.get(&cache_key) {
+            return cached;
+        }
+        if call_depth >= 4 || !rcx.call_visiting.insert(cid) {
+            return None;
+        }
+        let bodies: &'a [Body] = rcx.bodies;
+        let callee = &bodies[cid as usize];
+        let res = if callee.blocks.is_empty()
+            || callee.is_async
+            || callee.is_generator
+            || callee.returns_bits
+            || callee.coroutine.is_some()
+        {
+            None
+        } else {
+            let mut param_nodes: HashMap<LocalId, u32> = HashMap::default();
+            let mut env_node = None;
+            let mut ok_sig = true;
+            if callee.env_shape.is_some() {
+                if callee.params.first() != Some(&0) {
+                    ok_sig = false;
+                } else {
+                    env_node = callee_env_node;
+                    let user_args: &[Option<u32>] = if callee.argc.is_some() {
+                        &cache_key.2
+                    } else if !cache_key.2.is_empty() {
+                        &cache_key.2[..cache_key.2.len() - 1]
+                    } else {
+                        &[]
+                    };
+                    for (&p, &arg_nid) in callee.params[1..].iter().zip(user_args.iter()) {
+                        if let Some(nid) = arg_nid {
+                            param_nodes.insert(p, nid);
+                        }
+                    }
+                }
+            } else {
+                for (&p, &arg_nid) in callee.params.iter().zip(cache_key.2.iter()) {
+                    if let Some(nid) = arg_nid {
+                        param_nodes.insert(p, nid);
+                    }
+                }
+            }
+            if !ok_sig {
+                None
+            } else {
+                let callee_defs = InitDefs::compute(callee);
+                let callee_frame = CallFrame {
+                    param_nodes: &param_nodes,
+                    env_node,
+                    call_depth: call_depth + 1,
+                };
+                let rpo = callee.rpo();
+                let mut found: Option<u32> = None;
+                let mut all_ok = true;
+                for &bb in &rpo {
+                    match &callee.blocks[bb as usize].term {
+                        Term::Return(None) => {
+                            all_ok = false;
+                            break;
+                        }
+                        Term::Return(Some(op)) => {
+                            let mut inner_seen = HashSet::default();
+                            let Some(nid) = resolve_op_node(
+                                rcx,
+                                callee,
+                                &callee_defs,
+                                &callee_frame,
+                                op,
+                                0,
+                                &mut inner_seen,
+                            ) else {
+                                all_ok = false;
+                                break;
+                            };
+                            match found {
+                                None => found = Some(nid),
+                                Some(prev) if prev != nid => {
+                                    all_ok = false;
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if all_ok { found } else { None }
+            }
+        };
+        rcx.call_visiting.remove(&cid);
+        rcx.call_cache.insert(cache_key, res);
+        res
+    }
+
+    fn resolve_call_expr<'a>(
+        rcx: &mut ResolveCtx<'a, '_>,
         body: &Body,
         defs: &InitDefs<'_>,
+        frame: &CallFrame<'_>,
+        func: &Callee,
+        args: &[Operand],
+        depth: u8,
+        seen_locals: &mut HashSet<LocalId>,
+    ) -> Option<u32> {
+        let (cid, callee_env_node) = match func {
+            Callee::Static(c) => (*rcx.by_name.get(c.trim_start_matches('@'))?, None),
+            Callee::Lambda { func: c, closure } => {
+                let &cid = rcx.by_name.get(c.trim_start_matches('@'))?;
+                let env_nid =
+                    resolve_op_node(rcx, body, defs, frame, closure, depth + 1, seen_locals);
+                (cid, env_nid)
+            }
+            Callee::Closure(op) => {
+                let clo_nid = resolve_op_node(rcx, body, defs, frame, op, depth + 1, seen_locals)?;
+                let bare = rcx.nodes[clo_nid as usize].func.clone();
+                let &cid = rcx.by_name.get(bare.as_str())?;
+                (cid, Some(clo_nid))
+            }
+            _ => return None,
+        };
+        if frame.call_depth < 4 && rcx.bodies[cid as usize].blocks.len() <= 128 {
+            let arg_nodes: Vec<Option<u32>> = args
+                .iter()
+                .map(|a| resolve_op_node(rcx, body, defs, frame, a, depth + 1, seen_locals))
+                .collect();
+            if let Some(nid) =
+                resolve_factory_call_node(rcx, cid, callee_env_node, arg_nodes, frame.call_depth)
+            {
+                return Some(nid);
+            }
+        }
+        let func_name = unique_returned_closure_rec(
+            rcx.bodies,
+            rcx.by_name,
+            cid,
+            0,
+            rcx.ret_cache,
+            rcx.visiting,
+        )?;
+        let node = ConstClosureNode { func: func_name, env_shape: None, env_children: Vec::new() };
+        Some(intern_node(rcx.nodes, rcx.intern_map, node))
+    }
+
+    fn resolve_rv_node<'a>(
+        rcx: &mut ResolveCtx<'a, '_>,
+        body: &Body,
+        defs: &InitDefs<'_>,
+        frame: &CallFrame<'_>,
         rv: &RValue,
         depth: u8,
         seen_locals: &mut HashSet<LocalId>,
     ) -> Option<u32> {
-        if depth >= 8 {
+        if depth >= 16 {
             return None;
         }
         match rv {
@@ -1375,7 +1576,7 @@ fn collect_const_global_closure_forest(
                         .is_some_and(|s| !s.cell)
                         && !rcx.mutated_env_slots.contains(&(*env_shape, k as u32));
                     let child = if slot_ok {
-                        resolve_op_node(rcx, body, defs, op, depth + 1, seen_locals)
+                        resolve_op_node(rcx, body, defs, frame, op, depth + 1, seen_locals)
                     } else {
                         None
                     };
@@ -1395,13 +1596,7 @@ fn collect_const_global_closure_forest(
                     env_shape: Some(*env_shape),
                     env_children,
                 };
-                if let Some(&id) = rcx.intern_map.get(&node) {
-                    return Some(id);
-                }
-                let id = rcx.nodes.len() as u32;
-                rcx.intern_map.insert(node.clone(), id);
-                rcx.nodes.push(node);
-                Some(id)
+                Some(intern_node(rcx.nodes, rcx.intern_map, node))
             }
             RValue::Member { func, .. } => {
                 let node = ConstClosureNode {
@@ -1409,56 +1604,50 @@ fn collect_const_global_closure_forest(
                     env_shape: None,
                     env_children: Vec::new(),
                 };
-                if let Some(&id) = rcx.intern_map.get(&node) {
-                    return Some(id);
-                }
-                let id = rcx.nodes.len() as u32;
-                rcx.intern_map.insert(node.clone(), id);
-                rcx.nodes.push(node);
-                Some(id)
+                Some(intern_node(rcx.nodes, rcx.intern_map, node))
             }
-            RValue::Call {
-                func: Callee::Static(c) | Callee::Lambda { func: c, .. },
-                ..
-            } => {
-                let &cid = rcx.by_name.get(c.trim_start_matches('@'))?;
-                let func = unique_returned_closure_rec(
-                    rcx.bodies,
-                    rcx.by_name,
-                    cid,
-                    0,
-                    rcx.ret_cache,
-                    rcx.visiting,
-                )?;
-                let node = ConstClosureNode { func, env_shape: None, env_children: Vec::new() };
-                if let Some(&id) = rcx.intern_map.get(&node) {
-                    return Some(id);
+            RValue::Call { func, args } => {
+                resolve_call_expr(rcx, body, defs, frame, func, args, depth, seen_locals)
+            }
+            RValue::Load(Place::Field { base: 0, index: k, owner: FieldOwner::Env(read_es) }) => {
+                if let Some(enid) = frame.env_node
+                    && !rcx.mutated_env_slots.contains(&(*read_es, *k))
+                {
+                    let enode = &rcx.nodes[enid as usize];
+                    if let Some(node_es) = enode.env_shape
+                        && !rcx.mutated_env_slots.contains(&(node_es, *k))
+                        && env_slot_layout_matches(rcx.envs, *read_es, node_es, *k as usize)
+                    {
+                        return enode.env_children.get(*k as usize).copied().flatten();
+                    }
                 }
-                let id = rcx.nodes.len() as u32;
-                rcx.intern_map.insert(node.clone(), id);
-                rcx.nodes.push(node);
-                Some(id)
+                None
             }
             RValue::Load(Place::Global(src_g)) => {
                 (rcx.write_count.get(src_g.as_str()).copied() == Some(1))
                     .then(|| rcx.globals.get(src_g).copied())
                     .flatten()
             }
-            RValue::Use(op) => resolve_op_node(rcx, body, defs, op, depth + 1, seen_locals),
-            RValue::Load(Place::Local(l)) => resolve_local_node(rcx, body, defs, *l, depth + 1, seen_locals),
+            RValue::Use(op) | RValue::Recast { value: op, .. } => {
+                resolve_op_node(rcx, body, defs, frame, op, depth + 1, seen_locals)
+            }
+            RValue::Load(Place::Local(l)) => {
+                resolve_local_node(rcx, body, defs, frame, *l, depth + 1, seen_locals)
+            }
             _ => None,
         }
     }
 
-    fn resolve_op_node(
-        rcx: &mut ResolveCtx<'_, '_>,
+    fn resolve_op_node<'a>(
+        rcx: &mut ResolveCtx<'a, '_>,
         body: &Body,
         defs: &InitDefs<'_>,
+        frame: &CallFrame<'_>,
         op: &Operand,
         depth: u8,
         seen_locals: &mut HashSet<LocalId>,
     ) -> Option<u32> {
-        if depth >= 8 {
+        if depth >= 16 {
             return None;
         }
         let r = defs.resolve_copy(body, op.clone());
@@ -1469,57 +1658,43 @@ fn collect_const_global_closure_forest(
                     .flatten()
             }
             Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
-                resolve_local_node(rcx, body, defs, l, depth, seen_locals)
+                resolve_local_node(rcx, body, defs, frame, l, depth, seen_locals)
             }
             _ => None,
         }
     }
 
-    fn resolve_local_node(
-        rcx: &mut ResolveCtx<'_, '_>,
+    fn resolve_local_node<'a>(
+        rcx: &mut ResolveCtx<'a, '_>,
         body: &Body,
         defs: &InitDefs<'_>,
+        frame: &CallFrame<'_>,
         l: LocalId,
         depth: u8,
         seen_locals: &mut HashSet<LocalId>,
     ) -> Option<u32> {
-        if depth >= 8 || !seen_locals.insert(l) {
+        if depth >= 16 || !seen_locals.insert(l) {
             return None;
         }
         let li = l as usize;
-        let res = if li < defs.stmt_defs.len() && defs.stmt_defs[li] == 1 && defs.term_defs[li] == 0
-        {
+        let res = if let Some(&pnid) = frame.param_nodes.get(&l) {
+            Some(pnid)
+        } else if li < defs.stmt_defs.len() && defs.stmt_defs[li] == 1 && defs.term_defs[li] == 0 {
             if let Some((db, di)) = defs.stmt_loc[li]
                 && let StmtKind::Assign(Place::Local(_), rv) =
                     &body.blocks[db as usize].stmts[di].kind
             {
-                resolve_rv_node(rcx, body, defs, rv, depth, seen_locals)
+                resolve_rv_node(rcx, body, defs, frame, rv, depth, seen_locals)
             } else {
                 None
             }
         } else if li < defs.stmt_defs.len()
             && defs.stmt_defs[li] == 0
             && defs.term_defs[li] == 1
-            && let Some(Callee::Static(c) | Callee::Lambda { func: c, .. }) = defs.term_callee[li]
+            && let Some(tbb) = defs.term_loc[li]
+            && let Term::Call { func, args, .. } = &body.blocks[tbb as usize].term
         {
-            rcx.by_name.get(c.trim_start_matches('@')).and_then(|&cid| {
-                let func = unique_returned_closure_rec(
-                    rcx.bodies,
-                    rcx.by_name,
-                    cid,
-                    0,
-                    rcx.ret_cache,
-                    rcx.visiting,
-                )?;
-                let node = ConstClosureNode { func, env_shape: None, env_children: Vec::new() };
-                if let Some(&id) = rcx.intern_map.get(&node) {
-                    return Some(id);
-                }
-                let id = rcx.nodes.len() as u32;
-                rcx.intern_map.insert(node.clone(), id);
-                rcx.nodes.push(node);
-                Some(id)
-            })
+            resolve_call_expr(rcx, body, defs, frame, func, args, depth, seen_locals)
         } else {
             None
         };
@@ -1527,7 +1702,11 @@ fn collect_const_global_closure_forest(
         res
     }
 
+    let empty_params: HashMap<LocalId, u32> = HashMap::default();
+    let empty_frame = CallFrame { param_nodes: &empty_params, env_node: None, call_depth: 0 };
+
     for _ in 0..8 {
+        let mut call_cache: FactoryCallCache = HashMap::default();
         let mut updates: Vec<(String, u32, usize)> = Vec::new();
         for (bi, defs) in &init_bodies {
             let body = &bodies[*bi];
@@ -1549,37 +1728,49 @@ fn collect_const_global_closure_forest(
                         nodes: &mut nodes,
                         intern_map: &mut intern_map,
                         ret_cache: &mut ret_cache,
+                        call_cache: &mut call_cache,
                         visiting: &mut visiting,
+                        call_visiting: &mut call_visiting,
                         globals: &globals,
                     };
-                    if let Some(nid) = resolve_rv_node(&mut rcx, body, defs, rv, 0, &mut seen_locals)
+                    if let Some(nid) =
+                        resolve_rv_node(&mut rcx, body, defs, &empty_frame, rv, 0, &mut seen_locals)
                         && globals.get(g) != Some(&nid)
                     {
                         updates.push((g.clone(), nid, *bi));
                     }
                 }
-                if let Term::Call {
-                    func: Callee::Static(c) | Callee::Lambda { func: c, .. },
-                    dest: Some(Place::Global(g)),
-                    ..
-                } = &blk.term
+                if let Term::Call { func, args, dest: Some(Place::Global(g)), .. } = &blk.term
                     && write_count.get(g.as_str()).copied() == Some(1)
-                    && let Some(&cid) = by_name.get(c.trim_start_matches('@'))
-                    && let Some(func) = unique_returned_closure_rec(
+                {
+                    let mut seen_locals = HashSet::default();
+                    let mut rcx = ResolveCtx {
                         bodies,
                         by_name,
-                        cid,
+                        envs,
+                        write_count: &write_count,
+                        mutated_env_slots: &mutated_env_slots,
+                        passthrough_binds: &passthrough_binds,
+                        can_bypass_bind: &can_bypass_bind,
+                        nodes: &mut nodes,
+                        intern_map: &mut intern_map,
+                        ret_cache: &mut ret_cache,
+                        call_cache: &mut call_cache,
+                        visiting: &mut visiting,
+                        call_visiting: &mut call_visiting,
+                        globals: &globals,
+                    };
+                    if let Some(nid) = resolve_call_expr(
+                        &mut rcx,
+                        body,
+                        defs,
+                        &empty_frame,
+                        func,
+                        args,
                         0,
-                        &mut ret_cache,
-                        &mut visiting,
-                    )
-                {
-                    let nid = intern(
-                        &mut nodes,
-                        &mut intern_map,
-                        ConstClosureNode { func, env_shape: None, env_children: Vec::new() },
-                    );
-                    if globals.get(g) != Some(&nid) {
+                        &mut seen_locals,
+                    ) && globals.get(g) != Some(&nid)
+                    {
                         updates.push((g.clone(), nid, *bi));
                     }
                 }
@@ -1740,11 +1931,12 @@ fn call_abi_ctx(
     Some(ClosureAbi { params, ret })
 }
 
-/// Propagates constant global closure trees through inlined closure-env load
-/// chains (`g.get -> env[0] -> env[0] -> ...`), folding stale `branch_on_code`
-/// guards and devirtualising (or upgrading to `.spec.`) nested calls whose
-/// runtime closure identity is statically fixed by the global's init tree.
-fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>) -> Vec<usize> {
+/// Propagates constant global closure trees through inlined closure-env chains.
+///
+/// Folds stale `branch_on_code` guards and devirtualises (or upgrades to
+/// `.spec.`) nested calls whose runtime closure identity is statically fixed
+/// by the global's init tree (`g.get -> env[0] -> env[0] -> ...`).
+pub fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>) -> Vec<usize> {
     let mut hits = vec![0usize; bodies.len()];
     let (forest, planned_edits) = {
         let by_name: HashMap<&str, u32> = bodies
@@ -1763,6 +1955,18 @@ fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>
             if_folds: Vec<(BlockId, BlockId)>,
         }
 
+        let callee_reads_const_global = |func: &Callee| -> bool {
+            matches!(
+                func,
+                Callee::Closure(Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)))
+                    | Callee::Lambda {
+                        closure: Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                        ..
+                    }
+                    if forest.globals.contains_key(g)
+            )
+        };
+
         let mut all_edits: Vec<Option<TreeBodyEdits>> = Vec::with_capacity(bodies.len());
         for (bi, body) in bodies.iter().enumerate() {
             if body.is_teardown || body.blocks.is_empty() {
@@ -1770,14 +1974,21 @@ fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>
                 continue;
             }
             let reads_const_global = body.blocks.iter().any(|blk| {
-                blk.stmts.iter().any(|st| match &st.kind {
-                    StmtKind::Assign(_, RValue::Load(Place::Global(g)))
-                    | StmtKind::Assign(
-                        _,
-                        RValue::Use(Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g))),
-                    ) => forest.globals.contains_key(g),
-                    _ => false,
-                })
+                matches!(&blk.term, Term::Call { func, .. } if callee_reads_const_global(func))
+                    || blk.stmts.iter().any(|st| match &st.kind {
+                        StmtKind::Assign(_, RValue::Load(Place::Global(g)))
+                        | StmtKind::Assign(
+                            _,
+                            RValue::Use(
+                                Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                            ),
+                        ) => forest.globals.contains_key(g),
+                        StmtKind::Assign(_, RValue::Call { func, .. })
+                        | StmtKind::Eval(RValue::Call { func, .. }) => {
+                            callee_reads_const_global(func)
+                        }
+                        _ => false,
+                    })
             });
             if !reads_const_global {
                 all_edits.push(None);
@@ -1822,6 +2033,11 @@ fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>
                         RValue::Use(
                             Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
                         )
+                        | RValue::Recast {
+                            value:
+                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                            ..
+                        }
                         | RValue::Load(Place::Local(src)) => {
                             let si_l = *src as usize;
                             if si_l < n {
@@ -1971,7 +2187,9 @@ fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>
                                     return None;
                                 };
                                 let nid = local_code_of.get(cl as usize).copied().flatten()?;
-                                let Operand::Const(Const::FnRef(target)) = b else {
+                                let Operand::Const(Const::FnRef(target)) =
+                                    defs.resolve_copy(body, b.clone())
+                                else {
                                     return None;
                                 };
                                 let eq = forest.nodes[nid as usize].func.trim_start_matches('@')
@@ -1980,6 +2198,22 @@ fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>
                             };
                             if let Some(val) = check_pair(lhs, rhs).or_else(|| check_pair(rhs, lhs))
                             {
+                                bool_folds.push((bb, si, val));
+                                let di = *dst as usize;
+                                if di < n && defs.stmt_defs[di] == 1 && defs.term_defs[di] == 0 {
+                                    const_bools.insert(*dst, val);
+                                }
+                            }
+                        }
+                        StmtKind::Assign(Place::Local(dst), RValue::Unary(UnOp::Not, inner)) => {
+                            let bval = match defs.resolve_copy(body, inner.clone()) {
+                                Operand::Const(Const::Bool(v)) => Some(!v),
+                                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                                    const_bools.get(&l).map(|v| !*v)
+                                }
+                                _ => None,
+                            };
+                            if let Some(val) = bval {
                                 bool_folds.push((bb, si, val));
                                 let di = *dst as usize;
                                 if di < n && defs.stmt_defs[di] == 1 && defs.term_defs[di] == 0 {
@@ -6049,6 +6283,269 @@ mod tests {
         assert!(matches!(
             &out.blocks[cb_fallback as usize].term,
             Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.261.spec.1"
+        ));
+    }
+
+    #[test]
+    fn const_global_closure_tree_resolves_5_deep_factory_chain_and_inlined_undef() {
+        let fty = Ty::Fn(Arc::new(FnTy::new(vec![Ty::Num], Ty::Num)));
+
+        // Leaf body `lambda.18941`
+        let leaf = make_lambda("lambda.18941", 0);
+
+        // Inner specialized adapter `ts.fnadapt.inner.spec.1` wrapping `lambda.18941`
+        let mut inner_spec = Body::new("ts.fnadapt.inner.spec.1".into(), (Ty::Num, Repr::F64));
+        inner_spec.env_shape = Some(3);
+        let is_env = inner_spec.new_local(Ty::Undef, Repr::F64, None);
+        let is_x = inner_spec.new_local(Ty::Num, Repr::F64, None);
+        let is_argc = inner_spec.new_local(Ty::Num, Repr::Int, None);
+        inner_spec.params.extend([is_env, is_x, is_argc]);
+        inner_spec.argc = Some(is_argc);
+        let is_b0 = inner_spec.new_block();
+        inner_spec.blocks[is_b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(is_x))));
+
+        // Factory `ts.dual.spec.0(body) -> ts.fnadapt.60[lambda.18710.spec.1[body]]`
+        let mut dual_factory = Body::new("ts.dual.spec.0".into(), (fty.clone(), Repr::F64));
+        let df_body = dual_factory.new_local(fty.clone(), Repr::F64, None);
+        let df_dual = dual_factory.new_local(fty.clone(), Repr::F64, None);
+        let df_a60 = dual_factory.new_local(fty.clone(), Repr::F64, None);
+        dual_factory.params.push(df_body);
+        let df_b0 = dual_factory.new_block();
+        dual_factory.blocks[df_b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(df_dual),
+                    RValue::Closure {
+                        func: "lambda.18710.spec.1".into(),
+                        env: vec![Operand::Copy(Place::Local(df_body))],
+                        env_shape: 2,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(df_a60),
+                    RValue::Closure {
+                        func: "ts.fnadapt.60".into(),
+                        env: vec![Operand::Copy(Place::Local(df_dual))],
+                        env_shape: 1,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        dual_factory.blocks[df_b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(df_a60))));
+
+        // Lazy init `ts.init.g.2.55`: builds `leaf -> ts.fnadapt.inner.spec.1 -> dual_factory -> ts.fnadapt.262`
+        // and stores into `@g.getUnsafe`.
+        let mut init1 = Body::new("ts.init.g.2.55".into(), (Ty::Void, Repr::Int));
+        init1.is_module_init = true;
+        init1.lazy_init = true;
+        let i1_leaf = init1.new_local(fty.clone(), Repr::F64, None);
+        let i1_inner = init1.new_local(fty.clone(), Repr::F64, None);
+        let i1_from_dual = init1.new_local(fty.clone(), Repr::F64, None);
+        let i1_a262 = init1.new_local(fty.clone(), Repr::F64, None);
+        let i1_b0 = init1.new_block();
+        let i1_b1 = init1.new_block();
+        init1.blocks[i1_b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i1_leaf),
+                    RValue::Closure {
+                        func: "lambda.18941".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Static,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i1_inner),
+                    RValue::Closure {
+                        func: "ts.fnadapt.inner.spec.1".into(),
+                        env: vec![Operand::Copy(Place::Local(i1_leaf))],
+                        env_shape: 3,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        init1.blocks[i1_b0 as usize].term = Term::Call {
+            func: Callee::Static("ts.dual.spec.0".into()),
+            args: vec![Operand::Copy(Place::Local(i1_inner))],
+            dest: Some(Place::Local(i1_from_dual)),
+            ret: i1_b1,
+            unwind: None,
+        };
+        init1.blocks[i1_b1 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i1_a262),
+                    RValue::Closure {
+                        func: "ts.fnadapt.262".into(),
+                        env: vec![Operand::Copy(Place::Local(i1_from_dual))],
+                        env_shape: 1,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.getUnsafe".into()),
+                    RValue::Use(Operand::Copy(Place::Local(i1_a262))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init1.blocks[i1_b1 as usize].term = Term::Return(None);
+
+        // Lazy init `ts.init.g.2.56`: aliases `@g.get = @g.getUnsafe`
+        let mut init2 = Body::new("ts.init.g.2.56".into(), (Ty::Void, Repr::Int));
+        init2.is_module_init = true;
+        init2.lazy_init = true;
+        let i2_tmp = init2.new_local(fty.clone(), Repr::F64, None);
+        let i2_b0 = init2.new_block();
+        init2.blocks[i2_b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(i2_tmp), RValue::Load(Place::Global("@g.getUnsafe".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.get".into()),
+                    RValue::Use(Operand::Copy(Place::Local(i2_tmp))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init2.blocks[i2_b0 as usize].term = Term::Return(None);
+
+        // Caller after Pass-1 inlining `ts.fnadapt.262 -> ts.fnadapt.60 -> lambda.18710`:
+        // reads `@g.get` through 3 nested `env[0]` hops with an inlined non-`bb0`
+        // `Const::Undef` initialiser on `cbody` and calls `Callee::Closure(cbody)`.
+        let mut caller = Body::new("lambda.18891".into(), (Ty::Num, Repr::F64));
+        let cx = caller.new_local(Ty::Num, Repr::F64, None);
+        let cg = caller.new_local(fty.clone(), Repr::F64, None);
+        let ce262 = caller.new_local(Ty::Undef, Repr::F64, None);
+        let ca60 = caller.new_local(fty.clone(), Repr::F64, None);
+        let ce60 = caller.new_local(Ty::Undef, Repr::F64, None);
+        let cdual = caller.new_local(fty.clone(), Repr::F64, None);
+        let cedual = caller.new_local(Ty::Undef, Repr::F64, None);
+        let cbody = caller.new_local(fty.clone(), Repr::F64, None);
+        let cres = caller.new_local(Ty::Num, Repr::F64, None);
+        caller.params.push(cx);
+        let cb0 = caller.new_block();
+        let cb1 = caller.new_block();
+        let cb2 = caller.new_block();
+        let cb3 = caller.new_block();
+        caller.blocks[cb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(cg), RValue::Load(Place::Global("@g.get".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ce262),
+                    RValue::Load(Place::Field { base: cg, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ca60),
+                    RValue::Load(Place::Field { base: ce262, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb0 as usize].term = Term::Goto(cb1);
+        // Non-`bb0` entry undef from an inlined callee before the real env[0] load in `cb2`
+        caller.blocks[cb1 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(cbody), RValue::Use(Operand::Const(Const::Undef))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ce60),
+                    RValue::Load(Place::Field { base: ca60, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cdual),
+                    RValue::Load(Place::Field { base: ce60, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb1 as usize].term = Term::Goto(cb2);
+        caller.blocks[cb2 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cedual),
+                    RValue::Load(Place::Field { base: cdual, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cbody),
+                    RValue::Load(Place::Field { base: cedual, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb2 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(cbody))),
+            args: vec![Operand::Copy(Place::Local(cx)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(cres)),
+            ret: cb3,
+            unwind: None,
+        };
+        caller.blocks[cb3 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(cres))));
+
+        let mut bodies = vec![init1, init2, dual_factory, caller, inner_spec, leaf];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![
+            Vec::new(),
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+        ];
+        let fn_thunks = BTreeSet::new();
+        let mut global_types = HashMap::default();
+        global_types.insert("@g.getUnsafe".into(), fty.clone());
+        global_types.insert("@g.get".into(), fty);
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+
+        let hits = propagate_const_global_closure_trees(&mut bodies, &ctx);
+        assert_eq!(hits[3], 1);
+        let out = &bodies[3];
+        assert!(crate::verify::verify(out).is_ok());
+        assert!(matches!(
+            &out.blocks[cb2 as usize].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.inner.spec.1"
         ));
     }
 }

@@ -2518,9 +2518,8 @@ fn finish_mir_and_emit(
         analysis.target.ptr_bytes,
         256,
     );
-    if spec_hits > 0 {
-        direct.resize(bodies.len(), 0);
-        devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+    let mut pass2_devirt_hits = 0usize;
+    {
         let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
             global_types.iter().cloned().collect();
         let devirt_ctx = devirt::DevirtCtx {
@@ -2530,13 +2529,41 @@ fn finish_mir_and_emit(
             fn_thunks: &fn_thunks,
             global_types: &global_type_map,
         };
-        for (d, h) in direct.iter_mut().zip(devirt::run_whole_program(&mut bodies, &devirt_ctx, true)) {
-            *d += h;
+        if spec_hits > 0 {
+            direct.resize(bodies.len(), 0);
+            devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+            for (d, h) in direct
+                .iter_mut()
+                .zip(devirt::run_whole_program(&mut bodies, &devirt_ctx, true))
+            {
+                *d += h;
+                pass2_devirt_hits += h;
+            }
+        } else {
+            for (d, h) in direct
+                .iter_mut()
+                .zip(devirt::propagate_const_global_closure_trees(&mut bodies, &devirt_ctx))
+            {
+                *d += h;
+                pass2_devirt_hits += h;
+            }
         }
-    }
-    if bound_hits > 0 || spec_hits > 0 {
-        crate::inline::run(&mut bodies, analysis);
-        devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+        if bound_hits > 0 || spec_hits > 0 || pass2_devirt_hits > 0 {
+            crate::inline::run(&mut bodies, analysis);
+            devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+            let mut post_tree_hits = 0usize;
+            for (d, h) in direct
+                .iter_mut()
+                .zip(devirt::propagate_const_global_closure_trees(&mut bodies, &devirt_ctx))
+            {
+                *d += h;
+                post_tree_hits += h;
+            }
+            if post_tree_hits > 0 {
+                crate::inline::run(&mut bodies, analysis);
+                devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+            }
+        }
     }
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &strings);
