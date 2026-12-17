@@ -45,7 +45,7 @@ void tsi_random_bytes(void *p, size_t n) {
 #endif
 }
 
-[[noreturn]] void ts_oob(int64_t index, int64_t len) {
+__attribute__((cold)) [[noreturn]] void ts_oob(int64_t index, int64_t len) {
   fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
           (long long)index, (long long)len);
   exit(1);
@@ -54,7 +54,7 @@ void tsi_random_bytes(void *p, size_t n) {
 // `E[value]` where no member of the enum holds the value. JavaScript answers
 // `undefined` and the lookup is typed `string`, as `tsc` types it, so there is
 // no value of that type to answer with.
-[[noreturn]] void ts_enum_missing(double value) {
+__attribute__((cold)) [[noreturn]] void ts_enum_missing(double value) {
   fprintf(stderr,
           "tsllvm: this enum has no member with the value %g. JavaScript answers `undefined` "
           "there, which the `string` a reverse lookup is typed as cannot hold\n",
@@ -69,7 +69,7 @@ void tsi_random_bytes(void *p, size_t n) {
 // properties on an array here, so what node does cannot be reproduced and the
 // alternative to a divergence is stopping. A *read* needs none of this: it
 // answers `undefined`, which is node's answer exactly.
-[[noreturn]] void ts_frac_index(double index) {
+__attribute__((cold)) [[noreturn]] void ts_frac_index(double index) {
   fprintf(stderr,
           "tsllvm: an array index has to be a whole number to name an element, and this is "
           "%g. JavaScript would put a property of that name on the array, which this compiler "
@@ -473,9 +473,9 @@ static inline void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GR
 #endif
   TsArena *a = the_arena();
   size_t c = n / TS_GRAIN;
-  if (c < TS_NCLASS) {
+  if (__builtin_expect(c < TS_NCLASS, 1)) {
     void *p = a->free_list[c];
-    if (p) {
+    if (__builtin_expect(p != NULL, 1)) {
       a->free_list[c] = ts_load_ptr(p);
       return p;
     }
@@ -831,8 +831,8 @@ int32_t ts_sum_eq_str(void *u, TsString *s, int32_t tag) {
 // A call through an optional method nothing implemented, `this._final()` on a
 // class that declared `_final?()` and an instance that holds none: node's
 // `TypeError`, the property being `undefined` there.
-_Noreturn void ts_method_absent(TsString *message);
-_Noreturn void ts_method_absent(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+__attribute__((cold)) _Noreturn void ts_method_absent(TsString *message);
+__attribute__((cold)) _Noreturn void ts_method_absent(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
 
 // The number a tagged word holds, for the glue a Node-API addon is called
 // through, which is written out of line where the emitter's own bodies read
@@ -1048,7 +1048,7 @@ TsArray *ts_unknown_array(void *u) {
 // names, and the seventh stands for every type outside those. Until each walk
 // carries the switch over the box's id, a value that reaches one stops the
 // program by name rather than being read as a shape it is not.
-_Noreturn void ts_unknown_opaque(void) {
+__attribute__((cold)) _Noreturn void ts_unknown_opaque(void) {
   tsi_throw_named("TypeError",
                   "this `unknown` holds a value of a type this walk cannot "
                   "write; narrow it with `instanceof` first");
@@ -1059,7 +1059,7 @@ _Noreturn void ts_unknown_opaque(void) {
 // object's own to say and the other two are `Object` and `Array`, which are
 // not values here, so the read stops by name rather than answer the wrong
 // function.
-_Noreturn void ts_constructor_unbuilt(void) {
+__attribute__((cold)) _Noreturn void ts_constructor_unbuilt(void) {
   tsi_throw_named("TypeError",
                   "the constructor of this object is not known while compiling: it is of "
                   "a class with subclasses, or a record or an array, and reading it is not built");
@@ -1071,7 +1071,7 @@ _Noreturn void ts_constructor_unbuilt(void) {
 // time, so node reads the property off whatever is really there and answers
 // `undefined`. Reading a string as a record here is a wrong load rather than
 // a wrong answer, so the assertion is checked and a wrong one stops.
-_Noreturn void ts_unknown_cast(void) {
+__attribute__((cold)) _Noreturn void ts_unknown_cast(void) {
   tsi_throw_named("TypeError",
                   "this value is not the type the assertion named, so reading "
                   "it as one would read memory that is not there");
@@ -1080,8 +1080,8 @@ _Noreturn void ts_unknown_cast(void) {
 // A store at a position of a union of tuples, into the member with nothing
 // there. node lengthens the array, and a tuple here is a layout of its own
 // length, so this stops rather than storing into a slot it does not have.
-_Noreturn void ts_tuple_lengthened(int32_t length, int32_t at);
-_Noreturn void ts_tuple_lengthened(int32_t length, int32_t at) {
+__attribute__((cold)) _Noreturn void ts_tuple_lengthened(int32_t length, int32_t at);
+__attribute__((cold)) _Noreturn void ts_tuple_lengthened(int32_t length, int32_t at) {
   char text[160];
   snprintf(text, sizeof text,
            "this tuple has %d elements, and storing at position %d would lengthen it, "
@@ -1124,7 +1124,7 @@ void ts_layout_key_absent(TsString *key) {
 // representation for one, so passing the type's zero would read a null
 // pointer as a string. A parameter whose type admits `undefined` takes it,
 // and this is what is left.
-_Noreturn void ts_fn_missing_arg(void) {
+__attribute__((cold)) _Noreturn void ts_fn_missing_arg(void) {
   tsi_throw_named("TypeError",
                   "this `Function` was called with fewer arguments than the "
                   "function behind it takes, and the parameter left off has a "
@@ -1187,6 +1187,12 @@ void *ts_alloc_raw(int64_t size, int32_t kind) {
   return raw + TS_HDR;
 }
 
+// Shared-RC atomic dup slow path split out of `ts_obj_dup` so inlined retain
+// sites only emit the thread-local fast increment (~14 B instead of ~31 B).
+static __attribute__((noinline, cold)) void obj_dup_shared(TsHeader *h) {
+  __atomic_fetch_sub(&h->rc, 1, __ATOMIC_RELAXED);
+}
+
 void ts_obj_dup(void *p) {
   tsi_stat_rc(TS_RCS_OBJ, TS_RCS_DUP);
   if (!p) {
@@ -1213,7 +1219,11 @@ void ts_obj_dup(void *p) {
       (h->kind & TS_KIND_MASK) != TS_OBJ_IFACE)
     rc_fail("dup of an object with a corrupt kind, probably already freed", p);
 #endif
-  tsi_rc_dup_read(&h->rc, n);
+  if (__builtin_expect(n > 0, 1)) {
+    h->rc = n + 1;
+    return;
+  }
+  obj_dup_shared(h);
 }
 
 /// Drops one reference and answers whether that was the last one. The fields a
@@ -1245,7 +1255,7 @@ int32_t ts_obj_release(void *p) {
 // A method read `this` through a view its object has no table for, which
 // is a value of a layout the program never wrote into that type, or no
 // object at all: `undefined` calling a method off its object.
-[[noreturn]] void ts_view_missing(void *p) {
+__attribute__((cold)) [[noreturn]] void ts_view_missing(void *p) {
   if (!p) tsi_throw_named("TypeError", "Cannot read properties of undefined");
   tsi_throw_named("TypeError", "this object has no view of the type its method reads it as");
 }
@@ -2282,7 +2292,7 @@ void tsi_function_properties_finish(void) {
 }
 
 void ts_require_property_receiver(void *value) {
-  if (!value || value == tsi_null)
+  if (__builtin_expect(!value || value == tsi_null, 0))
     tsi_throw_named("TypeError", "cannot access a property of null or undefined");
 }
 
@@ -2447,7 +2457,7 @@ void ts_obj_mark_traced(void *obj, void *val) {
 // Value-guarded lazy `TS_TRACED` promotion barrier for `TS_OBJ_PLAIN` shapes
 // and classes allocated without `TS_TRACED`: promotes `obj` iff `val` (decoded
 // via `child`) may participate in a collectable cycle.
-void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child) {
+__attribute__((cold)) void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child) {
   if (!obj || obj == tsi_null) return;
   TsHeader *oh = ts_header(obj);
   const uint32_t ok = (uint32_t)oh->kind;
@@ -2940,7 +2950,7 @@ void ts_function_property_set_prototype(void *value, void *parent,
 
 // `Object.keys(null)`, which is node's `TypeError` in node's words. It answers
 // a pointer so the call sits where the list of names would have.
-void *ts_keys_of_nothing(void) {
+__attribute__((cold)) void *ts_keys_of_nothing(void) {
   tsi_throw_named("TypeError", "Cannot convert undefined or null to object");
 }
 
@@ -3059,7 +3069,7 @@ void *ts_proto_of_unknown(void *u) {
 }
 
 void ts_check_initialized(void *value, TsString *message) {
-  if (!value) tsi_throw_named("ReferenceError", tsi_cstr(message));
+  if (__builtin_expect(!value, 0)) tsi_throw_named("ReferenceError", tsi_cstr(message));
 }
 
 // What an assertion that turned out to be false does.
@@ -3073,8 +3083,8 @@ void ts_check_initialized(void *value, TsString *message) {
 // It answers nothing and takes nothing, so the value stays in the hands that
 // held it: a helper that took the pointer and gave it back would be a
 // reference the caller then released twice.
-[[noreturn]] void ts_null_assert(int32_t is_null);
-[[noreturn]] void ts_null_assert(int32_t is_null) {
+__attribute__((cold)) [[noreturn]] void ts_null_assert(int32_t is_null);
+__attribute__((cold)) [[noreturn]] void ts_null_assert(int32_t is_null) {
   tsi_throw_named("TypeError", is_null ? "Cannot read properties of null" : "Cannot read properties of undefined");
 }
 
@@ -3084,7 +3094,7 @@ void ts_check_initialized(void *value, TsString *message) {
 // nothing after the throw could free one made here.
 enum { NULL_READ, NULL_WRITE, NULL_IN };
 
-[[noreturn]] static void null_access(int32_t is_null, TsString *key, int access) {
+__attribute__((cold)) [[noreturn]] static void null_access(int32_t is_null, TsString *key, int access) {
   static _Thread_local char *text = NULL;
   static _Thread_local size_t room = 0;
   const char *name = tsi_cstr(key);
@@ -3103,22 +3113,22 @@ enum { NULL_READ, NULL_WRITE, NULL_IN };
   tsi_throw_named("TypeError", text);
 }
 
-[[noreturn]] void ts_null_read(int32_t is_null, TsString *key);
-[[noreturn]] void ts_null_read(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_READ); }
+__attribute__((cold)) [[noreturn]] void ts_null_read(int32_t is_null, TsString *key);
+__attribute__((cold)) [[noreturn]] void ts_null_read(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_READ); }
 
 // A write through a receiver that is not there, which a method called with
 // none makes: node's `TypeError` names the property it was setting.
-[[noreturn]] void ts_null_write(int32_t is_null, TsString *key);
-[[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_WRITE); }
+__attribute__((cold)) [[noreturn]] void ts_null_write(int32_t is_null, TsString *key);
+__attribute__((cold)) [[noreturn]] void ts_null_write(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_WRITE); }
 
 // `key in this` in the same method, which node refuses by its own name.
-[[noreturn]] void ts_null_in(int32_t is_null, TsString *key);
-[[noreturn]] void ts_null_in(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_IN); }
+__attribute__((cold)) [[noreturn]] void ts_null_in(int32_t is_null, TsString *key);
+__attribute__((cold)) [[noreturn]] void ts_null_in(int32_t is_null, TsString *key) { null_access(is_null, key, NULL_IN); }
 
 // A write to a property that has a getter and no setter, which a module's
 // strict mode makes a `TypeError` naming the property.
-[[noreturn]] void ts_getter_only(TsString *key);
-[[noreturn]] void ts_getter_only(TsString *key) {
+__attribute__((cold)) [[noreturn]] void ts_getter_only(TsString *key);
+__attribute__((cold)) [[noreturn]] void ts_getter_only(TsString *key) {
   static _Thread_local char text[256];
   snprintf(text, sizeof text, "Cannot set property %s of #<Object> which has only a getter", tsi_cstr(key));
   tsi_throw_named("TypeError", text);
@@ -3150,15 +3160,15 @@ void *ts_unknown_member(void *value, TsString *key) {
 // A call through a function the program said is there, `f!()` or
 // `(o.f as F)()`, which is not: node throws off the call rather than off a
 // read, naming the callee.
-[[noreturn]] void ts_not_a_function(TsString *message);
-[[noreturn]] void ts_not_a_function(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+__attribute__((cold)) [[noreturn]] void ts_not_a_function(TsString *message);
+__attribute__((cold)) [[noreturn]] void ts_not_a_function(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
 
 // A `TypeError` in node's words, where the compiler decided which one at the
 // operation: `+` mixing a `bigint` with another type, or converting a symbol.
-[[noreturn]] void ts_type_error(TsString *message);
-[[noreturn]] void ts_type_error(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
-[[noreturn]] void ts_range_error(TsString *message);
-[[noreturn]] void ts_range_error(TsString *message) { tsi_throw_named("RangeError", tsi_cstr(message)); }
+__attribute__((cold)) [[noreturn]] void ts_type_error(TsString *message);
+__attribute__((cold)) [[noreturn]] void ts_type_error(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+__attribute__((cold)) [[noreturn]] void ts_range_error(TsString *message);
+__attribute__((cold)) [[noreturn]] void ts_range_error(TsString *message) { tsi_throw_named("RangeError", tsi_cstr(message)); }
 
 TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);
 

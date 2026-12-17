@@ -182,9 +182,10 @@ _Unwind_Reason_Code tsi_personality(int version, _Unwind_Action actions,
     const uintptr_t len = read_encoded(&cs, cs_enc);
     const uintptr_t lp = read_encoded(&cs, cs_enc);
     const uintptr_t action = read_uleb(&cs);
-    // Sorted by start address, so the first range past the address ends it.
-    if (pc < lp_start + start) break;
-    if (pc >= lp_start + start + len) continue;
+    // Call-site offsets are relative to `region` (`_Unwind_GetRegionStart`),
+    // while `lp` is relative to `lp_start` (which differs from `region` when
+    // machine-function EH splitting places landing pads in a cold section).
+    if (pc < region + start || pc >= region + start + len) continue;
     // In range and no pad: this call site owns nothing here.
     if (lp == 0) return _URC_CONTINUE_UNWIND;
 

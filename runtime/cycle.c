@@ -490,7 +490,7 @@ static void register_finish(void) { atexit(tsi_cycle_finish); }
 
 // The collector is found once per call: each `cc` is a load of whether
 // threads have started, and the compiler may not fold atomic loads together.
-void tsi_cycle_candidate(TsCounted *h) {
+__attribute__((cold, noinline)) void tsi_cycle_candidate(TsCounted *h) {
   // Most releases of a value that may be in a cycle are of one already
   // buffered, a listener or a stream's callback handed round once per
   // chunk, and that answer is in the header: asked before the collector,

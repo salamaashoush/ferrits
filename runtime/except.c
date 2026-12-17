@@ -158,7 +158,7 @@ void ts_exc_release(void *hdr) {
 // already in progress. A WebAssembly pad catches outright, `try_table` having
 // no cleanup clause, so what it caught is thrown again from here and the
 // search for a handler starts over one frame further out.
-[[noreturn]] void ts_exc_rethrow(void *hdr) {
+[[noreturn]] __attribute__((cold)) void ts_exc_rethrow(void *hdr) {
   tsi_method_this_clear();
 #ifdef __wasm__
   __builtin_wasm_throw(0, hdr);
@@ -175,7 +175,7 @@ void ts_exc_release(void *hdr) {
 // returned to say there was no handler. A WebAssembly `throw` with no handler
 // is a trap the engine describes in its own words, so the program's entry
 // carries one catch-all and hands what it caught here.
-[[noreturn]] void ts_exc_uncaught(void *hdr) {
+[[noreturn]] __attribute__((cold)) void ts_exc_uncaught(void *hdr) {
   // The entry's pad hands over the header it caught, which is this frame's
   // to free, as any catch's is.
   if (hdr) ts_exc_release(hdr);
@@ -249,7 +249,7 @@ TsString *tsi_thrown_text(void *v, const TsElemOps *ops) {
   return text ? text : ts_str_new_lit("Uncaught: a thrown object that is not an Error");
 }
 
-static void print_thrown(void *v, const TsElemOps *ops) {
+__attribute__((cold)) static void print_thrown(void *v, const TsElemOps *ops) {
   TsString *text = tsi_thrown_text(v, ops);
   if (text) {
     fwrite(ts_str_flatten(text), 1, (size_t)text->len, stderr);
@@ -258,13 +258,13 @@ static void print_thrown(void *v, const TsElemOps *ops) {
   }
 }
 
-void tsi_print_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
+__attribute__((cold)) void tsi_print_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
   void *err = tsi_error_of(exc, ops);
   if (err) tsi_print_error(rejection ? "Uncaught (in promise) Error" : "Uncaught Error", err);
   else print_thrown(exc, ops);
 }
 
-void tsi_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
+__attribute__((cold)) void tsi_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
   if (tsi_uncaught_hook) {
     tsi_uncaught_hook(exc, ops, rejection);
     return;
@@ -273,7 +273,7 @@ void tsi_uncaught(void *exc, const TsElemOps *ops, int32_t rejection) {
   exit(1);
 }
 
-void tsi_uncaught_caught(void) {
+__attribute__((cold)) void tsi_uncaught_caught(void) {
   void *exc = tsi_exc;
   const TsElemOps *ops = tsi_exc_ops;
   tsi_exc = NULL;
@@ -555,7 +555,7 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
   return e;
 }
 
-[[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
+[[noreturn]] __attribute__((cold)) void ts_throw(void *exc, const TsElemOps *ops) {
   tsi_method_this_clear();
   tsi_exc = exc;
   tsi_exc_ops = ops;
@@ -584,7 +584,7 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
 #endif
 }
 
-[[noreturn]] void tsi_throw_named(const char *name, const char *message) {
+__attribute__((noreturn, cold)) void tsi_throw_named(const char *name, const char *message) {
 #if defined(TS_RC_CHECK) && !defined(__wasi__)
   // Where the runtime raised it, for a program built to be debugged: the
   // error carries no position of the program's, and a `catch` upstream may
@@ -601,12 +601,12 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
   ts_throw(tsi_error_named(name, message), tsi_error_ops);
 }
 
-[[noreturn]] void tsi_throw_dom(const char *name, const char *message) {
+__attribute__((noreturn, cold)) void tsi_throw_dom(const char *name, const char *message) {
   if (!tsi_error_size) tsi_throw_message(message);
   ts_throw(tsi_dom_exception(name, message), tsi_error_ops);
 }
 
-[[noreturn]] void tsi_throw_message(const char *message) {
+__attribute__((noreturn, cold)) void tsi_throw_message(const char *message) {
   if (!tsi_error_size) {
     fputs("Uncaught Error: ", stderr);
     fputs(message, stderr);

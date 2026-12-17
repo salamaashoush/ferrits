@@ -1917,10 +1917,10 @@ impl<'a> Emitter<'a> {
         }
         // Runtime containers and described boxes can form cycles even when
         // no compiler-owned layout needs a trace table.
-        m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
-        m.push_str("declare void @tsi_closure_maybe_buffer(ptr)\n");
-        m.push_str("declare void @tsi_cycle_finish()\n");
-        m.push_str("declare void @tsi_cycle_free(ptr)\n");
+        m.push_str("\ndeclare void @tsi_cycle_candidate(ptr) cold nounwind\n");
+        m.push_str("declare void @tsi_closure_maybe_buffer(ptr) cold nounwind\n");
+        m.push_str("declare void @tsi_cycle_finish() cold nounwind\n");
+        m.push_str("declare void @tsi_cycle_free(ptr) cold nounwind\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
         m.push_str("declare i32 @tsi_doomed(ptr)\n");
         m.push_str("declare void @tsi_trace_push(ptr, ptr)\n");
@@ -3042,8 +3042,8 @@ impl<'a> Emitter<'a> {
         let (in_loop, any_loop) = loop_blocks(b);
         let entry_init = (b.is_entry || b.is_worker || b.is_module_init) && b.blocks.len() > 32 && !any_loop;
         let large_ctor = b.name.ends_with(".ctor") && b.blocks.len() > 64;
-        // Large dispatch / switch bodies (>= 256 MIR blocks) suffer superlinear
-        // LLVM register-allocation compile time and i-cache bloat when every
+        // Large bodies (>= 64 MIR blocks) suffer superlinear LLVM
+        // register-allocation compile time and i-cache bloat when every
         // non-loop release expands into a 4-5 block inline fast path; keep
         // inline fast paths inside loops (`in_loop[i]`) and use compact calls
         // on straight-line branches.
@@ -6419,11 +6419,11 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{rc} = load i32, ptr {hp}"));
                 let pers = self.t();
                 self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
-                self.line_fmt(format_args!("br i1 {pers}, label %done, label %plain_live"));
+                self.line_fmt(format_args!("br i1 {pers}, label %done, label %plain_live, !prof !{MD_COLD}"));
                 self.body.push_str("plain_live:\n");
                 let many = self.t();
                 self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-                self.line_fmt(format_args!("br i1 {many}, label %plain_fast, label %plain_slow"));
+                self.line_fmt(format_args!("br i1 {many}, label %plain_fast, label %plain_slow, !prof !{MD_WARM}"));
                 self.body.push_str("plain_fast:\n");
                 let less = self.t();
                 self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
@@ -6432,7 +6432,7 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{watched} = and i32 {kind0}, {}", (TS_TRACED | TS_BUFFERED) as i32));
                 let needs_cycle = self.t();
                 self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-                self.line_fmt(format_args!("br i1 {needs_cycle}, label %plain_buf, label %done"));
+                self.line_fmt(format_args!("br i1 {needs_cycle}, label %plain_buf, label %done, !prof !{MD_COLD}"));
                 self.body.push_str("plain_buf:\n");
                 if let Some(clid) = self.closure_inline_lid {
                     let sh = self.t();
@@ -7293,7 +7293,7 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
             let offer = self.t();
             self.line_fmt(format_args!("{offer} = and i1 {counted}, {needs_cycle}"));
-            self.line_fmt(format_args!("br i1 {offer}, label %offer, label %done"));
+            self.line_fmt(format_args!("br i1 {offer}, label %offer, label %done, !prof !{MD_COLD}"));
             self.body.push_str("offer:\n");
             self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
             self.line("br label %done");
@@ -7360,7 +7360,7 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
             let held = self.t();
             self.line_fmt(format_args!("{held} = icmp slt i32 {kind}, 0"));
-            self.line("br i1 %HELD, label %buffered, label %unbuffered".replace("%HELD", &held));
+            self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered, !prof !{MD_COLD}"));
             self.body.push_str("buffered:\n");
             self.line_fmt(format_args!("call void @tsi_cycle_free(ptr {h})"));
             self.line("br label %done");
@@ -8978,7 +8978,7 @@ impl<'a> Emitter<'a> {
         self.body.push_str("counted:\n");
         let own = self.t();
         self.line_fmt(format_args!("{own} = icmp sgt i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {own}, label %bump, label %shared"));
+        self.line_fmt(format_args!("br i1 {own}, label %bump, label %shared, !prof !{MD_WARM}"));
 
         self.body.push_str("bump:\n");
         let next = self.t();
@@ -9124,7 +9124,7 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "scnt{t}:");
                     let smany = self.t();
                     self.line_fmt(format_args!("{smany} = icmp sgt i32 {src}, 1"));
-                    self.line_fmt(format_args!("br i1 {smany}, label %sfast{t}, label %sslow{t}"));
+                    self.line_fmt(format_args!("br i1 {smany}, label %sfast{t}, label %sslow{t}, !prof !{MD_WARM}"));
                     let _ = writeln!(self.body, "sfast{t}:");
                     let sless = self.t();
                     self.line_fmt(format_args!("{sless} = sub i32 {src}, 1"));
@@ -9361,7 +9361,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{ptr_like} = {cmp} i64 {z}, 0"));
         if self.compact_rc {
             self.line_fmt(format_args!(
-                "br i1 {ptr_like}, label %{call}, label %{done}, !prof !{MD_COLD}"
+                "br i1 {ptr_like}, label %{call}, label %{done}"
             ));
             let _ = writeln!(self.body, "{call}:");
             self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
@@ -9370,7 +9370,7 @@ impl<'a> Emitter<'a> {
             return;
         }
         self.line_fmt(format_args!(
-            "br i1 {ptr_like}, label %{tagchk}, label %{done}, !prof !{MD_COLD}"
+            "br i1 {ptr_like}, label %{tagchk}, label %{done}"
         ));
         let _ = writeln!(self.body, "{tagchk}:");
         let tag = self.t();
@@ -9900,11 +9900,11 @@ impl<'a> Emitter<'a> {
             let persistent = self.t();
             self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
             let counted = format!("rk{n}");
-            self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+            self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}, !prof !{MD_COLD}"));
             let _ = writeln!(self.body, "{counted}:");
             let many = self.t();
             self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-            self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}"));
+            self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}, !prof !{MD_WARM}"));
             let _ = writeln!(self.body, "{fast}:");
             let less = self.t();
             self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
@@ -9919,7 +9919,7 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
                 let needs_cycle = self.t();
                 self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-                self.line_fmt(format_args!("br i1 {needs_cycle}, label %{offer}, label %{done}"));
+                self.line_fmt(format_args!("br i1 {needs_cycle}, label %{offer}, label %{done}, !prof !{MD_COLD}"));
                 let _ = writeln!(self.body, "{offer}:");
                 self.rt_used("tsi_cycle_candidate");
                 self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
@@ -9980,7 +9980,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
         let pos = self.t();
         self.line_fmt(format_args!("{pos} = icmp sgt i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {pos}, label %{loc}, label %{npos}"));
+        self.line_fmt(format_args!("br i1 {pos}, label %{loc}, label %{npos}, !prof !{MD_WARM}"));
         let _ = writeln!(self.body, "{loc}:");
         let next = self.t();
         self.line_fmt(format_args!("{next} = sub i32 {rc}, 1"));
@@ -9991,7 +9991,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(self.body, "{npos}:");
         let pers = self.t();
         self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {pers}, label %{merge}, label %{sh}"));
+        self.line_fmt(format_args!("br i1 {pers}, label %{merge}, label %{sh}, !prof !{MD_WARM}"));
         let _ = writeln!(self.body, "{sh}:");
         let was = self.t();
         self.line_fmt(format_args!("{was} = atomicrmw add ptr {h}, i32 1 acq_rel"));
@@ -10035,11 +10035,11 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{rc} = load i32, ptr {v}"));
         let persistent = self.t();
         self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{counted}:");
         let many = self.t();
         self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}"));
+        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}, !prof !{MD_WARM}"));
         let _ = writeln!(self.body, "{many_blk}:");
         let kp = self.t();
         self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {v}, i64 4"));
@@ -10049,7 +10049,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
         let needs_cycle = self.t();
         self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}"));
+        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{fast}:");
         let less = self.t();
         self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
@@ -10076,11 +10076,11 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
         let persistent = self.t();
         self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{counted}:");
         let many = self.t();
         self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-        self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}"));
+        self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}, !prof !{MD_WARM}"));
         let _ = writeln!(self.body, "{fast}:");
         let less = self.t();
         self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
@@ -10095,7 +10095,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
         let offered = self.t();
         self.line_fmt(format_args!("{offered} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-        self.line_fmt(format_args!("br i1 {offered}, label %{offer}, label %{done}"));
+        self.line_fmt(format_args!("br i1 {offered}, label %{offer}, label %{done}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{offer}:");
         self.line_fmt(format_args!("call void @tsi_closure_maybe_buffer(ptr {v})"));
         self.line_fmt(format_args!("br label %{done}"));
@@ -10126,11 +10126,11 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
         let persistent = self.t();
         self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
-        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{counted}:");
         let many = self.t();
         self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}"));
+        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}, !prof !{MD_WARM}"));
         let _ = writeln!(self.body, "{many_blk}:");
         let kp = self.t();
         self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
@@ -10140,7 +10140,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
         let needs_cycle = self.t();
         self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}"));
+        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}, !prof !{MD_COLD}"));
         let _ = writeln!(self.body, "{fast}:");
         let less = self.t();
         self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
@@ -15633,7 +15633,7 @@ fn arr_unk_get_thunk(
         format!(
             "  %vi = ptrtoint ptr %v to i64\n  \
              %vptr = {cmp} i64 %vi, 0\n  \
-             br i1 %vptr, label %dup_tag, label %ret, !prof !{MD_COLD}\n\
+             br i1 %vptr, label %dup_tag, label %ret\n\
              dup_tag:\n  \
              %vtag = and i64 %vi, 7\n  \
              %vcnt = icmp uge i64 %vtag, {counted}\n  \
@@ -15740,7 +15740,7 @@ fn arr_unk_set_thunk(
             format!(
                 "  %vi1 = ptrtoint ptr %v to i64\n  \
                  %vptr1 = {cmp} i64 %vi1, 0\n  \
-                 br i1 %vptr1, label %ow_vtag, label %ow_store, !prof !{MD_COLD}\n\
+                 br i1 %vptr1, label %ow_vtag, label %ow_store\n\
                  ow_vtag:\n  \
                  %vtag1 = and i64 %vi1, 7\n  \
                  %vcnt1 = icmp uge i64 %vtag1, {counted}\n  \
@@ -15756,7 +15756,7 @@ fn arr_unk_set_thunk(
                  store ptr %v, ptr %ep1\n  \
                  %oi = ptrtoint ptr %old to i64\n  \
                  %optr = {cmp} i64 %oi, 0\n  \
-                 br i1 %optr, label %ow_otag, label %done, !prof !{MD_COLD}\n\
+                 br i1 %optr, label %ow_otag, label %done\n\
                  ow_otag:\n  \
                  %otag = and i64 %oi, 7\n  \
                  %ocnt = icmp uge i64 %otag, {counted}\n  \
@@ -15768,7 +15768,7 @@ fn arr_unk_set_thunk(
             format!(
                 "  %vi2 = ptrtoint ptr %v to i64\n  \
                  %vptr2 = {cmp} i64 %vi2, 0\n  \
-                 br i1 %vptr2, label %ap_vtag, label %ap_store, !prof !{MD_COLD}\n\
+                 br i1 %vptr2, label %ap_vtag, label %ap_store\n\
                  ap_vtag:\n  \
                  %vtag2 = and i64 %vi2, 7\n  \
                  %vcnt2 = icmp uge i64 %vtag2, {counted}\n  \
@@ -15995,7 +15995,7 @@ fn arr_unk_push_body(counted: u8, num_inline: bool) -> String {
         format!(
             "  %vi = ptrtoint ptr %v to i64\n  \
              %vptr = {cmp} i64 %vi, 0\n  \
-             br i1 %vptr, label %vtag, label %store, !prof !{MD_COLD}\n\
+             br i1 %vptr, label %vtag, label %store\n\
              vtag:\n  \
              %tag = and i64 %vi, 7\n  \
              %cnt = icmp uge i64 %tag, {counted}\n  \
@@ -16104,7 +16104,7 @@ fn arr_unk_next_thunk(
         format!(
             "  %vi = ptrtoint ptr %v to i64\n  \
              %vptr = {cmp} i64 %vi, 0\n  \
-             br i1 %vptr, label %dup_tag, label %store, !prof !{MD_COLD}\n\
+             br i1 %vptr, label %dup_tag, label %store\n\
              dup_tag:\n  \
              %vtag = and i64 %vi, 7\n  \
              %vcnt = icmp uge i64 %vtag, {counted}\n  \

@@ -30,7 +30,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_obj_mark_traced", "void", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
-    rt("ts_obj_promote_if_cyclic", "void", &["ptr", "ptr", "i32"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_obj_promote_if_cyclic", "void", &["ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::COLD)).own(Own::READS),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_region_new", "ptr", &[], Flag::NOUNWIND).own(Own::READS),
@@ -84,14 +84,14 @@ pub(super) static MEMBERS: &[Rt] = &[
     // It raises, so it is the one helper that must not be `nounwind`: LLVM
     // deletes the unwind edge of an `invoke` whose callee cannot unwind, and
     // deleting this one takes every cleanup pad in the program with it.
-    rt("ts_throw", "void", &["ptr", "ptr"], Flag::NORETURN),
+    rt("ts_throw", "void", &["ptr", "ptr"], f(Flag::NORETURN, Flag::COLD)),
     rt("ts_exc_release", "void", &["ptr"], Flag::NOUNWIND),
     // The two a WebAssembly build's pads call and no other does. A pad there
     // catches outright rather than continuing an unwind, so a frame that
     // only cleaned up raises the same object again, and the entry's own pad
     // is where an uncaught throw is reported from, `ts_throw` having no way
     // to learn there was no handler.
-    rt("ts_exc_rethrow", "void", &["ptr"], Flag::NORETURN),
+    rt("ts_exc_rethrow", "void", &["ptr"], f(Flag::NORETURN, Flag::COLD)),
     rt("ts_exc_uncaught", "void", &["ptr"], f3(Flag::NORETURN, Flag::NOUNWIND, Flag::COLD)),
     rt("ts_task_reject_current", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_err_begin", "void", &[], Flag::NOUNWIND),
@@ -138,7 +138,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_release_white", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_set_prototype", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_check_initialized", "void", &["ptr", "ptr"], Flag::NONE),
-    rt("ts_keys_of_nothing", "ptr", &[], Flag::NONE),
+    rt("ts_keys_of_nothing", "ptr", &[], Flag::COLD),
     rt("ts_object_prototype", "ptr", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_builtin_prototype", "ptr", &["i64"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_proto_of_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
@@ -157,7 +157,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_sum_eq_str", "i32", &["ptr", "ptr", "i32"], Flag::NOUNWIND).own(Own::UNTOUCHED),
     rt("ts_sum_eq_num", "i32", &["ptr", "double", "i32"], Flag::NOUNWIND),
     rt("ts_num_of_word", "double", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
-    rt("ts_method_absent", "void", &["ptr"], Flag::NONE),
+    rt("ts_method_absent", "void", &["ptr"], Flag::COLD),
     rt("ts_sum_eq", "i32", &["ptr", "ptr", "i64", "i64", "i32"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_set_bigint_desc", "void", &["i64"], Flag::NOUNWIND),
     rt("ts_set_errno_fields", "void", &["ptr", "ptr", "i64"], Flag::NOUNWIND),
@@ -173,11 +173,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A described box reaching a walk with no arm for what it holds. The
     // switch over the box's id is what removes this; until then a program
     // stops by name rather than reading the value as a shape it is not.
-    rt("ts_unknown_opaque", "void", &[], Flag::NONE),
-    rt("ts_constructor_unbuilt", "void", &[], Flag::NONE),
+    rt("ts_unknown_opaque", "void", &[], Flag::COLD),
+    rt("ts_constructor_unbuilt", "void", &[], Flag::COLD),
     // An `x as T` on a tagged value whose tag says it is not a `T`.
-    rt("ts_unknown_cast", "void", &[], Flag::NONE),
-    rt("ts_tuple_lengthened", "void", &["i32", "i32"], Flag::NONE),
+    rt("ts_unknown_cast", "void", &[], Flag::COLD),
+    rt("ts_tuple_lengthened", "void", &["i32", "i32"], Flag::COLD),
     // A layout read by a string held at run time, under a name it has no
     // field for: `undefined`, or a stop where the name is one every object
     // inherits.
@@ -185,10 +185,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A method read `this` through a view its object has no table for, or
     // was called off its object: `ts.view.*` in the emitter is the switch
     // that reaches it.
-    rt("ts_view_missing", "void", &["ptr"], Flag::NONE),
+    rt("ts_view_missing", "void", &["ptr"], Flag::COLD),
     // A `Function` call that left off a parameter whose type has no
     // `undefined` in it.
-    rt("ts_fn_missing_arg", "void", &[], Flag::NONE),
+    rt("ts_fn_missing_arg", "void", &[], Flag::COLD),
     // Runtime iterability check (`Symbol.iterator in v`), Proxy constructor,
     // and dynamic own-property side-table on `Error` instances.
     rt("ts_val_has_iterator", "i32", &["ptr"], f3(Flag::NOUNWIND, Flag::UNKNOWN, Flag::READONLY)),
