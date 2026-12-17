@@ -6772,6 +6772,18 @@ impl<'a> Builder<'a> {
             let u = self.materialise(urv, ut, ur);
             return self.checked_narrow(RValue::Use(u), Ty::Unknown, Repr::F64, want);
         }
+        // Narrowing one tagged sum to another (e.g. `Exit<unknown, unknown>` to
+        // `Exit<A, SchemaError>`): dispatch member-by-member through
+        // `read_asserted` rather than testing a single tag in `narrow_guard`.
+        if matches!(got.inner(), Ty::Sum(_))
+            && matches!(want.inner(), Ty::Sum(_))
+            && !self.guarded
+            && let Some(plan) = self.asserted(&got, want)
+            && !matches!(plan, crate::relation::Asserted::Tagged)
+        {
+            let read = self.read_asserted(&plan, v, &got, r, want, Repr::F64)?;
+            return Ok((RValue::Use(read), want.clone(), Repr::F64));
+        }
         if !self.narrow_guard(&v, &got, want) {
             return Ok((RValue::Use(v), got, r));
         }
@@ -6812,7 +6824,7 @@ impl<'a> Builder<'a> {
         want: &Ty,
         fn_match: FnMatch,
     ) -> Option<Operand> {
-        if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Never) { return None; }
+        if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Sum(_)) { return None; }
         let of = got.inner().clone();
         let member = self.tagged_member_for(&of, want.inner())?;
         let (_, tag) = self.a.slot_of(&of, &member)?;

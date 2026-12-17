@@ -1642,22 +1642,27 @@ impl<'a> Builder<'a> {
         {
             return Ok(None);
         }
-        let Ty::Shape(shape) = self.node_ty(cast.node_id()) else {
-            return Ok(None);
+        let (shape, is_iface_cast) = match self.node_ty(cast.node_id()) {
+            Ty::Shape(shape) => (shape, false),
+            Ty::Iface(shape) => (shape, true),
+            _ => return Ok(None),
         };
         let Some(sh) = self.a.shapes.get(shape as usize) else {
             return Ok(None);
         };
-        if sh.iface
+        if (!is_iface_cast && sh.iface)
             || sh.index_value.is_some()
             || sh.accessor(true, prop).is_some()
-            || !sh.fields.iter().all(|f| f.optional || f.ty.is_opt())
+            || (!is_iface_cast && !sh.fields.iter().all(|f| f.optional || f.ty.is_opt()))
         {
             return Ok(None);
         }
         let Some((_, field)) = sh.field(prop) else {
             return Ok(None);
         };
+        if is_iface_cast && matches!(field.ty.inner(), Ty::Fn(_)) {
+            return Ok(None);
+        }
         let field_ty = field.ty.clone();
         let field_optional = field.optional;
         let got = self.node_ty(cast.expression.node_id());
@@ -1666,6 +1671,9 @@ impl<'a> Builder<'a> {
         }
         let is_iface = matches!(got, Ty::Iface(_));
         let is_unknown = matches!(got, Ty::Unknown | Ty::Any);
+        if is_iface_cast && is_unknown {
+            return Ok(None);
+        }
         let is_object_sum = matches!(got, Ty::Sum(u) if {
             let members = &self.a.sums[u as usize].members;
             !members.is_empty()

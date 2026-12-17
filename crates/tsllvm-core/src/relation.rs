@@ -295,6 +295,9 @@ impl TypeRelation<'_> {
             if !self.type_level && matches!(want.inner(), Ty::Promise(_)) {
                 self.asserted(&Ty::Unknown, want.inner());
             }
+            if !self.type_level {
+                self.describe_unboxed_fn_params(want);
+            }
             if !self.type_level && !self.no_views {
                 self.mark_viewed_interfaces(want);
             }
@@ -2115,6 +2118,40 @@ impl TypeRelation<'_> {
     /// (`Ty::Iface`) so they are held behind a witness rather than copied into
     /// a closed struct (`Ty::Shape`), which would strip subtype fields,
     /// prototypes, and function identity (e.g. `Context.Service` / `Reference`).
+    /// Unboxing `unknown`/`any` into a typed function builds an adapter that
+    /// boxes every parameter back into `unknown` when calling an erased target,
+    /// matching the `(Ty::Fn(from), Ty::Fn(to))` rule in `compatible`.
+    /// Recording those parameter types in `self.boxed` ensures `settle_key_logs`
+    /// keeps them described and open/ordered so excess properties survive
+    /// `unknown -> Fn -> unknown` round-trips.
+    pub(crate) fn describe_unboxed_fn_params(&self, want: &Ty) {
+        let describe_fn = |sig: &crate::ty::FnTy| {
+            for p in sig.params.iter().chain(sig.this_param.as_deref()) {
+                let _ = self.compatible(p, &Ty::Unknown);
+            }
+            if let Some(ov_idx) = sig.overloads
+                && let Some(ovs) = self.a.fn_sets.get(ov_idx as usize)
+            {
+                for ov in ovs {
+                    for p in &ov.params {
+                        let _ = self.compatible(p, &Ty::Unknown);
+                    }
+                }
+            }
+        };
+        match want.inner() {
+            Ty::Fn(sig) => describe_fn(sig),
+            Ty::Sum(_) => {
+                for m in self.members_of(want.inner()) {
+                    if let Ty::Fn(sig) = m.inner() {
+                        describe_fn(sig);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn mark_viewed_interfaces(&self, want: &Ty) {
         let mut stack = vec![want.clone()];
         let mut visited = FxHashSet::default();
@@ -2266,7 +2303,7 @@ impl TypeRelation<'_> {
             return;
         }
         let key = (got.clone(), want.clone());
-        if !view_seen.insert(key.clone()) {
+        if !view_seen.insert(key) {
             return;
         }
         match (got.inner(), want.inner()) {
@@ -2284,6 +2321,7 @@ impl TypeRelation<'_> {
                         if matches!(wm, Ty::Described | Ty::Null | Ty::Undef)
                             || gm == wm
                             || !discriminants_agree(self.a, gm, wm)
+                            || self.compatible(gm, wm)
                         {
                             continue;
                         }
@@ -2324,7 +2362,6 @@ impl TypeRelation<'_> {
             }
             _ => {}
         }
-        view_seen.remove(&key);
     }
 
     /// Whether field type `got` can narrow to field type `want` inside a
@@ -2875,6 +2912,9 @@ impl TypeRelation<'_> {
         }
         if matches!(got, Ty::Unknown | Ty::Any) && !self.type_level && !self.no_views {
             self.mark_viewed_interfaces(want);
+        }
+        if matches!(got, Ty::Unknown | Ty::Any) && !self.type_level {
+            self.describe_unboxed_fn_params(want);
         }
         if self.tag_names(got, want) {
             return Some(Asserted::Tagged);
@@ -3435,6 +3475,9 @@ impl TypeRelation<'_> {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
+        if !discriminants_agree(self.a, got, &Ty::Iface(i)) {
+            return false;
+        }
         // One of node's modules where the type is wanted: a namespace holds
         // no state, so what it has to have is each method, as a function of
         // that name the method's own parameters can be handed to and whose
@@ -3495,15 +3538,8 @@ impl TypeRelation<'_> {
                                     || matches!(t, Ty::Void | Ty::Undef)
                                     || self.asserted_in(&t, &f.ty, seen).is_some()
                                     || self.narrowing_field_compatible(&t, &f.ty, seen, view_seen)));
-                        if ok && narrowing && !self.type_level && !self.no_views && t != f.ty {
-                            let needs_prop = !direct
-                                || matches!(
-                                    t.inner(),
-                                    Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_) | Ty::Array(_)
-                                );
-                            if needs_prop {
-                                self.propagate_narrowing_views(&t, &f.ty, seen, view_seen);
-                            }
+                        if ok && !direct && narrowing && !self.type_level && !self.no_views && t != f.ty {
+                            self.propagate_narrowing_views(&t, &f.ty, seen, view_seen);
                         }
                         ok
                     }
@@ -3572,16 +3608,19 @@ impl TypeRelation<'_> {
             if let Some(held) = self.member_for(got, &f.name)
                 && matches!(held.inner(), Ty::Fn(_))
             {
-                let ok = self.compatible(&held, &f.ty)
+                let direct_fn = self.compatible(&held, &f.ty);
+                let ok = direct_fn
                     || (narrowing
                         && (self.compatible(&f.ty, &held)
                             || self.asserted_in(&held, &f.ty, seen).is_some()));
                 if ok
+                    && !direct_fn
                     && narrowing
                     && !self.type_level
                     && !self.no_views
                     && let (Ty::Fn(g_fn), Ty::Fn(w_fn)) = (held.inner(), f.ty.inner())
                     && g_fn.ret != w_fn.ret
+                    && !self.compatible(&g_fn.ret, &w_fn.ret)
                 {
                     self.propagate_narrowing_views(&g_fn.ret, &w_fn.ret, seen, view_seen);
                 }
@@ -4922,6 +4961,53 @@ mod tests {
             assert!(!rel.narrowing_view(&Ty::Iface(tag_a_str), &Ty::Iface(tag_a_num)));
             assert!(!rel.narrowing_view(&Ty::Shape(tag_a_str), &Ty::Shape(tag_b_str)));
             assert!(!rel.narrowing_view(&Ty::Shape(tag_a_str), &Ty::Shape(tag_a_num)));
+        });
+    }
+
+    #[test]
+    fn satisfies_view_rejects_mismatched_shape_tags() {
+        let mut a = Analysis::default();
+        let succ = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::Str), field("value", Ty::Unknown)],
+        );
+        let fail = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::Str), field("cause", Ty::Unknown)],
+        );
+        a.shape_tags.insert((succ, "_tag".to_string()), "Success".to_string());
+        a.shape_tags.insert((fail, "_tag".to_string()), "Failure".to_string());
+        with_relation(&a, |rel| {
+            assert!(!rel.satisfies_view(&Ty::Iface(fail), succ));
+            assert!(!rel.satisfies_view(&Ty::Iface(succ), fail));
+            assert!(rel.satisfies_view(&Ty::Iface(succ), succ));
+        });
+    }
+
+    #[test]
+    fn any_to_fn_describes_fn_param_shapes() {
+        let mut a = Analysis::default();
+        let opts = push_shape(&mut a, vec![field("fiberCached", Ty::Bool.opt())]);
+        let sig = crate::ty::FnTy {
+            properties: None,
+            params: vec![Ty::Str, Ty::Shape(opts).opt()],
+            ret: Ty::Unknown,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            this_param: None,
+        };
+        let fn_ty = Ty::Fn(Arc::new(sig));
+        with_relation(&a, |rel| {
+            assert!(rel.compatible(&Ty::Any, &fn_ty));
+            assert!(
+                rel.boxed.borrow().contains(&Ty::Shape(opts)),
+                "unboxing `any` into a typed fn must describe its parameter shapes"
+            );
         });
     }
 }

@@ -3212,6 +3212,9 @@ impl<'a> Infer<'a> {
         if reads && matches!(w, Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_)) {
             self.order_reads.borrow_mut().insert(want.clone());
         }
+        if reads && matches!(w, Ty::Fn(_)) {
+            self.type_relation().describe_unboxed_fn_params(w);
+        }
         reads
     }
 
