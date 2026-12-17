@@ -163,11 +163,80 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn desc_rest_fresh_fn_helper(&mut self) -> String {
+        let name = "ts.desc.rest_get.fresh_fn".to_string();
+        if !self.lifted.insert(name.clone()) {
+            return name;
+        }
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        self.body.cold = true;
+        self.body.noinline = true;
+        let subject_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([subject_l, key_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let subject = Operand::Copy(Place::Local(subject_l));
+        let key = Operand::Copy(Place::Local(key_l));
+        let tag = self.desc_tag(&Ty::Unknown);
+        let is_fn = self.into_temp(
+            RValue::DescIs {
+                value: subject.clone(),
+                ask: crate::mir::DescAsk::Word("function"),
+                tag,
+            },
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (read_fn_bb, miss_bb) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_fn, then: read_fn_bb, else_: miss_bb });
+        self.start(read_fn_bb);
+        let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+        let raw = self.borrow_temp(
+            RValue::SumGet {
+                value: subject,
+                ty: fn_ty.clone(),
+                slot: crate::ty::SumSlot::Desc,
+            },
+            fn_ty,
+            Repr::F64,
+            subject_l,
+        );
+        let fp = self.rt_call(
+            "ts_function_property_get",
+            vec![raw, key, Operand::Const(Const::Int(1))],
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let res = self.materialise(fp, Ty::Unknown, Repr::F64);
+        self.terminate(Term::Return(Some(res)));
+        self.start(miss_bb);
+        let (rv_u, _, _) = self.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        let undef = self.materialise(rv_u, Ty::Unknown, Repr::F64);
+        self.terminate(Term::Return(Some(undef)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
+    }
+
     pub(in crate::build) fn build_desc_rest_getter_body(&mut self, name: &str, mode: u8) -> R<Body> {
         let inner = if mode != 0 { Some(self.desc_rest_getter(0)?) } else { None };
         let saved = self.swap_out();
         self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
-        self.body.small = true;
+        // Keep the hot shared `ts.desc.rest_get` dispatcher (`mode == 0`) off
+        // `optsize minsize` (while `noinline` prevents MIR inlining) so LLVM
+        // emits aligned entries and tail-calls without callee-saved spills.
+        self.body.small = mode != 0;
+        self.body.noinline = mode == 0;
         let subject_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
         self.body.params.extend([subject_l, key_l]);
@@ -224,6 +293,7 @@ impl<'a> Builder<'a> {
             let mut open_layouts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
             let mut rest_only_classes: Vec<(i64, String)> = Vec::new();
             let mut ip_classes: Vec<(i64, String, bool)> = Vec::new();
+            let mut fn_ids: Vec<i64> = Vec::new();
             for (id, holder) in self.live_described_ids() {
                 match holder {
                     Ty::Shape(s) if crate::infer::shape_rest_slot(self.a, *s).is_some() => {
@@ -251,18 +321,14 @@ impl<'a> Builder<'a> {
                             rest_only_classes.push((id, c.clone()));
                         }
                     }
+                    Ty::Fn(_) => {
+                        fn_ids.push(id);
+                    }
                     _ => {}
                 }
             }
             let cached_len = self.described_ids_slice().len();
             let total_desc_len = (cached_len + self.fresh_descs.len()) as i64;
-            let fn_ids: Vec<i64> = self
-                .described_ids_slice()
-                .iter()
-                .chain(self.fresh_descs.iter())
-                .enumerate()
-                .filter_map(|(i, t)| matches!(t, Ty::Fn(_)).then_some(i as i64))
-                .collect();
             let any_fn = !fn_ids.is_empty();
             let any_shared_rest = !direct_open_shapes.is_empty()
                 || !widened_open_shapes.is_empty()
@@ -487,6 +553,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if let Some(read_fn_bb) = read_fn {
+                    let fresh_fn_helper = self.desc_rest_fresh_fn_helper();
                     self.start(default_bb);
                     let is_fresh = self.into_temp(
                         RValue::Binary(BinOp::Ge, id_val, Operand::Const(Const::Int(total_desc_len))),
@@ -495,18 +562,18 @@ impl<'a> Builder<'a> {
                     );
                     let check_fresh_fn = self.fresh();
                     self.terminate(Term::If { cond: is_fresh, then: check_fresh_fn, else_: miss_bb });
+                    // Tail-call the cold fresh-fn helper so `ts.desc.rest_get`
+                    // has zero non-tail calls on the common path and avoids
+                    // saving callee-saved registers in its prologue.
                     self.start(check_fresh_fn);
-                    let tag = self.desc_tag(&Ty::Unknown);
-                    let is_fn = self.into_temp(
-                        RValue::DescIs {
-                            value: subject.clone(),
-                            ask: crate::mir::DescAsk::Word("function"),
-                            tag,
-                        },
-                        Ty::Bool,
-                        Repr::Int,
+                    let rv = self.user_call(
+                        fresh_fn_helper,
+                        vec![subject.clone(), key.clone()],
+                        Ty::Unknown,
+                        Repr::F64,
                     );
-                    self.terminate(Term::If { cond: is_fn, then: read_fn_bb, else_: miss_bb });
+                    let res = self.materialise(rv, Ty::Unknown, Repr::F64);
+                    self.terminate(Term::Return(Some(res)));
                     self.start(read_fn_bb);
                     let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
                     let raw = self.borrow_temp(

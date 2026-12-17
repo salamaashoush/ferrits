@@ -200,6 +200,7 @@ fn is_helper(name: &str) -> bool {
     let name = name.trim_start_matches('@');
     name.starts_with("ts.class.call.")
         || name.starts_with("ts.desc.call.")
+        || name.starts_with("ts.desc.rest_get")
         || name.starts_with("ts.any.")
         || name.starts_with("ts.property.")
         || name.starts_with("ts.unknown.")
@@ -382,7 +383,7 @@ fn eligible(body: &Body, env_cells: &[bool]) -> bool {
         && body.argc.is_some()
     {
         384
-    } else if is_fn_adapter(&body.name) {
+    } else if is_vt_method_thunk(&body.name) || is_fn_adapter(&body.name) {
         160
     } else {
         MAX_LOCALS
@@ -584,8 +585,8 @@ fn compact_flow_locals(
 fn flow(body: &Body) -> Option<Flow> {
     let is_adapter = is_fn_adapter(&body.name);
     let is_vt_m = is_vt_method_thunk(&body.name);
-    let base_max_blocks = if is_adapter { 64 } else { MAX_BLOCKS };
-    let base_max_stmts = if is_adapter { 128 } else { MAX_STATEMENTS };
+    let base_max_blocks = if is_adapter || is_vt_m { 64 } else { MAX_BLOCKS };
+    let base_max_stmts = if is_adapter || is_vt_m { 128 } else { MAX_STATEMENTS };
     let (is_lambda, uses_env) = if body.env_shape.is_some() {
         (true, check_lambda_env(body)?)
     } else {

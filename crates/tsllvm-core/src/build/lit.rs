@@ -2025,6 +2025,14 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         let input = Operand::Copy(Place::Local(input));
         let built = if document { self.json_read_layout(&input, shape) } else { self.unknown_shape_read(&input, shape, &want) };
+        if !document {
+            let compact_shape = self
+                .a
+                .shapes
+                .get(shape as usize)
+                .is_some_and(|sh| !sh.fields.is_empty() && sh.fields.len() <= 4);
+            self.body.small = !(compact_shape && self.body.blocks.len() <= 128);
+        }
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
@@ -2251,6 +2259,23 @@ impl<'a> Builder<'a> {
     }
 
     fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
+        // Test for a direct `Record` (`TsMap`, tag `TSI_UNK_REC`) BEFORE
+        // unwrapping interface views: only tag `TSI_UNK_DESC` can hold a view,
+        // so direct records bypass `ts.unknown.unwrap_ifaces` and its extra
+        // owned `unknown` dup/drop completely.
+        let slots = Ty::Dict(Arc::new(Ty::Unknown));
+        let record_in = self.temp(slots.clone(), Repr::F64);
+        let from_record = self.fresh();
+        let (record, boxed) = (self.fresh(), self.fresh());
+        let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) else {
+            return err(self.file, self.span, "this program's `unknown` has no record to read an object out of");
+        };
+        self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
+        self.start(record);
+        let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+        self.emit(StmtKind::Assign(Place::Local(record_in), source));
+        self.terminate(Term::Goto(from_record));
+        self.start(boxed);
         let has_ifaces = self
             .all_described_ids()
             .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Iface(_)) && t != want);
@@ -2286,19 +2311,17 @@ impl<'a> Builder<'a> {
         } else {
             value.clone()
         };
-        let slots = Ty::Dict(Arc::new(Ty::Unknown));
-        let record_in = self.temp(slots.clone(), Repr::F64);
-        let from_record = self.fresh();
-        let (record, boxed) = (self.fresh(), self.fresh());
-        let Some(is_record) = self.narrow_test(&cur, &Ty::Unknown, &slots) else {
-            return err(self.file, self.span, "this program's `unknown` has no record to read an object out of");
-        };
-        self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
-        self.start(record);
-        let source = self.sum_get(&Ty::Unknown, &slots, cur.clone());
-        self.emit(StmtKind::Assign(Place::Local(record_in), source));
-        self.terminate(Term::Goto(from_record));
-        self.start(boxed);
+        if has_ifaces
+            && let Some(is_unwrapped_record) = self.narrow_test(&cur, &Ty::Unknown, &slots)
+        {
+            let (unwrapped_rec, not_rec) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_unwrapped_record, then: unwrapped_rec, else_: not_rec });
+            self.start(unwrapped_rec);
+            let source = self.sum_get(&Ty::Unknown, &slots, cur.clone());
+            self.emit(StmtKind::Assign(Place::Local(record_in), source));
+            self.terminate(Term::Goto(from_record));
+            self.start(not_rec);
+        }
         // The layout itself, or one laid out the same, is handed back as it
         // went in.
         if let Some(exact) = self.narrow_test(&cur, &Ty::Unknown, want) {
@@ -4866,42 +4889,13 @@ impl<'a> Builder<'a> {
         let keeps = crate::infer::shape_rest_slot(self.a, shape).is_some();
         let shape_log_info = crate::infer::shape_log(self.a, shape);
 
-        // Fast path A: if `record` is a zero-copy COW view whose underlying
-        // boxed `unknown` already has `shape` (or an identical layout), unwrap
-        // it directly with zero field copies or allocations.
-        let can_unwrap_view = self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
-            && self.a.described.iter().any(|t| {
-                matches!(t, Ty::Shape(s) if *s == shape || self.a.same_shape_layout(*s, shape))
-            });
-        if can_unwrap_view {
-            let view_src = self.rt_call("ts_map_view_source", vec![record.clone()], Ty::Unknown, Repr::F64);
-            let view_src = self.into_temp(view_src, Ty::Unknown, Repr::F64);
-            let has_view = self.into_temp(
-                RValue::Binary(BinOp::Ne, view_src.clone(), Operand::Const(Const::Undef)),
-                Ty::Bool,
-                Repr::Int,
-            );
-            let (check_view, after_view) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: has_view, then: check_view, else_: after_view });
-            self.start(check_view);
-            if let Some(exact) = self.narrow_test(&view_src, &Ty::Unknown, &want) {
-                let unwrap_bb = self.fresh();
-                self.terminate(Term::If { cond: exact, then: unwrap_bb, else_: after_view });
-                self.start(unwrap_bb);
-                let (rv, got, repr) =
-                    self.convert_unguarded(RValue::Use(view_src), Ty::Unknown, Repr::F64, &want, Repr::F64);
-                let held = self.materialise(rv, got, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
-                self.terminate(Term::Goto(done_all));
-            } else {
-                self.terminate(Term::Goto(after_view));
-            }
-            self.start(after_view);
-        }
-
-        // Fast path B: single-pass inline `TsMap` (<= 4 string keys, no proto,
+        // Fast path A: single-pass inline `TsMap` (<= 4 string keys, no proto,
         // no symbols, unpoisoned `unknown` slots) -> `Shape(shape)` via
         // `@ts.rec.match.<N>` (`ts_record_match_inline`) + `ts_map_inline_get`.
+        // Checked BEFORE `ts_map_view_source`: `ts_record_match_inline` rejects
+        // all COW views (`TS_MAP_VF_VIEW != 0`) immediately, so plain inline
+        // records skip the out-of-line `ts_map_view_source` call entirely while
+        // views fall directly into Fast path B below.
         let inline_fast_fields: Option<Vec<String>> = self.a.shapes.get(shape as usize).and_then(|sh| {
             if sh.fields.is_empty() || sh.fields.len() > 4 {
                 return None;
@@ -4942,6 +4936,7 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: matched, then: inline_bb, else_: slow_bb });
             self.start(inline_bb);
             let mut slots: Vec<LocalId> = Vec::with_capacity(n);
+            let mut all_dense_perm: Option<Operand> = None;
             for i in 0..n {
                 let shifted = if i == 0 {
                     packed.clone()
@@ -4962,8 +4957,92 @@ impl<'a> Builder<'a> {
                     Ty::Num,
                     Repr::Int,
                 );
+                let ge0 = self.into_temp(
+                    RValue::Binary(BinOp::Ge, slot.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let ltn = self.into_temp(
+                    RValue::Binary(BinOp::Lt, slot.clone(), Operand::Const(Const::Int(n as i64))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let in_perm = self.into_temp(RValue::Binary(BinOp::BitAnd, ge0, ltn), Ty::Bool, Repr::Int);
+                all_dense_perm = Some(match all_dense_perm {
+                    None => in_perm,
+                    Some(prev) => self.into_temp(RValue::Binary(BinOp::BitAnd, prev, in_perm), Ty::Bool, Repr::Int),
+                });
                 slots.push(slot.local().expect("slot temp local"));
             }
+            let fast_order = shape_log_info.map(|(_, words)| self.log_registers(words));
+            let build_fast_bb = self.fresh();
+            let (dense_bb, sparse_bb) = (self.fresh(), self.fresh());
+            self.terminate(Term::If {
+                cond: all_dense_perm.expect("n >= 1"),
+                then: dense_bb,
+                else_: sparse_bb,
+            });
+
+            // When every field matched a distinct slot in `0..n-1`, all `n`
+            // fields are present with no gaps: `matched_count == n` and the
+            // packed 1-word key-order log is `OR_i ((i + 1) << (slots[i] * 8))`
+            // with zero branches.
+            self.start(dense_bb);
+            if keeps {
+                let size_f = self.rt_call("ts_map_size", vec![record.clone()], Ty::Num, Repr::F64);
+                let size_f = self.into_temp(size_f, Ty::Num, Repr::F64);
+                let size_i = self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: size_f }, Ty::Num, Repr::Int);
+                let exact_len = self.into_temp(
+                    RValue::Binary(BinOp::Eq, size_i, Operand::Const(Const::Int(n as i64))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let no_extra = self.fresh();
+                self.terminate(Term::If { cond: exact_len, then: no_extra, else_: slow_bb });
+                self.start(no_extra);
+            }
+            if let Some(log) = &fast_order {
+                if log.len() == 2 {
+                    let mut word_acc: Option<Operand> = None;
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        let shift = self.into_temp(
+                            RValue::Binary(BinOp::Shl, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Int(3))),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let term = self.into_temp(
+                            RValue::Binary(BinOp::Shl, Operand::Const(Const::Int((idx + 1) as i64)), shift),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        word_acc = Some(match word_acc {
+                            None => term,
+                            Some(prev) => self.into_temp(RValue::Binary(BinOp::BitOr, prev, term), Ty::Num, Repr::Int),
+                        });
+                    }
+                    self.emit(StmtKind::Assign(Place::Local(log[0]), RValue::Use(word_acc.expect("n >= 1"))));
+                    self.emit(StmtKind::Assign(Place::Local(log[1]), RValue::Use(Operand::Const(Const::Int(n as i64)))));
+                } else {
+                    for pos in 0..4i64 {
+                        for (idx, &slot) in slots.iter().enumerate() {
+                            let is_here = self.into_temp(
+                                RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Int(pos))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let (add, next) = (self.fresh(), self.fresh());
+                            self.terminate(Term::If { cond: is_here, then: add, else_: next });
+                            self.start(add);
+                            self.log_append(log, Operand::Const(Const::Int((idx + 1) as i64)));
+                            self.terminate(Term::Goto(next));
+                            self.start(next);
+                        }
+                    }
+                }
+            }
+            self.terminate(Term::Goto(build_fast_bb));
+
+            self.start(sparse_bb);
             if keeps {
                 let matched_count = self.temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(Place::Local(matched_count), RValue::Use(Operand::Const(Const::Int(0)))));
@@ -5001,8 +5080,7 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: exact_len, then: no_extra, else_: slow_bb });
                 self.start(no_extra);
             }
-            let fast_order = shape_log_info.map(|(_, words)| {
-                let log = self.log_registers(words);
+            if let Some(log) = &fast_order {
                 for pos in 0..4i64 {
                     for (idx, &slot) in slots.iter().enumerate() {
                         let is_here = self.into_temp(
@@ -5013,13 +5091,15 @@ impl<'a> Builder<'a> {
                         let (add, next) = (self.fresh(), self.fresh());
                         self.terminate(Term::If { cond: is_here, then: add, else_: next });
                         self.start(add);
-                        self.log_append(&log, Operand::Const(Const::Int((idx + 1) as i64)));
+                        self.log_append(log, Operand::Const(Const::Int((idx + 1) as i64)));
                         self.terminate(Term::Goto(next));
                         self.start(next);
                     }
                 }
-                log
-            });
+            }
+            self.terminate(Term::Goto(build_fast_bb));
+
+            self.start(build_fast_bb);
             let mut field_i = 0usize;
             let built_fast = self.shape_from(shape, fast_order.as_deref(), |b, _| {
                 let slot = slots[field_i];
@@ -5050,6 +5130,39 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(built_fast)));
             self.terminate(Term::Goto(done_all));
             self.start(slow_bb);
+        }
+
+        // Fast path B: if `record` is a zero-copy COW view whose underlying
+        // boxed `unknown` already has `shape` (or an identical layout), unwrap
+        // it directly with zero field copies or allocations.
+        let can_unwrap_view = self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+            && self.a.described.iter().any(|t| {
+                matches!(t, Ty::Shape(s) if *s == shape || self.a.same_shape_layout(*s, shape))
+            });
+        if can_unwrap_view {
+            let view_src = self.rt_call("ts_map_view_source", vec![record.clone()], Ty::Unknown, Repr::F64);
+            let view_src = self.into_temp(view_src, Ty::Unknown, Repr::F64);
+            let has_view = self.into_temp(
+                RValue::Binary(BinOp::Ne, view_src.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (check_view, after_view) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has_view, then: check_view, else_: after_view });
+            self.start(check_view);
+            if let Some(exact) = self.narrow_test(&view_src, &Ty::Unknown, &want) {
+                let unwrap_bb = self.fresh();
+                self.terminate(Term::If { cond: exact, then: unwrap_bb, else_: after_view });
+                self.start(unwrap_bb);
+                let (rv, got, repr) =
+                    self.convert_unguarded(RValue::Use(view_src), Ty::Unknown, Repr::F64, &want, Repr::F64);
+                let held = self.materialise(rv, got, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+                self.terminate(Term::Goto(done_all));
+            } else {
+                self.terminate(Term::Goto(after_view));
+            }
+            self.start(after_view);
         }
 
         // The record's keys are in the order its document wrote them, which

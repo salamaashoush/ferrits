@@ -78,6 +78,59 @@ static inline int elem_needs_rc(const TsElemOps *ops, void *v) {
   return elem_needs_rc_any(ops->any, v);
 }
 
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+// Fast unknown retain offset table indexed by `TSI_UNK_*` slot:
+// `-TS_HDR` where the object header precedes the pointer (`TSI_UNK_NUM`,
+// `TSI_UNK_DESC`), `0` where `rc` lives at offset 0 (`TSI_UNK_STR`,
+// `TSI_UNK_ARR`, `TSI_UNK_REC`), and `+1` for uncounted primitives.
+static const int8_t unk_slot_rc_off[8] = {
+  [TSI_UNK_STR] = 0,
+  [TSI_UNK_NUM] = -(int8_t)TS_HDR,
+  [TSI_UNK_BOOL] = 1,
+  [TSI_UNK_NULL] = 1,
+  [TSI_UNK_ARR] = 0,
+  [TSI_UNK_REC] = 0,
+  [TSI_UNK_DESC] = -(int8_t)TS_HDR,
+  [TSI_UNK__N] = 1,
+};
+#endif
+
+static __attribute__((noinline, cold)) void *map_dup_unknown_slow(void *v) {
+  if (tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(v);
+  return v;
+}
+
+static inline __attribute__((always_inline)) void *map_retain_unknown_fast(void *v) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  return map_dup_unknown_slow(v);
+#else
+#if TSI_NUM_INLINE
+  if ((intptr_t)v <= 0) return v;
+#else
+  if (!v) return v;
+#endif
+  const uintptr_t w = (uintptr_t)v;
+  const uint32_t tag = (uint32_t)(w & 7u);
+  if (__builtin_expect(tag != 0, 1)) {
+    const int8_t off = unk_slot_rc_off[tsi_unknown_slot[tag]];
+    if (off > 0) return v;
+    char *bare = (char *)(w & ~(uintptr_t)7u);
+    if (__builtin_expect(bare != NULL, 1)) {
+      int32_t *rcp = (int32_t *)(void *)(bare + off);
+      int32_t rc = tsi_rc_read(rcp);
+      if (rc == TS_RC_PERSISTENT) return v;
+      if (__builtin_expect(rc > 0, 1)) {
+        *rcp = rc + 1;
+        return v;
+      }
+    }
+  } else if (v == tsi_null) {
+    return v;
+  }
+  return map_dup_unknown_slow(v);
+#endif
+}
+
 // Inline fast-path dup/drop for `TSI_ANY_UNKNOWN` container elements: skips
 // indirect calls to `ts.dup.Unknown` / `ts.drop.Unknown` for primitives,
 // persistent strings, and non-last plain descriptor objects (`TS_OBJ_PLAIN`).
@@ -93,13 +146,11 @@ static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v,
   const uintptr_t w = (uintptr_t)v;
   const uint32_t tag = (uint32_t)(w & 7u);
   if (__builtin_expect(tag != 0, 1)) {
-    const unsigned char slot = tsi_unknown_slot[tag];
-    if (slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL) return;
+    const int8_t off = unk_slot_rc_off[tsi_unknown_slot[tag]];
+    if (off > 0) return;
     char *bare = (char *)(w & ~(uintptr_t)7u);
     if (__builtin_expect(bare != NULL, 1)) {
-      int32_t *rcp = (slot == TSI_UNK_DESC || slot == TSI_UNK_NUM)
-          ? (int32_t *)(void *)(bare - TS_HDR)
-          : (int32_t *)(void *)bare;
+      int32_t *rcp = (int32_t *)(void *)(bare + off);
       int32_t rc = tsi_rc_read(rcp);
       if (rc == TS_RC_PERSISTENT) return;
       if (__builtin_expect(rc > 0, 1)) {
@@ -4135,53 +4186,7 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
   return NULL;
 }
 
-void *ts_map_get_str_unknown_own(TsMap *m, TsString *key) {
-  if (__builtin_expect(!m || !key, 0)) return NULL;
-  if (__builtin_expect(m->index == map_no_index && (m->view_flags & TS_MAP_VF_VIEW) == 0
-                       && m->key_kind == TS_MAP_KEY_STR && m->poisoned == 0
-                       && m->vops != NULL && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
-    const int32_t used = m->used;
-    if (used == 0) return NULL;
-    MapEntry *const entries = m->entries;
-    if (__builtin_expect(used == 1 && m->len == 1, 1)) {
-      MapEntry *const e = &entries[0];
-      if (e->ks == key || (e->ks->len == key->len && str_key_eq(e->ks, key))) {
-        void *v = tsi_word_ptr(e->val);
-        if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
-        return v;
-      }
-      return NULL;
-    }
-    const uint32_t khash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
-    if (__builtin_expect(m->len == used, 1)) {
-      for (int32_t i = 0; i < used; i++) {
-        MapEntry *const e = &entries[i];
-        if (e->ks == key) {
-          void *v = tsi_word_ptr(e->val);
-          if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
-          return v;
-        }
-        if (khash && e->hash && e->hash != khash) continue;
-        if (e->ks->len == key->len && str_key_eq(e->ks, key)) {
-          void *v = tsi_word_ptr(e->val);
-          if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
-          return v;
-        }
-      }
-      return NULL;
-    }
-    for (int32_t i = 0; i < used; i++) {
-      MapEntry *const e = &entries[i];
-      if (e->live != MAP_LIVE) continue;
-      if (e->ks == key || ((!khash || !e->hash || e->hash == khash)
-                           && e->ks->len == key->len && str_key_eq(e->ks, key))) {
-        void *v = tsi_word_ptr(e->val);
-        if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
-        return v;
-      }
-    }
-    return NULL;
-  }
+static __attribute__((noinline, cold)) void *map_get_str_unknown_own_slow(TsMap *m, TsString *key) {
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
     const TsMapViewOps *ops = m->view_ops;
     if (!ops || !ops->get_str) return NULL;
@@ -4212,6 +4217,44 @@ void *ts_map_get_str_unknown_own(TsMap *m, TsString *key) {
       void *cell = ts_load_ptr((const char *)&pe->val);
       if (tsi_unknown_ops && tsi_unknown_ops->dup) elem_dup_unknown_fast(cell, tsi_unknown_ops->dup);
       return cell;
+    }
+  }
+  return NULL;
+}
+
+void *ts_map_get_str_unknown_own(TsMap *m, TsString *key) {
+  if (__builtin_expect(!m || !key, 0)) return NULL;
+  if (__builtin_expect(m->index != map_no_index
+                       || (m->view_flags & TS_MAP_VF_VIEW) != 0
+                       || m->key_kind != TS_MAP_KEY_STR
+                       || m->poisoned != 0
+                       || m->vops == NULL
+                       || m->vops != tsi_unknown_ops, 0)) {
+    return map_get_str_unknown_own_slow(m, key);
+  }
+  const int32_t used = m->used;
+  if (used == 0) return NULL;
+  if (__builtin_expect(m->len != used, 0)) {
+    return map_get_str_unknown_own_slow(m, key);
+  }
+  const MapEntry *const entries = m->entries;
+  if (used == 1) {
+    const TsString *ks = entries[0].ks;
+    if (__builtin_expect(ks == key, 1)) {
+      return map_retain_unknown_fast(tsi_word_ptr(entries[0].val));
+    }
+    if (ks->len != key->len) return NULL;
+    return map_get_str_unknown_own_slow(m, key);
+  }
+  for (int32_t i = 0; i < used; i++) {
+    if (entries[i].ks == key) {
+      return map_retain_unknown_fast(tsi_word_ptr(entries[i].val));
+    }
+  }
+  const int64_t klen = key->len;
+  for (int32_t i = 0; i < used; i++) {
+    if (entries[i].ks->len == klen) {
+      return map_get_str_unknown_own_slow(m, key);
     }
   }
   return NULL;
@@ -4265,14 +4308,8 @@ void *ts_map_get_str_unknown(TsMap *m, TsString *key) {
   return NULL;
 }
 
-int32_t ts_record_match_inline(TsMap *m, const void *keys_raw, int64_t nkeys, void *slots_raw) {
-  if (!m || (m->view_flags & (TS_MAP_VF_VIEW | TS_MAP_VF_NO_INLINE)) != 0) return 0;
-  if (m->key_kind != TS_MAP_KEY_STR || m->poisoned != 0 || m->entries != m->inline_entries
-      || m->inline_sym_len != 0 || m->symbols != NULL || m->proto != NULL
-      || m->property_get != NULL || m->vops != tsi_unknown_ops)
-    return 0;
-  const TsString *const *keys = (const TsString *const *)keys_raw;
-  int64_t *slots = (int64_t *)slots_raw;
+static __attribute__((noinline, cold)) int32_t record_match_inline_slow(
+    TsMap *m, const TsString *const *keys, int64_t nkeys, int64_t *slots) {
   const MapEntry *entries = m->inline_entries;
   const int64_t used = m->used;
   for (int64_t i = 0; i < nkeys; i++) {
@@ -4301,13 +4338,54 @@ int32_t ts_record_match_inline(TsMap *m, const void *keys_raw, int64_t nkeys, vo
   return 1;
 }
 
-void *ts_map_inline_get(TsMap *m, int64_t slot) {
-  if (!m || slot < 0 || slot >= m->used) return NULL;
-  void *v = ts_load_ptr((const char *)&m->inline_entries[slot].val);
-  if (tsi_unknown_ops && tsi_unknown_ops->dup) {
-    elem_dup_unknown_fast(v, tsi_unknown_ops->dup);
+int32_t ts_record_match_inline(TsMap *m, const void *keys_raw, int64_t nkeys, void *slots_raw) {
+  if (__builtin_expect(!m || (m->view_flags & (TS_MAP_VF_VIEW | TS_MAP_VF_NO_INLINE)) != 0, 0))
+    return 0;
+  if (__builtin_expect(m->key_kind != TS_MAP_KEY_STR || m->poisoned != 0
+                       || m->entries != m->inline_entries
+                       || m->inline_sym_len != 0 || m->symbols != NULL || m->proto != NULL
+                       || m->property_get != NULL || m->vops != tsi_unknown_ops, 0))
+    return 0;
+  const TsString *const *keys = (const TsString *const *)keys_raw;
+  int64_t *slots = (int64_t *)slots_raw;
+  const int64_t used = m->used;
+  if (__builtin_expect(m->len != used, 0)) {
+    return record_match_inline_slow(m, keys, nkeys, slots);
   }
-  return v;
+  const MapEntry *entries = m->inline_entries;
+  for (int64_t i = 0; i < nkeys; i++) {
+    const TsString *k = keys[i];
+    if (__builtin_expect(!k, 0)) {
+      slots[i] = -1;
+      continue;
+    }
+    const int64_t klen = k->len;
+    const char *kdata = k->data;
+    int64_t found = -1;
+    for (int64_t j = 0; j < used; j++) {
+      const TsString *ek = entries[j].ks;
+      if (ek == k) {
+        found = j;
+        break;
+      }
+      if (ek->len != klen) continue;
+      const char *edata = ek->data;
+      if (__builtin_expect(!edata || !kdata || (uint64_t)klen > 16u, 0)) {
+        return record_match_inline_slow(m, keys, nkeys, slots);
+      }
+      if (tsi_bytes_eq(edata, kdata, (size_t)klen)) {
+        found = j;
+        break;
+      }
+    }
+    slots[i] = found;
+  }
+  return 1;
+}
+
+void *ts_map_inline_get(TsMap *m, int64_t slot) {
+  if (__builtin_expect(!m || slot < 0 || slot >= m->used, 0)) return NULL;
+  return map_retain_unknown_fast(ts_load_ptr((const char *)&m->inline_entries[slot].val));
 }
 // The same table under a second name, because a `Record<string, T>` and a
 // `Map<K, V>` are one runtime object under two types and only the first is

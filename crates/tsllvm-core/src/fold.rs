@@ -1057,6 +1057,140 @@ fn is_fn_prop_get_rt(name: &str) -> bool {
     name == "ts_function_property_get"
 }
 
+/// An ES6 `Map` (`Ty::Map`) never carries a shape-view (`TS_MAP_VF_VIEW`),
+/// dynamic prototype, or `property_get` hook, so `ts_map_get_str_unknown_own`
+/// on a `Ty::Map` local is unconditionally `no_write` and `cse_pure`.
+fn is_typed_map_own_get(func: &Callee, args: &[Operand], locals: &[LocalDecl]) -> bool {
+    matches!(func, Callee::Runtime("ts_map_get_str_unknown_own"))
+        && args.len() == 2
+        && matches!(
+            &args[0],
+            Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))
+                if matches!(locals[*m as usize].ty.inner(), Ty::Map(..))
+        )
+}
+
+/// Pure LLVM-emitted helpers invoked via `Callee::Static` that have no MIR `Body`.
+fn is_emit_only_pure_static(bare: &str) -> bool {
+    matches!(
+        bare,
+        "ts.str.index.i" | "ts.str.index" | "ts.str.char_code_at.i" | "ts.str.char_code_at"
+    )
+}
+
+/// Bodies that can back a `PropertyAccess::Read` witness slot (`view_property_get`).
+fn is_vt_prop_read_body(body: &Body) -> bool {
+    let bare = body.name.trim_start_matches('@');
+    bare.starts_with("vt.pread.")
+        || bare == "vt.prop.opaque"
+        || ((bare.starts_with("vt.absent.prop.") || bare.starts_with("vt.prop.refuse."))
+            && body.ret.0 == Ty::Unknown)
+}
+
+/// Exact compile-time mirror of `ts_index_key` in `runtime/collections.c`.
+fn eval_index_key(prop: &str) -> i64 {
+    let bytes = prop.as_bytes();
+    if bytes.is_empty() || bytes.len() > 15 {
+        return -1;
+    }
+    if bytes[0] == b'0' && bytes.len() > 1 {
+        return -1;
+    }
+    let mut index: i64 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return -1;
+        }
+        index = index * 10 + i64::from(b - b'0');
+    }
+    index
+}
+
+/// Tracks an immediately preceding `ts_require_property_receiver(w)` call so a
+/// following `Callee::Bound` emitted by `Builder::view_property_get` can be
+/// distinguished from arbitrary interface method calls (`Callee::Bound`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReqRecvState {
+    witness: LocalId,
+    req_span: oxc_span::Span,
+    unbox_span: Option<oxc_span::Span>,
+}
+
+fn req_recv_arg(func: &Callee, args: &[Operand]) -> Option<LocalId> {
+    if !matches!(func, Callee::Runtime("ts_require_property_receiver")) || args.len() != 1 {
+        return None;
+    }
+    match &args[0] {
+        Operand::Copy(Place::Local(w)) => Some(*w),
+        _ => None,
+    }
+}
+
+fn is_view_unbox_callee(func: &Callee) -> bool {
+    matches!(func, Callee::Static(name) if name.trim_start_matches('@').starts_with("ts.unbox.view."))
+}
+
+fn is_view_prop_read_bound(
+    func: &Callee,
+    args: &[Operand],
+    dest_local: Option<LocalId>,
+    call_span: oxc_span::Span,
+    req: Option<ReqRecvState>,
+    locals: &[LocalDecl],
+) -> bool {
+    let Some(req) = req else {
+        return false;
+    };
+    let Some(dst) = dest_local else {
+        return false;
+    };
+    if locals[dst as usize].ty != Ty::Unknown {
+        return false;
+    }
+    let Callee::Bound { witness, .. } = func else {
+        return false;
+    };
+    let (Operand::Copy(Place::Local(w)) | Operand::Move(Place::Local(w))) = witness else {
+        return false;
+    };
+    if *w != req.witness || !matches!(args, [Operand::Const(Const::Int(0))]) {
+        return false;
+    }
+    if call_span == oxc_span::Span::default() {
+        req.req_span == call_span
+    } else {
+        req.req_span == call_span || req.unbox_span == Some(call_span)
+    }
+}
+
+fn advance_req_recv_view_of(
+    req: Option<ReqRecvState>,
+    dst: LocalId,
+    rv: &RValue,
+    span: oxc_span::Span,
+) -> Option<ReqRecvState> {
+    let mut r = req?;
+    let RValue::ViewOf { value, .. } = rv else {
+        return None;
+    };
+    let (Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) = value else {
+        return None;
+    };
+    if *src != r.witness {
+        return None;
+    }
+    let span_ok = if span == oxc_span::Span::default() {
+        r.req_span == span
+    } else {
+        r.req_span == span || r.unbox_span == Some(span)
+    };
+    if !span_ok {
+        return None;
+    }
+    r.witness = dst;
+    Some(r)
+}
+
 /// Runtime helpers that neither mutate JS-visible state nor allocate a fresh JS
 /// object with distinct `===` pointer identity on repeated calls.
 fn rt_is_cse_pure_direct(name: &str) -> bool {
@@ -1084,6 +1218,7 @@ fn rt_is_cse_pure_direct(name: &str) -> bool {
             | "ts_str_loose_eq"
             | "ts_str_cmp"
             | "ts_str_u16_len"
+            | "ts_str_index"
             | "ts_sum_eq"
             | "ts_sum_eq_str"
             | "ts_sum_eq_num"
@@ -1109,6 +1244,8 @@ fn rt_is_cse_pure_direct(name: &str) -> bool {
             | "ts_range_error"
             | "ts_unknown_cast"
             | "ts_unknown_opaque"
+            | "ts_unknown_array"
+            | "ts_unknown_record"
             | "ts_view_missing"
             | "ts_layout_key_absent"
             | "ts_not_a_function"
@@ -1276,7 +1413,7 @@ fn collect_dyn_prop_registry(bodies: &[Body], name_to_idx: &HashMap<&str, usize>
             _ => None,
         };
         match c {
-            Some(Const::Null | Const::Undef) => {}
+            Some(Const::Null | Const::Undef | Const::Int(0)) => {}
             Some(Const::Global("ts_function_property_get")) if is_fn_proto => {}
             Some(Const::Global("ts_map_property_get")) if is_fn_proto => {
                 reg.fn_calls_map = true;
@@ -1349,6 +1486,11 @@ fn collect_dyn_prop_registry(bodies: &[Body], name_to_idx: &HashMap<&str, usize>
                         }
                         if let RValue::Use(Operand::Const(c)) = rv {
                             local_consts.insert(*l, c.clone());
+                        } else if let RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                            | RValue::Load(Place::Local(src)) = rv
+                            && let Some(c) = local_consts.get(src).cloned()
+                        {
+                            local_consts.insert(*l, c);
                         } else {
                             local_consts.remove(l);
                         }
@@ -1503,6 +1645,7 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
         }
     }
     let prop_u16_len = prop.encode_utf16().count() as i64;
+    let prop_index_key = eval_index_key(prop);
     let mut all_cse_pure = true;
 
     while let Some(bi) = body_queue.pop() {
@@ -1529,7 +1672,8 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
         let bare_body = body.name.trim_start_matches('@');
         let allows_index_bound = bare_body == "ts.map.proto_get"
             || bare_body.starts_with("ts.property.get.")
-            || bare_body == "ts.view_ops.get_str";
+            || bare_body == "ts.view_ops.get_str"
+            || bare_body.starts_with("ts.described.get.");
 
         let mut bb_vals: Vec<Option<HashMap<LocalId, KeyVal>>> = vec![None; body.blocks.len()];
         let mut bb_queue: Vec<BlockId> = Vec::new();
@@ -1566,6 +1710,9 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
                     }
                     Callee::Static(name) | Callee::Lambda { func: name, .. } => {
                         let bare = name.trim_start_matches('@');
+                        if is_emit_only_pure_static(bare) {
+                            return true;
+                        }
                         let Some(&ci) = name_to_idx.get(bare) else {
                             return false;
                         };
@@ -1586,6 +1733,7 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
                             false
                         }
                     }
+                    Callee::Runtime(_) if is_typed_map_own_get(func, args, &body.locals) => true,
                     Callee::Runtime(rt) if is_map_prop_get_rt(rt) => {
                         if args.len() >= 2
                             && eval_key_operand(&args[1], vals, key_local, prop, strings)
@@ -1706,12 +1854,62 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
                                     _ => None,
                                 }
                             }
+                            RValue::Binary(op @ (BinOp::Ge | BinOp::Gt | BinOp::Le | BinOp::Lt), a, b) => {
+                                match (
+                                    eval_key_operand(a, &vals, key_local, prop, strings),
+                                    eval_key_operand(b, &vals, key_local, prop, strings),
+                                ) {
+                                    (Some(KeyVal::Int(x)), Some(KeyVal::Int(y))) => Some(KeyVal::Bool(match op {
+                                        BinOp::Ge => x >= y,
+                                        BinOp::Gt => x > y,
+                                        BinOp::Le => x <= y,
+                                        BinOp::Lt => x < y,
+                                        _ => unreachable!(),
+                                    })),
+                                    _ => None,
+                                }
+                            }
+                            RValue::Binary(BinOp::BitAnd, a, b) if body.locals[*dst as usize].ty == Ty::Bool => {
+                                match (
+                                    eval_key_operand(a, &vals, key_local, prop, strings),
+                                    eval_key_operand(b, &vals, key_local, prop, strings),
+                                ) {
+                                    (Some(KeyVal::Bool(false)), _) | (_, Some(KeyVal::Bool(false))) => {
+                                        Some(KeyVal::Bool(false))
+                                    }
+                                    (Some(KeyVal::Bool(true)), Some(KeyVal::Bool(true))) => {
+                                        Some(KeyVal::Bool(true))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            RValue::Binary(BinOp::BitOr, a, b) if body.locals[*dst as usize].ty == Ty::Bool => {
+                                match (
+                                    eval_key_operand(a, &vals, key_local, prop, strings),
+                                    eval_key_operand(b, &vals, key_local, prop, strings),
+                                ) {
+                                    (Some(KeyVal::Bool(true)), _) | (_, Some(KeyVal::Bool(true))) => {
+                                        Some(KeyVal::Bool(true))
+                                    }
+                                    (Some(KeyVal::Bool(false)), Some(KeyVal::Bool(false))) => {
+                                        Some(KeyVal::Bool(false))
+                                    }
+                                    _ => None,
+                                }
+                            }
                             RValue::Call { func: Callee::Runtime("ts_str_u16_len"), args }
                                 if args.len() == 1
                                     && eval_key_operand(&args[0], &vals, key_local, prop, strings)
                                         == Some(KeyVal::TargetStr) =>
                             {
                                 Some(KeyVal::Int(prop_u16_len))
+                            }
+                            RValue::Call { func: Callee::Runtime("ts_index_key"), args }
+                                if args.len() == 1
+                                    && eval_key_operand(&args[0], &vals, key_local, prop, strings)
+                                        == Some(KeyVal::TargetStr) =>
+                            {
+                                Some(KeyVal::Int(prop_index_key))
                             }
                             RValue::Call { func: Callee::Runtime("ts_str_eq"), args } if args.len() == 2 => {
                                 match (
@@ -1849,6 +2047,7 @@ fn check_key_pure(ctx: &KeyPureCtx<'_>, start_bodies: &[usize], prop: &str) -> (
 struct BodySummary {
     base_no_write: bool,
     base_cse_pure: bool,
+    has_view_prop_read: bool,
     direct_callees: Vec<usize>,
     /// Static callees called with a known constant string in `args[1]` (e.g., `ts.desc.rest_get.0(obj, "value")`).
     key_callees: Vec<(usize, String)>,
@@ -1862,6 +2061,7 @@ struct PurityInfo {
     desc_get_ret: HashMap<String, (Ty, crate::ty::Repr)>,
     map_get_global_no_write: bool,
     fn_get_global_no_write: bool,
+    all_vt_pread_no_write: bool,
     key_no_write: HashMap<String, (bool, bool)>,
 }
 
@@ -1894,6 +2094,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
         let mut s = BodySummary {
             base_no_write: !body.is_async && !body.is_generator && body.coroutine.is_none(),
             base_cse_pure: !body.is_async && !body.is_generator && body.coroutine.is_none(),
+            has_view_prop_read: false,
             direct_callees: Vec::new(),
             key_callees: Vec::new(),
             dyn_prop_calls: Vec::new(),
@@ -1903,9 +2104,38 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
             continue;
         }
         let mut seen_direct: HashSet<usize> = HashSet::default();
-
+        let nb = body.blocks.len();
+        let mut pred_count = vec![0u32; nb];
         for blk in &body.blocks {
+            for succ in blk.term.successors() {
+                if (succ as usize) < nb {
+                    pred_count[succ as usize] = pred_count[succ as usize].saturating_add(1);
+                }
+            }
+        }
+        let mut block_in_req: Vec<Option<ReqRecvState>> = vec![None; nb];
+        let mut block_in_unbox: Vec<Option<(LocalId, oxc_span::Span)>> = vec![None; nb];
+        let mut order: Vec<usize> = body.rpo().into_iter().map(|b| b as usize).collect();
+        if order.len() < nb {
+            let mut in_order = vec![false; nb];
+            for &bi in &order {
+                in_order[bi] = true;
+            }
+            for (bi, &seen) in in_order.iter().enumerate() {
+                if !seen {
+                    order.push(bi);
+                }
+            }
+        }
+
+        for bi in order {
+            let blk = &body.blocks[bi];
             let mut str_consts: HashMap<LocalId, u32> = HashMap::default();
+            let mut unbox_spans: HashMap<LocalId, oxc_span::Span> = HashMap::default();
+            if let Some((w, sp)) = block_in_unbox[bi] {
+                unbox_spans.insert(w, sp);
+            }
+            let mut last_req_recv = block_in_req[bi];
 
             let resolve_str = |op: &Operand, sc: &HashMap<LocalId, u32>| -> Option<String> {
                 let sid = match op {
@@ -1916,7 +2146,13 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                 strings.get(sid as usize).cloned()
             };
 
-            let mut note_call = |func: &Callee, args: &[Operand], sc: &HashMap<LocalId, u32>, s: &mut BodySummary| {
+            let mut note_call = |func: &Callee,
+                                 args: &[Operand],
+                                 dest_local: Option<LocalId>,
+                                 call_span: oxc_span::Span,
+                                 req: Option<ReqRecvState>,
+                                 sc: &HashMap<LocalId, u32>,
+                                 s: &mut BodySummary| {
                 match func {
                     Callee::Intrinsic(..) => {}
                     Callee::Native(sig) => {
@@ -1927,6 +2163,9 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                     }
                     Callee::Static(name) | Callee::Lambda { func: name, .. } => {
                         let bare = name.trim_start_matches('@');
+                        if is_emit_only_pure_static(bare) {
+                            return;
+                        }
                         if let Some(&ci) = name_to_idx.get(bare) {
                             if args.len() >= 2
                                 && bodies[ci].params.len() >= 2
@@ -1941,6 +2180,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                             s.base_cse_pure = false;
                         }
                     }
+                    Callee::Runtime(_) if is_typed_map_own_get(func, args, &body.locals) => {}
                     Callee::Runtime(rt) if is_map_prop_get_rt(rt) => {
                         let prop = args.get(1).and_then(|a| resolve_str(a, sc));
                         s.dyn_prop_calls.push((false, prop));
@@ -1952,6 +2192,12 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                     Callee::Runtime(rt) => {
                         s.base_no_write &= rt_is_no_write_direct(rt);
                         s.base_cse_pure &= rt_is_cse_pure_direct(rt);
+                    }
+                    Callee::Bound { .. }
+                        if is_view_prop_read_bound(func, args, dest_local, call_span, req, &body.locals) =>
+                    {
+                        s.has_view_prop_read = true;
+                        s.base_cse_pure = false;
                     }
                     Callee::Closure(_)
                     | Callee::Virtual { .. }
@@ -1965,19 +2211,41 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
 
             for stmt in &blk.stmts {
                 match &stmt.kind {
-                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Dup(_) | StmtKind::Drop(_) => {}
+                    StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                        unbox_spans.remove(l);
+                        if last_req_recv.is_some_and(|r| r.witness == *l) {
+                            last_req_recv = None;
+                        }
+                    }
+                    StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                        if let Operand::Move(Place::Local(l)) = o {
+                            unbox_spans.remove(l);
+                            if last_req_recv.is_some_and(|r| r.witness == *l) {
+                                last_req_recv = None;
+                            }
+                        }
+                    }
                     StmtKind::Eval(rv) => {
+                        if matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                            continue;
+                        }
                         if let RValue::Call { func, args } = rv {
-                            note_call(func, args, &str_consts, &mut s);
+                            note_call(func, args, None, stmt.span, last_req_recv, &str_consts, &mut s);
+                            last_req_recv = req_recv_arg(func, args).map(|w| ReqRecvState {
+                                witness: w,
+                                req_span: stmt.span,
+                                unbox_span: unbox_spans.get(&w).copied(),
+                            });
                         } else {
                             let (nw, cp) = rv_non_call_purity(rv);
                             s.base_no_write &= nw;
                             s.base_cse_pure &= cp;
+                            last_req_recv = None;
                         }
                     }
                     StmtKind::Assign(Place::Local(dst), rv) => {
                         if let RValue::Call { func, args } = rv {
-                            note_call(func, args, &str_consts, &mut s);
+                            note_call(func, args, Some(*dst), stmt.span, last_req_recv, &str_consts, &mut s);
                         } else {
                             let (nw, cp) = rv_non_call_purity(rv);
                             s.base_no_write &= nw;
@@ -1993,6 +2261,19 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                         } else {
                             str_consts.remove(dst);
                         }
+                        if let RValue::Call { func, .. } = rv
+                            && is_view_unbox_callee(func)
+                        {
+                            unbox_spans.insert(*dst, stmt.span);
+                        } else if let RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                            | RValue::Load(Place::Local(src)) = rv
+                            && let Some(&sp) = unbox_spans.get(src)
+                        {
+                            unbox_spans.insert(*dst, sp);
+                        } else {
+                            unbox_spans.remove(dst);
+                        }
+                        last_req_recv = advance_req_recv_view_of(last_req_recv, *dst, rv, stmt.span);
                     }
                     StmtKind::Assign(
                         Place::Field { .. } | Place::Index { .. } | Place::Global(_) | Place::Cell(_),
@@ -2000,6 +2281,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                     ) => {
                         s.base_no_write = false;
                         s.base_cse_pure = false;
+                        last_req_recv = None;
                     }
                 }
                 if !s.base_no_write {
@@ -2010,12 +2292,37 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                 break;
             }
             match &blk.term {
-                Term::Call { func, args, dest, .. } => {
+                Term::Goto(next) => {
+                    if (*next as usize) < nb && pred_count[*next as usize] == 1 {
+                        block_in_req[*next as usize] = last_req_recv;
+                    }
+                }
+                Term::Call { func, args, dest, ret, .. } => {
                     if dest.as_ref().is_some_and(|p| !matches!(p, Place::Local(_))) {
                         s.base_no_write = false;
                         s.base_cse_pure = false;
                     } else {
-                        note_call(func, args, &str_consts, &mut s);
+                        let dest_local = match dest {
+                            Some(Place::Local(d)) => Some(*d),
+                            _ => None,
+                        };
+                        note_call(func, args, dest_local, blk.span, last_req_recv, &str_consts, &mut s);
+                        if (*ret as usize) < nb && pred_count[*ret as usize] == 1 {
+                            if dest.is_none()
+                                && let Some(w) = req_recv_arg(func, args)
+                            {
+                                block_in_req[*ret as usize] = Some(ReqRecvState {
+                                    witness: w,
+                                    req_span: blk.span,
+                                    unbox_span: unbox_spans.get(&w).copied(),
+                                });
+                            }
+                            if let Some(dst) = dest_local
+                                && is_view_unbox_callee(func)
+                            {
+                                block_in_unbox[*ret as usize] = Some((dst, blk.span));
+                            }
+                        }
                     }
                 }
                 Term::Await { .. } | Term::Yield { .. } | Term::Park => {
@@ -2046,6 +2353,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                 continue;
             }
             if !no_write_vec[i]
+                && !s.has_view_prop_read
                 && s.direct_callees.iter().all(|&c| no_write_vec[c])
                 && s.key_callees.iter().all(|&(c, _)| no_write_vec[c])
                 && s.dyn_prop_calls
@@ -2152,6 +2460,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
                 continue;
             }
             if !no_write_vec[i]
+                && !s.has_view_prop_read
                 && s.direct_callees.iter().all(|&c| no_write_vec[c])
                 && s.key_callees.iter().all(|(c, prop)| {
                     no_write_vec[*c] || callee_key_cache.get(&(*c, prop.clone())).is_some_and(|&(nw, _)| nw)
@@ -2194,6 +2503,51 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
         }
     }
 
+    // Phase 4: coinductively check whether every `PropertyAccess::Read` witness
+    // entry (`vt.pread.*` and its absent/refusal/opaque stubs) is `no_write`.
+    let mut nw_with_vpr = no_write_vec.clone();
+    for _ in 0..32 {
+        let mut changed = false;
+        let map_global_nw = !reg.map_opaque && reg.map_callbacks.iter().all(|&c| nw_with_vpr[c]);
+        let fn_global_nw = !reg.fn_opaque
+            && reg.fn_callbacks.iter().all(|&c| nw_with_vpr[c])
+            && (!reg.fn_calls_map || map_global_nw);
+        for (i, s) in summaries.iter().enumerate() {
+            if !s.base_no_write || nw_with_vpr[i] {
+                continue;
+            }
+            if s.direct_callees.iter().all(|&c| nw_with_vpr[c])
+                && s.key_callees.iter().all(|(c, prop)| {
+                    nw_with_vpr[*c]
+                        || callee_key_cache.get(&(*c, prop.clone())).is_some_and(|&(nw, _)| nw)
+                })
+                && s.dyn_prop_calls.iter().all(|(is_fn, prop_opt)| {
+                    if *is_fn && fn_global_nw || !*is_fn && map_global_nw {
+                        true
+                    } else if let Some(prop) = prop_opt {
+                        dyn_key_cache.get(&(*is_fn, prop.clone())).is_some_and(|&(nw, _)| nw)
+                    } else {
+                        false
+                    }
+                })
+            {
+                nw_with_vpr[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let all_vt_pread_no_write = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| is_vt_prop_read_body(b))
+        .all(|(i, _)| nw_with_vpr[i]);
+    if all_vt_pread_no_write {
+        no_write_vec = nw_with_vpr;
+    }
+
     let map_get_global_no_write = !reg.map_opaque && reg.map_callbacks.iter().all(|&c| no_write_vec[c]);
     let fn_get_global_no_write = !reg.fn_opaque
         && reg.fn_callbacks.iter().all(|&c| no_write_vec[c])
@@ -2229,6 +2583,7 @@ fn compute_purity(bodies: &[Body], strings: &[String]) -> PurityInfo {
         desc_get_ret,
         map_get_global_no_write,
         fn_get_global_no_write,
+        all_vt_pread_no_write,
         key_no_write,
     }
 }
@@ -2245,6 +2600,7 @@ enum ReadKey {
     UnboxedField { base: LocalId, ty: Ty, slot: u8, index: u32, owner: FieldOwner },
     DescGet { base: LocalId, func: String },
     MapSlotStr { map: LocalId, key: MapStrKey },
+    MapGetStrUnknownOwn { map: LocalId, key: MapStrKey },
 }
 
 impl ReadKey {
@@ -2253,7 +2609,7 @@ impl ReadKey {
             ReadKey::Field { base, .. }
             | ReadKey::UnboxedField { base, .. }
             | ReadKey::DescGet { base, .. } => *base == l,
-            ReadKey::MapSlotStr { map, key } => {
+            ReadKey::MapSlotStr { map, key } | ReadKey::MapGetStrUnknownOwn { map, key } => {
                 *map == l || matches!(key, MapStrKey::Local(k) if *k == l)
             }
         }
@@ -2273,6 +2629,8 @@ struct CseState {
     copies: HashMap<LocalId, LocalId>,
     unboxed: HashMap<LocalId, (LocalId, Ty, u8)>,
     str_consts: HashMap<LocalId, u32>,
+    unbox_spans: HashMap<LocalId, oxc_span::Span>,
+    last_req_recv: Option<ReqRecvState>,
 }
 
 impl CseState {
@@ -2294,6 +2652,10 @@ impl CseState {
         self.copies.retain(|&dst, &mut src| dst != l && src != l);
         self.unboxed.retain(|&raw, &mut (base, _, _)| raw != l && base != l);
         self.str_consts.remove(&l);
+        self.unbox_spans.remove(&l);
+        if self.last_req_recv.is_some_and(|r| r.witness == l) {
+            self.last_req_recv = None;
+        }
     }
 
     fn invalidate_memory(&mut self) {
@@ -2301,12 +2663,26 @@ impl CseState {
     }
 
     fn intersect(&mut self, other: &CseState) -> bool {
-        let old = self.reads.len() + self.copies.len() + self.unboxed.len() + self.str_consts.len();
+        let old_len = self.reads.len()
+            + self.copies.len()
+            + self.unboxed.len()
+            + self.str_consts.len()
+            + self.unbox_spans.len();
+        let old_req = self.last_req_recv;
         self.reads.retain(|k, v| other.reads.get(k) == Some(v));
         self.copies.retain(|k, v| other.copies.get(k) == Some(v));
         self.unboxed.retain(|k, v| other.unboxed.get(k) == Some(v));
         self.str_consts.retain(|k, v| other.str_consts.get(k) == Some(v));
-        (self.reads.len() + self.copies.len() + self.unboxed.len() + self.str_consts.len()) != old
+        self.unbox_spans.retain(|k, v| other.unbox_spans.get(k) == Some(v));
+        if self.last_req_recv != other.last_req_recv {
+            self.last_req_recv = None;
+        }
+        let new_len = self.reads.len()
+            + self.copies.len()
+            + self.unboxed.len()
+            + self.str_consts.len()
+            + self.unbox_spans.len();
+        new_len != old_len || self.last_req_recv != old_req
     }
 }
 
@@ -2348,15 +2724,23 @@ fn invalidate_moved_in_rvalue(rv: &RValue, state: &mut CseState) {
     crate::mir::rvalue_reads(rv, &mut |o| invalidate_moved_operand(o, state));
 }
 
-fn callee_is_no_write(func: &Callee, args: &[Operand], purity: &PurityInfo, strings: &[String]) -> bool {
+fn callee_is_no_write(
+    func: &Callee,
+    args: &[Operand],
+    locals: &[LocalDecl],
+    purity: &PurityInfo,
+    strings: &[String],
+) -> bool {
     match func {
         Callee::Intrinsic(..) => true,
         Callee::Native(sig) => {
             sig.flags.has(crate::ty::NativeFlags::PURE) || sig.flags.has(crate::ty::NativeFlags::READONLY)
         }
         Callee::Static(name) | Callee::Lambda { func: name, .. } => {
-            purity.no_write.contains(name.trim_start_matches('@'))
+            let bare = name.trim_start_matches('@');
+            is_emit_only_pure_static(bare) || purity.no_write.contains(bare)
         }
+        Callee::Runtime(_) if is_typed_map_own_get(func, args, locals) => true,
         Callee::Runtime(rt) if is_map_prop_get_rt(rt) => {
             let prop = args.get(1).and_then(|a| match a {
                 Operand::Const(Const::Str(sid)) => strings.get(*sid as usize).map(String::as_str),
@@ -2376,9 +2760,9 @@ fn callee_is_no_write(func: &Callee, args: &[Operand], purity: &PurityInfo, stri
     }
 }
 
-fn rv_may_write_memory(rv: &RValue, purity: &PurityInfo, strings: &[String]) -> bool {
+fn rv_may_write_memory(rv: &RValue, locals: &[LocalDecl], purity: &PurityInfo, strings: &[String]) -> bool {
     match rv {
-        RValue::Call { func, args } => !callee_is_no_write(func, args, purity, strings),
+        RValue::Call { func, args } => !callee_is_no_write(func, args, locals, purity, strings),
         _ => !rv_non_call_purity(rv).0,
     }
 }
@@ -2773,6 +3157,15 @@ fn read_key_of_call(
             let key = map_str_key_of_operand(key_op, state, locals)?;
             Some(ReadKey::MapSlotStr { map: state.root(*map), key })
         }
+        (Callee::Runtime("ts_map_get_str_unknown_own"), [Operand::Copy(Place::Local(map)), key_op]) => {
+            if !plain_base_local(locals, *map)
+                || !matches!(locals[*map as usize].ty.inner(), Ty::Map(..))
+            {
+                return None;
+            }
+            let key = map_str_key_of_operand(key_op, state, locals)?;
+            Some(ReadKey::MapGetStrUnknownOwn { map: state.root(*map), key })
+        }
         _ => None,
     }
 }
@@ -2830,8 +3223,49 @@ fn step_stmt_cse(
     strings: &[String],
 ) -> Option<(LocalId, Option<LocalId>)> {
     match &stmt.kind {
-        StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+        StmtKind::StorageLive(l) => {
             state.invalidate_local(*l);
+            None
+        }
+        StmtKind::StorageDead(l) => {
+            let l = *l;
+            // If a live plain copy alias holds the same value as `l`, rebind
+            // cached read values and copy chains from `l` to that alias before
+            // invalidating `l`.
+            let alias = state
+                .copies
+                .iter()
+                .filter_map(|(&dst, &src)| {
+                    (src == l
+                        && dst != l
+                        && plain_cse_local(locals, dst)
+                        && locals[dst as usize].ty == locals[l as usize].ty
+                        && locals[dst as usize].repr == locals[l as usize].repr)
+                        .then_some(dst)
+                })
+                .min();
+            if let Some(alias) = alias {
+                for (k, v) in &mut state.reads {
+                    if *v == l && !k.uses_local(alias) && compatible_cached_for(locals, alias, l, k) {
+                        *v = alias;
+                    }
+                }
+                let rebind_copies: Vec<LocalId> = state
+                    .copies
+                    .iter()
+                    .filter_map(|(&dst, &src)| (src == l && dst != alias).then_some(dst))
+                    .collect();
+                for dst in rebind_copies {
+                    state.copies.insert(dst, alias);
+                }
+                if let Some(sid) = state.str_consts.get(&l).copied() {
+                    state.str_consts.entry(alias).or_insert(sid);
+                }
+                if let Some(sp) = state.unbox_spans.get(&l).copied() {
+                    state.unbox_spans.entry(alias).or_insert(sp);
+                }
+            }
+            state.invalidate_local(l);
             None
         }
         StmtKind::Dup(o) | StmtKind::Drop(o) => {
@@ -2839,10 +3273,22 @@ fn step_stmt_cse(
             None
         }
         StmtKind::Eval(rv) => {
+            if matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                return None;
+            }
+            let next_req = match rv {
+                RValue::Call { func, args } => req_recv_arg(func, args).map(|w| ReqRecvState {
+                    witness: w,
+                    req_span: stmt.span,
+                    unbox_span: state.unbox_spans.get(&w).copied(),
+                }),
+                _ => None,
+            };
             invalidate_moved_in_rvalue(rv, state);
-            if rv_may_write_memory(rv, purity, strings) {
+            if rv_may_write_memory(rv, locals, purity, strings) {
                 state.invalidate_memory();
             }
+            state.last_req_recv = next_req;
             None
         }
         StmtKind::Assign(Place::Local(dst), rv) => {
@@ -2875,6 +3321,26 @@ fn step_stmt_cse(
                 | RValue::Load(Place::Local(src)) => state.str_consts.get(src).copied(),
                 _ => None,
             };
+            let unbox_span_val = match rv {
+                RValue::Call { func, .. } if is_view_unbox_callee(func) => Some(stmt.span),
+                RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                | RValue::Load(Place::Local(src)) => state.unbox_spans.get(src).copied(),
+                _ => None,
+            };
+            let vpr_no_write = purity.all_vt_pread_no_write
+                && matches!(
+                    rv,
+                    RValue::Call { func, args }
+                        if is_view_prop_read_bound(
+                            func,
+                            args,
+                            Some(dst),
+                            stmt.span,
+                            state.last_req_recv,
+                            locals,
+                        )
+                );
+            let next_req = advance_req_recv_view_of(state.last_req_recv, dst, rv, stmt.span);
             let copy_root = if dst_plain {
                 match rv {
                     RValue::Use(Operand::Copy(Place::Local(src))) | RValue::Load(Place::Local(src))
@@ -2927,7 +3393,7 @@ fn step_stmt_cse(
             };
 
             invalidate_moved_in_rvalue(rv, state);
-            if hit.is_none() && rv_may_write_memory(rv, purity, strings) {
+            if hit.is_none() && !vpr_no_write && rv_may_write_memory(rv, locals, purity, strings) {
                 state.invalidate_memory();
             }
 
@@ -2941,12 +3407,16 @@ fn step_stmt_cse(
                         }
                     }
                 }
+                state.last_req_recv = None;
                 return Some((prev, map_root));
             }
 
             state.invalidate_local(dst);
             if let Some(sid) = str_const_val {
                 state.str_consts.insert(dst, sid);
+            }
+            if let Some(sp) = unbox_span_val {
+                state.unbox_spans.insert(dst, sp);
             }
             if let Some(r) = copy_root {
                 state.copies.insert(dst, r);
@@ -2962,6 +3432,7 @@ fn step_stmt_cse(
             {
                 state.reads.insert(key, dst);
             }
+            state.last_req_recv = next_req;
             None
         }
         StmtKind::Assign(place, rv) => {
@@ -2973,6 +3444,7 @@ fn step_stmt_cse(
             if let Place::Cell(l) = place {
                 state.invalidate_local(*l);
             }
+            state.last_req_recv = None;
             None
         }
     }
@@ -3007,6 +3479,9 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                     RValue::Call { func: Callee::Runtime("ts_map_slot_str"), args } if args.len() == 2 => {
                         candidates += 1;
                     }
+                    RValue::Call { func, args } if is_typed_map_own_get(func, args, &body.locals) => {
+                        candidates += 1;
+                    }
                     _ => {}
                 }
             }
@@ -3019,6 +3494,11 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
             }
             Term::Call { func: Callee::Runtime("ts_map_slot_str"), args, dest: Some(Place::Local(_)), .. }
                 if args.len() == 2 =>
+            {
+                candidates += 1;
+            }
+            Term::Call { func, args, dest: Some(Place::Local(_)), .. }
+                if is_typed_map_own_get(func, args, &body.locals) =>
             {
                 candidates += 1;
             }
@@ -3052,7 +3532,7 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
     let empty_state = CseState::default();
 
     let mut converged = false;
-    for _ in 0..16 {
+    for _ in 0..32 {
         let mut changed = false;
         diamond_hit_record.fill(None);
         for &b in &rpo {
@@ -3087,11 +3567,13 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                         }
                     }
                     invalidate_moved_operand(cond, &mut state);
+                    state.last_req_recv = None;
                     changed |= merge_cse_state(&mut in_states[*then as usize], &state);
                     changed |= merge_cse_state(&mut in_states[*else_ as usize], &state);
                 }
                 Term::Switch { scrutinee, arms, default } => {
                     invalidate_moved_operand(scrutinee, &mut state);
+                    state.last_req_recv = None;
                     for &(_, target) in arms {
                         changed |= merge_cse_state(&mut in_states[target as usize], &state);
                     }
@@ -3101,6 +3583,29 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                     if let Some(u) = unwind {
                         changed |= merge_cse_state(&mut in_states[*u as usize], &empty_state);
                     }
+                    let dest_local = match dest {
+                        Some(Place::Local(d)) => Some(*d),
+                        _ => None,
+                    };
+                    let vpr_no_write = purity.all_vt_pread_no_write
+                        && is_view_prop_read_bound(
+                            func,
+                            args,
+                            dest_local,
+                            blk.span,
+                            state.last_req_recv,
+                            &body.locals,
+                        );
+                    let next_req = if dest.is_none() {
+                        req_recv_arg(func, args).map(|w| ReqRecvState {
+                            witness: w,
+                            req_span: blk.span,
+                            unbox_span: state.unbox_spans.get(&w).copied(),
+                        })
+                    } else {
+                        None
+                    };
+                    let next_unbox = (dest_local.is_some() && is_view_unbox_callee(func)).then_some(blk.span);
                     let term_key = match dest {
                         Some(Place::Local(dst)) => {
                             let dst = *dst;
@@ -3137,7 +3642,10 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                     {
                         invalidate_moved_operand(recv, &mut state);
                     }
-                    if hit.is_none() && !callee_is_no_write(func, args, purity, strings) {
+                    if hit.is_none()
+                        && !vpr_no_write
+                        && !callee_is_no_write(func, args, &body.locals, purity, strings)
+                    {
                         state.invalidate_memory();
                     }
                     match dest {
@@ -3155,6 +3663,9 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                                 }
                             } else {
                                 state.invalidate_local(dst);
+                                if let Some(sp) = next_unbox {
+                                    state.unbox_spans.insert(dst, sp);
+                                }
                                 if let Some((_, key)) = term_key
                                     && !key.uses_local(dst)
                                 {
@@ -3171,6 +3682,7 @@ fn cse_body(body: &mut Body, purity: &PurityInfo, strings: &mut Vec<String>, ptr
                         }
                         None => {}
                     }
+                    state.last_req_recv = next_req;
                     changed |= merge_cse_state(&mut in_states[*ret as usize], &state);
                 }
                 Term::Await { ret, unwind, .. } => {
@@ -4937,5 +5449,656 @@ mod cse_and_closure_tests {
 
         assert_eq!(count_rt_calls(&bodies[1], "ts_map_slot_str"), 2);
         assert!(crate::verify::verify(&bodies[1]).is_ok());
+    }
+
+    #[test]
+    fn cse_gen_loop_lambda_pattern_with_str_prop_get_and_view_prop_read() {
+        let mut strings = vec![
+            "value".to_string(),
+            "_tag".to_string(),
+            "~effect/Exit".to_string(),
+            "mapUnsafe".to_string(),
+        ];
+
+        // `ts.property.get.29(s, key, inherited)`: string property adapter using
+        // `ts_index_key` + `BinOp::Ge`/`Lt`/`BitAnd` + emit-only `ts.str.index.i`.
+        let mut str_pg = Body::new("ts.property.get.29".into(), (Ty::Unknown, Repr::F64));
+        let sp_recv = str_pg.new_local(Ty::Str, Repr::F64, None);
+        let sp_key = str_pg.new_local(Ty::Str, Repr::F64, None);
+        let sp_inh = str_pg.new_local(Ty::Num, Repr::Int, None);
+        str_pg.params.extend([sp_recv, sp_key, sp_inh]);
+        let sp_idx = str_pg.new_temp(Ty::Num, Repr::Int);
+        let sp_len = str_pg.new_temp(Ty::Num, Repr::Int);
+        let sp_lo = str_pg.new_temp(Ty::Bool, Repr::Int);
+        let sp_hi = str_pg.new_temp(Ty::Bool, Repr::Int);
+        let sp_in = str_pg.new_temp(Ty::Bool, Repr::Int);
+        let sp_ch = str_pg.new_temp(Ty::Str, Repr::F64);
+        let sp_out = str_pg.new_temp(Ty::Unknown, Repr::F64);
+        let sp0 = str_pg.new_block();
+        let sp_at = str_pg.new_block();
+        let sp_named = str_pg.new_block();
+        str_pg.blocks[sp0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_idx),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_index_key"),
+                        args: vec![Operand::Copy(Place::Local(sp_key))],
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_len),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_str_u16_len"),
+                        args: vec![Operand::Copy(Place::Local(sp_recv))],
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_lo),
+                    RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(sp_idx)), Operand::Const(Const::Int(0))),
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_hi),
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(sp_idx)), Operand::Copy(Place::Local(sp_len))),
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_in),
+                    RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(sp_lo)), Operand::Copy(Place::Local(sp_hi))),
+                ),
+                oxc_span::Span::default(),
+            ),
+        ]);
+        str_pg.blocks[sp0 as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(sp_in)),
+            then: sp_at,
+            else_: sp_named,
+        };
+        str_pg.blocks[sp_at as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_ch),
+                    RValue::Call {
+                        func: Callee::Static("ts.str.index.i".into()),
+                        args: vec![Operand::Copy(Place::Local(sp_recv)), Operand::Copy(Place::Local(sp_idx))],
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sp_out),
+                    RValue::SumNew {
+                        tag: 2,
+                        value: Operand::Copy(Place::Local(sp_ch)),
+                        slot: SumSlot::Ptr,
+                        desc: None,
+                        on_stack: false,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+        ]);
+        str_pg.blocks[sp_at as usize].term = Term::Return(Some(Operand::Copy(Place::Local(sp_out))));
+        str_pg.blocks[sp_named as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        // `ts.described.get.2(u, key, inherited)` uses `view_index_get` (`Callee::Bound`).
+        let mut desc_get2 = Body::new("ts.described.get.2".into(), (Ty::Unknown, Repr::F64));
+        let dg_u = desc_get2.new_local(Ty::Iface(1), Repr::F64, None);
+        let dg_k = desc_get2.new_local(Ty::Str, Repr::F64, None);
+        let dg_i = desc_get2.new_local(Ty::Num, Repr::Int, None);
+        desc_get2.params.extend([dg_u, dg_k, dg_i]);
+        let dg_out = desc_get2.new_temp(Ty::Unknown, Repr::F64);
+        let dgb = desc_get2.new_block();
+        desc_get2.blocks[dgb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(dg_out),
+                RValue::Call {
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(dg_u)), view: 1, slot: 3 },
+                    args: vec![Operand::Copy(Place::Local(dg_k)), Operand::Const(Const::Int(1))],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        desc_get2.blocks[dgb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(dg_out))));
+
+        // `ts.view_ops.get_str(u, key)` delegates to `ts.described.get.2`.
+        let mut vops_get = Body::new("ts.view_ops.get_str".into(), (Ty::Unknown, Repr::F64));
+        let vo_u = vops_get.new_local(Ty::Iface(1), Repr::F64, None);
+        let vo_k = vops_get.new_local(Ty::Str, Repr::F64, None);
+        vops_get.params.extend([vo_u, vo_k]);
+        let vo_out = vops_get.new_temp(Ty::Unknown, Repr::F64);
+        let vob = vops_get.new_block();
+        vops_get.blocks[vob as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(vo_out),
+                RValue::Call {
+                    func: Callee::Static("ts.described.get.2".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(vo_u)),
+                        Operand::Copy(Place::Local(vo_k)),
+                        Operand::Const(Const::Int(1)),
+                    ],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        vops_get.blocks[vob as usize].term = Term::Return(Some(Operand::Copy(Place::Local(vo_out))));
+
+        // `ts.map.proto_get(proto, key, recv)`: impure getter on `"mapUnsafe"`,
+        // otherwise `view_index_get` (`Callee::Bound`).
+        let mut proto_get = Body::new("ts.map.proto_get".into(), (Ty::Unknown, Repr::F64));
+        let mp_p = proto_get.new_local(Ty::Iface(1), Repr::F64, None);
+        let mp_k = proto_get.new_local(Ty::Str, Repr::F64, None);
+        let mp_r = proto_get.new_local(Ty::Unknown, Repr::F64, None);
+        proto_get.params.extend([mp_p, mp_k, mp_r]);
+        let mp_is_mu = proto_get.new_temp(Ty::Bool, Repr::Int);
+        let mp_out = proto_get.new_temp(Ty::Unknown, Repr::F64);
+        let mp0 = proto_get.new_block();
+        let mp_mu = proto_get.new_block();
+        let mp_else = proto_get.new_block();
+        proto_get.blocks[mp0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(mp_is_mu),
+                RValue::Call {
+                    func: Callee::Runtime("ts_str_eq"),
+                    args: vec![Operand::Copy(Place::Local(mp_k)), Operand::Const(Const::Str(3))],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        proto_get.blocks[mp0 as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(mp_is_mu)),
+            then: mp_mu,
+            else_: mp_else,
+        };
+        proto_get.blocks[mp_mu as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Global("g_mu".into()), RValue::Use(Operand::Const(Const::Int(1)))),
+            oxc_span::Span::default(),
+        ));
+        proto_get.blocks[mp_mu as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+        proto_get.blocks[mp_else as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(mp_out),
+                RValue::Call {
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(mp_p)), view: 1, slot: 3 },
+                    args: vec![Operand::Copy(Place::Local(mp_k)), Operand::Const(Const::Int(1))],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        proto_get.blocks[mp_else as usize].term = Term::Return(Some(Operand::Copy(Place::Local(mp_out))));
+
+        // Register both `ts.map.proto_get` and `ts.view_ops.get_str`.
+        let mut reg_body = Body::new("register_all".into(), (Ty::Void, Repr::Int));
+        let rm = reg_body.new_local(Ty::Unknown, Repr::F64, None);
+        let rp = reg_body.new_local(Ty::Unknown, Repr::F64, None);
+        reg_body.params.extend([rm, rp]);
+        let r_view = reg_body.new_temp(Ty::Unknown, Repr::F64);
+        let rb = reg_body.new_block();
+        reg_body.blocks[rb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime("ts_map_set_proto"),
+                    args: vec![
+                        Operand::Copy(Place::Local(rm)),
+                        Operand::Copy(Place::Local(rp)),
+                        Operand::Const(Const::FnRef("ts.map.proto_get".into())),
+                        Operand::Const(Const::Int(0)),
+                    ],
+                }),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(r_view),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_map_new_view"),
+                        args: vec![Operand::Copy(Place::Local(rm))],
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+        ]);
+        reg_body.blocks[rb as usize].term = Term::Return(None);
+
+        // `ts.desc.rest_get(obj, key)` calls `ts_map_property_get`.
+        let mut rest_get = Body::new("ts.desc.rest_get".into(), (Ty::Unknown, Repr::F64));
+        let rg_o = rest_get.new_local(Ty::Unknown, Repr::F64, None);
+        let rg_k = rest_get.new_local(Ty::Str, Repr::F64, None);
+        rest_get.params.extend([rg_o, rg_k]);
+        let rg_out = rest_get.new_temp(Ty::Unknown, Repr::F64);
+        let rgb = rest_get.new_block();
+        rest_get.blocks[rgb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(rg_out),
+                RValue::Call {
+                    func: Callee::Runtime("ts_map_property_get"),
+                    args: vec![Operand::Copy(Place::Local(rg_o)), Operand::Copy(Place::Local(rg_k))],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        rest_get.blocks[rgb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(rg_out))));
+
+        let make_desc_getter = |name: &str, sid: u32| {
+            let mut b = Body::new(name.into(), (Ty::Unknown, Repr::F64));
+            let s = b.new_local(Ty::Unknown, Repr::F64, None);
+            b.params.push(s);
+            let t1 = b.new_temp(Ty::Unknown, Repr::F64);
+            let t2 = b.new_temp(Ty::Unknown, Repr::F64);
+            let bb = b.new_block();
+            b.blocks[bb as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(t1),
+                        RValue::Call {
+                            func: Callee::Static("ts.desc.rest_get".into()),
+                            args: vec![Operand::Copy(Place::Local(s)), Operand::Const(Const::Str(sid))],
+                        },
+                    ),
+                    oxc_span::Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(t2),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_unknown_member"),
+                            args: vec![Operand::Copy(Place::Local(t1)), Operand::Const(Const::Str(sid))],
+                        },
+                    ),
+                    oxc_span::Span::default(),
+                ),
+            ]);
+            b.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(t2))));
+            b
+        };
+        let desc_get_val = make_desc_getter("ts.desc.get.9", 0);
+        let desc_get_tag = make_desc_getter("ts.desc.get.10", 1);
+
+        // `ts.unbox.view.7(u)` calls `ts_unknown_record` and builds `Ty::Iface(7)`.
+        let mut unbox7 = Body::new("ts.unbox.view.7".into(), (Ty::Iface(7), Repr::F64));
+        let u7_in = unbox7.new_local(Ty::Unknown, Repr::F64, None);
+        unbox7.params.push(u7_in);
+        let u7_rec = unbox7.new_temp(Ty::Dict(std::sync::Arc::new(Ty::Unknown)), Repr::F64);
+        let u7_out = unbox7.new_temp(Ty::Iface(7), Repr::F64);
+        let u7b = unbox7.new_block();
+        unbox7.blocks[u7b as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u7_rec),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_unknown_record"),
+                        args: vec![Operand::Copy(Place::Local(u7_in))],
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u7_out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(u7_rec)),
+                        vtable: "vt.7.Record".into(),
+                        on_stack: false,
+                        unwrapped: false,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+        ]);
+        unbox7.blocks[u7b as usize].term = Term::Return(Some(Operand::Copy(Place::Local(u7_out))));
+
+        // `vt.pread.0(recv)` reads `"~effect/Exit"` via `ts_map_property_get`.
+        let mut vt_pread = Body::new("vt.pread.0".into(), (Ty::Unknown, Repr::F64));
+        let vp_r = vt_pread.new_local(Ty::Unknown, Repr::F64, None);
+        vt_pread.params.push(vp_r);
+        let vp_out = vt_pread.new_temp(Ty::Unknown, Repr::F64);
+        let vpb = vt_pread.new_block();
+        vt_pread.blocks[vpb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(vp_out),
+                RValue::Call {
+                    func: Callee::Runtime("ts_map_property_get"),
+                    args: vec![Operand::Copy(Place::Local(vp_r)), Operand::Const(Const::Str(2))],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        vt_pread.blocks[vpb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(vp_out))));
+
+        // Caller inside `try`: `v1 = ts.desc.get.9(res)` -> `isExit` (`ts.unbox.view.7` +
+        // inline_flow-split `Term::Call(ts_require_property_receiver)` with outer `S_ret` +
+        // `Stmt(Callee::Bound)` with `S_prop`) -> `v2 = ts.desc.get.9(res)` ->
+        // `tag = ts.desc.get.10(v2)` -> `v3 = ts.desc.get.9(res)`.
+        let s_prop = oxc_span::Span::new(100, 120);
+        let s_ret = oxc_span::Span::new(80, 150);
+        let mut caller = Body::new("lambda.21963".into(), (Ty::Unknown, Repr::F64));
+        let res = caller.new_local(Ty::Unknown, Repr::F64, Some("result".into()));
+        caller.params.push(res);
+        let v1 = caller.new_temp(Ty::Unknown, Repr::F64);
+        let w = caller.new_temp(Ty::Iface(7), Repr::F64);
+        let marker = caller.new_temp(Ty::Unknown, Repr::F64);
+        let v2 = caller.new_temp(Ty::Unknown, Repr::F64);
+        let tag = caller.new_temp(Ty::Unknown, Repr::F64);
+        let v3 = caller.new_temp(Ty::Unknown, Repr::F64);
+
+        let b0 = caller.new_block();
+        let b1 = caller.new_block();
+        let b2 = caller.new_block();
+        let b3 = caller.new_block();
+        let b4 = caller.new_block();
+        let b5 = caller.new_block();
+        let b_pad = caller.new_block();
+        caller.blocks[b_pad as usize].catches = true;
+
+        caller.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Static("ts.desc.get.9".into()),
+            args: vec![Operand::Copy(Place::Local(res))],
+            dest: Some(Place::Local(v1)),
+            ret: b1,
+            unwind: Some(b_pad),
+        };
+        caller.blocks[b1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(w),
+                RValue::Call {
+                    func: Callee::Static("ts.unbox.view.7".into()),
+                    args: vec![Operand::Copy(Place::Local(v1))],
+                },
+            ),
+            s_prop,
+        ));
+        caller.blocks[b1 as usize].span = s_ret;
+        caller.blocks[b1 as usize].term = Term::Call {
+            func: Callee::Runtime("ts_require_property_receiver"),
+            args: vec![Operand::Copy(Place::Local(w))],
+            dest: None,
+            ret: b2,
+            unwind: Some(b_pad),
+        };
+        caller.blocks[b2 as usize].stmts.extend([
+            Stmt::new(StmtKind::Eval(RValue::Use(Operand::Const(Const::Undef))), s_prop),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(marker),
+                    RValue::Call {
+                        func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 7, slot: 0 },
+                        args: vec![Operand::Const(Const::Int(0))],
+                    },
+                ),
+                s_prop,
+            ),
+        ]);
+        caller.blocks[b2 as usize].term = Term::Call {
+            func: Callee::Static("ts.desc.get.9".into()),
+            args: vec![Operand::Copy(Place::Local(res))],
+            dest: Some(Place::Local(v2)),
+            ret: b3,
+            unwind: Some(b_pad),
+        };
+        caller.blocks[b3 as usize].term = Term::Call {
+            func: Callee::Static("ts.desc.get.10".into()),
+            args: vec![Operand::Copy(Place::Local(v2))],
+            dest: Some(Place::Local(tag)),
+            ret: b4,
+            unwind: Some(b_pad),
+        };
+        caller.blocks[b4 as usize].term = Term::Call {
+            func: Callee::Static("ts.desc.get.9".into()),
+            args: vec![Operand::Copy(Place::Local(res))],
+            dest: Some(Place::Local(v3)),
+            ret: b5,
+            unwind: Some(b_pad),
+        };
+        caller.blocks[b5 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(v3))));
+        caller.blocks[b_pad as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        let mut bodies = vec![
+            str_pg,
+            desc_get2,
+            vops_get,
+            proto_get,
+            reg_body,
+            rest_get,
+            desc_get_val,
+            desc_get_tag,
+            unbox7,
+            vt_pread,
+            caller,
+        ];
+        globals(&mut bodies, &mut strings, 8);
+
+        let caller = &bodies[10];
+        assert_eq!(count_calls_to(caller, "ts.desc.get.9"), 1);
+        assert!(crate::verify::verify(caller).is_ok());
+    }
+
+    #[test]
+    fn cse_view_prop_read_soundness_rejects_impure_vt_pread_and_mismatched_spans() {
+        let make_caller = |req_span: oxc_span::Span, bound_span: oxc_span::Span| {
+            let mut b = Body::new("caller".into(), (Ty::Unknown, Repr::F64));
+            let res = b.new_local(Ty::Unknown, Repr::F64, None);
+            let w = b.new_local(Ty::Iface(7), Repr::F64, None);
+            b.params.extend([res, w]);
+            let v1 = b.new_temp(Ty::Unknown, Repr::F64);
+            let m = b.new_temp(Ty::Unknown, Repr::F64);
+            let v2 = b.new_temp(Ty::Unknown, Repr::F64);
+            let bb = b.new_block();
+            b.blocks[bb as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(v1),
+                        RValue::Call {
+                            func: Callee::Static("ts.desc.get.9".into()),
+                            args: vec![Operand::Copy(Place::Local(res))],
+                        },
+                    ),
+                    oxc_span::Span::new(1, 5),
+                ),
+                Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Runtime("ts_require_property_receiver"),
+                        args: vec![Operand::Copy(Place::Local(w))],
+                    }),
+                    req_span,
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(m),
+                        RValue::Call {
+                            func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 7, slot: 0 },
+                            args: vec![Operand::Const(Const::Int(0))],
+                        },
+                    ),
+                    bound_span,
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(v2),
+                        RValue::Call {
+                            func: Callee::Static("ts.desc.get.9".into()),
+                            args: vec![Operand::Copy(Place::Local(res))],
+                        },
+                    ),
+                    oxc_span::Span::new(50, 60),
+                ),
+            ]);
+            b.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(v2))));
+            b
+        };
+
+        // Case A: impure `vt.pread.0` mutates a global -> must NOT CSE across `Callee::Bound`.
+        let mut impure_vt = Body::new("vt.pread.0".into(), (Ty::Unknown, Repr::F64));
+        let iv_r = impure_vt.new_local(Ty::Unknown, Repr::F64, None);
+        impure_vt.params.push(iv_r);
+        let iv_b = impure_vt.new_block();
+        impure_vt.blocks[iv_b as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Global("g_side_effect".into()), RValue::Use(Operand::Const(Const::Int(1)))),
+            oxc_span::Span::default(),
+        ));
+        impure_vt.blocks[iv_b as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        let mut bodies_a = vec![
+            make_pure_desc_get("ts.desc.get.9", 5, 0),
+            impure_vt,
+            make_caller(oxc_span::Span::new(10, 20), oxc_span::Span::new(10, 20)),
+        ];
+        let mut strings_a = Vec::new();
+        globals(&mut bodies_a, &mut strings_a, 8);
+        assert_eq!(count_calls_to(&bodies_a[2], "ts.desc.get.9"), 2);
+        assert!(crate::verify::verify(&bodies_a[2]).is_ok());
+
+        // Case B: pure `vt.pread.0`, but mismatched spans (`Object.assign(w); w.mutate()`) -> must NOT CSE.
+        let mut pure_vt = Body::new("vt.pread.0".into(), (Ty::Unknown, Repr::F64));
+        let pv_r = pure_vt.new_local(Ty::Unknown, Repr::F64, None);
+        pure_vt.params.push(pv_r);
+        let pv_b = pure_vt.new_block();
+        pure_vt.blocks[pv_b as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        let mut bodies_b = vec![
+            make_pure_desc_get("ts.desc.get.9", 5, 0),
+            pure_vt,
+            make_caller(oxc_span::Span::new(10, 25), oxc_span::Span::new(30, 45)),
+        ];
+        let mut strings_b = Vec::new();
+        globals(&mut bodies_b, &mut strings_b, 8);
+        assert_eq!(count_calls_to(&bodies_b[2], "ts.desc.get.9"), 2);
+        assert!(crate::verify::verify(&bodies_b[2]).is_ok());
+    }
+
+    #[test]
+    fn cse_typed_map_get_str_unknown_own_is_no_write_and_cses_only_on_ty_map() {
+        let count_rt_calls = |body: &Body, rt: &str| -> usize {
+            body.blocks
+                .iter()
+                .flat_map(|blk| blk.stmts.iter())
+                .filter(|st| {
+                    matches!(
+                        &st.kind,
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(name), .. })
+                        | StmtKind::Eval(RValue::Call { func: Callee::Runtime(name), .. })
+                            if *name == rt
+                    )
+                })
+                .count()
+        };
+        let count_field_loads = |body: &Body| -> usize {
+            body.blocks
+                .iter()
+                .flat_map(|blk| blk.stmts.iter())
+                .filter(|st| matches!(&st.kind, StmtKind::Assign(_, RValue::Load(Place::Field { .. }))))
+                .count()
+        };
+
+        // Register an impure `ts.map.proto_get` so `map_get_global_no_write == false`.
+        let mut impure_cb = Body::new("ts.map.proto_get".into(), (Ty::Unknown, Repr::F64));
+        let ic_m = impure_cb.new_local(Ty::Unknown, Repr::F64, None);
+        let ic_k = impure_cb.new_local(Ty::Str, Repr::F64, None);
+        impure_cb.params.extend([ic_m, ic_k]);
+        let ic_b = impure_cb.new_block();
+        impure_cb.blocks[ic_b as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Global("g_map_getter".into()), RValue::Use(Operand::Const(Const::Int(1)))),
+            oxc_span::Span::default(),
+        ));
+        impure_cb.blocks[ic_b as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        let mut reg_cb = Body::new("reg_impure_cb".into(), (Ty::Void, Repr::Int));
+        let rm = reg_cb.new_local(Ty::Unknown, Repr::F64, None);
+        reg_cb.params.push(rm);
+        let rb = reg_cb.new_block();
+        reg_cb.blocks[rb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Runtime("ts_map_set_property_get"),
+                args: vec![
+                    Operand::Copy(Place::Local(rm)),
+                    Operand::Const(Const::FnRef("ts.map.proto_get".into())),
+                ],
+            }),
+            oxc_span::Span::default(),
+        ));
+        reg_cb.blocks[rb as usize].term = Term::Return(None);
+
+        let make_lookup_body = |name: &str, m_ty: Ty| {
+            let mut b = Body::new(name.into(), (Ty::Unknown, Repr::F64));
+            let holder = b.new_local(Ty::Shape(1), Repr::F64, None);
+            let key = b.new_local(Ty::Str, Repr::F64, None);
+            b.params.extend([holder, key]);
+            let m1 = b.new_temp(m_ty.clone(), Repr::F64);
+            let v1 = b.new_temp(Ty::Unknown, Repr::F64);
+            let m2 = b.new_temp(m_ty, Repr::F64);
+            let v2 = b.new_temp(Ty::Unknown, Repr::F64);
+            let bb = b.new_block();
+            b.blocks[bb as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(m1),
+                        RValue::Load(Place::Field { base: holder, index: 0, owner: FieldOwner::Shape(1) }),
+                    ),
+                    oxc_span::Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(v1),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_map_get_str_unknown_own"),
+                            args: vec![Operand::Copy(Place::Local(m1)), Operand::Copy(Place::Local(key))],
+                        },
+                    ),
+                    oxc_span::Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(m2),
+                        RValue::Load(Place::Field { base: holder, index: 0, owner: FieldOwner::Shape(1) }),
+                    ),
+                    oxc_span::Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(v2),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_map_get_str_unknown_own"),
+                            args: vec![Operand::Copy(Place::Local(m2)), Operand::Copy(Place::Local(key))],
+                        },
+                    ),
+                    oxc_span::Span::default(),
+                ),
+            ]);
+            b.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(v2))));
+            b
+        };
+
+        let map_body = make_lookup_body(
+            "typed_map_lookup",
+            Ty::Map(std::sync::Arc::new(Ty::Str), std::sync::Arc::new(Ty::Unknown)),
+        );
+        let dict_body = make_lookup_body(
+            "dict_lookup",
+            Ty::Dict(std::sync::Arc::new(Ty::Unknown)),
+        );
+
+        let mut bodies = vec![impure_cb, reg_cb, map_body, dict_body];
+        let mut strings = Vec::new();
+        globals(&mut bodies, &mut strings, 8);
+
+        assert_eq!(count_field_loads(&bodies[2]), 1);
+        assert_eq!(count_rt_calls(&bodies[2], "ts_map_get_str_unknown_own"), 1);
+        assert!(crate::verify::verify(&bodies[2]).is_ok());
+
+        assert_eq!(count_field_loads(&bodies[3]), 2);
+        assert_eq!(count_rt_calls(&bodies[3], "ts_map_get_str_unknown_own"), 2);
+        assert!(crate::verify::verify(&bodies[3]).is_ok());
     }
 }

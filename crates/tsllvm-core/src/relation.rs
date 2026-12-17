@@ -1941,6 +1941,18 @@ impl TypeRelation<'_> {
         narrowing: bool,
         seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> bool {
+        self.views_in_with(got, b, narrowing, false, seen, &mut FxHashSet::default())
+    }
+
+    fn views_in_with(
+        &self,
+        got: &Ty,
+        b: u32,
+        narrowing: bool,
+        already_iface: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         if self.no_views {
             return false;
         }
@@ -1949,8 +1961,8 @@ impl TypeRelation<'_> {
             || sh.null_proto
             || (!sh.brands.is_empty()
                 && !match got.inner() {
-                    Ty::Shape(a) | Ty::Iface(a) => self.branded(*a, b),
-                    Ty::Fn(f) => f.properties.is_some_and(|a| self.branded(a, b)),
+                    Ty::Shape(a) | Ty::Iface(a) => self.branded_with(*a, b, narrowing, seen),
+                    Ty::Fn(f) => f.properties.is_some_and(|a| self.branded_with(a, b, narrowing, seen)),
                     _ => false,
                 })
             || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
@@ -1961,14 +1973,16 @@ impl TypeRelation<'_> {
         // number in its header, which a witness has not got. Allow viewing `b`
         // only when every union holding `b` (and every `Sum` containing one of
         // those unions) can safely demote to a tagged `Sum` in `apply_views_with`.
-        if !self.a.viewed.contains(&b)
+        if !already_iface
+            && !sh.iface
+            && !self.a.viewed.contains(&b)
             && !self.viewed.borrow().contains(&b)
             && self.a.union_shapes.contains(&b)
             && !self.can_demote_union_shape(b)
         {
             return false;
         }
-        if !self.satisfies_with_in(got, b, narrowing, seen) {
+        if !self.satisfies_with_in_views(got, b, narrowing, seen, view_seen) {
             return false;
         }
         self.viewed.borrow_mut().insert(b);
@@ -2119,6 +2133,13 @@ impl TypeRelation<'_> {
                         }
                     }
                 }
+                Ty::Union(id) => {
+                    if let Some(u) = self.a.unions.get(*id as usize) {
+                        for (_, owner) in &u.members {
+                            stack.push(self.a.member_ty(owner));
+                        }
+                    }
+                }
                 Ty::Fn(sig) => {
                     stack.push(sig.ret.clone());
                 }
@@ -2153,6 +2174,16 @@ impl TypeRelation<'_> {
         want: &Ty,
         seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> bool {
+        self.narrowing_view_rec(got, want, seen, &mut FxHashSet::default())
+    }
+
+    fn narrowing_view_rec(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         self.value_view(got, want);
         if matches!(got.inner(), Ty::Unknown | Ty::Any) && !self.type_level && !self.no_views {
             self.mark_viewed_interfaces(want);
@@ -2171,10 +2202,292 @@ impl TypeRelation<'_> {
             self.mark_viewed_interfaces(want);
             return false;
         }
-        let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else { return false };
-        matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Dict(_))
-            && got != want
-            && self.views_in(got, *shape, true, seen)
+        let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else {
+            if !self.type_level && !self.no_views {
+                self.propagate_narrowing_views(got, want, seen, view_seen);
+            }
+            return false;
+        };
+        if !matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Dict(_))
+            || got == want
+            || !discriminants_agree(self.a, got, want)
+        {
+            return false;
+        }
+        let key = (got.clone(), want.clone());
+        if !view_seen.insert(key.clone()) {
+            return true;
+        }
+        let ok = self.views_in_with(
+            got,
+            *shape,
+            true,
+            matches!(want.inner(), Ty::Iface(_)),
+            seen,
+            view_seen,
+        );
+        view_seen.remove(&key);
+        ok
+    }
+
+    /// Propagate narrowing views into nested shapes, interfaces, unions, sums,
+    /// and containers when a generic result (such as `Exit<unknown, unknown>`)
+    /// narrows to a more specific instantiation (`Exit<A, SchemaError>`).
+    fn propagate_narrowing_views(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
+    ) {
+        if self.type_level || self.no_views || got == want {
+            return;
+        }
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) {
+            self.mark_viewed_interfaces(want);
+            return;
+        }
+        if matches!(got.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_))
+            && matches!(want.inner(), Ty::Shape(_) | Ty::Iface(_))
+        {
+            let pure_prefix = matches!(
+                (got.inner(), want.inner()),
+                (Ty::Shape(a), Ty::Shape(b))
+                    if self.widens(*a, *b)
+                        && self.a.shapes[*b as usize].fields.iter().all(|wf| {
+                            self.a.shapes[*a as usize]
+                                .field(&wf.name)
+                                .is_some_and(|(_, gf)| self.compatible(&gf.ty, &wf.ty))
+                        })
+            );
+            if !pure_prefix {
+                let _ = self.narrowing_view_rec(got, want, seen, view_seen);
+            }
+            return;
+        }
+        let key = (got.clone(), want.clone());
+        if !view_seen.insert(key.clone()) {
+            return;
+        }
+        match (got.inner(), want.inner()) {
+            (Ty::Array(ge), Ty::Array(we)) => {
+                self.propagate_narrowing_views(ge, we, seen, view_seen);
+            }
+            (Ty::Sum(_) | Ty::Union(_), Ty::Sum(_) | Ty::Union(_)) => {
+                let gms = self.members_of(got.inner());
+                let wms = self.members_of(want.inner());
+                for gm in &gms {
+                    if matches!(gm, Ty::Described | Ty::Null | Ty::Undef) {
+                        continue;
+                    }
+                    for wm in &wms {
+                        if matches!(wm, Ty::Described | Ty::Null | Ty::Undef)
+                            || gm == wm
+                            || !discriminants_agree(self.a, gm, wm)
+                        {
+                            continue;
+                        }
+                        self.propagate_narrowing_views(gm, wm, seen, view_seen);
+                    }
+                }
+            }
+            (Ty::Sum(_) | Ty::Union(_), Ty::Shape(_) | Ty::Iface(_)) => {
+                for gm in self.members_of(got.inner()) {
+                    if !matches!(gm, Ty::Described | Ty::Null | Ty::Undef)
+                        && gm != *want
+                        && discriminants_agree(self.a, &gm, want)
+                    {
+                        self.propagate_narrowing_views(&gm, want, seen, view_seen);
+                    }
+                }
+            }
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_), Ty::Sum(_) | Ty::Union(_)) => {
+                for wm in self.members_of(want.inner()) {
+                    if !matches!(wm, Ty::Described | Ty::Null | Ty::Undef)
+                        && *got != wm
+                        && discriminants_agree(self.a, got, &wm)
+                    {
+                        self.propagate_narrowing_views(got, &wm, seen, view_seen);
+                    }
+                }
+            }
+            (Ty::Promise(g), Ty::Promise(w))
+            | (Ty::AsyncGen(g), Ty::AsyncGen(w))
+            | (Ty::ReadableStream(g), Ty::ReadableStream(w)) => {
+                self.value_view(got, want);
+                self.propagate_narrowing_views(g, w, seen, view_seen);
+            }
+            (Ty::Gen(gy, gr, _), Ty::Gen(wy, wr, _)) => {
+                self.value_view(got, want);
+                self.propagate_narrowing_views(gy, wy, seen, view_seen);
+                self.propagate_narrowing_views(gr, wr, seen, view_seen);
+            }
+            _ => {}
+        }
+        view_seen.remove(&key);
+    }
+
+    /// Whether field type `got` can narrow to field type `want` inside a
+    /// narrowing view (such as `Cause<unknown>` -> `Cause<SchemaError>` or
+    /// `Reason<unknown>[]` -> `Reason<SchemaError>[]`).
+    fn narrowing_field_compatible(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
+        if got == want || self.compatible(got, want) || self.compatible(want, got) {
+            return true;
+        }
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) {
+            return *want.inner() != Ty::Never
+                && (self.compatible(want, &Ty::Unknown)
+                    || self.asserted_in(&Ty::Unknown, want, seen).is_some());
+        }
+        if let Ty::Opt(g, _) = got {
+            return self.narrowing_field_compatible(g, want, seen, view_seen);
+        }
+        if let Ty::Opt(w, _) = want {
+            return self.narrowing_field_compatible(got, w, seen, view_seen);
+        }
+        if let (Ty::Array(ge), Ty::Array(we)) = (got.inner(), want.inner()) {
+            let key = (got.clone(), want.clone());
+            if !view_seen.insert(key.clone()) {
+                return true;
+            }
+            let ok = self.narrowing_field_compatible(ge, we, seen, view_seen);
+            view_seen.remove(&key);
+            return ok;
+        }
+        match (got, want) {
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_), Ty::Shape(_) | Ty::Iface(_)) => {
+                self.narrowing_view_rec(got, want, seen, view_seen)
+            }
+            (Ty::Sum(_) | Ty::Union(_), Ty::Sum(_) | Ty::Union(_)) => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let gms = self.members_of(got);
+                let wms = self.members_of(want);
+                let ok = gms.iter().any(|gm| {
+                    !matches!(gm, Ty::Described | Ty::Null | Ty::Undef)
+                        && wms.iter().any(|wm| {
+                            !matches!(wm, Ty::Described | Ty::Null | Ty::Undef)
+                                && discriminants_agree(self.a, gm, wm)
+                                && self.narrowing_field_compatible(gm, wm, seen, view_seen)
+                        })
+                });
+                view_seen.remove(&key);
+                ok
+            }
+            (Ty::Sum(_) | Ty::Union(_), _) => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let ok = self.members_of(got).iter().any(|gm| {
+                    !matches!(gm, Ty::Described | Ty::Null | Ty::Undef)
+                        && discriminants_agree(self.a, gm, want)
+                        && self.narrowing_field_compatible(gm, want, seen, view_seen)
+                });
+                view_seen.remove(&key);
+                ok
+            }
+            (_, Ty::Sum(_) | Ty::Union(_)) => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let ok = self.members_of(want).iter().any(|wm| {
+                    !matches!(wm, Ty::Described | Ty::Null | Ty::Undef)
+                        && discriminants_agree(self.a, got, wm)
+                        && self.narrowing_field_compatible(got, wm, seen, view_seen)
+                });
+                view_seen.remove(&key);
+                ok
+            }
+            (Ty::Promise(g), Ty::Promise(w))
+            | (Ty::AsyncGen(g), Ty::AsyncGen(w))
+            | (Ty::ReadableStream(g), Ty::ReadableStream(w))
+            | (Ty::Set(g), Ty::Set(w))
+            | (Ty::Dict(g), Ty::Dict(w)) => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let ok = self.narrowing_field_compatible(g, w, seen, view_seen);
+                view_seen.remove(&key);
+                ok
+            }
+            (Ty::Map(gk, gv), Ty::Map(wk, wv)) => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let ok = self.narrowing_field_compatible(gk, wk, seen, view_seen)
+                    && self.narrowing_field_compatible(gv, wv, seen, view_seen);
+                view_seen.remove(&key);
+                ok
+            }
+            (Ty::Tuple(g), Ty::Tuple(w)) if g.len() == w.len() => {
+                let key = (got.clone(), want.clone());
+                if !view_seen.insert(key.clone()) {
+                    return true;
+                }
+                let ok = g
+                    .iter()
+                    .zip(w.iter())
+                    .all(|(a, b)| self.narrowing_field_compatible(a, b, seen, view_seen));
+                view_seen.remove(&key);
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    /// Return the unique member of `want` that `got` narrows directly into as
+    /// a witness, when no other member can stand behind `view` and the target
+    /// does not narrow a wide primitive into a literal discriminant.
+    fn unique_narrowing_member(
+        &self,
+        got: &Ty,
+        view: u32,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> Option<Ty> {
+        let mut matched: Option<Ty> = None;
+        for m in self
+            .members_of(want)
+            .into_iter()
+            .filter(|m| !matches!(m, Ty::Described | Ty::Null | Ty::Undef))
+        {
+            if self.narrowing_view_in(got, &m, seen) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(m);
+            } else if self.satisfies_view(&m, view) {
+                return None;
+            }
+        }
+        let direct = matched?;
+        let (Ty::Shape(w) | Ty::Iface(w)) = direct.inner() else {
+            return None;
+        };
+        let sh = self.a.shapes.get(*w as usize)?;
+        let narrows_to_literal = sh.fields.iter().any(|wf| {
+            let is_lit = matches!(wf.ty.inner(), Ty::StrLit(_) | Ty::BoolLit(_))
+                || matches!(wf.ty.inner(), Ty::NumSet(v) if v.len() == 1);
+            is_lit
+                && self.member_for(got, &wf.name).is_some_and(|gt| {
+                    let got_lit = matches!(gt.inner(), Ty::StrLit(_) | Ty::BoolLit(_))
+                        || matches!(gt.inner(), Ty::NumSet(v) if v.len() == 1);
+                    !got_lit
+                })
+        });
+        (!narrows_to_literal).then_some(direct)
     }
 
     fn contradicts_literal_discriminant(&self, got: &Ty, want: &Ty) -> bool {
@@ -2236,6 +2549,26 @@ impl TypeRelation<'_> {
     fn branded(&self, got: u32, want: u32) -> bool {
         let (sg, sw) = (&self.a.shapes[got as usize], &self.a.shapes[want as usize]);
         sw.brands.iter().all(|w| sg.brands.iter().any(|g| self.compatible(g, w)))
+    }
+
+    fn branded_with(
+        &self,
+        got: u32,
+        want: u32,
+        narrowing: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
+        if !narrowing {
+            return self.branded(got, want);
+        }
+        let (sg, sw) = (&self.a.shapes[got as usize], &self.a.shapes[want as usize]);
+        sw.brands.iter().all(|w| {
+            sg.brands.iter().any(|g| {
+                self.compatible(g, w)
+                    || self.compatible(w, g)
+                    || self.asserted_in(g, w, seen).is_some()
+            })
+        })
     }
 
     /// Whether two layouts hold the same things in the same places, which is
@@ -2627,11 +2960,15 @@ impl TypeRelation<'_> {
             }
             // A view read as a union of types that may stand behind it (e.g.
             // `ShapePrimitive` narrowed to `Circle | Ellipse | RoundedRectangle`):
-            // erase to `unknown` and dispatch over every member of the union,
-            // rather than picking only the first member in `Asserted::Into`.
+            // prefer a unique direct narrowing member (e.g. `Exit.Failure<unknown,
+            // unknown>` into `Exit<A, SchemaError>`); otherwise erase to `unknown`
+            // and dispatch over every member of the union.
             (Ty::Iface(view) | Ty::Shape(view), Ty::Sum(_))
                 if self.members_of(want).iter().any(|m| self.satisfies_view(m, *view)) =>
             {
+                if let Some(direct) = self.unique_narrowing_member(got, *view, want, seen) {
+                    return Some(Asserted::Into(direct, Box::new(Asserted::Widened)));
+                }
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
@@ -2642,18 +2979,13 @@ impl TypeRelation<'_> {
             // may implement both: prefer a direct narrowing member when one
             // fits (e.g. `Failure<unknown, unknown>` into demoted `Result`),
             // otherwise erase through `unknown`.
-            (Ty::Iface(_) | Ty::Shape(_), Ty::Sum(_))
+            (Ty::Iface(view) | Ty::Shape(view), Ty::Sum(_))
                 if (matches!(got, Ty::Iface(_))
                     || matches!(got, Ty::Shape(s) if self.can_view_interface(*s)))
                     && self.compatible(got, &Ty::Unknown)
                     && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
             {
-                if let Some(direct) = self
-                    .members_of(want)
-                    .into_iter()
-                    .filter(|m| !matches!(m, Ty::Described | Ty::Null | Ty::Undef))
-                    .find(|m| self.narrowing_view_in(got, m, seen))
-                {
+                if let Some(direct) = self.unique_narrowing_member(got, *view, want, seen) {
                     Some(Asserted::Into(direct, Box::new(Asserted::Widened)))
                 } else {
                     if let Ty::Shape(s) = got {
@@ -3089,6 +3421,17 @@ impl TypeRelation<'_> {
         narrowing: bool,
         seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> bool {
+        self.satisfies_with_in_views(got, i, narrowing, seen, &mut FxHashSet::default())
+    }
+
+    fn satisfies_with_in_views(
+        &self,
+        got: &Ty,
+        i: u32,
+        narrowing: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
@@ -3122,16 +3465,17 @@ impl TypeRelation<'_> {
         }
         sh.fields
             .iter()
-            .all(|f| self.satisfies_field_in(got, i, f, narrowing, seen))
+            .all(|f| self.satisfies_field_in_views(got, i, f, narrowing, seen, view_seen))
     }
 
-    fn satisfies_field_in(
+    fn satisfies_field_in_views(
         &self,
         got: &Ty,
         i: u32,
         f: &Field,
         narrowing: bool,
         seen: &mut FxHashSet<(Ty, Ty)>,
+        view_seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> bool {
             let Ty::Fn(_) = f.ty.inner() else {
                 // A data member is read and written through the witness's
@@ -3143,11 +3487,26 @@ impl TypeRelation<'_> {
                 // that admits is the value's own type, which is what it
                 // was refused for being wider than before there were views.
                 return match self.member_for(got, &f.name) {
-                    Some(t) => self.compatible(&t, &f.ty)
-                        || (narrowing
-                            && (self.compatible(&f.ty, &t)
-                                || matches!(t, Ty::Void | Ty::Undef)
-                                || self.asserted_in(&t, &f.ty, seen).is_some())),
+                    Some(t) => {
+                        let direct = self.compatible(&t, &f.ty);
+                        let ok = direct
+                            || (narrowing
+                                && (self.compatible(&f.ty, &t)
+                                    || matches!(t, Ty::Void | Ty::Undef)
+                                    || self.asserted_in(&t, &f.ty, seen).is_some()
+                                    || self.narrowing_field_compatible(&t, &f.ty, seen, view_seen)));
+                        if ok && narrowing && !self.type_level && !self.no_views && t != f.ty {
+                            let needs_prop = !direct
+                                || matches!(
+                                    t.inner(),
+                                    Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_) | Ty::Array(_)
+                                );
+                            if needs_prop {
+                                self.propagate_narrowing_views(&t, &f.ty, seen, view_seen);
+                            }
+                        }
+                        ok
+                    }
                     // Absent is `undefined`, which is node's answer for a
                     // name node has not got either and not for one a record
                     // leaves out of what node answers.
@@ -3198,7 +3557,11 @@ impl TypeRelation<'_> {
                         {
                             true
                         } else {
-                            !narrowing
+                            (!narrowing
+                                || self.a.shapes[i as usize].fields.iter().any(|sf| {
+                                    self.member_for(got, &sf.name).is_some()
+                                        || self.a.bound_method(got, &sf.name).is_some()
+                                }))
                                 && (f.ty.is_opt() || f.ty == Ty::Unknown)
                                 && !crate::api::record::omits(&self.a.shapes, got, &f.name)
                                 && (f.ty == Ty::Unknown || self.a.bound_method(got, &f.name).is_none())
@@ -3209,10 +3572,20 @@ impl TypeRelation<'_> {
             if let Some(held) = self.member_for(got, &f.name)
                 && matches!(held.inner(), Ty::Fn(_))
             {
-                return self.compatible(&held, &f.ty)
+                let ok = self.compatible(&held, &f.ty)
                     || (narrowing
                         && (self.compatible(&f.ty, &held)
                             || self.asserted_in(&held, &f.ty, seen).is_some()));
+                if ok
+                    && narrowing
+                    && !self.type_level
+                    && !self.no_views
+                    && let (Ty::Fn(g_fn), Ty::Fn(w_fn)) = (held.inner(), f.ty.inner())
+                    && g_fn.ret != w_fn.ret
+                {
+                    self.propagate_narrowing_views(&g_fn.ret, &w_fn.ret, seen, view_seen);
+                }
+                return ok;
             }
             match self.a.bound_method(got, &f.name) {
                 Some(sig) => {
@@ -4232,4 +4605,323 @@ fn step_types(a: &Analysis, iter: &Ty, is_async: bool) -> Option<(Vec<Ty>, Vec<T
         }
     }
     saw_iter_field.then_some((yielded, returned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Asserted, TypeRelation};
+    use crate::infer::{Analysis, Field, Shape, SumInfo, UnionInfo};
+    use crate::mir::FieldOwner;
+    use crate::ty::{Repr, Ty};
+    use rustc_hash::FxHashSet;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn field(name: &str, ty: Ty) -> Field {
+        Field {
+            optional: false,
+            name: name.to_string(),
+            ty,
+            repr: Repr::F64,
+        }
+    }
+
+    fn push_shape(a: &mut Analysis, mut fields: Vec<Field>) -> u32 {
+        fields.sort_by(|x, y| x.name.cmp(&y.name));
+        let keys = fields.iter().map(|f| f.name.clone()).collect();
+        let idx = a.shapes.len() as u32;
+        a.shapes.push(Shape {
+            fields,
+            keys,
+            ..Shape::default()
+        });
+        idx
+    }
+
+    fn with_relation<R>(a: &Analysis, f: impl FnOnce(&TypeRelation<'_>) -> R) -> R {
+        let boxed = RefCell::new(BTreeSet::new());
+        let assuming = RefCell::new(FxHashSet::default());
+        let widened = RefCell::new(FxHashSet::default());
+        let viewed = RefCell::new(FxHashSet::default());
+        let rel = TypeRelation {
+            a,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: false,
+            type_level: false,
+            js_erased: false,
+        };
+        f(&rel)
+    }
+
+    #[test]
+    fn narrowing_view_accepts_exit_failure_nested_cause() {
+        let mut a = Analysis::default();
+        let schema_err = Ty::Class("SchemaError".to_string());
+
+        // `Fail<E> = { _tag: "Fail", error: E }`, `Die = { _tag: "Die", defect: unknown }`
+        let fail_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Fail".to_string())), field("error", Ty::Unknown)],
+        );
+        let fail_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Fail".to_string())), field("error", schema_err.clone())],
+        );
+        let die = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Die".to_string())), field("defect", Ty::Unknown)],
+        );
+
+        let reason_unk_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(die), Ty::Iface(fail_unk)] });
+        let reason_se_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(die), Ty::Iface(fail_se)] });
+
+        // `Cause<E> = { reasons: Reason<E>[] }`
+        let cause_unk = push_shape(
+            &mut a,
+            vec![field("reasons", Ty::Array(Arc::new(Ty::Sum(reason_unk_sum))))],
+        );
+        let cause_se = push_shape(
+            &mut a,
+            vec![field("reasons", Ty::Array(Arc::new(Ty::Sum(reason_se_sum))))],
+        );
+
+        // `Exit.Success<A, E>` / `Exit.Failure<A, E>`
+        let succ_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Success".to_string())), field("value", Ty::Unknown)],
+        );
+        let succ_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Success".to_string())), field("value", Ty::Str)],
+        );
+        let exit_fail_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Failure".to_string())), field("cause", Ty::Iface(cause_unk))],
+        );
+        let exit_fail_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Failure".to_string())), field("cause", Ty::Iface(cause_se))],
+        );
+
+        // Also test a `Cause` holding `error: E` directly (not behind `Array`),
+        // where `same_slot` is false and regular `compatible` must reject it.
+        let direct_cause_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Cause".to_string())), field("error", Ty::Unknown)],
+        );
+        let direct_cause_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Cause".to_string())), field("error", schema_err)],
+        );
+        let direct_fail_unk = push_shape(
+            &mut a,
+            vec![
+                field("_tag", Ty::StrLit("Failure".to_string())),
+                field("cause", Ty::Iface(direct_cause_unk)),
+            ],
+        );
+        let direct_fail_se = push_shape(
+            &mut a,
+            vec![
+                field("_tag", Ty::StrLit("Failure".to_string())),
+                field("cause", Ty::Iface(direct_cause_se)),
+            ],
+        );
+
+        for s in [
+            fail_unk,
+            fail_se,
+            die,
+            cause_unk,
+            cause_se,
+            succ_unk,
+            succ_se,
+            exit_fail_unk,
+            exit_fail_se,
+            direct_cause_unk,
+            direct_cause_se,
+            direct_fail_unk,
+            direct_fail_se,
+        ] {
+            a.viewed.insert(s);
+        }
+
+        let exit_unk_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(succ_unk), Ty::Iface(exit_fail_unk)] });
+        let exit_se_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(succ_se), Ty::Iface(exit_fail_se)] });
+
+        let direct_exit_unk_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(succ_unk), Ty::Iface(direct_fail_unk)] });
+        let direct_exit_se_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(succ_se), Ty::Iface(direct_fail_se)] });
+
+        with_relation(&a, |rel| {
+            // `narrowing_view` accepts `Failure<unknown>` -> `Failure<SchemaError>`.
+            assert!(rel.narrowing_view(&Ty::Iface(exit_fail_unk), &Ty::Iface(exit_fail_se)));
+            assert!(rel.narrowing_view(&Ty::Iface(direct_fail_unk), &Ty::Iface(direct_fail_se)));
+
+            // Regular assignability must still reject `Failure<unknown>` -> `Failure<SchemaError>`.
+            assert!(!rel.compatible(&Ty::Iface(direct_fail_unk), &Ty::Iface(direct_fail_se)));
+
+            // `asserted(Exit<unknown, unknown>, Exit<string, SchemaError>)` must keep
+            // both `Success` and `Failure` arms in `Asserted::Members` rather than
+            // dropping `Failure` to `ts_unknown_cast`.
+            let plan = rel
+                .asserted(&Ty::Sum(exit_unk_sum), &Ty::Sum(exit_se_sum))
+                .expect("exit sum narrowing should succeed");
+            assert_eq!(
+                plan,
+                Asserted::Members(vec![
+                    (
+                        Ty::Iface(succ_unk),
+                        Asserted::Into(Ty::Iface(succ_se), Box::new(Asserted::Widened)),
+                    ),
+                    (Ty::Iface(exit_fail_unk), Asserted::Widened),
+                ])
+            );
+
+            let direct_plan = rel
+                .asserted(&Ty::Sum(direct_exit_unk_sum), &Ty::Sum(direct_exit_se_sum))
+                .expect("direct-cause exit sum narrowing should succeed");
+            assert_eq!(
+                direct_plan,
+                Asserted::Members(vec![
+                    (
+                        Ty::Iface(succ_unk),
+                        Asserted::Into(Ty::Iface(succ_se), Box::new(Asserted::Widened)),
+                    ),
+                    (
+                        Ty::Iface(direct_fail_unk),
+                        Asserted::Into(Ty::Iface(direct_fail_se), Box::new(Asserted::Widened)),
+                    ),
+                ])
+            );
+        });
+    }
+
+    #[test]
+    fn narrowing_view_propagates_through_union_and_nested_shapes() {
+        let mut a = Analysis::default();
+        let schema_err = Ty::Class("SchemaError".to_string());
+
+        let fail_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Fail".to_string())), field("error", Ty::Unknown)],
+        );
+        let fail_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Fail".to_string())), field("error", schema_err)],
+        );
+        let reason_unk = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(fail_unk)] });
+        let reason_se = a.unions.len() as u32;
+        a.unions.push(UnionInfo {
+            tag: "_tag".to_string(),
+            members: vec![("Fail".to_string(), FieldOwner::Shape(fail_se))],
+            numeric: false,
+        });
+        a.union_shapes.insert(fail_se);
+
+        let cause_unk = push_shape(
+            &mut a,
+            vec![field("reasons", Ty::Array(Arc::new(Ty::Sum(reason_unk))))],
+        );
+        let cause_se = push_shape(
+            &mut a,
+            vec![field("reasons", Ty::Array(Arc::new(Ty::Union(reason_se))))],
+        );
+
+        let succ_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Success".to_string())), field("value", Ty::Unknown)],
+        );
+        let succ_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Success".to_string())), field("value", Ty::Str)],
+        );
+        let exit_fail_unk = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Failure".to_string())), field("cause", Ty::Iface(cause_unk))],
+        );
+        let exit_fail_se = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Failure".to_string())), field("cause", Ty::Shape(cause_se))],
+        );
+
+        for s in [fail_unk, cause_unk, succ_unk, exit_fail_unk] {
+            a.viewed.insert(s);
+        }
+
+        let exit_unk_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Iface(succ_unk), Ty::Iface(exit_fail_unk)] });
+        let exit_se_union = a.unions.len() as u32;
+        a.unions.push(UnionInfo {
+            tag: "_tag".to_string(),
+            members: vec![
+                ("Success".to_string(), FieldOwner::Shape(succ_se)),
+                ("Failure".to_string(), FieldOwner::Shape(exit_fail_se)),
+            ],
+            numeric: false,
+        });
+        a.union_shapes.insert(succ_se);
+        a.union_shapes.insert(exit_fail_se);
+
+        with_relation(&a, |rel| {
+            let _ = rel.narrowing_view(&Ty::Sum(exit_unk_sum), &Ty::Union(exit_se_union));
+            let viewed = rel.viewed.borrow();
+            assert!(viewed.contains(&succ_se), "Success<A, SchemaError> should be marked viewed");
+            assert!(viewed.contains(&exit_fail_se), "Failure<A, SchemaError> should be marked viewed");
+            assert!(viewed.contains(&cause_se), "Cause<SchemaError> should be marked viewed");
+            assert!(viewed.contains(&fail_se), "Fail<SchemaError> should be marked viewed");
+        });
+    }
+
+    #[test]
+    fn narrowing_view_rejects_incompatible_discriminants_and_fields() {
+        let mut a = Analysis::default();
+
+        let cause_se = push_shape(
+            &mut a,
+            vec![field("error", Ty::Class("SchemaError".to_string()))],
+        );
+        let succ = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Success".to_string())), field("value", Ty::Unknown)],
+        );
+        let fail = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("Failure".to_string())), field("cause", Ty::Iface(cause_se))],
+        );
+        let tag_a_str = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("A".to_string())), field("x", Ty::Str)],
+        );
+        let tag_b_str = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("B".to_string())), field("x", Ty::Str)],
+        );
+        let tag_a_num = push_shape(
+            &mut a,
+            vec![field("_tag", Ty::StrLit("A".to_string())), field("x", Ty::Num)],
+        );
+
+        for s in [cause_se, succ, fail, tag_a_str, tag_b_str, tag_a_num] {
+            a.viewed.insert(s);
+        }
+
+        with_relation(&a, |rel| {
+            assert!(!rel.narrowing_view(&Ty::Iface(succ), &Ty::Iface(fail)));
+            assert!(!rel.narrowing_view(&Ty::Iface(tag_a_str), &Ty::Iface(tag_b_str)));
+            assert!(!rel.narrowing_view(&Ty::Iface(tag_a_str), &Ty::Iface(tag_a_num)));
+            assert!(!rel.narrowing_view(&Ty::Shape(tag_a_str), &Ty::Shape(tag_b_str)));
+            assert!(!rel.narrowing_view(&Ty::Shape(tag_a_str), &Ty::Shape(tag_a_num)));
+        });
+    }
 }

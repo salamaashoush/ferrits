@@ -519,6 +519,16 @@ pub struct Emitter<'a> {
     used_ckic_fill: bool,
     /// Active function-property IC context while emitting a `ts.any.call_key.*` body.
     active_call_key_ic: Option<CallKeyIcCtx>,
+    /// `TSI_UNK_DESC` tag cached for self-certifying view-unbox and unknown-sum ICs.
+    ic_desc_tag: u8,
+    /// Bare `ts.unbox.view.<N>` helpers eligible for per-call-site 1-slot ICs.
+    view_unbox_ic_targets: Arc<HashSet<String>>,
+    /// `ts.unknown.sum.*` helpers eligible for per-call-site 1-slot ICs.
+    unknown_sum_ic_targets: Arc<HashSet<String>>,
+    /// Whether any emitted IC referenced `@ts.uvic.fill`.
+    used_uvic_fill: bool,
+    /// Whether any emitted IC referenced `@ts.usic.fill`.
+    used_usic_fill: bool,
     /// What the program asks a described box about, and under which tag: two
     /// tagged types carrying a box number it differently.
     desc_tests: BTreeSet<(crate::mir::DescAsk, u8)>,
@@ -852,6 +862,11 @@ impl<'a> Emitter<'a> {
             used_fn_prop_epoch: false,
             used_ckic_fill: false,
             active_call_key_ic: None,
+            ic_desc_tag: 0,
+            view_unbox_ic_targets: Arc::new(HashSet::default()),
+            unknown_sum_ic_targets: Arc::new(HashSet::default()),
+            used_uvic_fill: false,
+            used_usic_fill: false,
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_strings: BTreeSet::new(),
@@ -1308,6 +1323,7 @@ impl<'a> Emitter<'a> {
         self.init_inline_desc_tables();
         self.precompute_bound_slots();
         self.precompute_pure_prop_helpers(bodies);
+        self.precompute_unbox_sum_ic_helpers(bodies);
         let desc_types = Arc::clone(&self.desc_types);
         let desc_ops: Vec<_> = desc_types.iter()
             .map(|ty| {
@@ -1788,6 +1804,12 @@ impl<'a> Emitter<'a> {
         }
         if self.used_ckic_fill {
             m.push_str(&self.emit_ckic_fill_helper());
+        }
+        if self.used_uvic_fill {
+            m.push_str(&self.emit_uvic_fill_helper());
+        }
+        if self.used_usic_fill {
+            m.push_str(&self.emit_usic_fill_helper());
         }
         if self.used_arr_unk_at
             || self.used_arr_unk_store
@@ -2905,6 +2927,11 @@ impl<'a> Emitter<'a> {
             used_fn_prop_epoch: false,
             used_ckic_fill: false,
             active_call_key_ic: None,
+            ic_desc_tag: self.ic_desc_tag,
+            view_unbox_ic_targets: Arc::clone(&self.view_unbox_ic_targets),
+            unknown_sum_ic_targets: Arc::clone(&self.unknown_sum_ic_targets),
+            used_uvic_fill: false,
+            used_usic_fill: false,
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_strings: BTreeSet::new(),
@@ -3045,6 +3072,8 @@ impl<'a> Emitter<'a> {
         self.used_prop_ic_helpers.extend(w.used_prop_ic_helpers);
         self.used_fn_prop_epoch |= w.used_fn_prop_epoch;
         self.used_ckic_fill |= w.used_ckic_fill;
+        self.used_uvic_fill |= w.used_uvic_fill;
+        self.used_usic_fill |= w.used_usic_fill;
         for i in 0..4 {
             self.used_rec_match[i] |= w.used_rec_match[i];
         }
@@ -3454,12 +3483,14 @@ impl<'a> Emitter<'a> {
                 || bare_name.ends_with(".unwrap")
                 || bare_name.contains(".slot."));
         let large_body = b.blocks.len() >= 512;
-        if let Some(ctx) = self.detect_call_key_ic(b, bare_name) {
+        let has_call_key_ic = if let Some(ctx) = self.detect_call_key_ic(b, bare_name) {
             let _ = writeln!(entry, "  {} = alloca ptr", ctx.fn_obj_slot);
-            let _ = writeln!(entry, "  store ptr null, ptr {}", ctx.fn_obj_slot);
             self.emit_call_key_ic_prologue(b, &ctx);
             self.active_call_key_ic = Some(ctx);
-        }
+            true
+        } else {
+            false
+        };
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -3569,7 +3600,7 @@ impl<'a> Emitter<'a> {
                 || bare_name.starts_with("ts.described.")
                 || bare_name.starts_with("ts.object."));
         let is_described_dispatch = bare_name.starts_with("ts.described.");
-        let attrs = if small_view_unbox || is_described_dispatch {
+        let attrs = if small_view_unbox || is_described_dispatch || has_call_key_ic {
             attrs
         } else if bare_name.starts_with("ts.unbox.view.") {
             format!("optsize {attrs}")
@@ -3584,7 +3615,8 @@ impl<'a> Emitter<'a> {
             && !b.noinline
             && !b.small
             && ((bare_name.starts_with("ts.desc.get.") && b.blocks.len() <= 32)
-                || (small_view_unbox && b.blocks.len() <= 24));
+                || (small_view_unbox && b.blocks.len() <= 24)
+                || (bare_name.starts_with("vt.m.") && b.blocks.len() <= 24));
         let attrs = if inline_hint {
             format!("inlinehint {attrs}")
         } else {
@@ -16453,12 +16485,22 @@ impl<'a> Emitter<'a> {
                     && !self.a.target.wasm
                     && self.a.target.ptr_bytes == 8
                     && b.name.trim_start_matches('@') != sym
-                    && let Some(helper) = self.pure_prop_helpers.get(sym).cloned()
-                    && arg_vals.len() == helper.param_count
-                    && ret_ll == helper.ret_ll
-                    && arg_vals[0].1 == "ptr"
                 {
-                    return self.emit_prop_ic_call(b, sym, &helper, &arg_vals, &parts);
+                    if let Some(helper) = self.pure_prop_helpers.get(sym).cloned()
+                        && arg_vals.len() == helper.param_count
+                        && ret_ll == helper.ret_ll
+                        && arg_vals[0].1 == "ptr"
+                    {
+                        return self.emit_prop_ic_call(b, sym, &helper, &arg_vals, &parts);
+                    }
+                    if arg_vals.len() == 1 && arg_vals[0].1 == "ptr" && ret_ll == "ptr" {
+                        if self.view_unbox_ic_targets.contains(sym) {
+                            return self.emit_view_unbox_ic_call(b, sym, &arg_vals[0].0);
+                        }
+                        if self.unknown_sum_ic_targets.contains(sym) {
+                            return self.emit_unknown_sum_ic_call(b, sym, &arg_vals[0].0);
+                        }
+                    }
                 }
                 if ret_ll == "void" {
                     self.call_line("", &format!("void @{sym}({})", parts.join(", ")));
@@ -17374,8 +17416,8 @@ impl<'a> Emitter<'a> {
         default: BlockId,
     ) -> Option<DescSwitchLutPlan> {
         if self.layout_to_desc.is_empty()
-            || self.layout_to_desc.len() > 8192
-            || self.desc_types.len() > 8192
+            || self.layout_to_desc.len() > 16384
+            || self.desc_types.len() > 16384
             || arms.len() < 4
         {
             return None;
@@ -17388,7 +17430,7 @@ impl<'a> Emitter<'a> {
             let Const::Int(val) = c else {
                 return None;
             };
-            if !(0..8192).contains(val) {
+            if !(0..16384).contains(val) {
                 return None;
             }
             if *target != default {
@@ -17757,7 +17799,7 @@ impl<'a> Emitter<'a> {
         if self.a.target.wasm
             || self.a.target.ptr_bytes != 8
             || self.layout_to_desc.is_empty()
-            || self.layout_to_desc.len() > 8192
+            || self.layout_to_desc.len() > 16384
         {
             return;
         }
@@ -17783,6 +17825,73 @@ impl<'a> Emitter<'a> {
             }
         }
         self.pure_prop_helpers = Arc::new(helpers);
+    }
+
+    /// Collect bare `ts.unbox.view.<N>` and `ts.unknown.sum.*` helpers that
+    /// borrow a `Ty::Unknown` argument and return an owned `ptr` (`Ty::Iface`
+    /// or `Ty::Sum`), enabling self-certifying 1-slot `thread_local` ICs at hot
+    /// call sites.
+    fn precompute_unbox_sum_ic_helpers(&mut self, bodies: &[Body]) {
+        if self.a.target.wasm
+            || self.a.target.ptr_bytes != 8
+            || self.layout_to_desc.is_empty()
+        {
+            return;
+        }
+        let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc) else {
+            return;
+        };
+        self.ic_desc_tag = desc_tag;
+        let mut view_targets: HashSet<String> = HashSet::default();
+        let mut sum_targets: HashSet<String> = HashSet::default();
+        for b in bodies {
+            if b.is_async
+                || b.is_generator
+                || b.is_entry
+                || b.is_worker
+                || b.returns_bits
+                || b.env_shape.is_some()
+                || b.coroutine.is_some()
+                || b.params.len() != 1
+                || self.integer_returns.contains_key(&b.name)
+            {
+                continue;
+            }
+            let bare = b.name.trim_start_matches('@');
+            let is_bare_view = bare
+                .strip_prefix("ts.unbox.view.")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()));
+            let is_sum = bare.starts_with("ts.unknown.sum.") && !bare.ends_with(".tag");
+            if !is_bare_view && !is_sum {
+                continue;
+            }
+            let p0 = b.params[0];
+            let Some(d0) = b.locals.get(p0 as usize) else {
+                continue;
+            };
+            if d0.boxed || d0.cell || !matches!(d0.ty, Ty::Unknown | Ty::Any) {
+                continue;
+            }
+            if b.ret.0.ll_ret_repr(b.ret.1) != "ptr" {
+                continue;
+            }
+            if is_bare_view && !matches!(b.ret.0, Ty::Iface(_)) {
+                continue;
+            }
+            if is_sum && !matches!(b.ret.0.inner(), Ty::Sum(_)) {
+                continue;
+            }
+            if !body_borrows_param0_and_returns_owned(b, p0) {
+                continue;
+            }
+            if is_bare_view {
+                view_targets.insert(bare.to_string());
+            } else {
+                sum_targets.insert(bare.to_string());
+            }
+        }
+        self.view_unbox_ic_targets = Arc::new(view_targets);
+        self.unknown_sum_ic_targets = Arc::new(sum_targets);
     }
 
     fn analyze_pure_prop_helper(
@@ -18808,6 +18917,7 @@ impl<'a> Emitter<'a> {
     fn detect_call_key_ic(&self, b: &Body, bare_name: &str) -> Option<CallKeyIcCtx> {
         if self.a.target.wasm
             || self.a.target.ptr_bytes != 8
+            || b.cold
             || !bare_name.starts_with("ts.any.call_key.")
             || b.is_async
             || b.is_generator
@@ -18919,7 +19029,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{nn} = icmp ne ptr {recv_arg}, null"));
         self.line_fmt(format_args!("{go} = and i1 {epok}, {nn}"));
         self.line_fmt(format_args!(
-            "br i1 {go}, label %ckic.s0, label %{entry_lbl}, !prof !{MD_WARM}"
+            "br i1 {go}, label %ckic.s0, label %ckic.miss, !prof !{MD_WARM}"
         ));
 
         let _ = writeln!(self.body, "ckic.s0:");
@@ -18954,7 +19064,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{r1} = load ptr, ptr {r1p}"));
         self.line_fmt(format_args!("{n1} = icmp eq ptr {r1}, null"));
         self.line_fmt(format_args!(
-            "br i1 {n1}, label %{entry_lbl}, label %ckic.c1, !prof !{MD_WARM}"
+            "br i1 {n1}, label %ckic.miss, label %ckic.c1, !prof !{MD_WARM}"
         ));
 
         let _ = writeln!(self.body, "ckic.c1:");
@@ -19000,7 +19110,7 @@ impl<'a> Emitter<'a> {
         ));
         self.line_fmt(format_args!("{r3} = load ptr, ptr {r3p}"));
         self.line_fmt(format_args!("{m3} = icmp eq ptr {r3}, {recv_arg}"));
-        self.line_fmt(format_args!("br i1 {m3}, label %ckic.h3, label %{entry_lbl}"));
+        self.line_fmt(format_args!("br i1 {m3}, label %ckic.h3, label %ckic.miss"));
 
         let _ = writeln!(self.body, "ckic.h3:");
         let p3p = self.t();
@@ -19011,27 +19121,86 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{p3} = load ptr, ptr {p3p}"));
         self.line_fmt(format_args!("br label %ckic.hit"));
 
+        let _ = writeln!(self.body, "ckic.miss:");
+        self.line_fmt(format_args!("store ptr null, ptr {}", ctx.fn_obj_slot));
+        self.line_fmt(format_args!("br label %{entry_lbl}"));
+
         let _ = writeln!(self.body, "ckic.hit:");
         let prop = self.t();
         self.line_fmt(format_args!(
             "{prop} = phi ptr [ {p0}, %ckic.h0 ], [ {p1}, %ckic.h1 ], [ {p2}, %ckic.h2 ], [ {p3}, %ckic.h3 ]"
         ));
-        let prev_compact = self.compact_rc;
-        self.compact_rc = false;
-        self.emit_retain(&prop, &Ty::Unknown);
         let mut call_args = Vec::with_capacity(b.params.len());
         call_args.push(format!("ptr {prop}"));
         for &p in &b.params[..b.params.len() - 1] {
             call_args.push(format!("ptr %arg{p}"));
         }
+        let call_args_str = call_args.join(", ");
+        // Fast path for persistent static `TS_OBJ_PLAIN` closures (`rc == 0`,
+        // `TS_RC_PERSISTENT`): immortal, so zero retain, zero release, zero
+        // cleanup landingpad, and direct tail-call to `ts.unknown.fn_call.*`.
+        if !self.rc_check
+            && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
+        {
+            let pz = self.t();
+            let ptag = self.t();
+            let pisd = self.t();
+            let pbare_i = self.t();
+            let pnz = self.t();
+            let pok = self.t();
+            self.line_fmt(format_args!("{pz} = ptrtoint ptr {prop} to i64"));
+            self.line_fmt(format_args!("{ptag} = and i64 {pz}, 7"));
+            self.line_fmt(format_args!("{pisd} = icmp eq i64 {ptag}, {desc_tag}"));
+            self.line_fmt(format_args!("{pbare_i} = and i64 {pz}, -8"));
+            self.line_fmt(format_args!("{pnz} = icmp ne i64 {pbare_i}, 0"));
+            self.line_fmt(format_args!("{pok} = and i1 {pisd}, {pnz}"));
+            self.line_fmt(format_args!(
+                "br i1 {pok}, label %ckic.pchk, label %ckic.rc, !prof !{MD_WARM}"
+            ));
+
+            let _ = writeln!(self.body, "ckic.pchk:");
+            let pbare = self.t();
+            let pkp = self.t();
+            let pk = self.t();
+            let pktag = self.t();
+            let pplain = self.t();
+            let prcp = self.t();
+            let prc = self.t();
+            let ppers = self.t();
+            let pfast = self.t();
+            self.line_fmt(format_args!("{pbare} = inttoptr i64 {pbare_i} to ptr"));
+            self.line_fmt(format_args!("{pkp} = getelementptr inbounds i8, ptr {pbare}, i64 -4"));
+            self.line_fmt(format_args!("{pk} = load i32, ptr {pkp}"));
+            self.line_fmt(format_args!("{pktag} = and i32 {pk}, 255"));
+            self.line_fmt(format_args!("{pplain} = icmp eq i32 {pktag}, {TS_OBJ_PLAIN}"));
+            self.line_fmt(format_args!("{prcp} = getelementptr inbounds i8, ptr {pbare}, i64 -8"));
+            self.line_fmt(format_args!("{prc} = load i32, ptr {prcp}"));
+            self.line_fmt(format_args!("{ppers} = icmp eq i32 {prc}, 0"));
+            self.line_fmt(format_args!("{pfast} = and i1 {pplain}, {ppers}"));
+            self.line_fmt(format_args!(
+                "br i1 {pfast}, label %ckic.tail, label %ckic.rc, !prof !{MD_WARM}"
+            ));
+
+            let _ = writeln!(self.body, "ckic.tail:");
+            let tres = self.t();
+            self.line_fmt(format_args!(
+                "{tres} = tail call ptr @{}({call_args_str})",
+                ctx.fn_call_sym
+            ));
+            self.line_fmt(format_args!("ret ptr {tres}"));
+
+            let _ = writeln!(self.body, "ckic.rc:");
+        }
+        let prev_compact = self.compact_rc;
+        self.compact_rc = false;
+        self.emit_retain(&prop, &Ty::Unknown);
         let res = self.t();
         let callee_unwinds = self.unwinding.contains(&ctx.fn_call_sym);
         if callee_unwinds {
             self.has_pads = true;
             self.line_fmt(format_args!(
-                "{res} = invoke ptr @{}({}) to label %ckic.ok unwind label %ckic.pad",
-                ctx.fn_call_sym,
-                call_args.join(", ")
+                "{res} = invoke ptr @{}({call_args_str}) to label %ckic.ok unwind label %ckic.pad",
+                ctx.fn_call_sym
             ));
             let _ = writeln!(self.body, "ckic.ok:");
             self.emit_release(&prop, &Ty::Unknown);
@@ -19044,9 +19213,8 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("resume {{ ptr, i32 }} {lp}"));
         } else {
             self.line_fmt(format_args!(
-                "{res} = call ptr @{}({})",
-                ctx.fn_call_sym,
-                call_args.join(", ")
+                "{res} = call ptr @{}({call_args_str})",
+                ctx.fn_call_sym
             ));
             self.emit_release(&prop, &Ty::Unknown);
             self.line_fmt(format_args!("ret ptr {res}"));
@@ -19343,6 +19511,393 @@ impl<'a> Emitter<'a> {
              store ptr %cur0p, ptr %p1p\n  \
              store ptr %recv, ptr %r0p\n  \
              store ptr %prop, ptr %p0p\n  \
+             br label %done\n\
+             done:\n  \
+             ret void\n}}\n"
+        )
+    }
+
+    fn emit_plain_obj_retain_inline(
+        &mut self,
+        bare: &str,
+        id: &str,
+        prefix: &str,
+        hit_lbl: &str,
+        dn_lbl: &str,
+        val: &str,
+        phi_incomings: &mut Vec<String>,
+    ) {
+        if self.rc_check {
+            self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
+            self.line_fmt(format_args!("br label %{dn_lbl}"));
+            phi_incomings.push(format!("[ {val}, %{hit_lbl} ]"));
+            return;
+        }
+        let inc_lbl = format!("{prefix}{id}.inc");
+        let rc0_lbl = format!("{prefix}{id}.rc0");
+        let sh_lbl = format!("{prefix}{id}.sh");
+        let rcp = self.t();
+        let rc = self.t();
+        let own = self.t();
+        self.line_fmt(format_args!("{rcp} = getelementptr inbounds i8, ptr {bare}, i64 -8"));
+        self.line_fmt(format_args!("{rc} = load i32, ptr {rcp}"));
+        self.line_fmt(format_args!("{own} = icmp sgt i32 {rc}, 0"));
+        self.line_fmt(format_args!(
+            "br i1 {own}, label %{inc_lbl}, label %{rc0_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{inc_lbl}:");
+        let nrc = self.t();
+        self.line_fmt(format_args!("{nrc} = add i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {nrc}, ptr {rcp}"));
+        self.line_fmt(format_args!("br label %{dn_lbl}"));
+
+        let _ = writeln!(self.body, "{rc0_lbl}:");
+        let sh = self.t();
+        self.line_fmt(format_args!("{sh} = icmp slt i32 {rc}, 0"));
+        self.line_fmt(format_args!(
+            "br i1 {sh}, label %{sh_lbl}, label %{dn_lbl}, !prof !{MD_COLD}"
+        ));
+
+        let _ = writeln!(self.body, "{sh_lbl}:");
+        self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
+        self.line_fmt(format_args!("br label %{dn_lbl}"));
+
+        phi_incomings.push(format!("[ {val}, %{inc_lbl} ]"));
+        phi_incomings.push(format!("[ {val}, %{rc0_lbl} ]"));
+        phi_incomings.push(format!("[ {val}, %{sh_lbl} ]"));
+    }
+
+    /// Self-certifying 1-slot `thread_local(localexec)` inline cache for a bare
+    /// `ts.unbox.view.<N>(u: unknown) -> Ty::Iface` call.
+    fn emit_view_unbox_ic_call(&mut self, b: &Body, sym: &str, u_val: &str) -> (String, String) {
+        let desc_tag = self.ic_desc_tag;
+        let site = self.prop_ic_site;
+        self.prop_ic_site += 1;
+        let bhash = fnv128_hex(b.name.trim_start_matches('@').as_bytes());
+        let ic_sym = format!("ts.uvic.{}.{site}", &bhash[..16]);
+        let ic_def = format!(
+            "@{ic_sym} = internal thread_local(localexec) global i32 -1, align 4\n"
+        );
+        self.emit_deferred_or_pending(format!("@{ic_sym}"), ic_def);
+        self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
+        self.rt_used("ts_obj_dup");
+        self.used_uvic_fill = true;
+
+        let inv = self.invoke.take();
+        let id = self.label_id();
+        let (ent_lbl, chk_lbl, hit_lbl, miss_lbl, dn_lbl) = (
+            format!("uv{id}.ent"),
+            format!("uv{id}.chk"),
+            format!("uv{id}.hit"),
+            format!("uv{id}.ms"),
+            format!("uv{id}.dn"),
+        );
+        self.line_fmt(format_args!("br label %{ent_lbl}"));
+        let _ = writeln!(self.body, "{ent_lbl}:");
+        let ic = self.t();
+        self.line_fmt(format_args!(
+            "{ic} = call ptr @llvm.threadlocal.address.p0(ptr @{ic_sym})"
+        ));
+        let z = self.t();
+        let tag = self.t();
+        let isd = self.t();
+        let bare_i = self.t();
+        let nz = self.t();
+        let ok = self.t();
+        self.line_fmt(format_args!("{z} = ptrtoint ptr {u_val} to i64"));
+        self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
+        self.line_fmt(format_args!("{isd} = icmp eq i64 {tag}, {desc_tag}"));
+        self.line_fmt(format_args!("{bare_i} = and i64 {z}, -8"));
+        self.line_fmt(format_args!("{nz} = icmp ne i64 {bare_i}, 0"));
+        self.line_fmt(format_args!("{ok} = and i1 {isd}, {nz}"));
+        self.line_fmt(format_args!(
+            "br i1 {ok}, label %{chk_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{chk_lbl}:");
+        let bare = self.t();
+        let kp = self.t();
+        let rawk = self.t();
+        let k = self.t();
+        let ck = self.t();
+        let hit = self.t();
+        self.line_fmt(format_args!("{bare} = inttoptr i64 {bare_i} to ptr"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
+        self.line_fmt(format_args!("{rawk} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{k} = and i32 {rawk}, 134217727"));
+        self.line_fmt(format_args!("{ck} = load i32, ptr {ic}"));
+        self.line_fmt(format_args!("{hit} = icmp eq i32 {k}, {ck}"));
+        self.line_fmt(format_args!(
+            "br i1 {hit}, label %{hit_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{hit_lbl}:");
+        let mut phi_incomings: Vec<String> = Vec::with_capacity(4);
+        self.emit_plain_obj_retain_inline(&bare, &id, "uv", &hit_lbl, &dn_lbl, &bare, &mut phi_incomings);
+
+        let _ = writeln!(self.body, "{miss_lbl}:");
+        let km = self.t();
+        let bm = self.t();
+        self.line_fmt(format_args!("{km} = phi i32 [ -1, %{ent_lbl} ], [ {k}, %{chk_lbl} ]"));
+        self.line_fmt(format_args!("{bm} = phi ptr [ null, %{ent_lbl} ], [ {bare}, %{chk_lbl} ]"));
+        let sr = self.t();
+        let miss_pred = match inv {
+            None => {
+                self.line_fmt(format_args!("{sr} = call ptr @{sym}(ptr {u_val})"));
+                self.line_fmt(format_args!(
+                    "call void @ts.uvic.fill(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
+                ));
+                self.line_fmt(format_args!("br label %{dn_lbl}"));
+                miss_lbl
+            }
+            Some((cont, pad)) => {
+                self.line_fmt(format_args!(
+                    "{sr} = invoke ptr @{sym}(ptr {u_val}) to label %{cont} unwind label %{pad}"
+                ));
+                let _ = writeln!(self.body, "{cont}:");
+                self.line_fmt(format_args!(
+                    "call void @ts.uvic.fill(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
+                ));
+                self.line_fmt(format_args!("br label %{dn_lbl}"));
+                cont
+            }
+        };
+        phi_incomings.push(format!("[ {sr}, %{miss_pred} ]"));
+
+        let _ = writeln!(self.body, "{dn_lbl}:");
+        let out = self.t();
+        self.line_fmt(format_args!("{out} = phi ptr {}", phi_incomings.join(", ")));
+        (out, "ptr".into())
+    }
+
+    /// Self-certifying 1-slot `thread_local(localexec)` inline cache for a
+    /// `ts.unknown.sum.<S>(u: unknown) -> Ty::Sum` call.
+    fn emit_unknown_sum_ic_call(&mut self, b: &Body, sym: &str, u_val: &str) -> (String, String) {
+        let desc_tag = self.ic_desc_tag;
+        let site = self.prop_ic_site;
+        self.prop_ic_site += 1;
+        let bhash = fnv128_hex(b.name.trim_start_matches('@').as_bytes());
+        let ic_sym = format!("ts.usic.{}.{site}", &bhash[..16]);
+        let ic_def = format!(
+            "@{ic_sym} = internal thread_local(localexec) global {{ i32, i32 }} {{ i32 -1, i32 0 }}, align 8\n"
+        );
+        self.emit_deferred_or_pending(format!("@{ic_sym}"), ic_def);
+        self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
+        self.rt_used("ts_obj_dup");
+        self.used_usic_fill = true;
+
+        let inv = self.invoke.take();
+        let id = self.label_id();
+        let (ent_lbl, chk_lbl, hit_lbl, miss_lbl, dn_lbl) = (
+            format!("us{id}.ent"),
+            format!("us{id}.chk"),
+            format!("us{id}.hit"),
+            format!("us{id}.ms"),
+            format!("us{id}.dn"),
+        );
+        self.line_fmt(format_args!("br label %{ent_lbl}"));
+        let _ = writeln!(self.body, "{ent_lbl}:");
+        let ic = self.t();
+        self.line_fmt(format_args!(
+            "{ic} = call ptr @llvm.threadlocal.address.p0(ptr @{ic_sym})"
+        ));
+        let z = self.t();
+        let tag = self.t();
+        let isd = self.t();
+        let bare_i = self.t();
+        let nz = self.t();
+        let ok = self.t();
+        self.line_fmt(format_args!("{z} = ptrtoint ptr {u_val} to i64"));
+        self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
+        self.line_fmt(format_args!("{isd} = icmp eq i64 {tag}, {desc_tag}"));
+        self.line_fmt(format_args!("{bare_i} = and i64 {z}, -8"));
+        self.line_fmt(format_args!("{nz} = icmp ne i64 {bare_i}, 0"));
+        self.line_fmt(format_args!("{ok} = and i1 {isd}, {nz}"));
+        self.line_fmt(format_args!(
+            "br i1 {ok}, label %{chk_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{chk_lbl}:");
+        let bare = self.t();
+        let kp = self.t();
+        let rawk = self.t();
+        let k = self.t();
+        let ck = self.t();
+        let hit = self.t();
+        self.line_fmt(format_args!("{bare} = inttoptr i64 {bare_i} to ptr"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
+        self.line_fmt(format_args!("{rawk} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{k} = and i32 {rawk}, 134217727"));
+        self.line_fmt(format_args!("{ck} = load i32, ptr {ic}"));
+        self.line_fmt(format_args!("{hit} = icmp eq i32 {k}, {ck}"));
+        self.line_fmt(format_args!(
+            "br i1 {hit}, label %{hit_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{hit_lbl}:");
+        let tp = self.t();
+        let t32 = self.t();
+        let t64 = self.t();
+        let out_i = self.t();
+        let out_p = self.t();
+        self.line_fmt(format_args!(
+            "{tp} = getelementptr inbounds {{ i32, i32 }}, ptr {ic}, i32 0, i32 1"
+        ));
+        self.line_fmt(format_args!("{t32} = load i32, ptr {tp}"));
+        self.line_fmt(format_args!("{t64} = zext i32 {t32} to i64"));
+        self.line_fmt(format_args!("{out_i} = or i64 {bare_i}, {t64}"));
+        self.line_fmt(format_args!("{out_p} = inttoptr i64 {out_i} to ptr"));
+        let mut phi_incomings: Vec<String> = Vec::with_capacity(4);
+        self.emit_plain_obj_retain_inline(&bare, &id, "us", &hit_lbl, &dn_lbl, &out_p, &mut phi_incomings);
+
+        let _ = writeln!(self.body, "{miss_lbl}:");
+        let km = self.t();
+        let bm = self.t();
+        self.line_fmt(format_args!("{km} = phi i32 [ -1, %{ent_lbl} ], [ {k}, %{chk_lbl} ]"));
+        self.line_fmt(format_args!("{bm} = phi i64 [ 0, %{ent_lbl} ], [ {bare_i}, %{chk_lbl} ]"));
+        let sr = self.t();
+        let miss_pred = match inv {
+            None => {
+                self.line_fmt(format_args!("{sr} = call ptr @{sym}(ptr {u_val})"));
+                self.line_fmt(format_args!(
+                    "call void @ts.usic.fill(ptr {ic}, i32 {km}, i64 {bm}, ptr {sr})"
+                ));
+                self.line_fmt(format_args!("br label %{dn_lbl}"));
+                miss_lbl
+            }
+            Some((cont, pad)) => {
+                self.line_fmt(format_args!(
+                    "{sr} = invoke ptr @{sym}(ptr {u_val}) to label %{cont} unwind label %{pad}"
+                ));
+                let _ = writeln!(self.body, "{cont}:");
+                self.line_fmt(format_args!(
+                    "call void @ts.usic.fill(ptr {ic}, i32 {km}, i64 {bm}, ptr {sr})"
+                ));
+                self.line_fmt(format_args!("br label %{dn_lbl}"));
+                cont
+            }
+        };
+        phi_incomings.push(format!("[ {sr}, %{miss_pred} ]"));
+
+        let _ = writeln!(self.body, "{dn_lbl}:");
+        let out = self.t();
+        self.line_fmt(format_args!("{out} = phi ptr {}", phi_incomings.join(", ")));
+        (out, "ptr".into())
+    }
+
+    fn emit_uvic_fill_helper(&self) -> String {
+        let (clo_check, final_cond) = if let Some(clid) = self.closure_inline_lid {
+            let clo_k = TS_OBJ_PLAIN | ((clid & 524287) << 8);
+            (
+                format!("  %not_clo = icmp ne i32 %k, {clo_k}\n  %c4 = and i1 %c3, %not_clo\n"),
+                "%c4",
+            )
+        } else {
+            (String::new(), "%c3")
+        };
+        format!(
+            "\ndefine internal void @ts.uvic.fill(ptr %ic, i32 %k, ptr %bare, ptr %res) cold noinline #0 {{\n\
+             entry:\n  \
+             %k_ok = icmp sge i32 %k, 0\n  \
+             %ktag = and i32 %k, 255\n  \
+             %is_plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  \
+             %same = icmp eq ptr %res, %bare\n  \
+             %nz = icmp ne ptr %bare, null\n  \
+             %c1 = and i1 %k_ok, %is_plain\n  \
+             %c2 = and i1 %c1, %same\n  \
+             %c3 = and i1 %c2, %nz\n\
+             {clo_check}  \
+             br i1 {final_cond}, label %store, label %done\n\
+             store:\n  \
+             store i32 %k, ptr %ic\n  \
+             br label %done\n\
+             done:\n  \
+             ret void\n}}\n"
+        )
+    }
+
+    fn emit_usic_fill_helper(&self) -> String {
+        let (clo_check, final_cond) = if let Some(clid) = self.closure_inline_lid {
+            let clo_k = TS_OBJ_PLAIN | ((clid & 524287) << 8);
+            (
+                format!("  %not_clo = icmp ne i32 %k, {clo_k}\n  %c4 = and i1 %c3, %not_clo\n"),
+                "%c4",
+            )
+        } else {
+            (String::new(), "%c3")
+        };
+        // Reject `TS_OBJ_PLAIN` classes carrying a per-instance dynamic
+        // prototype (`instance_proto.is_some()` on the class or an ancestor),
+        // because `unknown_as_sum_inline`'s `ProtoClass` arm dispatches by
+        // runtime prototype/field values rather than layout id alone.
+        let mut proto_keys: Vec<u32> = Vec::new();
+        for (lid, &did) in self.layout_to_desc.iter().enumerate() {
+            if did < 0 {
+                continue;
+            }
+            if let Some(Ty::Class(c)) = self.desc_types.get(did as usize) {
+                let mut has_proto = false;
+                let mut cur = Some(c.as_str());
+                let mut depth = 0usize;
+                while let Some(name) = cur {
+                    depth += 1;
+                    if depth > 64 {
+                        break;
+                    }
+                    let Some(ci) = self.a.classes.get(name) else {
+                        break;
+                    };
+                    if ci.instance_proto.is_some() {
+                        has_proto = true;
+                        break;
+                    }
+                    cur = ci.base.as_deref();
+                }
+                if has_proto {
+                    proto_keys.push(TS_OBJ_PLAIN | (((lid as u32) & 524287) << 8));
+                }
+            }
+        }
+        proto_keys.sort_unstable();
+        proto_keys.dedup();
+        let (ok_target, proto_block) = if proto_keys.is_empty() {
+            ("store", String::new())
+        } else {
+            let cases: Vec<String> = proto_keys
+                .iter()
+                .map(|k| format!("i32 {k}, label %done"))
+                .collect();
+            (
+                "chk_proto",
+                format!(
+                    "chk_proto:\n  switch i32 %k, label %store [ {} ]\n",
+                    cases.join(" ")
+                ),
+            )
+        };
+        format!(
+            "\ndefine internal void @ts.usic.fill(ptr %ic, i32 %k, i64 %bare_i, ptr %res) cold noinline #0 {{\n\
+             entry:\n  \
+             %k_ok = icmp sge i32 %k, 0\n  \
+             %bm_nz = icmp ne i64 %bare_i, 0\n  \
+             %ktag = and i32 %k, 255\n  \
+             %is_plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  \
+             %res_i = ptrtoint ptr %res to i64\n  \
+             %res_bare = and i64 %res_i, -8\n  \
+             %same = icmp eq i64 %res_bare, %bare_i\n  \
+             %c1 = and i1 %k_ok, %bm_nz\n  \
+             %c2 = and i1 %c1, %is_plain\n  \
+             %c3 = and i1 %c2, %same\n\
+             {clo_check}  \
+             br i1 {final_cond}, label %{ok_target}, label %done\n\
+             {proto_block}\
+             store:\n  \
+             %res_tag64 = and i64 %res_i, 7\n  \
+             %res_tag32 = trunc i64 %res_tag64 to i32\n  \
+             %tp = getelementptr inbounds {{ i32, i32 }}, ptr %ic, i32 0, i32 1\n  \
+             store i32 %res_tag32, ptr %tp\n  \
+             store i32 %k, ptr %ic\n  \
              br label %done\n\
              done:\n  \
              ret void\n}}\n"
@@ -19930,6 +20485,157 @@ fn term_reads_local(t: &Term, target: LocalId) -> bool {
                 || dest.as_ref().is_some_and(|p| place_write_reads_local(p, target))
         }
     }
+}
+
+fn operand_moves_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Move(Place::Local(l)) => *l == target,
+        Operand::Copy(Place::Index { index, .. }) | Operand::Move(Place::Index { index, .. }) => {
+            operand_moves_local(index, target)
+        }
+        _ => false,
+    }
+}
+
+fn callee_moves_local(c: &Callee, target: LocalId) -> bool {
+    match c {
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(_, _) => {
+            false
+        }
+        Callee::Virtual { recv, .. }
+        | Callee::Closure(recv)
+        | Callee::Bound { witness: recv, .. }
+        | Callee::Lambda { closure: recv, .. }
+        | Callee::Foreign { ptr: recv, .. } => operand_moves_local(recv, target),
+    }
+}
+
+fn rvalue_moves_local(rv: &RValue, target: LocalId) -> bool {
+    match rv {
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Cast { val: o, .. }
+        | RValue::Len(o)
+        | RValue::Member { of: o, .. }
+        | RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
+        | RValue::ToBits(o)
+        | RValue::FromBits(o, _)
+        | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
+        | RValue::SumNew { value: o, .. }
+        | RValue::SumTag(o)
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
+        | RValue::DescId(o)
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
+        | RValue::IfaceIdentity(o)
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumRetag { value: o, .. } => operand_moves_local(o, target),
+        RValue::Binary(_, a, b) => operand_moves_local(a, target) || operand_moves_local(b, target),
+        RValue::Integer { args, .. }
+        | RValue::New { args, .. }
+        | RValue::Array { items: args, .. }
+        | RValue::Closure { env: args, .. }
+        | RValue::ConcatN(args)
+        | RValue::AppendN(args) => args.iter().any(|o| operand_moves_local(o, target)),
+        RValue::Object { fields, spread, .. } => {
+            fields.iter().any(|o| operand_moves_local(o, target))
+                || spread.iter().any(|(o, _)| operand_moves_local(o, target))
+        }
+        RValue::Tuple { items, length, .. } => {
+            operand_moves_local(length, target)
+                || items.iter().any(|o| operand_moves_local(o, target))
+        }
+        RValue::Load(Place::Index { index, .. }) => operand_moves_local(index, target),
+        RValue::Load(_) => false,
+        RValue::Call { func, args } => {
+            callee_moves_local(func, target) || args.iter().any(|o| operand_moves_local(o, target))
+        }
+        RValue::NapiFrom(b) => {
+            operand_moves_local(&b.0, target) || operand_moves_local(&b.3, target)
+        }
+        RValue::NapiInto(b) => operand_moves_local(&b.0, target),
+        RValue::NapiCall(b) => {
+            operand_moves_local(&b.0, target)
+                || operand_moves_local(&b.1, target)
+                || operand_moves_local(&b.3, target)
+                || b.2.iter().any(|o| operand_moves_local(o, target))
+        }
+        RValue::NapiNew(b) => {
+            operand_moves_local(&b.0, target)
+                || operand_moves_local(&b.2, target)
+                || b.1.iter().any(|o| operand_moves_local(o, target))
+        }
+        RValue::NativeNew { .. } | RValue::FfiPool(_) | RValue::NapiExports(_) => false,
+    }
+}
+
+fn stmt_moves_or_drops_local(k: &StmtKind, target: LocalId) -> bool {
+    match k {
+        StmtKind::Assign(p, rv) => {
+            matches!(p, Place::Local(l) if *l == target)
+                || matches!(p, Place::Index { index, .. } if operand_moves_local(index, target))
+                || rvalue_moves_local(rv, target)
+        }
+        StmtKind::Drop(o) => operand_reads_local(o, target),
+        StmtKind::Dup(o) => operand_moves_local(o, target),
+        StmtKind::Eval(rv) => rvalue_moves_local(rv, target),
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => false,
+    }
+}
+
+fn term_moves_local(t: &Term, target: LocalId) -> bool {
+    match t {
+        Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => false,
+        Term::If { cond, .. }
+        | Term::Switch { scrutinee: cond, .. }
+        | Term::Yield { value: cond, .. }
+        | Term::Throw { value: cond, .. } => operand_moves_local(cond, target),
+        Term::Return(o) => o.as_ref().is_some_and(|op| operand_moves_local(op, target)),
+        Term::Call { func, args, dest, .. } => {
+            callee_moves_local(func, target)
+                || args.iter().any(|o| operand_moves_local(o, target))
+                || matches!(dest, Some(Place::Local(l)) if *l == target)
+                || matches!(dest, Some(Place::Index { index, .. }) if operand_moves_local(index, target))
+        }
+        Term::Await { promise, dest, .. } => {
+            operand_moves_local(promise, target)
+                || matches!(dest, Some(Place::Local(l)) if *l == target)
+                || matches!(dest, Some(Place::Index { index, .. }) if operand_moves_local(index, target))
+        }
+    }
+}
+
+fn body_borrows_param0_and_returns_owned(b: &Body, p0: LocalId) -> bool {
+    let mut saw_return = false;
+    for blk in &b.blocks {
+        for st in &blk.stmts {
+            if stmt_moves_or_drops_local(&st.kind, p0) {
+                return false;
+            }
+        }
+        if term_moves_local(&blk.term, p0) {
+            return false;
+        }
+        if let Term::Return(Some(op)) = &blk.term {
+            saw_return = true;
+            let owned = matches!(op, Operand::Move(_) | Operand::Const(_))
+                || blk
+                    .stmts
+                    .last()
+                    .is_some_and(|s| matches!(&s.kind, StmtKind::Dup(d) if d == op));
+            if !owned {
+                return false;
+            }
+        }
+    }
+    saw_return
 }
 
 fn local_read_before_overwrite(
