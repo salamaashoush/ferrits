@@ -405,9 +405,7 @@ impl<'a> Builder<'a> {
             self.narrow_guard(value, &Ty::Unknown, &slots);
             let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
             let source = self.into_temp(source, slots, Repr::F64);
-            let read = self.array_read(&source, elem, |b, index| {
-                b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
-            })?;
+            let read = self.unknown_array_from_source(&source, elem)?;
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
             self.terminate(Term::Goto(join));
             self.start(join);
@@ -418,7 +416,39 @@ impl<'a> Builder<'a> {
         let source = self.into_temp(source, slots, Repr::F64);
         // Each element asked of the array, as a record's value is asked of
         // the record: the tag says an array and nothing about its slots.
-        self.array_read(&source, elem, |b, index| {
+        self.unknown_array_from_source(&source, elem)
+    }
+
+    /// Narrow a raw `TsArray` (extracted from `unknown`) to `elem[]`.
+    /// When `elem` is a primitive with a unique `TsElemOps` (`number` or
+    /// `boolean`), an array already built with that exact `eops` crosses in
+    /// O(1) without allocating or copying elements.
+    fn unknown_array_from_source(&mut self, source: &Operand, elem: &Ty) -> R<Operand> {
+        if matches!(elem, Ty::Num | Ty::Bool) {
+            let wanted = Ty::Array(Arc::new(elem.clone()));
+            let ok = self.rt_call(
+                "ts_array_made_for",
+                vec![source.clone(), elem_ops_operand(elem)],
+                Ty::Bool,
+                Repr::Int,
+            );
+            let ok = self.materialise(ok, Ty::Bool, Repr::Int);
+            let out = self.temp(wanted, Repr::F64);
+            let (same, copy, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: ok, then: same, else_: copy });
+            self.start(same);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(source.clone())));
+            self.terminate(Term::Goto(join));
+            self.start(copy);
+            let read = self.array_read(source, elem, |b, index| {
+                b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(read)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(Operand::Copy(Place::Local(out)));
+        }
+        self.array_read(source, elem, |b, index| {
             b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
         })
     }
@@ -3745,8 +3775,59 @@ impl<'a> Builder<'a> {
         mut read: impl FnMut(&mut Self, Operand) -> RValue,
     ) -> R<Operand> {
         let repr = self.elem_r(elem);
-        let out = self.into_temp(RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
-            Ty::Array(Arc::new(elem.clone())), Repr::F64);
+        let arr_ty = Ty::Array(Arc::new(elem.clone()));
+        let (size, _) = elem.layout(repr, self.a.target);
+        if !matches!(elem, Ty::Void | Ty::Never) && size > 0 {
+            let len = self.into_temp(RValue::Len(array.clone()), Ty::Num, Repr::Int);
+            let seed = self.rt_call(
+                "ts_array_new",
+                vec![
+                    Operand::Const(Const::Int(size as i64)),
+                    len.clone(),
+                    elem_ops_operand(elem),
+                ],
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            let out = self.into_temp(seed, arr_ty, Repr::F64);
+            let obase = out.local().expect("`into_temp` answers a local");
+            let i = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(
+                Place::Local(i),
+                RValue::Use(Operand::Const(Const::Int(0))),
+            ));
+            let head = self.fresh();
+            let body = self.fresh();
+            let done = self.fresh();
+            self.terminate(Term::Goto(head));
+            self.start(head);
+            let more = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: more, then: body, else_: done });
+            self.start(body);
+            let cur = Operand::Copy(Place::Local(i));
+            let load = read(self, cur.clone());
+            let value = self.narrowed_slot(load, elem, repr)?;
+            self.emit(StmtKind::Assign(
+                Place::Index { base: obase, index: Box::new(cur.clone()) },
+                RValue::Use(value),
+            ));
+            self.emit(StmtKind::Assign(
+                Place::Local(i),
+                RValue::Binary(BinOp::Add, cur, Operand::Const(Const::Int(1))),
+            ));
+            self.terminate(Term::Goto(head));
+            self.start(done);
+            return Ok(out);
+        }
+        let out = self.into_temp(
+            RValue::Array { elem: elem.clone(), elem_repr: repr, items: Vec::new(), on_stack: false },
+            arr_ty,
+            Repr::F64,
+        );
         self.each_index(array, |b, index| {
             let load = read(b, index);
             let value = b.narrowed_slot(load, elem, repr)?;

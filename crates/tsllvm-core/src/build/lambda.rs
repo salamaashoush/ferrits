@@ -35,11 +35,14 @@ pub(crate) fn can_skip_middle_adapter_sig(
     if orig.construct || mid.construct || dst.construct {
         return false;
     }
+    let orig_fixed = orig.params.len() - usize::from(orig.rest);
     let mid_fixed = mid.params.len() - usize::from(mid.rest);
-    if !mid.params[..mid_fixed]
-        .iter()
-        .all(|p| matches!(p.inner(), Ty::Unknown | Ty::Any))
-    {
+    let dst_fixed = dst.params.len() - usize::from(dst.rest);
+    if !mid.params[..mid_fixed].iter().enumerate().all(|(i, p)| {
+        matches!(p.inner(), Ty::Unknown | Ty::Any)
+            || (i < orig_fixed && orig.params.get(i) == Some(p))
+            || (i < dst_fixed && dst.params.get(i) == Some(p))
+    }) {
         return false;
     }
     if mid.rest {

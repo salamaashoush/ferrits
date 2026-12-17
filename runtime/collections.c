@@ -925,8 +925,46 @@ char *ts_array_ensure(TsArray *a, int64_t index) {
   if (index < 0) ts_oob(index, a->len);
   if (index >= a->cap) grow_to(a, index + 1);
   if (index >= a->len) {
-    memset(a->data + a->len * a->elem_size, 0,
-           (size_t)((index + 1 - a->len) * a->elem_size));
+    char *tail = a->data + a->len * a->elem_size;
+    const size_t zero_bytes = (size_t)((index + 1 - a->len) * a->elem_size);
+    if (__builtin_expect(zero_bytes == 8, 1)) {
+      uint64_t z = 0;
+      memcpy(tail, &z, 8);
+    } else if (zero_bytes <= 64) {
+      uint64_t z = 0;
+      if (zero_bytes >= 8) {
+        char *p = tail;
+        char *end = tail + zero_bytes - 8;
+        if (zero_bytes >= 40) {
+          memcpy(p, &z, 8);
+          memcpy(p + 8, &z, 8);
+          memcpy(p + 16, &z, 8);
+          memcpy(p + 24, &z, 8);
+          p += 32;
+        }
+        if (p + 16 <= end) {
+          memcpy(p, &z, 8);
+          memcpy(p + 8, &z, 8);
+          p += 16;
+        }
+        if (p + 8 <= end) {
+          memcpy(p, &z, 8);
+          p += 8;
+        }
+        memcpy(p, &z, 8);
+        memcpy(end, &z, 8);
+      } else if (zero_bytes >= 4) {
+        uint32_t z4 = 0;
+        memcpy(tail, &z4, 4);
+        memcpy(tail + zero_bytes - 4, &z4, 4);
+      } else if (zero_bytes >= 1) {
+        tail[0] = 0;
+        tail[zero_bytes >> 1] = 0;
+        tail[zero_bytes - 1] = 0;
+      }
+    } else {
+      memset(tail, 0, zero_bytes);
+    }
     a->len = index + 1;
   }
   return a->data;

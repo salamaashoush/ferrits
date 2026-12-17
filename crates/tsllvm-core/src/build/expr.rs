@@ -6780,7 +6780,9 @@ impl<'a> Builder<'a> {
         // through the first view's table it would see only what that view
         // names, and `(o as Wider).extra` read `undefined` where the object
         // had it.
-        if let Ty::Iface(from) = &ty {
+        if let Ty::Iface(from) = &ty
+            && *from != shape
+        {
             if self.a.aliased_views.read().unwrap().contains(from) {
                 self.ensure_views(shape);
                 return (RValue::ViewOf { value, view: shape }, want.clone(), wr);
@@ -8160,10 +8162,12 @@ impl<'a> Builder<'a> {
             if let Some((arg, word)) = pair {
                 let at = self.node_ty_opt(arg.node_id());
                 // A string's tag cannot say whether `new String` made it, so
-                // where the program makes them the word is built and compared.
+                // where the program makes them `"string"` and `"object"` checks
+                // build and compare the word; all other `typeof` tags are unaffected.
                 if let Some(at) = at
                     && matches!(at.inner(), Ty::Sum(_) | Ty::Unknown)
                     && !(self.a.string_objects
+                        && matches!(word.as_str(), "string" | "object")
                         && self.a.tagged_members(at.inner()).is_some_and(|ms| ms.contains(&Ty::Str)))
                 {
                     return self.typeof_tag_test(arg, &at, &word, eq);

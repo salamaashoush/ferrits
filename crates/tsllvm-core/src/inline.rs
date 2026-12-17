@@ -5938,7 +5938,7 @@ fn resolve_dynamic_calls(body: &mut Body, analysis: &Analysis) -> bool {
 /// sum tags, and matching `sumget (sum K <- x)` exposed by inlining converters
 /// (`ts.convert.*`, `ts.fnadapt.*`) so downstream passes see the direct payload.
 fn fold_known_sum_switches(body: &mut Body) -> bool {
-    if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() {
+    if body.blocks.is_empty() || body.coroutine.is_some() {
         return false;
     }
     let has_sum_op = body.blocks.iter().any(|blk| {
@@ -6045,7 +6045,10 @@ fn fold_known_sum_switches(body: &mut Body) -> bool {
                 let StmtKind::Assign(Place::Local(dst), RValue::Binary(op, a, b)) = &st.kind else {
                     continue;
                 };
-                if defs.def_count[*dst as usize] != 1 {
+                if defs.def_count[*dst as usize] != 1
+                    || body.locals[*dst as usize].boxed
+                    || body.locals[*dst as usize].cell
+                {
                     continue;
                 }
                 if let (Some(av), Some(bv)) = (eval_int(a, &known_int), eval_int(b, &known_int)) {
@@ -6373,5 +6376,136 @@ mod env_cell_tests {
         );
         assert!(template(&lam).is_none());
         assert!(flow(&lam).is_none());
+    }
+
+    #[test]
+    fn fold_known_sum_switches_runs_on_pre_lowered_generator_body() {
+        let mut body = Body::new("gen_fold".into(), (Ty::Void, Repr::Int));
+        body.is_generator = true;
+        let x = body.new_local(Ty::Str, Repr::F64, None);
+        let sum = body.new_temp(Ty::Unknown, Repr::F64);
+        let tag = body.new_temp(Ty::Num, Repr::Int);
+        let got = body.new_temp(Ty::Str, Repr::F64);
+        body.params.push(x);
+
+        let bb0 = body.new_block();
+        let bb_arm = body.new_block();
+        let bb_dead = body.new_block();
+        let bb_after_yield = body.new_block();
+
+        body.blocks[bb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sum),
+                    RValue::SumNew {
+                        tag: 2,
+                        slot: SumSlot::Ptr,
+                        value: Operand::Copy(Place::Local(x)),
+                        desc: None,
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(tag),
+                    RValue::SumTag(Operand::Copy(Place::Local(sum))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb0 as usize].term = Term::Switch {
+            scrutinee: Operand::Copy(Place::Local(tag)),
+            arms: vec![(Const::Int(2), bb_arm)],
+            default: bb_dead,
+        };
+        body.blocks[bb_arm as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(got),
+                RValue::SumGet {
+                    value: Operand::Copy(Place::Local(sum)),
+                    ty: Ty::Str,
+                    slot: SumSlot::Ptr,
+                },
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb_arm as usize].term = Term::Yield {
+            value: Operand::Copy(Place::Local(got)),
+            ret: bb_after_yield,
+        };
+        body.blocks[bb_dead as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(x)))),
+            Span::default(),
+        ));
+        body.blocks[bb_dead as usize].term = Term::Return(None);
+        body.blocks[bb_after_yield as usize].term = Term::Return(None);
+
+        assert!(fold_known_sum_switches(&mut body));
+        assert!(matches!(body.blocks[bb0 as usize].term, Term::Goto(t) if t == bb_arm));
+        assert!(body.blocks[bb_dead as usize].stmts.is_empty());
+        assert!(matches!(body.blocks[bb_dead as usize].term, Term::Unreachable));
+        assert!(matches!(
+            &body.blocks[bb_arm as usize].stmts[0].kind,
+            StmtKind::Assign(Place::Local(d), RValue::Use(Operand::Copy(Place::Local(s))))
+                if *d == got && *s == x
+        ));
+        assert!(crate::verify::verify(&body).is_ok());
+    }
+
+    #[test]
+    fn fold_known_sum_switches_respects_await_dest_write_in_async_body() {
+        let mut body = Body::new("async_await_def".into(), (Ty::Num, Repr::Int));
+        body.is_async = true;
+        let prom = body.new_local(Ty::Unknown, Repr::F64, None);
+        let x = body.new_local(Ty::Str, Repr::F64, None);
+        let sum = body.new_local(Ty::Unknown, Repr::F64, None);
+        let tag = body.new_temp(Ty::Num, Repr::Int);
+        body.params.extend([prom, x]);
+
+        let bb0 = body.new_block();
+        let bb1 = body.new_block();
+        let bb_arm = body.new_block();
+        let bb_else = body.new_block();
+
+        body.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(sum),
+                RValue::SumNew {
+                    tag: 2,
+                    slot: SumSlot::Ptr,
+                    value: Operand::Copy(Place::Local(x)),
+                    desc: None,
+                    on_stack: false,
+                },
+            ),
+            Span::default(),
+        ));
+        // `Term::Await` overwrites `sum`, so `sum` MUST NOT be treated as a single-def SumNew!
+        body.blocks[bb0 as usize].term = Term::Await {
+            promise: Operand::Copy(Place::Local(prom)),
+            dest: Some(Place::Local(sum)),
+            ret: bb1,
+            unwind: None,
+        };
+        body.blocks[bb1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(tag),
+                RValue::SumTag(Operand::Copy(Place::Local(sum))),
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb1 as usize].term = Term::Switch {
+            scrutinee: Operand::Copy(Place::Local(tag)),
+            arms: vec![(Const::Int(2), bb_arm)],
+            default: bb_else,
+        };
+        body.blocks[bb_arm as usize].term = Term::Return(Some(Operand::Const(Const::Int(1))));
+        body.blocks[bb_else as usize].term = Term::Return(Some(Operand::Const(Const::Int(0))));
+
+        assert!(!fold_known_sum_switches(&mut body));
+        assert!(matches!(body.blocks[bb1 as usize].term, Term::Switch { .. }));
+        assert!(crate::verify::verify(&body).is_ok());
     }
 }

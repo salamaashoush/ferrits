@@ -3320,6 +3320,7 @@ struct UnboxDef {
     input: Operand,
 }
 
+#[derive(Clone, Copy)]
 enum UnboxUseSite {
     Assign(usize, usize),
     Eval(usize, usize),
@@ -4232,7 +4233,17 @@ fn compute_effective_defs(body: &Body) -> (Vec<u32>, Vec<bool>, Vec<Option<MirPo
 fn plan_unbox_slot_skeleton(src: &Body) -> Option<UnboxSlotSkeleton> {
     use crate::ty::Ty;
 
-    if src.params.len() != 1 || src.params[0] != 0 || src.argc.is_some() || src.fallback_pad.is_some()
+    if src.params.len() != 1 || src.params[0] != 0 || src.argc.is_some() {
+        return None;
+    }
+    if src.blocks.iter().any(|b| b.catches) {
+        return None;
+    }
+    if let Some(pad) = src.fallback_pad
+        && !src
+            .blocks
+            .get(pad as usize)
+            .is_some_and(|b| !b.catches && matches!(b.term, Term::Resume))
     {
         return None;
     }
@@ -4897,8 +4908,30 @@ fn apply_unbox_slot(
     let mut dead_candidates: HashSet<LocalId> =
         skeleton.dead_candidates.iter().map(|&l| shift_id(l)).collect();
 
-    // Process arms in descending `(bb_idx, si)` order so in-block removals and
-    // fallback insertions never shift earlier statement indices.
+    let mut tail_bb: Vec<BlockId> = (0..body.blocks.len() as BlockId).collect();
+    let split_block_with_call = |body: &mut Body,
+                                 tail_bb: &mut [BlockId],
+                                 bb_idx: usize,
+                                 split_at: usize,
+                                 func: Callee,
+                                 args: Vec<Operand>,
+                                 dest: Option<Place>| {
+        let unwind = body.fallback_pad;
+        let tail_stmts = body.blocks[bb_idx].stmts.split_off(split_at);
+        let old_term = std::mem::replace(&mut body.blocks[bb_idx].term, Term::Unreachable);
+        let blk_span = body.blocks[bb_idx].span;
+        let cont_bb = body.new_block();
+        body.blocks[cont_bb as usize].stmts = tail_stmts;
+        body.blocks[cont_bb as usize].term = old_term;
+        body.blocks[cont_bb as usize].span = blk_span;
+        body.blocks[bb_idx].term = Term::Call { func, args, dest, ret: cont_bb, unwind };
+        if tail_bb[bb_idx] == bb_idx as BlockId {
+            tail_bb[bb_idx] = cont_bb;
+        }
+    };
+
+    // Process arms in descending `(bb_idx, si)` order so in-block removals,
+    // fallback insertions, and unwind block splits never shift earlier statement indices.
     let mut order: Vec<usize> = (0..skeleton.arms.len()).collect();
     order.sort_by(|&a, &b| {
         skeleton.arms[b]
@@ -4908,7 +4941,7 @@ fn apply_unbox_slot(
     });
     for arm_idx in order {
         let (bb_idx, si, ref kind) = skeleton.arms[arm_idx];
-        let rewrite_fallback = |body: &mut Body, bb_idx: usize, si: usize| {
+        let rewrite_fallback = |body: &mut Body, tail_bb: &mut [BlockId], bb_idx: usize, si: usize| {
             let tmp_w = body.new_local(Ty::Iface(skeleton.view), Repr::F64, None);
             let span = body.blocks[bb_idx].stmts[si].span;
             let orig_stmt = std::mem::replace(
@@ -4919,21 +4952,25 @@ fn apply_unbox_slot(
                 body.blocks[bb_idx].stmts[si] = orig_stmt;
                 return;
             };
-            let bound_call = RValue::Call {
-                func: Callee::Bound {
-                    witness: Operand::Copy(Place::Local(tmp_w)),
-                    slot: spec.slot,
-                },
-                args: call_extra_args.clone(),
-            };
             body.blocks[bb_idx].stmts[si] =
                 Stmt::new(StmtKind::Assign(Place::Local(tmp_w), orig_rv), span);
-            let call_stmt = if is_void {
-                Stmt::new(StmtKind::Eval(bound_call), span)
-            } else {
-                Stmt::new(StmtKind::Assign(dest_place, bound_call), span)
+            let func = Callee::Bound {
+                witness: Operand::Copy(Place::Local(tmp_w)),
+                slot: spec.slot,
             };
-            body.blocks[bb_idx].stmts.insert(si + 1, call_stmt);
+            let args = call_extra_args.clone();
+            if body.fallback_pad.is_some() {
+                let dest = if is_void { None } else { Some(dest_place) };
+                split_block_with_call(body, tail_bb, bb_idx, si + 1, func, args, dest);
+            } else {
+                let bound_call = RValue::Call { func, args };
+                let call_stmt = if is_void {
+                    Stmt::new(StmtKind::Eval(bound_call), span)
+                } else {
+                    Stmt::new(StmtKind::Assign(dest_place, bound_call), span)
+                };
+                body.blocks[bb_idx].stmts.insert(si + 1, call_stmt);
+            }
         };
 
         match kind {
@@ -4956,17 +4993,29 @@ fn apply_unbox_slot(
             }
             SlotArmKind::BoundIface(iface_l) => {
                 let w = shift_id(*iface_l);
-                let bound_call = RValue::Call {
-                    func: Callee::Bound {
-                        witness: Operand::Copy(Place::Local(w)),
-                        slot: spec.slot,
-                    },
-                    args: call_extra_args.clone(),
+                let func = Callee::Bound {
+                    witness: Operand::Copy(Place::Local(w)),
+                    slot: spec.slot,
                 };
-                if is_void {
-                    body.blocks[bb_idx].stmts[si].kind = StmtKind::Eval(bound_call);
-                } else if let StmtKind::Assign(_, rv) = &mut body.blocks[bb_idx].stmts[si].kind {
-                    *rv = bound_call;
+                let args = call_extra_args.clone();
+                if body.fallback_pad.is_some() {
+                    let orig = body.blocks[bb_idx].stmts.remove(si);
+                    let dest = if is_void {
+                        None
+                    } else if let StmtKind::Assign(p, _) = orig.kind {
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    split_block_with_call(&mut body, &mut tail_bb, bb_idx, si, func, args, dest);
+                } else {
+                    let bound_call = RValue::Call { func, args };
+                    if is_void {
+                        body.blocks[bb_idx].stmts[si].kind = StmtKind::Eval(bound_call);
+                    } else if let StmtKind::Assign(_, rv) = &mut body.blocks[bb_idx].stmts[si].kind
+                    {
+                        *rv = bound_call;
+                    }
                 }
             }
             SlotArmKind::IfaceNew { value, value_ll, vtable } => {
@@ -4985,13 +5034,34 @@ fn apply_unbox_slot(
                         let mut args = Vec::with_capacity(1 + call_extra_args.len());
                         args.push(shift_operand_as_copy(value, shift));
                         args.extend(call_extra_args.iter().cloned());
-                        let call = RValue::Call { func: Callee::Static(entry_sym), args };
-                        if is_void {
-                            body.blocks[bb_idx].stmts[si].kind = StmtKind::Eval(call);
-                        } else if let StmtKind::Assign(_, rv) =
-                            &mut body.blocks[bb_idx].stmts[si].kind
-                        {
-                            *rv = call;
+                        let func = Callee::Static(entry_sym);
+                        if body.fallback_pad.is_some() {
+                            let orig = body.blocks[bb_idx].stmts.remove(si);
+                            let dest = if is_void {
+                                None
+                            } else if let StmtKind::Assign(p, _) = orig.kind {
+                                Some(p)
+                            } else {
+                                None
+                            };
+                            split_block_with_call(
+                                &mut body,
+                                &mut tail_bb,
+                                bb_idx,
+                                si,
+                                func,
+                                args,
+                                dest,
+                            );
+                        } else {
+                            let call = RValue::Call { func, args };
+                            if is_void {
+                                body.blocks[bb_idx].stmts[si].kind = StmtKind::Eval(call);
+                            } else if let StmtKind::Assign(_, rv) =
+                                &mut body.blocks[bb_idx].stmts[si].kind
+                            {
+                                *rv = call;
+                            }
                         }
                     }
                     ResolvedSlotArm::Const(default_op) => {
@@ -5013,12 +5083,12 @@ fn apply_unbox_slot(
                         }
                     }
                     ResolvedSlotArm::FallbackBound => {
-                        rewrite_fallback(&mut body, bb_idx, si);
+                        rewrite_fallback(&mut body, &mut tail_bb, bb_idx, si);
                     }
                 }
             }
             SlotArmKind::FallbackBound => {
-                rewrite_fallback(&mut body, bb_idx, si);
+                rewrite_fallback(&mut body, &mut tail_bb, bb_idx, si);
             }
         }
     }
@@ -5037,23 +5107,48 @@ fn apply_unbox_slot(
         }
     }
 
-    let direct_ret_bbs: HashSet<BlockId> =
-        skeleton.direct_iface_rets.iter().map(|&(bb, _)| bb).collect();
+    let mut direct_ret_bbs: HashSet<BlockId> = HashSet::default();
     for &(bb, got_l) in &skeleton.direct_iface_rets {
+        let target_bb = tail_bb[bb as usize];
+        direct_ret_bbs.insert(target_bb);
         let w = shift_id(got_l);
-        let bound_call = RValue::Call {
-            func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: spec.slot },
-            args: call_extra_args.clone(),
-        };
-        if is_void {
-            let blk = &mut body.blocks[bb as usize];
-            blk.stmts.push(Stmt::new(StmtKind::Eval(bound_call), blk.span));
-            blk.term = Term::Return(None);
+        let func = Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: spec.slot };
+        let args = call_extra_args.clone();
+        if body.fallback_pad.is_some() {
+            let unwind = body.fallback_pad;
+            let span = body.blocks[target_bb as usize].span;
+            let ret_bb = body.new_block();
+            body.blocks[ret_bb as usize].span = span;
+            direct_ret_bbs.insert(ret_bb);
+            if is_void {
+                body.blocks[ret_bb as usize].term = Term::Return(None);
+                body.blocks[target_bb as usize].term =
+                    Term::Call { func, args, dest: None, ret: ret_bb, unwind };
+            } else {
+                let ret_tmp = body.new_local(spec.ret_ty.clone(), spec.ret_repr, None);
+                body.blocks[ret_bb as usize].term =
+                    Term::Return(Some(Operand::Copy(Place::Local(ret_tmp))));
+                body.blocks[target_bb as usize].term = Term::Call {
+                    func,
+                    args,
+                    dest: Some(Place::Local(ret_tmp)),
+                    ret: ret_bb,
+                    unwind,
+                };
+            }
         } else {
-            let ret_tmp = body.new_local(spec.ret_ty.clone(), spec.ret_repr, None);
-            let blk = &mut body.blocks[bb as usize];
-            blk.stmts.push(Stmt::new(StmtKind::Assign(Place::Local(ret_tmp), bound_call), blk.span));
-            blk.term = Term::Return(Some(Operand::Copy(Place::Local(ret_tmp))));
+            let bound_call = RValue::Call { func, args };
+            if is_void {
+                let blk = &mut body.blocks[target_bb as usize];
+                blk.stmts.push(Stmt::new(StmtKind::Eval(bound_call), blk.span));
+                blk.term = Term::Return(None);
+            } else {
+                let ret_tmp = body.new_local(spec.ret_ty.clone(), spec.ret_repr, None);
+                let blk = &mut body.blocks[target_bb as usize];
+                blk.stmts
+                    .push(Stmt::new(StmtKind::Assign(Place::Local(ret_tmp), bound_call), blk.span));
+                blk.term = Term::Return(Some(Operand::Copy(Place::Local(ret_tmp))));
+            }
         }
     }
     if is_void {
@@ -5617,14 +5712,19 @@ fn collapse_nested_iface_new(
     def_count: &[u32],
     def_pos: &[Option<MirPos>],
     iface_defs: &mut HashMap<LocalId, (MirPos, Operand, String)>,
-    copy_defs: &HashMap<LocalId, (MirPos, LocalId)>,
+    copy_defs: &mut HashMap<LocalId, (MirPos, LocalId)>,
     witnesses: &std::collections::BTreeMap<String, WitnessTable>,
     direct_witness_index: &HashMap<(u32, crate::ty::Ty), String>,
     prune_candidates: &mut HashSet<LocalId>,
 ) -> bool {
     use crate::ty::Ty;
 
-    let mut nested_rewrites: Vec<(usize, usize, LocalId, LocalId, String)> = Vec::new();
+    enum NestedCollapse {
+        DirectVtable(LocalId, String),
+        Identity(LocalId),
+    }
+
+    let mut nested_rewrites: Vec<(usize, usize, LocalId, NestedCollapse)> = Vec::new();
     for (bb_idx, blk) in body.blocks.iter().enumerate() {
         let bb = bb_idx as BlockId;
         for (si, st) in blk.stmts.iter().enumerate() {
@@ -5645,7 +5745,7 @@ fn collapse_nested_iface_new(
                 _ => continue,
             };
 
-            let mut best: Option<(LocalId, String, Vec<LocalId>)> = None;
+            let mut best: Option<(NestedCollapse, Vec<LocalId>)> = None;
             let mut involved: Vec<LocalId> = Vec::new();
             let mut seen_locals: HashSet<LocalId> = HashSet::default();
             seen_locals.insert(*w_outer);
@@ -5725,6 +5825,23 @@ fn collapse_nested_iface_new(
                     involved.push(cl);
                 }
 
+                // Identity round-trip `Iface(A) -> Iface(B) -> ... -> Iface(A)`:
+                // reuse `inner_l` directly via `RValue::Use` instead of allocating
+                // another witness wrapper.
+                if t_mid.receiver == Ty::Iface(view_outer)
+                    && inner_l != *w_outer
+                    && body.locals.get(*w_outer as usize).is_some_and(|wd| {
+                        !wd.cell
+                            && !wd.boxed
+                            && wd.borrows.is_none()
+                            && wd.ty == Ty::Iface(view_outer)
+                            && body.repr_of(*w_outer) == body.repr_of(inner_l)
+                    })
+                {
+                    best = Some((NestedCollapse::Identity(inner_l), involved.clone()));
+                    break 'layers;
+                }
+
                 if let Some(direct_vt) =
                     direct_witness_index.get(&(view_outer, t_mid.receiver.clone()))
                     && direct_vt != vt_outer
@@ -5735,7 +5852,10 @@ fn collapse_nested_iface_new(
                     && td.entries.len() == t_outer.entries.len()
                     && td.properties.len() == t_outer.properties.len()
                 {
-                    best = Some((inner_l, direct_vt.clone(), involved.clone()));
+                    best = Some((
+                        NestedCollapse::DirectVtable(inner_l, direct_vt.clone()),
+                        involved.clone(),
+                    ));
                 }
 
                 match &t_mid.receiver {
@@ -5748,30 +5868,740 @@ fn collapse_nested_iface_new(
                 }
             }
 
-            if let Some((inner_l, direct_vt, inv)) = best {
-                nested_rewrites.push((bb_idx, si, *w_outer, inner_l, direct_vt));
+            if let Some((collapse, inv)) = best {
+                nested_rewrites.push((bb_idx, si, *w_outer, collapse));
                 prune_candidates.extend(inv);
             }
         }
     }
 
     let mut any = false;
-    for (bb_idx, si, w_outer, inner_l, direct_vt) in nested_rewrites {
-        if let StmtKind::Assign(
-            Place::Local(_),
-            RValue::IfaceNew { value, vtable, .. },
-        ) = &mut body.blocks[bb_idx].stmts[si].kind
-        {
-            *value = Operand::Copy(Place::Local(inner_l));
-            *vtable = direct_vt.clone();
-            any = true;
-            if let Some(entry) = iface_defs.get_mut(&w_outer) {
-                entry.1 = Operand::Copy(Place::Local(inner_l));
-                entry.2 = direct_vt;
+    for (bb_idx, si, w_outer, collapse) in nested_rewrites {
+        match collapse {
+            NestedCollapse::DirectVtable(inner_l, direct_vt) => {
+                if let StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::IfaceNew { value, vtable, .. },
+                ) = &mut body.blocks[bb_idx].stmts[si].kind
+                {
+                    *value = Operand::Copy(Place::Local(inner_l));
+                    *vtable = direct_vt.clone();
+                    any = true;
+                    if let Some(entry) = iface_defs.get_mut(&w_outer) {
+                        entry.1 = Operand::Copy(Place::Local(inner_l));
+                        entry.2 = direct_vt;
+                    }
+                }
+            }
+            NestedCollapse::Identity(inner_l) => {
+                if let StmtKind::Assign(Place::Local(_), rv) =
+                    &mut body.blocks[bb_idx].stmts[si].kind
+                {
+                    *rv = RValue::Use(Operand::Copy(Place::Local(inner_l)));
+                    any = true;
+                    iface_defs.remove(&w_outer);
+                    if !body.params.contains(&w_outer)
+                        && def_count.get(w_outer as usize).copied() == Some(1)
+                        && body
+                            .locals
+                            .get(w_outer as usize)
+                            .is_some_and(|d| !d.cell && !d.boxed)
+                    {
+                        copy_defs.insert(
+                            w_outer,
+                            (MirPos { bb: bb_idx as BlockId, stmt: si }, inner_l),
+                        );
+                    }
+                }
             }
         }
     }
     any
+}
+
+fn resolve_iface_erasure(
+    body: &Body,
+    ctx: &ElideCtx<'_>,
+    arg: &Operand,
+    use_pos: MirPos,
+    def_count: &[u32],
+    def_pos: &[Option<MirPos>],
+    iface_defs: &HashMap<LocalId, (MirPos, Operand, String)>,
+    copy_defs: &HashMap<LocalId, (MirPos, LocalId)>,
+) -> Option<(RValue, Vec<LocalId>)> {
+    use crate::ty::{SumSlot, Ty};
+
+    let mut cur = match arg {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+        _ => return None,
+    };
+    let mut cur_use = use_pos;
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    let mut involved: Vec<LocalId> = Vec::new();
+    let mut last_iface_inner: Option<LocalId> = None;
+
+    for _depth in 0..8 {
+        let mut chain: Vec<(LocalId, MirPos)> = Vec::new();
+        let mut found_iface = false;
+        for _ in 0..16 {
+            if !seen.insert(cur) {
+                break;
+            }
+            if iface_defs.contains_key(&cur) {
+                found_iface = true;
+                break;
+            }
+            let Some(&(c_pos, src)) = copy_defs.get(&cur) else {
+                break;
+            };
+            chain.push((cur, c_pos));
+            cur = src;
+        }
+        if !found_iface {
+            break;
+        }
+        let Some((w_pos, inner_op, vtable)) = iface_defs.get(&cur) else {
+            break;
+        };
+        let w_pos = *w_pos;
+
+        // Verify dominance along `w_pos -> chain.last -> ... -> chain[0] -> cur_use`
+        // and that no copy in the chain can observe a re-executed `w_pos` before `use_pos`.
+        let mut prev = w_pos;
+        let mut ok = true;
+        for &(_, c_pos) in chain.iter().rev() {
+            if !cfg_dominates(body, prev, c_pos)
+                || clobbers_between(body, c_pos, use_pos, c_pos, w_pos)
+            {
+                ok = false;
+                break;
+            }
+            prev = c_pos;
+        }
+        if !ok || !cfg_dominates(body, prev, cur_use) {
+            break;
+        }
+
+        let inner_l = match inner_op {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+            _ => break,
+        };
+        if body.locals.get(inner_l as usize).is_none_or(|d| d.cell)
+            || def_count.get(inner_l as usize).copied() != Some(1)
+        {
+            break;
+        }
+        if let Some(inner_pos) = def_pos[inner_l as usize]
+            && (!cfg_dominates(body, inner_pos, w_pos)
+                || clobbers_between(body, w_pos, use_pos, w_pos, inner_pos))
+        {
+            break;
+        }
+
+        let Some(table) = ctx.witnesses.get(vtable) else {
+            break;
+        };
+        let inner_ty = &body.locals[inner_l as usize].ty;
+        if inner_ty.is_opt() || *inner_ty != table.receiver {
+            break;
+        }
+        let copied_inner = Operand::Copy(Place::Local(inner_l));
+        match &table.receiver {
+            Ty::Unknown => {
+                involved.push(cur);
+                for (cl, _) in chain {
+                    involved.push(cl);
+                }
+                return Some((RValue::Use(copied_inner), involved));
+            }
+            Ty::Class(_) | Ty::Shape(_) => {
+                let Some((SumSlot::Desc, tag)) = ctx.desc_slot else {
+                    break;
+                };
+                involved.push(cur);
+                for (cl, _) in chain {
+                    involved.push(cl);
+                }
+                return Some((
+                    RValue::SumNew {
+                        tag,
+                        slot: SumSlot::Desc,
+                        value: copied_inner,
+                        desc: Some(table.receiver.clone()),
+                        on_stack: false,
+                    },
+                    involved,
+                ));
+            }
+            Ty::Str => {
+                let Some((slot, tag)) = ctx.str_slot else {
+                    break;
+                };
+                involved.push(cur);
+                for (cl, _) in chain {
+                    involved.push(cl);
+                }
+                return Some((
+                    RValue::SumNew {
+                        tag,
+                        slot,
+                        value: copied_inner,
+                        desc: None,
+                        on_stack: false,
+                    },
+                    involved,
+                ));
+            }
+            Ty::Iface(_) => {
+                // `w = IfaceNew { value: inner: Iface(_), .. }`:
+                // `ts_iface_value(w)` unwraps `w` and calls `ts_iface_value(inner)`.
+                // Peel this wrapper and keep chasing if `inner` is also an `IfaceNew`.
+                involved.push(cur);
+                for (cl, _) in chain {
+                    involved.push(cl);
+                }
+                last_iface_inner = Some(inner_l);
+                cur = inner_l;
+                cur_use = w_pos;
+            }
+            _ => break,
+        }
+    }
+
+    let inner_l = last_iface_inner?;
+    Some((
+        RValue::Call {
+            func: Callee::Runtime("ts_iface_value"),
+            args: vec![Operand::Copy(Place::Local(inner_l))],
+        },
+        involved,
+    ))
+}
+
+fn erasure_for_direct_iface_new(
+    body: &Body,
+    ctx: &ElideCtx<'_>,
+    value: &Operand,
+    vtable: &str,
+    arm_pos: MirPos,
+    def_count: &[u32],
+    def_pos: &[Option<MirPos>],
+    iface_defs: &HashMap<LocalId, (MirPos, Operand, String)>,
+    copy_defs: &HashMap<LocalId, (MirPos, LocalId)>,
+) -> Option<(RValue, Vec<LocalId>)> {
+    use crate::ty::{SumSlot, Ty};
+
+    let table = ctx.witnesses.get(vtable)?;
+    let inner_l = match value {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+        _ => return None,
+    };
+    let d = body.locals.get(inner_l as usize)?;
+    if d.cell || d.ty.is_opt() || d.ty != table.receiver {
+        return None;
+    }
+    let copied_inner = Operand::Copy(Place::Local(inner_l));
+    match &table.receiver {
+        Ty::Unknown => Some((RValue::Use(copied_inner), Vec::new())),
+        Ty::Class(_) | Ty::Shape(_) => {
+            let (SumSlot::Desc, tag) = ctx.desc_slot? else { return None };
+            Some((
+                RValue::SumNew {
+                    tag,
+                    slot: SumSlot::Desc,
+                    value: copied_inner,
+                    desc: Some(table.receiver.clone()),
+                    on_stack: false,
+                },
+                Vec::new(),
+            ))
+        }
+        Ty::Str => {
+            let (slot, tag) = ctx.str_slot?;
+            Some((
+                RValue::SumNew { tag, slot, value: copied_inner, desc: None, on_stack: false },
+                Vec::new(),
+            ))
+        }
+        Ty::Iface(_) => {
+            if let Some(res) = resolve_iface_erasure(
+                body,
+                ctx,
+                value,
+                arm_pos,
+                def_count,
+                def_pos,
+                iface_defs,
+                copy_defs,
+            ) {
+                return Some(res);
+            }
+            Some((
+                RValue::Call {
+                    func: Callee::Runtime("ts_iface_value"),
+                    args: vec![copied_inner],
+                },
+                Vec::new(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Elide multi-arm join locals of type `Ty::Iface(_)` whose sole read in the
+/// body is a single `ts_iface_value(join_local)` call by redirecting every
+/// defining arm into a fresh `Ty::Unknown` local, erasing `IfaceNew` arms
+/// directly without allocating a `TsIface` wrapper.
+fn elide_multi_arm_iface_value(
+    body: &mut Body,
+    ctx: &ElideCtx<'_>,
+    prune_candidates: &mut HashSet<LocalId>,
+) -> bool {
+    let mut changed = false;
+    for _ in 0..64 {
+        if !elide_multi_arm_iface_value_step(body, ctx, prune_candidates) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn elide_multi_arm_iface_value_step(
+    body: &mut Body,
+    ctx: &ElideCtx<'_>,
+    prune_candidates: &mut HashSet<LocalId>,
+) -> bool {
+    use crate::ty::{Repr, Ty};
+
+    let mut has_ts_iface_value = false;
+    let mut has_iface_new = false;
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(_), RValue::IfaceNew { .. }) => {
+                    has_iface_new = true;
+                }
+                StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_iface_value"), args })
+                | StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_iface_value"), args })
+                    if args.len() == 1 =>
+                {
+                    has_ts_iface_value = true;
+                }
+                _ => {}
+            }
+        }
+        if let Term::Call { func: Callee::Runtime("ts_iface_value"), args, .. } = &blk.term
+            && args.len() == 1
+        {
+            has_ts_iface_value = true;
+        }
+    }
+    if !has_ts_iface_value || !has_iface_new {
+        return false;
+    }
+
+    let (def_count, is_param, def_pos) = compute_effective_defs(body);
+    let mut iface_defs: HashMap<LocalId, (MirPos, Operand, String)> = HashMap::default();
+    let mut copy_defs: HashMap<LocalId, (MirPos, LocalId)> = HashMap::default();
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        let bb = bb_idx as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            if is_param[*l as usize]
+                || def_count[*l as usize] != 1
+                || body.locals[*l as usize].cell
+            {
+                continue;
+            }
+            let pos = MirPos { bb, stmt: si };
+            match rv {
+                RValue::IfaceNew { value, vtable, .. } => {
+                    iface_defs.insert(*l, (pos, value.clone(), vtable.clone()));
+                }
+                RValue::Use(
+                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                ) => {
+                    copy_defs.insert(*l, (pos, *src));
+                }
+                _ => {}
+            }
+        }
+    }
+    let reads = count_local_reads(body);
+
+    enum JoinStmtEdit {
+        StmtReplace(usize, usize, RValue),
+        StmtWrapTemp(usize, usize),
+        UseAssign(usize, usize),
+        UseEval(usize, usize),
+    }
+
+    let mut sites: Vec<(UnboxUseSite, Operand, MirPos)> = Vec::new();
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        let bb = bb_idx as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            match &st.kind {
+                StmtKind::Assign(
+                    _,
+                    RValue::Call { func: Callee::Runtime("ts_iface_value"), args },
+                ) if args.len() == 1 => {
+                    sites.push((
+                        UnboxUseSite::Assign(bb_idx, si),
+                        args[0].clone(),
+                        MirPos { bb, stmt: si },
+                    ));
+                }
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime("ts_iface_value"),
+                    args,
+                }) if args.len() == 1 => {
+                    sites.push((
+                        UnboxUseSite::Eval(bb_idx, si),
+                        args[0].clone(),
+                        MirPos { bb, stmt: si },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Term::Call { func: Callee::Runtime("ts_iface_value"), args, .. } = &blk.term
+            && args.len() == 1
+        {
+            sites.push((
+                UnboxUseSite::Term(bb_idx),
+                args[0].clone(),
+                MirPos { bb, stmt: usize::MAX },
+            ));
+        }
+    }
+
+    for (use_site, arg, use_pos) in sites {
+        let arg_l = match arg {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => l,
+            _ => continue,
+        };
+        let mut chain: Vec<(LocalId, MirPos)> = Vec::new();
+        let mut cur = arg_l;
+        let mut seen: HashSet<LocalId> = HashSet::default();
+        let mut chain_ok = true;
+        for _ in 0..16 {
+            if !seen.insert(cur) {
+                chain_ok = false;
+                break;
+            }
+            if def_count.get(cur as usize).copied().unwrap_or(0) > 1 {
+                break;
+            }
+            let Some(&(c_pos, src)) = copy_defs.get(&cur) else {
+                chain_ok = false;
+                break;
+            };
+            if reads.get(cur as usize).copied() != Some(1)
+                || body
+                    .locals
+                    .get(cur as usize)
+                    .is_none_or(|d| d.cell || d.boxed || d.borrows.is_some())
+            {
+                chain_ok = false;
+                break;
+            }
+            chain.push((cur, c_pos));
+            cur = src;
+        }
+        if !chain_ok {
+            continue;
+        }
+        let join_l = cur;
+        if def_count.get(join_l as usize).copied().unwrap_or(0) <= 1
+            || is_param.get(join_l as usize).copied().unwrap_or(true)
+            || body.argc == Some(join_l)
+            || reads.get(join_l as usize).copied() != Some(1)
+        {
+            continue;
+        }
+        let Some(join_decl) = body.locals.get(join_l as usize) else { continue };
+        if join_decl.cell
+            || join_decl.boxed
+            || join_decl.borrows.is_some()
+            || join_decl.drop_flag.is_some()
+            || join_decl.region.is_some()
+            || join_decl.pinned
+            || !matches!(join_decl.ty, Ty::Iface(_))
+        {
+            continue;
+        }
+
+        let mut def_positions: Vec<MirPos> = Vec::new();
+        let mut stmt_edits: Vec<JoinStmtEdit> = Vec::new();
+        let mut term_wraps: Vec<usize> = Vec::new();
+        let mut involved: Vec<LocalId> = Vec::new();
+        let mut elided_any = false;
+        let mut bad = false;
+
+        for (bb_idx, blk) in body.blocks.iter().enumerate() {
+            let bb = bb_idx as BlockId;
+            for (si, st) in blk.stmts.iter().enumerate() {
+                let (_, w) = statement_effects(&st.kind);
+                if w != Some(join_l) {
+                    continue;
+                }
+                let arm_pos = MirPos { bb, stmt: si };
+                if arm_pos == use_pos {
+                    bad = true;
+                    break;
+                }
+                def_positions.push(arm_pos);
+                let StmtKind::Assign(Place::Local(_), rv) = &st.kind else {
+                    bad = true;
+                    break;
+                };
+                match rv {
+                    RValue::Use(Operand::Const(Const::Undef)) => {
+                        stmt_edits.push(JoinStmtEdit::StmtReplace(
+                            bb_idx,
+                            si,
+                            RValue::Use(Operand::Const(Const::Undef)),
+                        ));
+                    }
+                    RValue::IfaceNew { value, vtable, .. } => {
+                        if let Some((new_rv, inv)) = erasure_for_direct_iface_new(
+                            body,
+                            ctx,
+                            value,
+                            vtable,
+                            arm_pos,
+                            &def_count,
+                            &def_pos,
+                            &iface_defs,
+                            &copy_defs,
+                        ) {
+                            elided_any = true;
+                            involved.extend(inv);
+                            stmt_edits.push(JoinStmtEdit::StmtReplace(bb_idx, si, new_rv));
+                        } else {
+                            stmt_edits.push(JoinStmtEdit::StmtWrapTemp(bb_idx, si));
+                        }
+                    }
+                    RValue::Use(
+                        op @ (Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))),
+                    ) => {
+                        if let Some((new_rv, inv)) = resolve_iface_erasure(
+                            body,
+                            ctx,
+                            op,
+                            arm_pos,
+                            &def_count,
+                            &def_pos,
+                            &iface_defs,
+                            &copy_defs,
+                        ) {
+                            elided_any = true;
+                            involved.extend(inv);
+                            stmt_edits.push(JoinStmtEdit::StmtReplace(bb_idx, si, new_rv));
+                        } else if *src != join_l
+                            && body.locals.get(*src as usize).is_some_and(|d| {
+                                !d.cell && !d.boxed && matches!(d.ty, Ty::Iface(_))
+                            })
+                        {
+                            stmt_edits.push(JoinStmtEdit::StmtReplace(
+                                bb_idx,
+                                si,
+                                RValue::Call {
+                                    func: Callee::Runtime("ts_iface_value"),
+                                    args: vec![Operand::Copy(Place::Local(*src))],
+                                },
+                            ));
+                        } else {
+                            stmt_edits.push(JoinStmtEdit::StmtWrapTemp(bb_idx, si));
+                        }
+                    }
+                    _ => {
+                        stmt_edits.push(JoinStmtEdit::StmtWrapTemp(bb_idx, si));
+                    }
+                }
+            }
+            if bad {
+                break;
+            }
+            if terminator_writes(&blk.term) == Some(join_l) {
+                let arm_pos = MirPos { bb, stmt: usize::MAX };
+                if arm_pos == use_pos {
+                    bad = true;
+                    break;
+                }
+                def_positions.push(arm_pos);
+                term_wraps.push(bb_idx);
+            }
+        }
+        if bad || !elided_any || def_positions.is_empty() {
+            continue;
+        }
+
+        if let Some(&(_, c_last_pos)) = chain.last() {
+            let mut prev = c_last_pos;
+            let mut ok = true;
+            for &(_, c_pos) in chain.iter().rev().skip(1) {
+                if !cfg_dominates(body, prev, c_pos)
+                    || clobbers_between(body, c_pos, use_pos, c_pos, prev)
+                {
+                    ok = false;
+                    break;
+                }
+                prev = c_pos;
+            }
+            if !ok
+                || !cfg_dominates(body, prev, use_pos)
+                || def_positions.iter().any(|&dpos| {
+                    clobbers_between(body, c_last_pos, use_pos, c_last_pos, dpos)
+                })
+            {
+                continue;
+            }
+        }
+
+        // Apply rewrite for `join_l` -> fresh `u_fresh: Ty::Unknown`.
+        let join_ty = body.locals[join_l as usize].ty.clone();
+        let u_fresh = body.new_local(Ty::Unknown, Repr::F64, None);
+
+        match use_site {
+            UnboxUseSite::Assign(bb_idx, si) => {
+                stmt_edits.push(JoinStmtEdit::UseAssign(bb_idx, si));
+            }
+            UnboxUseSite::Eval(bb_idx, si) => {
+                stmt_edits.push(JoinStmtEdit::UseEval(bb_idx, si));
+            }
+            UnboxUseSite::Term(bb_idx) => {
+                let blk = &mut body.blocks[bb_idx];
+                let old = std::mem::replace(&mut blk.term, Term::Unreachable);
+                if let Term::Call { dest, ret, .. } = old {
+                    if let Some(place) = dest {
+                        blk.stmts.push(Stmt::new(
+                            StmtKind::Assign(
+                                place,
+                                RValue::Use(Operand::Copy(Place::Local(u_fresh))),
+                            ),
+                            blk.span,
+                        ));
+                    }
+                    blk.term = Term::Goto(ret);
+                }
+            }
+        }
+
+        let edit_key = |e: &JoinStmtEdit| match e {
+            JoinStmtEdit::StmtReplace(bb, si, _)
+            | JoinStmtEdit::StmtWrapTemp(bb, si)
+            | JoinStmtEdit::UseAssign(bb, si)
+            | JoinStmtEdit::UseEval(bb, si) => (*bb, *si),
+        };
+        stmt_edits.sort_by_key(|a| std::cmp::Reverse(edit_key(a)));
+        for edit in stmt_edits {
+            match edit {
+                JoinStmtEdit::StmtReplace(bb_idx, si, new_rv) => {
+                    body.blocks[bb_idx].stmts[si].kind =
+                        StmtKind::Assign(Place::Local(u_fresh), new_rv);
+                }
+                JoinStmtEdit::StmtWrapTemp(bb_idx, si) => {
+                    let tmp_w = body.new_temp(join_ty.clone(), Repr::F64);
+                    let span = body.blocks[bb_idx].stmts[si].span;
+                    if let StmtKind::Assign(place, _) = &mut body.blocks[bb_idx].stmts[si].kind {
+                        *place = Place::Local(tmp_w);
+                    }
+                    body.blocks[bb_idx].stmts.insert(
+                        si + 1,
+                        Stmt::new(
+                            StmtKind::Assign(
+                                Place::Local(u_fresh),
+                                RValue::Call {
+                                    func: Callee::Runtime("ts_iface_value"),
+                                    args: vec![Operand::Copy(Place::Local(tmp_w))],
+                                },
+                            ),
+                            span,
+                        ),
+                    );
+                }
+                JoinStmtEdit::UseAssign(bb_idx, si) => {
+                    if let StmtKind::Assign(_, rv) = &mut body.blocks[bb_idx].stmts[si].kind {
+                        *rv = RValue::Use(Operand::Copy(Place::Local(u_fresh)));
+                    }
+                }
+                JoinStmtEdit::UseEval(bb_idx, si) => {
+                    body.blocks[bb_idx].stmts.remove(si);
+                }
+            }
+        }
+
+        for bb_idx in term_wraps {
+            let tmp_w = body.new_temp(join_ty.clone(), Repr::F64);
+            let span = body.blocks[bb_idx].span;
+            let orig_ret = match &body.blocks[bb_idx].term {
+                Term::Call { ret, .. } | Term::Await { ret, .. } => *ret,
+                _ => continue,
+            };
+            let tramp = body.new_block();
+            body.blocks[tramp as usize].span = span;
+            body.blocks[tramp as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_fresh),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_iface_value"),
+                        args: vec![Operand::Copy(Place::Local(tmp_w))],
+                    },
+                ),
+                span,
+            ));
+            body.blocks[tramp as usize].term = Term::Goto(orig_ret);
+            match &mut body.blocks[bb_idx].term {
+                Term::Call { dest, ret, .. } | Term::Await { dest, ret, .. } => {
+                    *dest = Some(Place::Local(tmp_w));
+                    *ret = tramp;
+                }
+                _ => {}
+            }
+        }
+
+        for blk in &mut body.blocks {
+            for st in &mut blk.stmts {
+                match &mut st.kind {
+                    StmtKind::StorageLive(l) | StmtKind::StorageDead(l) if *l == join_l => {
+                        *l = u_fresh;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Prune dead copy chain immediately so `join_l` has zero remaining reads.
+        if !chain.is_empty() {
+            let chain_set: HashSet<LocalId> = chain.iter().map(|&(cl, _)| cl).collect();
+            prune_candidates.extend(chain_set.iter().copied());
+            loop {
+                let cur_reads = count_local_reads(body);
+                let mut removed = false;
+                for blk in &mut body.blocks {
+                    blk.stmts.retain(|st| {
+                        if let StmtKind::Assign(Place::Local(l), RValue::Use(_)) = &st.kind
+                            && chain_set.contains(l)
+                            && cur_reads.get(*l as usize).copied() == Some(0)
+                        {
+                            removed = true;
+                            return false;
+                        }
+                        true
+                    });
+                }
+                if !removed {
+                    break;
+                }
+            }
+        }
+        prune_candidates.extend(involved);
+        return true;
+    }
+
+    false
 }
 
 fn elide_iface_value_body(
@@ -5780,8 +6610,6 @@ fn elide_iface_value_body(
 ) -> (HashSet<String>, HashMap<String, SlotSpecKey>) {
     use crate::ty::{Repr, SumSlot, Ty};
 
-    let desc_slot = ctx.desc_slot;
-    let str_slot = ctx.str_slot;
     let witnesses = ctx.witnesses;
     let direct_witness_index = ctx.direct_witness_index;
     let classes = ctx.classes;
@@ -5958,7 +6786,11 @@ fn elide_iface_value_body(
             }
         }
     }
-    if !has_view_or_recast && !has_unbox_call && iface_defs.is_empty() {
+    if !has_view_or_recast
+        && !has_unbox_call
+        && iface_defs.is_empty()
+        && !(iface_new_count > 0 && has_iface_value)
+    {
         return (needed_unwraps, needed_slots);
     }
 
@@ -5967,15 +6799,16 @@ fn elide_iface_value_body(
     let mut any_collapsed = false;
 
     // 1. Collapse nested `IfaceNew(IfaceNew(x, vt1), vt2)` (including chains of
-    // depth 2+) into `IfaceNew(x, direct_vt)` before view/recast folding and
-    // erasure elision so downstream passes immediately see the unwrapped receiver.
+    // depth 2+) into `IfaceNew(x, direct_vt)` or identity `Use(orig)` before
+    // view/recast folding and erasure elision so downstream passes immediately
+    // see the unwrapped receiver.
     if iface_new_count >= 2 {
         any_collapsed |= collapse_nested_iface_new(
             body,
             &def_count,
             &def_pos,
             &mut iface_defs,
-            &copy_defs,
+            &mut copy_defs,
             witnesses,
             direct_witness_index,
             &mut prune_candidates,
@@ -6388,7 +7221,7 @@ fn elide_iface_value_body(
                 &def_count,
                 &def_pos,
                 &mut iface_defs,
-                &copy_defs,
+                &mut copy_defs,
                 witnesses,
                 direct_witness_index,
                 &mut prune_candidates,
@@ -6550,7 +7383,7 @@ fn elide_iface_value_body(
                 &def_count,
                 &def_pos,
                 &mut iface_defs,
-                &copy_defs,
+                &mut copy_defs,
                 witnesses,
                 direct_witness_index,
                 &mut prune_candidates,
@@ -6571,153 +7404,17 @@ fn elide_iface_value_body(
     let mut claimed_unbox: HashSet<LocalId> = HashSet::default();
 
     if has_iface_value {
-
         let resolve_erasure = |arg: &Operand, use_pos: MirPos| -> Option<(RValue, Vec<LocalId>)> {
-            let mut cur = match arg {
-                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
-                _ => return None,
-            };
-            let mut cur_use = use_pos;
-            let mut seen: HashSet<LocalId> = HashSet::default();
-            let mut involved: Vec<LocalId> = Vec::new();
-            let mut last_iface_inner: Option<LocalId> = None;
-
-            for _depth in 0..8 {
-                let mut chain: Vec<(LocalId, MirPos)> = Vec::new();
-                let mut found_iface = false;
-                for _ in 0..16 {
-                    if !seen.insert(cur) {
-                        break;
-                    }
-                    if iface_defs.contains_key(&cur) {
-                        found_iface = true;
-                        break;
-                    }
-                    let Some(&(c_pos, src)) = copy_defs.get(&cur) else {
-                        break;
-                    };
-                    chain.push((cur, c_pos));
-                    cur = src;
-                }
-                if !found_iface {
-                    break;
-                }
-                let Some((w_pos, inner_op, vtable)) = iface_defs.get(&cur) else {
-                    break;
-                };
-                let w_pos = *w_pos;
-
-                // Verify dominance along `w_pos -> chain.last -> ... -> chain[0] -> cur_use`
-                // and that no copy in the chain can observe a re-executed `w_pos` before `use_pos`.
-                let mut prev = w_pos;
-                let mut ok = true;
-                for &(_, c_pos) in chain.iter().rev() {
-                    if !cfg_dominates(body, prev, c_pos)
-                        || clobbers_between(body, c_pos, use_pos, c_pos, w_pos)
-                    {
-                        ok = false;
-                        break;
-                    }
-                    prev = c_pos;
-                }
-                if !ok || !cfg_dominates(body, prev, cur_use) {
-                    break;
-                }
-
-                let inner_l = match inner_op {
-                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
-                    _ => break,
-                };
-                if body.locals.get(inner_l as usize).is_none_or(|d| d.cell)
-                    || def_count.get(inner_l as usize).copied() != Some(1)
-                {
-                    break;
-                }
-                if let Some(inner_pos) = def_pos[inner_l as usize]
-                    && (!cfg_dominates(body, inner_pos, w_pos)
-                        || clobbers_between(body, w_pos, use_pos, w_pos, inner_pos))
-                {
-                    break;
-                }
-
-                let Some(table) = witnesses.get(vtable) else {
-                    break;
-                };
-                let inner_ty = &body.locals[inner_l as usize].ty;
-                if inner_ty.is_opt() || *inner_ty != table.receiver {
-                    break;
-                }
-                let copied_inner = Operand::Copy(Place::Local(inner_l));
-                match &table.receiver {
-                    Ty::Unknown => {
-                        involved.push(cur);
-                        for (cl, _) in chain {
-                            involved.push(cl);
-                        }
-                        return Some((RValue::Use(copied_inner), involved));
-                    }
-                    Ty::Class(_) | Ty::Shape(_) => {
-                        let Some((SumSlot::Desc, tag)) = desc_slot else {
-                            break;
-                        };
-                        involved.push(cur);
-                        for (cl, _) in chain {
-                            involved.push(cl);
-                        }
-                        return Some((
-                            RValue::SumNew {
-                                tag,
-                                slot: SumSlot::Desc,
-                                value: copied_inner,
-                                desc: Some(table.receiver.clone()),
-                                on_stack: false,
-                            },
-                            involved,
-                        ));
-                    }
-                    Ty::Str => {
-                        let Some((slot, tag)) = str_slot else {
-                            break;
-                        };
-                        involved.push(cur);
-                        for (cl, _) in chain {
-                            involved.push(cl);
-                        }
-                        return Some((
-                            RValue::SumNew {
-                                tag,
-                                slot,
-                                value: copied_inner,
-                                desc: None,
-                                on_stack: false,
-                            },
-                            involved,
-                        ));
-                    }
-                    Ty::Iface(_) => {
-                        // `w = IfaceNew { value: inner: Iface(_), .. }`:
-                        // `ts_iface_value(w)` unwraps `w` and calls `ts_iface_value(inner)`.
-                        // Peel this wrapper and keep chasing if `inner` is also an `IfaceNew`.
-                        involved.push(cur);
-                        for (cl, _) in chain {
-                            involved.push(cl);
-                        }
-                        last_iface_inner = Some(inner_l);
-                        cur = inner_l;
-                        cur_use = w_pos;
-                    }
-                    _ => break,
-                }
-            }
-
-            let inner_l = last_iface_inner?;
-            Some((
-                RValue::Call {
-                    func: Callee::Runtime("ts_iface_value"),
-                    args: vec![Operand::Copy(Place::Local(inner_l))],
-                },
-                involved,
-            ))
+            resolve_iface_erasure(
+                body,
+                ctx,
+                arg,
+                use_pos,
+                &def_count,
+                &def_pos,
+                &iface_defs,
+                &copy_defs,
+            )
         };
 
         let resolve_unbox_erasure =
@@ -7123,14 +7820,11 @@ fn elide_iface_value_body(
         prune_candidates.extend(pending.chain_locals);
     }
 
-    if !any_collapsed
-        && !any_slot_elided
-        && stmt_rewrites.is_empty()
-        && term_rewrites.is_empty()
-        && drop_evals.is_empty()
-    {
-        return (needed_unwraps, needed_slots);
-    }
+    let had_single_changes = any_collapsed
+        || any_slot_elided
+        || !stmt_rewrites.is_empty()
+        || !term_rewrites.is_empty()
+        || !drop_evals.is_empty();
 
     for (bb_idx, si, rv_opt) in stmt_rewrites {
         match rv_opt {
@@ -7168,6 +7862,16 @@ fn elide_iface_value_body(
             }
             blk.term = Term::Goto(ret);
         }
+    }
+
+    let any_multi_arm = if has_iface_value {
+        elide_multi_arm_iface_value(body, ctx, &mut prune_candidates)
+    } else {
+        false
+    };
+
+    if !had_single_changes && !any_multi_arm {
+        return (needed_unwraps, needed_slots);
     }
 
     // Fixed-point dead-code cleanup of any now-unused copy chain,
@@ -7471,10 +8175,15 @@ fn sweep_dead_global_loads(bodies: &mut [Body]) {
 /// Rewrite single-use `f = ts.unbox.fn.X(u); Callee::Closure(f)(args..., argc)`
 /// pairs into direct `ts.unknown.fn_call.<n_pos>.<js>(u, this_val, args...)`
 /// calls when a matching `ts.unknown.fn_call.<n_pos>.<js>` helper already
-/// exists and all arguments/returns are exact `Ty::Unknown`, avoiding the heap
-/// adapter allocation inside `ts.unbox.fn.X`.
-fn elide_unbox_fn_calls(bodies: &mut [Body]) {
-    use crate::ty::{Repr, Ty};
+/// exists, every argument can be widened cleanly to `Ty::Unknown`, and the
+/// return type is `Ty::Unknown` or `Ty::Void`, avoiding the heap adapter
+/// allocation inside `ts.unbox.fn.X`.
+fn elide_unbox_fn_calls(
+    bodies: &mut [Body],
+    a: &Analysis,
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+) {
+    use crate::ty::{Repr, SumSlot, Ty};
 
     let mut fn_call_helpers: HashMap<usize, (String, bool)> = HashMap::default();
     for body in bodies.iter() {
@@ -7519,7 +8228,45 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
         return;
     }
 
-    let mut fn_unboxers: HashMap<String, (usize, bool)> = HashMap::default();
+    let mut view_table_seen: HashSet<u32> = HashSet::default();
+    let mut view_missing_value: HashSet<u32> = HashSet::default();
+    for table in witnesses.values() {
+        if let Some(v) = table.view {
+            view_table_seen.insert(v);
+            if table.value.is_none() {
+                view_missing_value.insert(v);
+            }
+        }
+    }
+    let erased_views: HashSet<u32> = view_table_seen
+        .into_iter()
+        .filter(|v| !view_missing_value.contains(v))
+        .collect();
+
+    let null_slot = a.slot_of(&Ty::Unknown, &Ty::Null);
+    let bool_slot = a.slot_of(&Ty::Unknown, &Ty::Bool);
+    let num_slot = a.slot_of(&Ty::Unknown, &Ty::Num);
+    let str_slot = a.slot_of(&Ty::Unknown, &Ty::Str);
+    let desc_slot = a.slot_of(&Ty::Unknown, &Ty::Described);
+
+    let can_widen_ty = |ty: &Ty| -> bool {
+        match ty {
+            Ty::Unknown | Ty::Any | Ty::Undef => true,
+            Ty::Null => null_slot.is_some(),
+            Ty::Num | Ty::NumSet(_) => num_slot.is_some(),
+            Ty::Bool | Ty::BoolLit(_) => bool_slot.is_some(),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => str_slot.is_some(),
+            Ty::Array(e) if **e == Ty::Unknown => a.slot_of(&Ty::Unknown, ty).is_some(),
+            Ty::Dict(e) if **e == Ty::Unknown => a.slot_of(&Ty::Unknown, ty).is_some(),
+            Ty::Class(_) | Ty::Shape(_) | Ty::Fn(_) | Ty::Tuple(_) => {
+                desc_slot.is_some() && a.described.contains(ty)
+            }
+            Ty::Iface(v) => erased_views.contains(v),
+            _ => false,
+        }
+    };
+
+    let mut fn_unboxers: HashMap<String, (usize, bool, bool)> = HashMap::default();
     for body in bodies.iter() {
         let bare = body.name.trim_start_matches('@');
         if !bare.starts_with("ts.unbox.fn.") || body.params.len() != 1 {
@@ -7540,19 +8287,28 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
         if sig.construct
             || sig.rest
             || sig.any
-            || sig.ret != Ty::Unknown
-            || !sig.params.iter().all(|p| *p == Ty::Unknown)
-            || !sig.this_param.as_deref().is_none_or(|tp| matches!(tp, Ty::Unknown | Ty::Any))
+            || !matches!(sig.ret, Ty::Unknown | Ty::Void)
+            || !sig.params.iter().all(can_widen_ty)
+            || !sig.this_param.as_deref().is_none_or(can_widen_ty)
         {
             continue;
         }
         let n_pos = sig.params.len();
         if fn_call_helpers.contains_key(&n_pos) {
-            fn_unboxers.insert(bare.to_string(), (n_pos, sig.this_param.is_some()));
+            fn_unboxers.insert(
+                bare.to_string(),
+                (n_pos, sig.this_param.is_some(), sig.ret == Ty::Void),
+            );
         }
     }
     if fn_unboxers.is_empty() {
         return;
+    }
+
+    enum WidenPlan {
+        Direct(Operand),
+        IntNumToSum { src: LocalId, tag: u8, slot: SumSlot },
+        ViaRValue(RValue),
     }
 
     let is_unknown_arg = |body: &Body, op: &Operand| -> bool {
@@ -7572,12 +8328,168 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             other => other.clone(),
         }
     };
+    let widen_operand_to_unknown = |body: &Body, op: &Operand| -> Option<WidenPlan> {
+        match op {
+            Operand::Const(c) => match c {
+                Const::Undef => Some(WidenPlan::Direct(Operand::Const(Const::Undef))),
+                Const::Null => {
+                    let (slot, tag) = null_slot?;
+                    Some(WidenPlan::ViaRValue(RValue::SumNew {
+                        tag,
+                        slot,
+                        value: Operand::Const(Const::Null),
+                        desc: None,
+                        on_stack: false,
+                    }))
+                }
+                Const::Bool(b) => {
+                    let (slot, tag) = bool_slot?;
+                    Some(WidenPlan::ViaRValue(RValue::SumNew {
+                        tag,
+                        slot,
+                        value: Operand::Const(Const::Bool(*b)),
+                        desc: None,
+                        on_stack: false,
+                    }))
+                }
+                Const::F64(bits) => {
+                    let (slot, tag) = num_slot?;
+                    Some(WidenPlan::ViaRValue(RValue::SumNew {
+                        tag,
+                        slot,
+                        value: Operand::Const(Const::F64(*bits)),
+                        desc: None,
+                        on_stack: false,
+                    }))
+                }
+                Const::Int(n) => {
+                    let (slot, tag) = num_slot?;
+                    Some(WidenPlan::ViaRValue(RValue::SumNew {
+                        tag,
+                        slot,
+                        value: Operand::Const(Const::F64((*n as f64).to_bits())),
+                        desc: None,
+                        on_stack: false,
+                    }))
+                }
+                Const::Str(s) => {
+                    let (slot, tag) = str_slot?;
+                    Some(WidenPlan::ViaRValue(RValue::SumNew {
+                        tag,
+                        slot,
+                        value: Operand::Const(Const::Str(*s)),
+                        desc: None,
+                        on_stack: false,
+                    }))
+                }
+                _ => None,
+            },
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                let d = body.locals.get(*l as usize)?;
+                if d.cell || d.boxed {
+                    return None;
+                }
+                let repr = body.repr_of(*l);
+                let copied = Operand::Copy(Place::Local(*l));
+                match &d.ty {
+                    Ty::Unknown if repr == Repr::F64 => Some(WidenPlan::Direct(copied)),
+                    Ty::Undef => Some(WidenPlan::Direct(Operand::Const(Const::Undef))),
+                    Ty::Null => {
+                        let (slot, tag) = null_slot?;
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot,
+                            value: Operand::Const(Const::Null),
+                            desc: None,
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Num | Ty::NumSet(_) => {
+                        let (slot, tag) = num_slot?;
+                        match repr {
+                            Repr::F64 => Some(WidenPlan::ViaRValue(RValue::SumNew {
+                                tag,
+                                slot,
+                                value: copied,
+                                desc: None,
+                                on_stack: false,
+                            })),
+                            Repr::Int => Some(WidenPlan::IntNumToSum { src: *l, tag, slot }),
+                        }
+                    }
+                    Ty::Bool | Ty::BoolLit(_) if repr == Repr::Int => {
+                        let (slot, tag) = bool_slot?;
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot,
+                            value: copied,
+                            desc: None,
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                        let (slot, tag) = str_slot?;
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot,
+                            value: copied,
+                            desc: None,
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Array(e) if **e == Ty::Unknown => {
+                        let (slot, tag) = a.slot_of(&Ty::Unknown, &d.ty)?;
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot,
+                            value: copied,
+                            desc: None,
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Dict(e) if **e == Ty::Unknown => {
+                        let (slot, tag) = a.slot_of(&Ty::Unknown, &d.ty)?;
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot,
+                            value: copied,
+                            desc: None,
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Class(_) | Ty::Shape(_) | Ty::Fn(_) | Ty::Tuple(_)
+                        if a.described.contains(&d.ty) =>
+                    {
+                        let (SumSlot::Desc, tag) = desc_slot? else { return None };
+                        Some(WidenPlan::ViaRValue(RValue::SumNew {
+                            tag,
+                            slot: SumSlot::Desc,
+                            value: copied,
+                            desc: Some(d.ty.clone()),
+                            on_stack: false,
+                        }))
+                    }
+                    Ty::Iface(v) if erased_views.contains(v) => Some(WidenPlan::ViaRValue(
+                        RValue::Call {
+                            func: Callee::Runtime("ts_iface_value"),
+                            args: vec![copied],
+                        },
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    };
 
     struct PendingFnElision {
+        w_l: LocalId,
         use_site: UnboxUseSite,
         w_pos: MirPos,
         helper_name: String,
-        new_args: Vec<Operand>,
+        input: Operand,
+        arg_plans: Vec<WidenPlan>,
+        needs_discard_dest: bool,
         chain_locals: Vec<LocalId>,
     }
 
@@ -7715,7 +8627,7 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             if claimed.contains(&cur) {
                 return None;
             }
-            let &(n_pos, has_this) = fn_unboxers.get(bare_name)?;
+            let &(n_pos, has_this, ret_is_void) = fn_unboxers.get(bare_name)?;
             let (helper_name, _) = fn_call_helpers.get(&n_pos)?;
 
             let expected_args = usize::from(has_this) + n_pos + 1;
@@ -7728,19 +8640,21 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             if *argc != n_pos as i64 {
                 return None;
             }
-            if let Some(d) = dest {
-                let Place::Local(dl) = d else {
-                    return None;
-                };
-                if !body.locals.get(*dl as usize).is_some_and(|decl| {
-                    decl.ty == Ty::Unknown
-                        && body.repr_of(*dl) == Repr::F64
-                        && !decl.cell
-                        && !decl.boxed
-                }) {
-                    return None;
+            let needs_discard_dest = match dest {
+                None => true,
+                Some(Place::Local(dl)) if !ret_is_void => {
+                    if !body.locals.get(*dl as usize).is_some_and(|decl| {
+                        decl.ty == Ty::Unknown
+                            && body.repr_of(*dl) == Repr::F64
+                            && !decl.cell
+                            && !decl.boxed
+                    }) {
+                        return None;
+                    }
+                    false
                 }
-            }
+                Some(_) => return None,
+            };
 
             let mut chain_set: HashSet<LocalId> = HashSet::default();
             chain_set.insert(cur);
@@ -7770,10 +8684,10 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             } else {
                 (&undef, &args[..n_pos])
             };
-            if !is_unknown_arg(body, this_arg)
-                || !pos_args.iter().all(|a| is_unknown_arg(body, a))
-            {
-                return None;
+            let mut arg_plans = Vec::with_capacity(1 + n_pos);
+            arg_plans.push(widen_operand_to_unknown(body, this_arg)?);
+            for a_op in pos_args {
+                arg_plans.push(widen_operand_to_unknown(body, a_op)?);
             }
 
             let w_pos = *w_pos;
@@ -7807,19 +8721,17 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
                 }
             }
 
-            let mut new_args = Vec::with_capacity(2 + n_pos);
-            new_args.push(as_copy(input));
-            new_args.push(as_copy(this_arg));
-            new_args.extend(pos_args.iter().map(as_copy));
-
             let chain_locals: Vec<LocalId> = chain.into_iter().map(|(cl, _)| cl).collect();
             Some((
                 cur,
                 PendingFnElision {
+                    w_l: cur,
                     use_site,
                     w_pos,
                     helper_name: helper_name.clone(),
-                    new_args,
+                    input: as_copy(input),
+                    arg_plans,
+                    needs_discard_dest,
                     chain_locals,
                 },
             ))
@@ -7877,47 +8789,129 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             continue;
         }
 
-        let mut drop_stmts: HashSet<(usize, usize)> = HashSet::default();
+        // Neutralize every `ts.unbox.fn.*` site in place first (zero index shifts)
+        // so subsequent descending `(use_bb, use_si)` widening splices never
+        // invalidate any earlier statement index.
         let mut prune_candidates: HashSet<LocalId> = HashSet::default();
-        for item in pending {
+        for item in &pending {
             if item.w_pos.stmt == usize::MAX {
                 let blk = &mut body.blocks[item.w_pos.bb as usize];
                 if let Term::Call { ret, .. } = blk.term {
                     blk.term = Term::Goto(ret);
                 }
             } else {
-                drop_stmts.insert((item.w_pos.bb as usize, item.w_pos.stmt));
+                body.blocks[item.w_pos.bb as usize].stmts[item.w_pos.stmt].kind =
+                    StmtKind::Assign(
+                        Place::Local(item.w_l),
+                        RValue::Use(Operand::Const(Const::Undef)),
+                    );
+                prune_candidates.insert(item.w_l);
             }
-            match item.use_site {
-                UnboxUseSite::Assign(bb_idx, si) | UnboxUseSite::Eval(bb_idx, si) => {
-                    match &mut body.blocks[bb_idx].stmts[si].kind {
-                        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => {
-                            *rv = RValue::Call {
-                                func: Callee::Static(item.helper_name),
-                                args: item.new_args,
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                UnboxUseSite::Term(bb_idx) => {
-                    if let Term::Call { func, args, .. } = &mut body.blocks[bb_idx].term {
-                        *func = Callee::Static(item.helper_name);
-                        *args = item.new_args;
-                    }
-                }
-            }
-            prune_candidates.extend(item.chain_locals);
+            prune_candidates.extend(item.chain_locals.iter().copied());
         }
 
-        if !drop_stmts.is_empty() {
-            for (bb_idx, blk) in body.blocks.iter_mut().enumerate() {
-                let mut idx = 0usize;
-                blk.stmts.retain(|_| {
-                    let keep = !drop_stmts.contains(&(bb_idx, idx));
-                    idx += 1;
-                    keep
-                });
+        let use_key = |u: &UnboxUseSite| match *u {
+            UnboxUseSite::Assign(bb, si) | UnboxUseSite::Eval(bb, si) => (bb, si),
+            UnboxUseSite::Term(bb) => (bb, usize::MAX),
+        };
+        pending.sort_by_key(|a| std::cmp::Reverse(use_key(&a.use_site)));
+
+        for item in pending {
+            let span = match item.use_site {
+                UnboxUseSite::Assign(bb_idx, si) | UnboxUseSite::Eval(bb_idx, si) => {
+                    body.blocks[bb_idx].stmts[si].span
+                }
+                UnboxUseSite::Term(bb_idx) => body.blocks[bb_idx].span,
+            };
+            let mut widen_stmts: Vec<Stmt> = Vec::new();
+            let mut new_args: Vec<Operand> = Vec::with_capacity(1 + item.arg_plans.len());
+            new_args.push(item.input);
+            for plan in item.arg_plans {
+                match plan {
+                    WidenPlan::Direct(op) => new_args.push(op),
+                    WidenPlan::IntNumToSum { src, tag, slot } => {
+                        let f_tmp = body.new_temp(Ty::Num, Repr::F64);
+                        let u_tmp = body.new_temp(Ty::Unknown, Repr::F64);
+                        widen_stmts.push(Stmt::new(
+                            StmtKind::Assign(
+                                Place::Local(f_tmp),
+                                RValue::Cast {
+                                    op: CastOp::IntToF64,
+                                    val: Operand::Copy(Place::Local(src)),
+                                },
+                            ),
+                            span,
+                        ));
+                        widen_stmts.push(Stmt::new(
+                            StmtKind::Assign(
+                                Place::Local(u_tmp),
+                                RValue::SumNew {
+                                    tag,
+                                    slot,
+                                    value: Operand::Copy(Place::Local(f_tmp)),
+                                    desc: None,
+                                    on_stack: false,
+                                },
+                            ),
+                            span,
+                        ));
+                        new_args.push(Operand::Copy(Place::Local(u_tmp)));
+                    }
+                    WidenPlan::ViaRValue(rv) => {
+                        let u_tmp = body.new_temp(Ty::Unknown, Repr::F64);
+                        widen_stmts.push(Stmt::new(
+                            StmtKind::Assign(Place::Local(u_tmp), rv),
+                            span,
+                        ));
+                        new_args.push(Operand::Copy(Place::Local(u_tmp)));
+                    }
+                }
+            }
+            let discard_dest = item
+                .needs_discard_dest
+                .then(|| Place::Local(body.new_temp(Ty::Unknown, Repr::F64)));
+
+            match item.use_site {
+                UnboxUseSite::Assign(bb_idx, si) => {
+                    let inserted = widen_stmts.len();
+                    if inserted > 0 {
+                        body.blocks[bb_idx].stmts.splice(si..si, widen_stmts);
+                    }
+                    if let StmtKind::Assign(_, rv) =
+                        &mut body.blocks[bb_idx].stmts[si + inserted].kind
+                    {
+                        *rv = RValue::Call {
+                            func: Callee::Static(item.helper_name),
+                            args: new_args,
+                        };
+                    }
+                }
+                UnboxUseSite::Eval(bb_idx, si) => {
+                    let inserted = widen_stmts.len();
+                    if inserted > 0 {
+                        body.blocks[bb_idx].stmts.splice(si..si, widen_stmts);
+                    }
+                    let call = RValue::Call {
+                        func: Callee::Static(item.helper_name),
+                        args: new_args,
+                    };
+                    body.blocks[bb_idx].stmts[si + inserted].kind = match discard_dest {
+                        Some(d) => StmtKind::Assign(d, call),
+                        None => StmtKind::Eval(call),
+                    };
+                }
+                UnboxUseSite::Term(bb_idx) => {
+                    if !widen_stmts.is_empty() {
+                        body.blocks[bb_idx].stmts.extend(widen_stmts);
+                    }
+                    if let Term::Call { func, args, dest, .. } = &mut body.blocks[bb_idx].term {
+                        *func = Callee::Static(item.helper_name);
+                        *args = new_args;
+                        if let Some(d) = discard_dest {
+                            *dest = Some(d);
+                        }
+                    }
+                }
             }
         }
 
@@ -7959,7 +8953,7 @@ pub fn run(
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let t0 = std::time::Instant::now();
     elide_iface_value(bodies, a, witnesses);
-    elide_unbox_fn_calls(bodies);
+    elide_unbox_fn_calls(bodies, a, witnesses);
     sweep_dead_global_loads(bodies);
     let view = LayoutView::new(a, bodies, witnesses);
     let rests = read_rests(bodies);
@@ -11998,7 +12992,7 @@ mod tests {
         caller.blocks[cbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
 
         let mut bodies = vec![helper, unbox_fn, caller];
-        elide_unbox_fn_calls(&mut bodies);
+        elide_unbox_fn_calls(&mut bodies, &Analysis::default(), &BTreeMap::new());
 
         assert!(crate::verify::verify(&bodies[2]).is_ok());
         assert_eq!(bodies[2].blocks[0].stmts.len(), 1);
@@ -12017,6 +13011,493 @@ mod tests {
                         Operand::Copy(Place::Local(arg0)),
                     ] if *fn_arg == u && *arg0 == a0
                 )
+        ));
+    }
+
+    #[test]
+    fn unbox_view_slot_handles_fallback_pad_with_term_call_unwinds() {
+        use crate::ty::SumSlot;
+
+        let shape0 = Ty::Shape(0);
+        let mut analysis = Analysis::default();
+        analysis.described.push(shape0.clone());
+        let (SumSlot::Desc, desc_tag) =
+            analysis.slot_of(&Ty::Unknown, &Ty::Described).expect("unknown desc slot")
+        else {
+            panic!("expected Desc slot");
+        };
+
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            "vt.1.shape_0".into(),
+            WitnessTable {
+                receiver: shape0.clone(),
+                value: Some("vt.value.0".into()),
+                entries: vec![Some("vt.get.0".into())],
+                properties: Vec::new(),
+                view: Some(1),
+            },
+        );
+        witnesses.insert(
+            "vt.1.unknown".into(),
+            WitnessTable {
+                receiver: Ty::Unknown,
+                value: Some("vt.value.unk".into()),
+                entries: vec![Some("vt.get.unk".into())],
+                properties: Vec::new(),
+                view: Some(1),
+            },
+        );
+
+        let mut vt_get_0 = Body::new("vt.get.0".into(), (Ty::Unknown, Repr::F64));
+        let vg_recv = vt_get_0.new_local(shape0.clone(), Repr::F64, None);
+        let vg_arg = vt_get_0.new_local(Ty::Unknown, Repr::F64, None);
+        let vg_argc = vt_get_0.new_local(Ty::Num, Repr::Int, None);
+        vt_get_0.params.extend([vg_recv, vg_arg, vg_argc]);
+        let vg_bb = vt_get_0.new_block();
+        vt_get_0.blocks[vg_bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(vg_arg))));
+
+        // Compiler-generated `ts.unbox.view.0` with `fallback_pad: Some(bb_pad)`.
+        let mut unbox = Body::new("ts.unbox.view.0".into(), (Ty::Iface(1), Repr::F64));
+        let p0 = unbox.new_local(Ty::Unknown, Repr::F64, None);
+        unbox.params.push(p0);
+        let out = unbox.new_local(Ty::Iface(1), Repr::F64, None);
+        let is_sh = unbox.new_local(Ty::Bool, Repr::Int, None);
+        let is_self = unbox.new_local(Ty::Bool, Repr::Int, None);
+        let got_sh = unbox.new_local(shape0.clone(), Repr::F64, None);
+        let got_self = unbox.new_local(Ty::Iface(1), Repr::F64, None);
+
+        let bb0 = unbox.new_block();
+        let bb_sh = unbox.new_block();
+        let bb_chk_self = unbox.new_block();
+        let bb_self = unbox.new_block();
+        let bb_fb = unbox.new_block();
+        let bb_trap = unbox.new_block();
+        let bb_unreach = unbox.new_block();
+        let bb_join = unbox.new_block();
+        let bb_pad = unbox.new_block();
+        unbox.fallback_pad = Some(bb_pad);
+
+        unbox.blocks[bb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(is_sh),
+                    RValue::DescIs {
+                        value: Operand::Copy(Place::Local(p0)),
+                        ask: DescAsk::Exact(shape0.clone()),
+                        tag: desc_tag,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[bb0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(is_sh)), then: bb_sh, else_: bb_chk_self };
+
+        unbox.blocks[bb_sh as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(got_sh),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(p0)),
+                        ty: shape0,
+                        slot: SumSlot::Desc,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(got_sh)),
+                        vtable: "vt.1.shape_0".into(),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[bb_sh as usize].term = Term::Goto(bb_join);
+
+        unbox.blocks[bb_chk_self as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(is_self),
+                RValue::DescIs {
+                    value: Operand::Copy(Place::Local(p0)),
+                    ask: DescAsk::Exact(Ty::Iface(1)),
+                    tag: desc_tag,
+                },
+            ),
+            Span::default(),
+        ));
+        unbox.blocks[bb_chk_self as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(is_self)), then: bb_self, else_: bb_fb };
+
+        unbox.blocks[bb_self as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(got_self),
+                RValue::SumGet {
+                    value: Operand::Copy(Place::Local(p0)),
+                    ty: Ty::Iface(1),
+                    slot: SumSlot::Desc,
+                },
+            ),
+            Span::default(),
+        ));
+        unbox.blocks[bb_self as usize].term =
+            Term::Return(Some(Operand::Copy(Place::Local(got_self))));
+
+        // Fallback arm (`vt.get.unk` not in `entry_sigs`, so triggers `FallbackBound`).
+        unbox.blocks[bb_fb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(out),
+                RValue::IfaceNew {
+                    value: Operand::Copy(Place::Local(p0)),
+                    vtable: "vt.1.unknown".into(),
+                    on_stack: false,
+                },
+            ),
+            Span::default(),
+        ));
+        unbox.blocks[bb_fb as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(is_sh)),
+            then: bb_join,
+            else_: bb_trap,
+        };
+
+        unbox.blocks[bb_trap as usize].term = Term::Call {
+            func: Callee::Runtime("ts_unknown_cast"),
+            args: Vec::new(),
+            dest: None,
+            ret: bb_unreach,
+            unwind: Some(bb_pad),
+        };
+        unbox.blocks[bb_unreach as usize].term = Term::Unreachable;
+        unbox.blocks[bb_join as usize].term = Term::Return(Some(Operand::Copy(Place::Local(out))));
+        unbox.blocks[bb_pad as usize].term = Term::Resume;
+
+        let skeleton =
+            plan_unbox_slot_skeleton(&unbox).expect("body with fallback_pad must plan skeleton");
+        let entry_sigs = build_bound_entry_sigs(&[vt_get_0]);
+        let spec = SlotSpecKey {
+            bare_name: "ts.unbox.view.0".into(),
+            slot: 0,
+            extra_params: vec![(Ty::Unknown, Repr::F64), (Ty::Num, Repr::Int)],
+            ret_ty: Ty::Unknown,
+            ret_repr: Repr::F64,
+        };
+        let synth = apply_unbox_slot(
+            &unbox,
+            &skeleton,
+            "ts.unbox.view.0.slot.0",
+            &spec,
+            &witnesses,
+            &entry_sigs,
+        );
+
+        assert!(crate::verify::verify(&synth).is_ok());
+        assert_eq!(synth.fallback_pad, Some(bb_pad));
+        // Shape arm split into `Term::Call(Static("vt.get.0"), unwind: Some(bb_pad))`.
+        assert!(matches!(
+            &synth.blocks[bb_sh as usize].term,
+            Term::Call { func: Callee::Static(n), unwind, .. }
+                if n == "vt.get.0" && *unwind == Some(bb_pad)
+        ));
+        // FallbackBound arm kept `tmp_w = IfaceNew` and split into `Term::Call(Bound, unwind: Some(bb_pad))`.
+        assert!(matches!(
+            &synth.blocks[bb_fb as usize].term,
+            Term::Call { func: Callee::Bound { slot: 0, .. }, unwind, .. }
+                if *unwind == Some(bb_pad)
+        ));
+        // Direct-return self-iface arm uses `Term::Call(Bound, unwind: Some(bb_pad))`.
+        assert!(matches!(
+            &synth.blocks[bb_self as usize].term,
+            Term::Call { func: Callee::Bound { slot: 0, .. }, unwind, .. }
+                if *unwind == Some(bb_pad)
+        ));
+    }
+
+    #[test]
+    fn collapse_nested_iface_new_handles_identity_round_trip() {
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            "vt.2.iface_1".into(),
+            WitnessTable {
+                receiver: Ty::Iface(1),
+                value: Some("vt.value.2".into()),
+                entries: vec![Some("vt.m.2".into())],
+                properties: Vec::new(),
+                view: Some(2),
+            },
+        );
+        witnesses.insert(
+            "vt.1.iface_2".into(),
+            WitnessTable {
+                receiver: Ty::Iface(2),
+                value: Some("vt.value.1".into()),
+                entries: vec![Some("vt.m.1".into())],
+                properties: Vec::new(),
+                view: Some(1),
+            },
+        );
+
+        let mut body = Body::new("roundtrip".into(), (Ty::Iface(1), Repr::F64));
+        let orig = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let mid = body.new_local(Ty::Iface(2), Repr::F64, None);
+        let back = body.new_local(Ty::Iface(1), Repr::F64, None);
+        body.params.push(orig);
+        let bb0 = body.new_block();
+        body.blocks[bb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(mid),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(orig)),
+                        vtable: "vt.2.iface_1".into(),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(back),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(mid)),
+                        vtable: "vt.1.iface_2".into(),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(back))));
+
+        let mut bodies = vec![body];
+        elide_iface_value(&mut bodies, &Analysis::default(), &witnesses);
+
+        let out = &bodies[0];
+        assert!(crate::verify::verify(out).is_ok());
+        assert_eq!(out.blocks[0].stmts.len(), 1);
+        assert!(matches!(
+            &out.blocks[0].stmts[0].kind,
+            StmtKind::Assign(Place::Local(dst), RValue::Use(Operand::Copy(Place::Local(src))))
+                if *dst == back && *src == orig
+        ));
+    }
+
+    #[test]
+    fn elide_iface_value_handles_multi_arm_join_local() {
+        use crate::ty::SumSlot;
+
+        let shape0 = Ty::Shape(0);
+        let mut analysis = Analysis::default();
+        analysis.described.push(shape0.clone());
+
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            "vt.1.shape_0".into(),
+            WitnessTable {
+                receiver: shape0.clone(),
+                value: Some("vt.value.0".into()),
+                entries: vec![None],
+                properties: Vec::new(),
+                view: Some(1),
+            },
+        );
+
+        let mut body = Body::new("multi_arm_join".into(), (Ty::Unknown, Repr::F64));
+        let cond = body.new_local(Ty::Bool, Repr::Int, None);
+        let obj = body.new_local(shape0, Repr::F64, None);
+        let other_iface = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let join_l = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let out = body.new_local(Ty::Unknown, Repr::F64, None);
+        body.params.extend([cond, obj, other_iface]);
+
+        let bb0 = body.new_block();
+        let bb1 = body.new_block();
+        let bb2 = body.new_block();
+        let bb_join = body.new_block();
+
+        body.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(join_l), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        body.blocks[bb0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(cond)), then: bb1, else_: bb2 };
+
+        body.blocks[bb1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(join_l),
+                RValue::IfaceNew {
+                    value: Operand::Copy(Place::Local(obj)),
+                    vtable: "vt.1.shape_0".into(),
+                    on_stack: false,
+                },
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb1 as usize].term = Term::Goto(bb_join);
+
+        body.blocks[bb2 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(join_l),
+                RValue::Use(Operand::Copy(Place::Local(other_iface))),
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb2 as usize].term = Term::Goto(bb_join);
+
+        body.blocks[bb_join as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(out),
+                RValue::Call {
+                    func: Callee::Runtime("ts_iface_value"),
+                    args: vec![Operand::Copy(Place::Local(join_l))],
+                },
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb_join as usize].term = Term::Return(Some(Operand::Copy(Place::Local(out))));
+
+        let mut bodies = vec![body];
+        elide_iface_value(&mut bodies, &analysis, &witnesses);
+
+        let res = &bodies[0];
+        assert!(crate::verify::verify(res).is_ok());
+        // No `IfaceNew` remains anywhere.
+        assert!(!res.blocks.iter().any(|b| {
+            b.stmts
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::Assign(_, RValue::IfaceNew { .. })))
+        }));
+        // Arm 1 erased directly to `SumNew(Desc, obj)`.
+        assert!(matches!(
+            &res.blocks[bb1 as usize].stmts[0].kind,
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::SumNew {
+                    slot: SumSlot::Desc,
+                    value: Operand::Copy(Place::Local(s)),
+                    ..
+                }
+            ) if *s == obj
+        ));
+        // Arm 2 calls `ts_iface_value(other_iface)`.
+        assert!(matches!(
+            &res.blocks[bb2 as usize].stmts[0].kind,
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Call { func: Callee::Runtime("ts_iface_value"), args }
+            ) if matches!(args.as_slice(), [Operand::Copy(Place::Local(s))] if *s == other_iface)
+        ));
+        // Join block reads the fresh `Ty::Unknown` local via `RValue::Use` (no `ts_iface_value`).
+        assert!(matches!(
+            &res.blocks[bb_join as usize].stmts[0].kind,
+            StmtKind::Assign(Place::Local(d), RValue::Use(Operand::Copy(Place::Local(_))))
+                if *d == out
+        ));
+    }
+
+    #[test]
+    fn elide_unbox_fn_calls_generalizes_typed_params_and_void_return() {
+        use crate::ty::SumSlot;
+
+        let shape0 = Ty::Shape(0);
+        let mut analysis = Analysis::default();
+        analysis.described.push(shape0.clone());
+
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            "vt.1.shape_0".into(),
+            WitnessTable {
+                receiver: shape0,
+                value: Some("vt.value.0".into()),
+                entries: vec![None],
+                properties: Vec::new(),
+                view: Some(1),
+            },
+        );
+
+        let mut helper = Body::new("ts.unknown.fn_call.2.0".into(), (Ty::Unknown, Repr::F64));
+        let h_fn = helper.new_local(Ty::Unknown, Repr::F64, None);
+        let h_this = helper.new_local(Ty::Unknown, Repr::F64, None);
+        let h_a0 = helper.new_local(Ty::Unknown, Repr::F64, None);
+        let h_a1 = helper.new_local(Ty::Unknown, Repr::F64, None);
+        helper.params.extend([h_fn, h_this, h_a0, h_a1]);
+        let hbb = helper.new_block();
+        helper.blocks[hbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(h_a0))));
+
+        let fn_ty = Ty::Fn(std::sync::Arc::new(crate::ty::FnTy::new(
+            vec![Ty::Num, Ty::Iface(1)],
+            Ty::Void,
+        )));
+        let mut unbox_fn = Body::new("ts.unbox.fn.14".into(), (fn_ty.clone(), Repr::F64));
+        let up0 = unbox_fn.new_local(Ty::Unknown, Repr::F64, None);
+        unbox_fn.params.push(up0);
+        let ubb = unbox_fn.new_block();
+        unbox_fn.blocks[ubb as usize].term = Term::Return(Some(Operand::Const(Const::Undef)));
+
+        let mut caller = Body::new("caller_typed_void".into(), (Ty::Void, Repr::Int));
+        let u = caller.new_local(Ty::Unknown, Repr::F64, None);
+        let n = caller.new_local(Ty::Num, Repr::Int, None);
+        let w = caller.new_local(Ty::Iface(1), Repr::F64, None);
+        let f = caller.new_local(fn_ty, Repr::F64, None);
+        caller.params.extend([u, n, w]);
+        let cbb = caller.new_block();
+        caller.blocks[cbb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(f),
+                    RValue::Call {
+                        func: Callee::Static("ts.unbox.fn.14".into()),
+                        args: vec![Operand::Copy(Place::Local(u))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Closure(Operand::Copy(Place::Local(f))),
+                    args: vec![
+                        Operand::Copy(Place::Local(n)),
+                        Operand::Copy(Place::Local(w)),
+                        Operand::Const(Const::Int(2)),
+                    ],
+                }),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cbb as usize].term = Term::Return(None);
+
+        let mut bodies = vec![helper, unbox_fn, caller];
+        elide_unbox_fn_calls(&mut bodies, &analysis, &witnesses);
+
+        let out = &bodies[2];
+        assert!(crate::verify::verify(out).is_ok());
+        // Expect: Cast(IntToF64), SumNew(Box), ts_iface_value(w), and Assign(discard, ts.unknown.fn_call.2.0).
+        assert!(out.blocks[0].stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Assign(_, RValue::SumNew { slot: SumSlot::Box, .. })
+        )));
+        assert!(out.blocks[0].stmts.iter().any(|s| matches!(
+            &s.kind,
+            StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_iface_value"), .. })
+        )));
+        // Void return assigns to a fresh `Ty::Unknown` discard temp so RC drops it cleanly.
+        assert!(matches!(
+            &out.blocks[0].stmts.last().unwrap().kind,
+            StmtKind::Assign(
+                Place::Local(discard),
+                RValue::Call { func: Callee::Static(name), args }
+            ) if name == "ts.unknown.fn_call.2.0"
+                && args.len() == 4
+                && out.locals[*discard as usize].ty == Ty::Unknown
         ));
     }
 }

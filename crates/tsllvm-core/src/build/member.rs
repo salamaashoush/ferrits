@@ -2213,11 +2213,15 @@ impl<'a> Builder<'a> {
             Ty::Class(class) => self.a.classes.get(class).and_then(|info| info.field(name)).map(|(index, field)| (index, FieldOwner::Class(class.clone()), field.clone())),
             _ => None,
         };
-        // A prototype slot, held once per class: the read is of the global.
+        // A prototype slot, held once per class: fold compile-time singleton
+        // literals on factory prototypes directly, else read the global.
         if field.is_none()
             && let Ty::Class(class) = base.inner()
             && let Some((owner, f)) = self.a.proto_slot(class, name)
         {
+            if let Some(rv) = self.proto_slot_const(&owner, &f) {
+                return Ok(Some((rv, f.ty, f.repr)));
+            }
             let g = Analysis::proto_global(&owner, name);
             return Ok(Some((RValue::Load(Place::Global(g)), f.ty, f.repr)));
         }
@@ -2239,6 +2243,41 @@ impl<'a> Builder<'a> {
             self.receiver_field_value(base, place.clone(), &field.ty, at, name)?;
         }
         Ok(Some((RValue::Load(place), field.ty, field.repr)))
+    }
+
+    /// If `owner`'s prototype slot `f` belongs to a `FactorySite` whose
+    /// `proto_inits` always initializes it to a compile-time singleton literal,
+    /// emit that constant directly instead of loading the mutable global.
+    /// Avoiding the global load also lets `SumNew` in `ts.desc.get.*` treat the
+    /// result as owned rather than borrowed, eliminating `ts.dup.Unknown` on
+    /// persistent literal tags (e.g. `ExitPrimitive._tag`).
+    fn proto_slot_const(&mut self, owner: &str, f: &crate::infer::Field) -> Option<RValue> {
+        let is_factory_init = self
+            .a
+            .factory_sites
+            .values()
+            .any(|s| s.class == owner && s.proto_inits.iter().any(|(n, _)| *n == f.name));
+        if !is_factory_init {
+            return None;
+        }
+        match &f.ty {
+            Ty::StrLit(s) => Some(RValue::Use(Operand::Const(Const::Str(self.intern(s))))),
+            Ty::StrSet(vs) if vs.len() == 1 => {
+                Some(RValue::Use(Operand::Const(Const::Str(self.intern(&vs[0])))))
+            }
+            Ty::BoolLit(b) => Some(RValue::Use(Operand::Const(Const::Bool(*b)))),
+            Ty::NumSet(vs) if vs.len() == 1 => {
+                let n = vs[0];
+                if f.repr == Repr::Int {
+                    Some(RValue::Use(Operand::Const(Const::Int(n))))
+                } else {
+                    Some(RValue::Use(Operand::Const(Const::F64((n as f64).to_bits()))))
+                }
+            }
+            Ty::Null => Some(RValue::Use(Operand::Const(Const::Null))),
+            Ty::Undef => Some(RValue::Use(Operand::Const(Const::Undef))),
+            _ => None,
+        }
     }
 
     /// The `length` a type has built in, as the integer it is, and `None`
@@ -2788,6 +2827,9 @@ impl<'a> Builder<'a> {
             }
             let Some(index) = info.fields.iter().position(|f| f.name == prop) else {
                 if let Some((owner, f)) = self.a.proto_slot(name, prop) {
+                    if let Some(rv) = self.proto_slot_const(&owner, &f) {
+                        return Ok(self.convert(rv, f.ty, f.repr, &ty, repr));
+                    }
                     let g = Analysis::proto_global(&owner, prop);
                     return Ok(self.convert(RValue::Load(Place::Global(g)), f.ty, f.repr, &ty, repr));
                 }

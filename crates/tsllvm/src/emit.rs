@@ -180,6 +180,11 @@ pub struct Emitter<'a> {
     /// `mir::env_representatives` of `envs`, which every name an environment
     /// is emitted under goes through.
     env_representative: Arc<[u32]>,
+    /// Single-slot non-cell `Ty::Fn` `env_shape` IDs (for `Fresh` / `Adapter`
+    /// closures never mutated or shared as a family/class env) whose captured
+    /// closure is stored directly in `TsClosure.env` with zero `%Env` wrapper
+    /// allocation (`edrop = @ts_closure_drop`).
+    direct_closure_envs: Arc<HashSet<u32>>,
     /// Coroutine frame layouts, in the order the builder assigned them.
     pub frames: Arc<Vec<Vec<FrameSlot>>>,
     /// Top-level functions used as values. Each gets a thunk with the closure
@@ -230,10 +235,6 @@ pub struct Emitter<'a> {
     /// Emit compact single-call releases instead of multi-block inline RC fast
     /// paths while inside cold/small bodies, drop helpers, and unwind pads.
     compact_rc: bool,
-    /// True while emitting outlined `ts.desc.get.*` property getters, so
-    /// `@ts.dup.Unknown` retains still keep the 2-instruction inline-number /
-    /// null fast-skip even though `b.small` sets `compact_rc`.
-    in_desc_get: bool,
     /// Polymorphic class virtual drop helpers (`@ts.vdrop.C.<class>`).
     vdrops: BTreeSet<String>,
     /// The types a described `unknown` box holds anywhere in this program, in
@@ -540,6 +541,7 @@ impl<'a> Emitter<'a> {
             envs: Arc::new(Vec::new()),
             target_attributes: String::new(),
             env_representative: Arc::from([]),
+            direct_closure_envs: Arc::new(HashSet::default()),
             frames: Arc::new(Vec::new()),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
@@ -555,7 +557,6 @@ impl<'a> Emitter<'a> {
             live_builtins: None,
             live_descs: None,
             compact_rc: false,
-            in_desc_get: false,
             vdrops: BTreeSet::new(),
             desc_types: Arc::from([]),
             layout_to_desc: Arc::from([]),
@@ -865,12 +866,76 @@ impl<'a> Emitter<'a> {
 
     pub fn analyse_cycles(&mut self, bodies: &[Body], fresh_descs: &[Ty]) {
         self.env_representative = Arc::from(crate::mir::env_representatives(&self.envs));
+        self.direct_closure_envs = Arc::new(self.compute_direct_closure_envs(bodies));
         self.desc_types = Arc::from(described_types(bodies, self.a, fresh_descs));
         self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
         let live_desc_vec: Vec<Ty> = self.desc_types.iter().filter(|t| self.desc_live(t)).cloned().collect();
         self.cyclic = Arc::new(crate::own::cycles::analyse(
             self.a, bodies, &self.envs, &live_desc_vec, &self.witnesses, self.function_properties,
         ));
+    }
+
+    /// Single-slot non-cell `Ty::Fn` environment shapes that are only ever
+    /// built by `ClosureKind::Fresh` / `ClosureKind::Adapter` and never written
+    /// after construction: store the captured `TsClosureRef*` directly in
+    /// `TsClosure.env` with `@ts_closure_drop` as `edrop`, eliminating both
+    /// the 8-byte `%Env` heap allocation and the indirection load on every call.
+    fn compute_direct_closure_envs(&self, bodies: &[Body]) -> HashSet<u32> {
+        let mut eligible: HashSet<u32> = self
+            .envs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slots)| {
+                (slots.len() == 1
+                    && !slots[0].cell
+                    && slots[0].ll == "ptr"
+                    && matches!(slots[0].ty.inner(), Ty::Fn(_)))
+                .then_some(i as u32)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return eligible;
+        }
+        let disqualify_place = |p: &Place, eligible: &mut HashSet<u32>| {
+            if let Place::Field { owner: FieldOwner::Env(e), .. } = p {
+                eligible.remove(e);
+            }
+        };
+        let disqualify_rv = |rv: &RValue, eligible: &mut HashSet<u32>| match rv {
+            RValue::Closure { env_shape, env, kind, .. } => {
+                if !matches!(kind, ClosureKind::Fresh | ClosureKind::Adapter) || env.len() != 1 {
+                    eligible.remove(env_shape);
+                }
+            }
+            RValue::Member { env_shape, .. } => {
+                eligible.remove(env_shape);
+            }
+            _ => {}
+        };
+        for b in bodies {
+            for blk in &b.blocks {
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(p, rv) => {
+                            disqualify_place(p, &mut eligible);
+                            disqualify_rv(rv, &mut eligible);
+                        }
+                        StmtKind::Eval(rv) => disqualify_rv(rv, &mut eligible),
+                        StmtKind::Dup(_)
+                        | StmtKind::Drop(_)
+                        | StmtKind::StorageLive(_)
+                        | StmtKind::StorageDead(_) => {}
+                    }
+                }
+                match &blk.term {
+                    Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => {
+                        disqualify_place(p, &mut eligible);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        eligible
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
@@ -1848,6 +1913,7 @@ impl<'a> Emitter<'a> {
         // Runtime containers and described boxes can form cycles even when
         // no compiler-owned layout needs a trace table.
         m.push_str("\ndeclare void @tsi_cycle_candidate(ptr)\n");
+        m.push_str("declare void @tsi_closure_maybe_buffer(ptr)\n");
         m.push_str("declare void @tsi_cycle_finish()\n");
         m.push_str("declare void @tsi_cycle_free(ptr)\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
@@ -2268,7 +2334,7 @@ impl<'a> Emitter<'a> {
         ] {
             names.insert(fixed.to_string());
         }
-        for slot in 0..6u32 {
+        for slot in 0..7u32 {
             names.insert(format!("ts.closure.{slot}"));
         }
         for c in &self.a.class_order {
@@ -2427,6 +2493,7 @@ impl<'a> Emitter<'a> {
             envs: Arc::clone(&self.envs),
             target_attributes: self.target_attributes.clone(),
             env_representative: Arc::clone(&self.env_representative),
+            direct_closure_envs: Arc::clone(&self.direct_closure_envs),
             frames: Arc::clone(&self.frames),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
@@ -2442,7 +2509,6 @@ impl<'a> Emitter<'a> {
             live_builtins: self.live_builtins.clone(),
             live_descs: self.live_descs.clone(),
             compact_rc: self.compact_rc,
-            in_desc_get: self.in_desc_get,
             vdrops: BTreeSet::new(),
             desc_types: Arc::clone(&self.desc_types),
             layout_to_desc: Arc::clone(&self.layout_to_desc),
@@ -2981,8 +3047,6 @@ impl<'a> Emitter<'a> {
                 || bare_name.ends_with(".unwrap")
                 || bare_name.contains(".slot."));
         let large_body = b.blocks.len() >= 512;
-        let prev_desc_get = self.in_desc_get;
-        self.in_desc_get = bare_name.starts_with("ts.desc.get.");
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -3018,7 +3082,6 @@ impl<'a> Emitter<'a> {
             self.compact_rc = prev_compact;
             let _ = fast;
         }
-        self.in_desc_get = prev_desc_get;
         for a in std::mem::take(&mut self.frame_allocas) {
             let _ = writeln!(entry, "  {a}");
         }
@@ -6038,20 +6101,21 @@ impl<'a> Emitter<'a> {
             .collect();
         let (box_tbl_def, box_check, box_needs_yes) = if boxed_ids.len() >= 8
             && let Some(max_id) = boxed_ids.iter().copied().max()
-            && (0..16384).contains(&max_id)
+            && (64..131072).contains(&max_id)
         {
-            let m = (max_id + 1) as usize;
-            let mut tbl = vec![0u8; m];
+            let bytes = (max_id as usize / 8) + 1;
+            let mut tbl = vec![0u8; bytes];
             for &id in &boxed_ids {
-                tbl[id as usize] = 1;
+                let u = id as usize;
+                tbl[u >> 3] |= 1u8 << (u & 7);
             }
             (
                 format!(
-                    "\n@{sym}.box.tbl = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                    "\n@{sym}.box.tbl = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
                     escape(&tbl)
                 ),
                 format!(
-                    "  %id = load i64, ptr %at\n  %bin = icmp ult i64 %id, {m}\n  br i1 %bin, label %box_lut, label %no\nbox_lut:\n  %bp = getelementptr inbounds [{m} x i8], ptr @{sym}.box.tbl, i64 0, i64 %id\n  %bb = load i8, ptr %bp\n  %bres = trunc i8 %bb to i1\n  ret i1 %bres\n"
+                    "  %id = load i64, ptr %at\n  %bin = icmp ule i64 %id, {max_id}\n  br i1 %bin, label %box_lut, label %no\nbox_lut:\n  %bbyte = lshr i64 %id, 3\n  %bbit64 = and i64 %id, 7\n  %bbit = trunc i64 %bbit64 to i8\n  %bp = getelementptr inbounds [{bytes} x i8], ptr @{sym}.box.tbl, i64 0, i64 %bbyte\n  %bb = load i8, ptr %bp\n  %bsh = lshr i8 %bb, %bbit\n  %bres = trunc i8 %bsh to i1\n  ret i1 %bres\n"
                 ),
                 false,
             )
@@ -6076,20 +6140,21 @@ impl<'a> Emitter<'a> {
         let (plain_tbl_def, plain_lut_check, plain_switch_check, plain_needs_yes) =
             if plain_lids.len() >= 8
                 && let Some(max_lid) = plain_lids.iter().copied().max()
-                && max_lid < 16384
+                && (64..131072).contains(&max_lid)
             {
-                let m = (max_lid + 1) as usize;
-                let mut tbl = vec![0u8; m];
+                let bytes = (max_lid as usize / 8) + 1;
+                let mut tbl = vec![0u8; bytes];
                 for &lid in &plain_lids {
-                    tbl[lid as usize] = 1;
+                    let u = lid as usize;
+                    tbl[u >> 3] |= 1u8 << (u & 7);
                 }
                 (
                     format!(
-                        "\n@{sym}.plain.tbl = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                        "\n@{sym}.plain.tbl = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
                         escape(&tbl)
                     ),
                     Some(format!(
-                        "  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %pin = icmp ult i32 %lid, {m}\n  br i1 %pin, label %plain_lut, label %no\nplain_lut:\n  %pidx = zext i32 %lid to i64\n  %pp = getelementptr inbounds [{m} x i8], ptr @{sym}.plain.tbl, i64 0, i64 %pidx\n  %pb = load i8, ptr %pp\n  %pres = trunc i8 %pb to i1\n  ret i1 %pres\n"
+                        "  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %pin = icmp ule i32 %lid, {max_lid}\n  br i1 %pin, label %plain_lut, label %no\nplain_lut:\n  %pidx = zext i32 %lid to i64\n  %pbyte = lshr i64 %pidx, 3\n  %pbit64 = and i64 %pidx, 7\n  %pbit = trunc i64 %pbit64 to i8\n  %pp = getelementptr inbounds [{bytes} x i8], ptr @{sym}.plain.tbl, i64 0, i64 %pbyte\n  %pb = load i8, ptr %pp\n  %psh = lshr i8 %pb, %pbit\n  %pres = trunc i8 %psh to i1\n  ret i1 %pres\n"
                     )),
                     String::new(),
                     false,
@@ -7113,7 +7178,12 @@ impl<'a> Emitter<'a> {
             _ => Vec::new(),
         };
         for (slot, shape) in kept {
-            let release = self.layout_drop(&FieldOwner::Env(shape));
+            let release = if self.direct_closure_envs.contains(&shape) {
+                self.rt_used("ts_closure_drop");
+                "ts_closure_drop".to_string()
+            } else {
+                self.layout_drop(&FieldOwner::Env(shape))
+            };
             let fp = self.field_ptr("%p", slot, owner);
             let v = self.t();
             self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
@@ -8250,7 +8320,8 @@ impl<'a> Emitter<'a> {
         debug_assert!(id < 1 << 19, "layout number {id} does not fit the kind word");
         let lazy = allow_lazy
             && (matches!(owner, FieldOwner::Shape(i) if self.cyclic.is_lazy_shape(*i))
-                || matches!(owner, FieldOwner::Class(c) if self.cyclic.is_lazy_class(c)));
+                || matches!(owner, FieldOwner::Class(c) if self.cyclic.is_lazy_class(c))
+                || matches!(owner, FieldOwner::Env(e) if self.cyclic.is_guarded_env(*e)));
         let flag = if traced.is_some() && !lazy { TS_TRACED } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
@@ -9370,10 +9441,7 @@ impl<'a> Emitter<'a> {
             return;
         }
         if let Some(sym) = self.tagged_retain(ty) {
-            if matches!(ty.inner(), Ty::Unknown)
-                && !self.rc_check
-                && (!self.compact_rc || self.in_desc_get)
-            {
+            if matches!(ty.inner(), Ty::Unknown) && !self.rc_check {
                 self.emit_unknown_rc_call(&sym, v, "ur");
                 return;
             }
@@ -9701,7 +9769,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "{done}:");
             return;
         }
-        if matches!(owner, FieldOwner::Unknown) && !self.rc_check && !self.compact_rc {
+        if matches!(owner, FieldOwner::Unknown) && !self.rc_check {
             self.emit_unknown_rc_call(&sym, v, "ud");
             return;
         }
@@ -9867,8 +9935,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{offered} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
         self.line_fmt(format_args!("br i1 {offered}, label %{offer}, label %{done}"));
         let _ = writeln!(self.body, "{offer}:");
-        self.rt_used("tsi_cycle_candidate");
-        self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
+        self.line_fmt(format_args!("call void @tsi_closure_maybe_buffer(ptr {v})"));
         self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{slow}:");
         self.line_fmt(format_args!("call void @ts_closure_drop(ptr {v})"));
@@ -10023,7 +10090,7 @@ impl<'a> Emitter<'a> {
                 }
                 if ll == "ptr"
                     && let Some(fty) = self.field_ty(owner, *index)
-                    && let Some(child) = self.cyclic.store_guard_child(owner, *index, &fty)
+                    && let Some(child) = self.cyclic.store_guard_child(&self.representative(owner), *index, &fty)
                 {
                     self.emit_lazy_promote_guard(&obj, v, &fty, child);
                 }
@@ -10326,8 +10393,8 @@ impl<'a> Emitter<'a> {
                 Some(fs) if !fs.is_empty() => of(fs.iter().map(|f| f.ll).collect()),
                 _ => 8,
             },
-            // `TsClosure`: five pointers and the prototype word.
-            FieldOwner::Closure => of(vec!["ptr", "ptr", "ptr", "ptr", "ptr", "i64"]),
+            // `TsClosure`: five pointers and two i32 descriptor fields (`prototype_desc`, `sig_desc`).
+            FieldOwner::Closure => of(vec!["ptr", "ptr", "ptr", "ptr", "ptr", "i32", "i32"]),
             FieldOwner::Cell(_) => 8,
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
@@ -11111,9 +11178,9 @@ impl<'a> Emitter<'a> {
             }
             RValue::Closure { func, env, env_shape, kind, function_kind } => {
                 let prototype = match function_kind {
-                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-2, |(ty, _)| {
+                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-2i32, |(ty, _)| {
                         let id = self.desc_id(ty);
-                        if id >= 0 && self.desc_live(ty) { id } else { -2 }
+                        if id >= 0 && self.desc_live(ty) { id as i32 } else { -2 }
                     }),
                     crate::ty::FunctionKind::Generator => -2,
                     crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
@@ -11123,7 +11190,7 @@ impl<'a> Emitter<'a> {
                     let sym = func.trim_start_matches('@');
                     if self.static_closures.insert(sym.to_string()) {
                         let def = format!(
-                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i64 {prototype} }} }}, align 8\n"
+                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i32 {prototype}, i32 -1 }} }}, align 8\n"
                         );
                         if self.parallel_worker {
                             self.deferred_globals.entry(format!("@{sym}.value")).or_insert(def);
@@ -11141,8 +11208,22 @@ impl<'a> Emitter<'a> {
                 let region = self.into_region.take();
                 let skip_env =
                     env.is_empty() && !matches!(kind, ClosureKind::Founder | ClosureKind::Class);
+                let direct_closure = !skip_env && self.direct_closure_envs.contains(env_shape);
                 let envp = if skip_env {
                     "null".to_string()
+                } else if direct_closure {
+                    let (v, ll) = self.operand(b, &env[0]);
+                    let v = self.coerce(&v, &ll, "ptr");
+                    if let Some(r) = &region
+                        && !self.region_closed
+                    {
+                        self.rt_used("ts_region_adopt");
+                        self.rt_used("ts_closure_drop");
+                        self.line_fmt(format_args!(
+                            "call void @ts_region_adopt(ptr {r}, ptr {v}, ptr @ts_closure_drop)"
+                        ));
+                    }
+                    v
                 } else {
                     let n = self.layout_size(&FieldOwner::Env(*env_shape));
                     let envp = match &region {
@@ -11160,6 +11241,8 @@ impl<'a> Emitter<'a> {
                         self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                     }
                     let env_rep = self.env_representative.get(*env_shape as usize).copied().unwrap_or(*env_shape);
+                    let env_owner = FieldOwner::Env(env_rep);
+                    let guard_env = region.is_none() && self.cyclic.is_guarded_env(env_rep);
                     for (i, e) in env.iter().enumerate() {
                         let (v, ll) = self.operand(b, e);
                         let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
@@ -11169,6 +11252,31 @@ impl<'a> Emitter<'a> {
                             "{p} = getelementptr inbounds %Env.{env_rep}, ptr {envp}, i32 0, i32 {i}"
                         ));
                         self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
+                        if guard_env
+                            && want == "ptr"
+                            && !matches!(
+                                e,
+                                Operand::Const(
+                                    Const::Undef
+                                        | Const::Null
+                                        | Const::Bool(_)
+                                        | Const::F64(_)
+                                        | Const::Int(_)
+                                        | Const::Str(_)
+                                )
+                            )
+                            && let Some((slot_ty, child)) = self
+                                .envs
+                                .get(*env_shape as usize)
+                                .and_then(|fs| fs.get(i))
+                                .and_then(|slot| {
+                                    self.cyclic
+                                        .followed_child(&env_owner, i as u32, &slot.ty, slot.cell)
+                                        .map(|child| (slot.ty.clone(), child))
+                                })
+                        {
+                            self.emit_lazy_promote_guard(&envp, &v, &slot_ty, child);
+                        }
                     }
                     envp
                 };
@@ -11189,12 +11297,53 @@ impl<'a> Emitter<'a> {
                 };
                 // What tells the collector this block is one it may walk, and
                 // what tells `ts_closure_drop` to offer it rather than free
-                // it. A closure the runtime builds carries neither, which is
-                // what makes it the case the release above has to ask about.
+                // it. Propagate `TS_TRACED` dynamically from the captured
+                // environment so closures with no env or an untraced env skip
+                // `tsi_cycle_candidate`/`tsi_cycle_free` until mutated.
                 if let Some(k) = self.closure_kind_word(func) {
                     let kp = self.t();
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
-                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
+                    if (k & TS_TRACED) != 0 && skip_env {
+                        let base_k = k & !TS_TRACED;
+                        self.line_fmt(format_args!("store i32 {base_k}, ptr {kp}"));
+                    } else if (k & TS_TRACED) != 0
+                        && *kind != ClosureKind::Class
+                        && (!direct_closure || !self.function_properties)
+                    {
+                        let base_k = k & !TS_TRACED;
+                        if direct_closure {
+                            let id = self.label_id();
+                            let (rd, done) = (format!("ctd{id}"), format!("cte{id}"));
+                            self.line_fmt(format_args!("store i32 {base_k}, ptr {kp}"));
+                            let nz = self.t();
+                            self.line_fmt(format_args!("{nz} = icmp ne ptr {envp}, null"));
+                            self.line_fmt(format_args!("br i1 {nz}, label %{rd}, label %{done}"));
+                            let _ = writeln!(self.body, "{rd}:");
+                            let ekp = self.t();
+                            self.line_fmt(format_args!("{ekp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                            let ek = self.t();
+                            self.line_fmt(format_args!("{ek} = load i32, ptr {ekp}"));
+                            let etr = self.t();
+                            self.line_fmt(format_args!("{etr} = and i32 {ek}, {}", TS_TRACED as i32));
+                            let ck = self.t();
+                            self.line_fmt(format_args!("{ck} = or i32 {base_k}, {etr}"));
+                            self.line_fmt(format_args!("store i32 {ck}, ptr {kp}"));
+                            self.line_fmt(format_args!("br label %{done}"));
+                            let _ = writeln!(self.body, "{done}:");
+                        } else {
+                            let ekp = self.t();
+                            self.line_fmt(format_args!("{ekp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                            let ek = self.t();
+                            self.line_fmt(format_args!("{ek} = load i32, ptr {ekp}"));
+                            let etr = self.t();
+                            self.line_fmt(format_args!("{etr} = and i32 {ek}, {}", TS_TRACED as i32));
+                            let ck = self.t();
+                            self.line_fmt(format_args!("{ck} = or i32 {base_k}, {etr}"));
+                            self.line_fmt(format_args!("store i32 {ck}, ptr {kp}"));
+                        }
+                    } else {
+                        self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
+                    }
                 }
                 let sym = func.trim_start_matches('@');
                 let ctag = self.field_tbaa(&FieldOwner::Closure, 0);
@@ -11214,6 +11363,9 @@ impl<'a> Emitter<'a> {
                 ));
                 if skip_env {
                     self.line_fmt(format_args!("store ptr null, ptr {pd}"));
+                } else if direct_closure {
+                    self.rt_used("ts_closure_drop");
+                    self.line_fmt(format_args!("store ptr @ts_closure_drop, ptr {pd}"));
                 } else {
                     let ed = self.layout_drop(&FieldOwner::Env(*env_shape));
                     if *kind == ClosureKind::Founder {
@@ -11236,8 +11388,12 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 let identity = if *kind == ClosureKind::Adapter {
-                    let original = env.first().expect("an adapter captures its original closure");
-                    let (original, _) = self.operand(b, original);
+                    let original = if direct_closure {
+                        envp.clone()
+                    } else {
+                        let original = env.first().expect("an adapter captures its original closure");
+                        self.operand(b, original).0
+                    };
                     self.rt_used("ts_closure_identity");
                     let canonical = self.t();
                     self.line_fmt(format_args!("{canonical} = call ptr @ts_closure_identity(ptr {original})"));
@@ -11253,7 +11409,10 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("store ptr null, ptr {properties}"));
                 let prototype_at = self.t();
                 self.line_fmt(format_args!("{prototype_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 5"));
-                self.line_fmt(format_args!("store i64 {prototype}, ptr {prototype_at}"));
+                self.line_fmt(format_args!("store i32 {prototype}, ptr {prototype_at}"));
+                let sig_at = self.t();
+                self.line_fmt(format_args!("{sig_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 6"));
+                self.line_fmt(format_args!("store i32 -1, ptr {sig_at}"));
                 if *kind == ClosureKind::Class {
                     assert!(!env.is_empty(), "a class environment reserves its self slot");
                     self.line_fmt(format_args!("store ptr {clo}, ptr {envp}"));
@@ -11286,11 +11445,25 @@ impl<'a> Emitter<'a> {
                 // the founder stored it, and nothing else in this body may.
                 self.layout_drop(&FieldOwner::Env(*env_shape));
                 let kind = self.closure_kind_word(func).unwrap_or(0);
+                let kind_arg = if (kind & TS_TRACED) != 0 {
+                    let base_k = kind & !TS_TRACED;
+                    let ekp = self.t();
+                    self.line_fmt(format_args!("{ekp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                    let ek = self.t();
+                    self.line_fmt(format_args!("{ek} = load i32, ptr {ekp}"));
+                    let etr = self.t();
+                    self.line_fmt(format_args!("{etr} = and i32 {ek}, {}", TS_TRACED as i32));
+                    let ck = self.t();
+                    self.line_fmt(format_args!("{ck} = or i32 {base_k}, {etr}"));
+                    ck
+                } else {
+                    kind.to_string()
+                };
                 let sym = func.trim_start_matches('@');
                 self.rt_used("ts_closure_member");
                 let clo = self.t();
                 self.line_fmt(format_args!(
-                    "{clo} = call ptr @ts_closure_member(ptr {envp}, i32 {slot}, ptr @{sym}, i64 {prototype}, i32 {kind})"
+                    "{clo} = call ptr @ts_closure_member(ptr {envp}, i32 {slot}, ptr @{sym}, i64 {prototype}, i32 {kind_arg})"
                 ));
                 (clo, "ptr".into())
             }
@@ -11996,6 +12169,12 @@ impl<'a> Emitter<'a> {
                 (t, ll.into())
             }
             Place::Field { base, index, owner } => {
+                if let FieldOwner::Env(e) = owner
+                    && *index == 0
+                    && self.direct_closure_envs.contains(e)
+                {
+                    return (self.load_base(b, *base), "ptr".into());
+                }
                 let obj = self.load_base(b, *base);
                 let obj = self.block_of(&obj, owner);
                 let ll = self.field_ll(owner, *index);
@@ -12086,6 +12265,11 @@ impl<'a> Emitter<'a> {
                     None
                 }
             }
+            FieldOwner::Env(i) => self
+                .envs
+                .get(*i as usize)
+                .and_then(|fs| fs.get(index as usize))
+                .map(|f| f.ty.clone()),
             _ => None,
         }
     }
@@ -12829,6 +13013,88 @@ impl<'a> Emitter<'a> {
                         &format!("ptr @ts.iter.next.slot(ptr {it})"),
                     );
                     return (t, "ptr".into());
+                }
+                if *name == "ts_array_ensure" && args.len() == 2 && self.invoke.is_none() {
+                    let (a, a_ll) = self.operand(b, &args[0]);
+                    let a = self.coerce(&a, &a_ll, "ptr");
+                    let (idx, i_ll) = self.operand(b, &args[1]);
+                    let idx = self.coerce(&idx, &i_ll, "i64");
+                    let (zero_ll, zero_val, want_es, elem_tag) = if let Some(base) = args[0].local()
+                        && matches!(b.locals[base as usize].ty.inner(), Ty::Array(_))
+                    {
+                        let sll = self.elem_store_ll(b, base);
+                        let tag = self.elem_tbaa(b, base);
+                        match sll {
+                            "ptr" => ("ptr", "null", self.a.target.ptr_bytes, tag),
+                            "double" => ("double", "0.0", 8u64, tag),
+                            "i64" => ("i64", "0", 8u64, tag),
+                            "i1" => ("i8", "0", 1u64, String::new()),
+                            _ => ("i64", "0", 8u64, String::new()),
+                        }
+                    } else {
+                        ("i64", "0", 8u64, String::new())
+                    };
+                    let hdr_tag = self.tbaa("ts.array.header");
+                    let id = self.label_id();
+                    let (fast_lbl, slow_lbl, done_lbl) = (
+                        format!("aef{id}"),
+                        format!("aes{id}"),
+                        format!("aed{id}"),
+                    );
+                    let lenp = self.t();
+                    let len = self.t();
+                    let at_end = self.t();
+                    let capp = self.t();
+                    let cap = self.t();
+                    let has_cap = self.t();
+                    let esp = self.t();
+                    let es = self.t();
+                    let es_ok = self.t();
+                    let g1 = self.t();
+                    let fast = self.t();
+                    self.line_fmt(format_args!("{lenp} = getelementptr inbounds %TsArray, ptr {a}, i32 0, i32 2"));
+                    self.line_fmt(format_args!("{len} = load i64, ptr {lenp}{hdr_tag}"));
+                    self.line_fmt(format_args!("{at_end} = icmp eq i64 {idx}, {len}"));
+                    self.line_fmt(format_args!("{capp} = getelementptr inbounds %TsArray, ptr {a}, i32 0, i32 3"));
+                    self.line_fmt(format_args!("{cap} = load i64, ptr {capp}{hdr_tag}"));
+                    self.line_fmt(format_args!("{has_cap} = icmp slt i64 {len}, {cap}"));
+                    self.line_fmt(format_args!("{esp} = getelementptr inbounds %TsArray, ptr {a}, i32 0, i32 4"));
+                    self.line_fmt(format_args!("{es} = load i64, ptr {esp}{hdr_tag}"));
+                    self.line_fmt(format_args!("{es_ok} = icmp eq i64 {es}, {want_es}"));
+                    self.line_fmt(format_args!("{g1} = and i1 {at_end}, {has_cap}"));
+                    self.line_fmt(format_args!("{fast} = and i1 {g1}, {es_ok}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {fast}, label %{fast_lbl}, label %{slow_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{fast_lbl}:");
+                    let datap = self.t();
+                    let data = self.t();
+                    let ep = self.t();
+                    let nlen = self.t();
+                    self.line_fmt(format_args!("{datap} = getelementptr inbounds %TsArray, ptr {a}, i32 0, i32 5"));
+                    self.line_fmt(format_args!(
+                        "{data} = load ptr, ptr {datap}{hdr_tag}, !nonnull !{MD_EMPTY}"
+                    ));
+                    self.line_fmt(format_args!(
+                        "{ep} = getelementptr inbounds {zero_ll}, ptr {data}, i64 {idx}"
+                    ));
+                    self.line_fmt(format_args!("store {zero_ll} {zero_val}, ptr {ep}{elem_tag}"));
+                    self.line_fmt(format_args!("{nlen} = add i64 {len}, 1"));
+                    self.line_fmt(format_args!("store i64 {nlen}, ptr {lenp}{hdr_tag}"));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{slow_lbl}:");
+                    self.rt_used("ts_array_ensure");
+                    let sdata = self.t();
+                    self.line_fmt(format_args!(
+                        "{sdata} = call ptr @ts_array_ensure(ptr {a}, i64 {idx})"
+                    ));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{done_lbl}:");
+                    let out = self.t();
+                    self.line_fmt(format_args!(
+                        "{out} = phi ptr [ {data}, %{fast_lbl} ], [ {sdata}, %{slow_lbl} ]"
+                    ));
+                    return (out, "ptr".into());
                 }
                 if !self.rc_check && self.a.tagged_slots(&Ty::Unknown).is_some() {
                     if matches!(*name, "ts_array_unknown_at" | "ts_array_view_get") && args.len() == 2 {
@@ -13938,90 +14204,216 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Lowers a sparse non-negative `i64` switch (`arms.len() >= 8`,
-    /// `0 <= v < 16384`, `1 <= K <= 255` unique targets, density < 50%) into an
-    /// O(1) rodata `[M x i8]` class lookup followed by a branch (when `K == 1`)
-    /// or dense `i8` switch. Safe to split the edge via `%sw.lut.<id>` because
-    /// MIR locals live in entry-block allocas with no cross-block SSA phis.
+    /// Lowers a sparse non-negative `i64` switch into an O(1) rodata lookup:
+    /// - 1 unique non-default target (`non_default >= 4`, `64 <= max_v < 131072`,
+    ///   non-contiguous): compact 1-bit bitmap `[(max_v / 8 + 1) x i8]`.
+    /// - Multi-target (`2 <= K <= 65535`, `max_v < 65536`, `arms.len() >= 8`
+    ///   and `>= 16` when `max_v >= 16384`, density < 50%): `[M x i8]` (for
+    ///   `K <= 255`) or `[M x i16]` (for `K <= 65535`) class LUT + dense switch.
+    ///
+    /// Safe to split the edge via `%sw.lut.<id>` because MIR locals live in
+    /// entry-block allocas with no cross-block SSA phis.
     fn try_emit_switch_lut(&mut self, v: &str, arms: &[(Const, BlockId)], default: BlockId) -> bool {
-        if arms.len() < 8 {
+        if arms.len() < 4 {
             return false;
         }
+        let mut min_v: i64 = i64::MAX;
         let mut max_v: i64 = 0;
+        let mut non_default_count: usize = 0;
         let mut unique_targets: Vec<BlockId> = Vec::new();
+        let mut target_idx: HashMap<BlockId, usize> = HashMap::default();
         for (c, target) in arms {
             let Const::Int(val) = c else {
                 return false;
             };
-            if !(0..16384).contains(val) {
+            if !(0..131072).contains(val) {
                 return false;
             }
-            if *val > max_v {
-                max_v = *val;
-            }
-            if *target != default && !unique_targets.contains(target) {
-                unique_targets.push(*target);
-                if unique_targets.len() > 255 {
-                    return false;
+            if *target != default {
+                non_default_count += 1;
+                if *val < min_v {
+                    min_v = *val;
+                }
+                if *val > max_v {
+                    max_v = *val;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = target_idx.entry(*target) {
+                    if unique_targets.len() >= 65535 {
+                        return false;
+                    }
+                    unique_targets.push(*target);
+                    entry.insert(unique_targets.len());
                 }
             }
         }
         if unique_targets.is_empty() {
             return false;
         }
-        let m = (max_v + 1) as usize;
-        if arms.len().saturating_mul(100) / m >= 50 {
-            return false;
-        }
-        let mut table = vec![0u8; m];
-        for (c, target) in arms {
-            let Const::Int(val) = c else { unreachable!() };
-            let cls = if *target == default {
-                0
-            } else {
-                (unique_targets.iter().position(|t| t == target).unwrap() + 1) as u8
-            };
-            let idx = *val as usize;
-            if table[idx] != 0 && table[idx] != cls {
+        let def_lbl = label(default);
+        if unique_targets.len() == 1 {
+            if non_default_count < 4
+                || max_v < 64
+                || (non_default_count as i64) >= (max_v - min_v + 1)
+            {
                 return false;
             }
-            table[idx] = cls;
-        }
-        let key = format!("@ts.sw.cls.{}", fnv128_hex(&table));
-        if self.switch_tables.insert(key.clone()) {
-            let def = format!(
-                "{key} = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
-                escape(&table)
-            );
-            self.emit_deferred_or_pending(key.clone(), def);
-        }
-        let in_bounds = self.t();
-        let lut_lbl = format!("sw.lut.{}", self.tmp);
-        let def_lbl = label(default);
-        self.line_fmt(format_args!("{in_bounds} = icmp ult i64 {v}, {m}"));
-        self.line_fmt(format_args!("br i1 {in_bounds}, label %{lut_lbl}, label %{def_lbl}"));
-        let _ = writeln!(self.body, "{lut_lbl}:");
-        let p = self.t();
-        let cls = self.t();
-        self.line_fmt(format_args!(
-            "{p} = getelementptr inbounds [{m} x i8], ptr {key}, i64 0, i64 {v}"
-        ));
-        self.line_fmt(format_args!("{cls} = load i8, ptr {p}"));
-        if unique_targets.len() == 1 {
+            let bytes = (max_v as usize / 8) + 1;
+            let mut bitmap = vec![0u8; bytes];
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target != default {
+                    let u = *val as usize;
+                    bitmap[u >> 3] |= 1u8 << (u & 7);
+                }
+            }
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target == default && *val <= max_v {
+                    let u = *val as usize;
+                    if (bitmap[u >> 3] & (1u8 << (u & 7))) != 0 {
+                        return false;
+                    }
+                }
+            }
+            let key = format!("@ts.sw.bm.{}", fnv128_hex(&bitmap));
+            if self.switch_tables.insert(key.clone()) {
+                let def = format!(
+                    "{key} = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
+                    escape(&bitmap)
+                );
+                self.emit_deferred_or_pending(key.clone(), def);
+            }
+            let in_range = self.t();
+            let lut_lbl = format!("sw.lut.{}", self.tmp);
+            self.line_fmt(format_args!("{in_range} = icmp ule i64 {v}, {max_v}"));
+            self.line_fmt(format_args!("br i1 {in_range}, label %{lut_lbl}, label %{def_lbl}"));
+            let _ = writeln!(self.body, "{lut_lbl}:");
+            let byte_idx = self.t();
+            let bit_idx64 = self.t();
+            let bit_idx = self.t();
+            let p = self.t();
+            let byte = self.t();
+            let shifted = self.t();
             let hit = self.t();
-            self.line_fmt(format_args!("{hit} = icmp ne i8 {cls}, 0"));
+            self.line_fmt(format_args!("{byte_idx} = lshr i64 {v}, 3"));
+            self.line_fmt(format_args!("{bit_idx64} = and i64 {v}, 7"));
+            self.line_fmt(format_args!("{bit_idx} = trunc i64 {bit_idx64} to i8"));
+            self.line_fmt(format_args!(
+                "{p} = getelementptr inbounds [{bytes} x i8], ptr {key}, i64 0, i64 {byte_idx}"
+            ));
+            self.line_fmt(format_args!("{byte} = load i8, ptr {p}"));
+            self.line_fmt(format_args!("{shifted} = lshr i8 {byte}, {bit_idx}"));
+            self.line_fmt(format_args!("{hit} = trunc i8 {shifted} to i1"));
             self.line_fmt(format_args!(
                 "br i1 {hit}, label %{}, label %{def_lbl}",
                 label(unique_targets[0])
             ));
-        } else {
+            return true;
+        }
+        if arms.len() < 8 || max_v >= 65536 || (max_v >= 16384 && arms.len() < 16) {
+            return false;
+        }
+        let m = (max_v + 1) as usize;
+        if arms.len().saturating_mul(100) / m >= 50 {
+            return false;
+        }
+        if unique_targets.len() <= 255 {
+            let mut table = vec![0u8; m];
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target != default {
+                    let cls = target_idx[target] as u8;
+                    let idx = *val as usize;
+                    if table[idx] != 0 && table[idx] != cls {
+                        return false;
+                    }
+                    table[idx] = cls;
+                }
+            }
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target == default && *val <= max_v && table[*val as usize] != 0 {
+                    return false;
+                }
+            }
+            let key = format!("@ts.sw.cls.{}", fnv128_hex(&table));
+            if self.switch_tables.insert(key.clone()) {
+                let def = format!(
+                    "{key} = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                    escape(&table)
+                );
+                self.emit_deferred_or_pending(key.clone(), def);
+            }
+            let in_bounds = self.t();
+            let lut_lbl = format!("sw.lut.{}", self.tmp);
+            self.line_fmt(format_args!("{in_bounds} = icmp ult i64 {v}, {m}"));
+            self.line_fmt(format_args!("br i1 {in_bounds}, label %{lut_lbl}, label %{def_lbl}"));
+            let _ = writeln!(self.body, "{lut_lbl}:");
+            let p = self.t();
+            let cls = self.t();
+            self.line_fmt(format_args!(
+                "{p} = getelementptr inbounds [{m} x i8], ptr {key}, i64 0, i64 {v}"
+            ));
+            self.line_fmt(format_args!("{cls} = load i8, ptr {p}"));
             let mut cases = String::new();
             for (idx, target) in unique_targets.iter().enumerate() {
                 let _ = write!(cases, " i8 {}, label %{}", idx + 1, label(*target));
             }
             self.line_fmt(format_args!("switch i8 {cls}, label %{def_lbl} [{cases} ]"));
+            true
+        } else {
+            let mut table = vec![0u16; m];
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target != default {
+                    let cls = target_idx[target] as u16;
+                    let idx = *val as usize;
+                    if table[idx] != 0 && table[idx] != cls {
+                        return false;
+                    }
+                    table[idx] = cls;
+                }
+            }
+            for (c, target) in arms {
+                let Const::Int(val) = c else { unreachable!() };
+                if *target == default && *val <= max_v && table[*val as usize] != 0 {
+                    return false;
+                }
+            }
+            let mut raw = Vec::with_capacity(m * 2);
+            for &cls in &table {
+                raw.extend_from_slice(&cls.to_le_bytes());
+            }
+            let key = format!("@ts.sw.cls16.{}", fnv128_hex(&raw));
+            if self.switch_tables.insert(key.clone()) {
+                let mut def = format!("{key} = internal unnamed_addr constant [{m} x i16] [");
+                for (i, &cls) in table.iter().enumerate() {
+                    if i > 0 {
+                        def.push_str(", ");
+                    }
+                    let _ = write!(def, "i16 {cls}");
+                }
+                def.push_str("]\n");
+                self.emit_deferred_or_pending(key.clone(), def);
+            }
+            let in_bounds = self.t();
+            let lut_lbl = format!("sw.lut.{}", self.tmp);
+            self.line_fmt(format_args!("{in_bounds} = icmp ult i64 {v}, {m}"));
+            self.line_fmt(format_args!("br i1 {in_bounds}, label %{lut_lbl}, label %{def_lbl}"));
+            let _ = writeln!(self.body, "{lut_lbl}:");
+            let p = self.t();
+            let cls = self.t();
+            self.line_fmt(format_args!(
+                "{p} = getelementptr inbounds [{m} x i16], ptr {key}, i64 0, i64 {v}"
+            ));
+            self.line_fmt(format_args!("{cls} = load i16, ptr {p}"));
+            let mut cases = String::new();
+            for (idx, target) in unique_targets.iter().enumerate() {
+                let _ = write!(cases, " i16 {}, label %{}", idx + 1, label(*target));
+            }
+            self.line_fmt(format_args!("switch i16 {cls}, label %{def_lbl} [{cases} ]"));
+            true
         }
-        true
     }
 }
 
@@ -14639,7 +15031,7 @@ fn escape(bytes: &[u8]) -> String {
 /// against the C the runtime compiles to, because both describe the same bytes.
 pub const PRELUDE: &str = r#"
 %TsString = type { i32, i32, i64, ptr, ptr, ptr, i64, i32, i32 }
-%TsClosure = type { ptr, ptr, ptr, ptr, ptr, i64 }
+%TsClosure = type { ptr, ptr, ptr, ptr, ptr, i32, i32 }
 %TsArray = type { i32, i32, i64, i64, i64, ptr, ptr, ptr }
 
 ; An array's payload is uniform and not laid out here, so releasing one walks

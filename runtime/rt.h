@@ -1035,7 +1035,9 @@ typedef struct {
   // Lazy property and prototype storage, shared through canonical identity.
   void *properties;
   // -1 has no default prototype; -2 is a generator without an own constructor.
-  int64_t prototype_desc;
+  int32_t prototype_desc;
+  // Inline descriptor id for this closure's signature, or -1 if unset.
+  int32_t sig_desc;
 } TsClosureRef;
 
 void *ts_closure_identity(void *p);

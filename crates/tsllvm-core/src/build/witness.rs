@@ -2825,54 +2825,110 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Whether a concrete value behind view `from` satisfies view `to` directly,
+    /// allowing `Recast` to unwrap the first `TsIface` into a single-level
+    /// witness for `to` instead of stacking a nested `TsIface` on `fallback`.
+    fn recast_receiver_fits(&self, from: u32, t: &Ty, to: u32) -> bool {
+        let wanted = &self.a.shapes[to as usize];
+        if wanted.index_value.is_some() {
+            return false;
+        }
+        // A view some code reads as a layout of its own hands that code
+        // the value at the layout's offsets, which only a value built for
+        // the view has.
+        if self
+            .view_properties
+            .get(&to)
+            .is_some_and(|ps| ps.iter().any(|(_, a)| matches!(a, PropertyAccess::Layout(_))))
+        {
+            return false;
+        }
+        let adds = self.view_adds(from, to);
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation {
+            a: self.a,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: true,
+            type_level: false,
+            js_erased: adds,
+        };
+        let has = |name: &str| -> Option<Ty> {
+            match t {
+                Ty::Shape(s) => self.a.shapes[*s as usize]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .map(|f| f.ty.clone()),
+                Ty::Class(c) => self
+                    .a
+                    .classes
+                    .get(c)
+                    .and_then(|ci| ci.fields.iter().find(|f| f.name == name))
+                    .map(|f| f.ty.clone()),
+                _ => None,
+            }
+        };
+        match t {
+            Ty::Shape(_) => {
+                wanted.fields.iter().all(|m| match has(&m.name) {
+                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
+                    None => m.optional,
+                }) || relation.satisfies_view(t, to)
+            }
+            Ty::Class(c) => {
+                if self.a.unbuilt_classes.contains(c) {
+                    return false;
+                }
+                if wanted.fields.iter().all(|m| match has(&m.name) {
+                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
+                    None => m.optional,
+                }) || relation.satisfies_view(t, to)
+                {
+                    return true;
+                }
+                self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                    && wanted.fields.iter().all(|m| {
+                        if let Some(held) = self.a.data_member(t, &m.name) {
+                            held == m.ty || relation.compatible(&held, &m.ty)
+                        } else if let Some(sig) = self.a.bound_method(t, &m.name) {
+                            let mt = Ty::Fn(Arc::new(sig));
+                            mt == m.ty || relation.compatible(&mt, m.ty.inner())
+                        } else {
+                            self.can_narrow_from_unknown(&m.ty)
+                        }
+                    })
+            }
+            Ty::Dict(v) => {
+                if **v == Ty::Unknown {
+                    adds || wanted.fields.iter().all(|m| self.can_narrow_from_unknown(&m.ty))
+                } else {
+                    wanted.fields.iter().all(|m| {
+                        m.optional || m.name.starts_with("@@") || relation.compatible(v, &m.ty)
+                    })
+                }
+            }
+            Ty::Unknown => wanted.fields.iter().all(|m| self.can_narrow_from_unknown(&m.ty)),
+            _ => false,
+        }
+    }
+
     pub(in crate::build) fn settle_recasts(&mut self) {
         // Only a value that is one of the second view by its own layout: one
         // that was only asserted to be, a context built at the widest
         // arguments handed to a handler written for one command's, is read
         // through the first view as it always was.
-        let fits = |me: &Self, t: &Ty, to: u32| {
-            let wanted = &me.a.shapes[to as usize];
-            if wanted.index_value.is_some() {
-                return false;
-            }
-            // A view some code reads as a layout of its own hands that code
-            // the value at the layout's offsets, which only a value built for
-            // the view has.
-            if me.view_properties.get(&to).is_some_and(|ps| ps.iter().any(|(_, a)| matches!(a, PropertyAccess::Layout(_)))) {
-                return false;
-            }
-            let boxed = std::cell::RefCell::default();
-            let assuming = std::cell::RefCell::default();
-            let widened = std::cell::RefCell::default();
-            let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: me.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true };
-            let has = |name: &str| -> Option<Ty> {
-                match t {
-                    Ty::Shape(s) => me.a.shapes[*s as usize].fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()),
-                    Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.fields.iter().find(|f| f.name == name)).map(|f| f.ty.clone()),
-                    _ => None,
-                }
-            };
-            match t {
-                Ty::Shape(_) | Ty::Class(_) => wanted.fields.iter().all(|m| match has(&m.name) {
-                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
-                    None => m.optional,
-                }),
-                Ty::Dict(v) => {
-                    **v == Ty::Unknown
-                        || wanted.fields.iter().all(|m| {
-                            m.optional || m.name.starts_with("@@") || relation.compatible(v, &m.ty)
-                        })
-                }
-                _ => false,
-            }
-        };
         loop {
             let before = self.witnesses.len();
             for (from, to) in self.recast_pairs.keys().copied().collect::<Vec<_>>() {
                 for symbol in self.tables_of_view(from) {
                     let receiver = self.witnesses[&symbol].receiver.clone();
-                    if !fits(self, &receiver, to) {
+                    if !self.recast_receiver_fits(from, &receiver, to) {
                         continue;
                     }
                     let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
@@ -2887,7 +2943,7 @@ impl<'a> Builder<'a> {
             let mut arms = Vec::new();
             for symbol in self.tables_of_view(from) {
                 let receiver = self.witnesses[&symbol].receiver.clone();
-                if fits(self, &receiver, to) {
+                if self.recast_receiver_fits(from, &receiver, to) {
                     let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
                     arms.push((symbol, target));
                 }
@@ -3097,49 +3153,6 @@ impl<'a> Builder<'a> {
         live_bodies: &HashSet<String>,
         newly_live_tables: &mut Vec<String>,
     ) -> bool {
-        let fits = |me: &Self, t: &Ty, to: u32| {
-            let wanted = &me.a.shapes[to as usize];
-            if wanted.index_value.is_some() {
-                return false;
-            }
-            if me.view_properties.get(&to).is_some_and(|ps| ps.iter().any(|(_, a)| matches!(a, PropertyAccess::Layout(_)))) {
-                return false;
-            }
-            let boxed = std::cell::RefCell::default();
-            let assuming = std::cell::RefCell::default();
-            let widened = std::cell::RefCell::default();
-            let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation {
-                a: me.a,
-                boxed: &boxed,
-                assuming: &assuming,
-                widened: &widened,
-                viewed: &viewed,
-                no_views: true,
-                type_level: false,
-                js_erased: true,
-            };
-            let has = |name: &str| -> Option<Ty> {
-                match t {
-                    Ty::Shape(s) => me.a.shapes[*s as usize].fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()),
-                    Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.fields.iter().find(|f| f.name == name)).map(|f| f.ty.clone()),
-                    _ => None,
-                }
-            };
-            match t {
-                Ty::Shape(_) | Ty::Class(_) => wanted.fields.iter().all(|m| match has(&m.name) {
-                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
-                    None => m.optional,
-                }),
-                Ty::Dict(v) => {
-                    **v == Ty::Unknown
-                        || wanted.fields.iter().all(|m| {
-                            m.optional || m.name.starts_with("@@") || relation.compatible(v, &m.ty)
-                        })
-                }
-                _ => false,
-            }
-        };
         let mut changed = false;
         let fb_bare = fallback.trim_start_matches('@');
         if !live_bodies.contains(fb_bare) && self.witnesses.contains_key(fb_bare) {
@@ -3156,7 +3169,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let receiver = self.witnesses[&symbol].receiver.clone();
-            if !fits(self, &receiver, to) {
+            if !self.recast_receiver_fits(from, &receiver, to) {
                 continue;
             }
             let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
@@ -3419,17 +3432,22 @@ impl<'a> Builder<'a> {
                     && matches!(
                         receiver.inner(),
                         Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
-                    )))
+                    ))
+                || held.is_some_and(|h| matches!(h.inner(), Ty::Unknown | Ty::Any)))
         {
             // Dynamically looked-up method on a `TsMap` (walking `TsMap.proto`),
-            // an `instance_proto` class, or `unknown`: unbox with `this: any`
-            // and pass the boxed receiver.
+            // an `instance_proto` class, `unknown`, or a dynamically-typed
+            // (`unknown`/`any`) member: dispatch directly through `unknown_fn_caller`
+            // without allocating a temporary adapted closure whenever possible.
             let (value, ty, repr) = match receiver.inner() {
                 Ty::Dict(_) => {
                     let key = Operand::Const(Const::Str(self.intern(member)));
                     (self.record_value(recv.clone(), key), Ty::Unknown, Repr::F64)
                 }
-                Ty::Class(c) => {
+                Ty::Class(c)
+                    if self.a.data_member(receiver, member).is_none()
+                        && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
+                {
                     let key = Operand::Const(Const::Str(self.intern(member)));
                     let got = self.class_instance_proto_get(&recv, c, key)?;
                     (RValue::Use(got), Ty::Unknown, Repr::F64)
@@ -3440,11 +3458,10 @@ impl<'a> Builder<'a> {
                 && !target.construct
                 && !target.abstract_construct
                 && target.params.len() <= 4
-                && target.min_args == target.params.len()
                 && target
                     .params
                     .iter()
-                    .all(|p| !p.is_opt() && *p != Ty::Never && self.can_widen_to_unknown(p))
+                    .all(|p| *p != Ty::Never && self.can_widen_to_unknown(p))
                 && self.can_narrow_from_unknown(&target.ret);
             if fast_unknown_call {
                 let (fn_rv, fn_ty, fn_r) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
@@ -3456,11 +3473,12 @@ impl<'a> Builder<'a> {
                 } else {
                     Operand::Const(Const::Undef)
                 };
-                let n_pos = target.params.len();
-                let mut call_args = Vec::with_capacity(2 + n_pos);
-                call_args.push(fn_val);
-                call_args.push(this_arg);
-                for (&local, param_ty) in taken.iter().zip(&target.params) {
+                let max_pos = target.params.len();
+                let req = target.required_count().min(max_pos);
+                let mut prefix_args = Vec::with_capacity(2 + max_pos);
+                prefix_args.push(fn_val);
+                prefix_args.push(this_arg);
+                for (&local, param_ty) in taken.iter().zip(&target.params).take(req) {
                     let (arv, at, ar) = self.convert(
                         RValue::Use(Operand::Copy(Place::Local(local))),
                         param_ty.clone(),
@@ -3468,10 +3486,64 @@ impl<'a> Builder<'a> {
                         &Ty::Unknown,
                         Repr::F64,
                     );
-                    call_args.push(self.materialise(arv, at, ar));
+                    prefix_args.push(self.materialise(arv, at, ar));
                 }
-                let helper = self.witness_unknown_fn_caller(n_pos)?;
-                (self.user_call(helper, call_args, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64)
+                if req == max_pos {
+                    let helper = self.witness_unknown_fn_caller(max_pos)?;
+                    (self.user_call(helper, prefix_args, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64)
+                } else {
+                    let out = self.temp(Ty::Unknown, Repr::F64);
+                    let join = self.fresh();
+                    let default_bb = self.fresh();
+                    let mut arms = Vec::with_capacity(max_pos - req);
+                    let mut arm_bbs = Vec::with_capacity(max_pos - req);
+                    for n in req..max_pos {
+                        let bb = self.fresh();
+                        arms.push((Const::Int(n as i64), bb));
+                        arm_bbs.push((n, bb));
+                    }
+                    self.terminate(Term::Switch {
+                        scrutinee: Operand::Copy(Place::Local(count)),
+                        arms,
+                        default: default_bb,
+                    });
+                    for (n, bb) in arm_bbs {
+                        self.start(bb);
+                        let mut call_args = prefix_args.clone();
+                        for (&local, param_ty) in taken[req..n].iter().zip(&target.params[req..n]) {
+                            let (arv, at, ar) = self.convert(
+                                RValue::Use(Operand::Copy(Place::Local(local))),
+                                param_ty.clone(),
+                                Repr::F64,
+                                &Ty::Unknown,
+                                Repr::F64,
+                            );
+                            call_args.push(self.materialise(arv, at, ar));
+                        }
+                        let helper = self.witness_unknown_fn_caller(n)?;
+                        let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(out), call_rv));
+                        self.terminate(Term::Goto(join));
+                    }
+                    self.start(default_bb);
+                    let mut call_args = prefix_args;
+                    for (&local, param_ty) in taken[req..max_pos].iter().zip(&target.params[req..max_pos]) {
+                        let (arv, at, ar) = self.convert(
+                            RValue::Use(Operand::Copy(Place::Local(local))),
+                            param_ty.clone(),
+                            Repr::F64,
+                            &Ty::Unknown,
+                            Repr::F64,
+                        );
+                        call_args.push(self.materialise(arv, at, ar));
+                    }
+                    let helper = self.witness_unknown_fn_caller(max_pos)?;
+                    let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), call_rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Unknown, Repr::F64)
+                }
             } else {
                 let mut callable_sig = target.clone();
                 callable_sig.this_param = Some(Arc::new(Ty::Any));

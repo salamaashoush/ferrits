@@ -1626,9 +1626,26 @@ void *ts_closure_member(void *env, int32_t slot, void *code, int64_t prototype,
   c->edrop = ts_family_env_drop;
   c->identity = NULL;
   c->properties = NULL;
-  c->prototype_desc = prototype;
+  c->prototype_desc = (int32_t)prototype;
+  c->sig_desc = -1;
   *held = c;
   return c;
+}
+
+void tsi_closure_maybe_buffer(void *p) {
+  TsClosureRef *cur = (TsClosureRef *)p;
+  for (int hop = 0; hop < 4; hop++) {
+    if (cur->properties != NULL) break;
+    if (cur->env == NULL) return;
+    TsHeader *eh = ts_header(cur->env);
+    if ((((uint32_t)eh->kind & TS_TRACED) == 0) && tsi_rc_read(&eh->rc) >= 0) return;
+    if (cur->edrop == ts_closure_drop) {
+      cur = (TsClosureRef *)cur->env;
+      continue;
+    }
+    break;
+  }
+  tsi_cycle_candidate(tsi_child_of(p, TS_CHILD_OBJECT));
 }
 
 void ts_closure_drop(void *p) {
@@ -1636,7 +1653,7 @@ void ts_closure_drop(void *p) {
   if (!ts_obj_release(p)) {
     TsHeader *h = ts_header(p);
     if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && tsi_rc_read(&h->rc) > 0)
-      tsi_cycle_candidate(tsi_child_of(p, TS_CHILD_OBJECT));
+      tsi_closure_maybe_buffer(p);
     return;
   }
   TsClosureRef *c = p;
@@ -1745,18 +1762,26 @@ static inline int val_may_cycle_child(void *val, int32_t child) {
 }
 
 // Whether a `TS_OBJ_PLAIN` object currently participates in a traceable graph.
-// Unlike `tsi_plain_may_cycle` (which answers whether a store of this object
-// into a lazy parent must promote the parent), a drop-time buffering check on
-// an existing `TsIface` wrapper only needs to know whether the wrapped plain
-// object has `TS_TRACED` set *now*: if a lazy layout is later mutated to close
-// a cycle, its store barrier sets `TS_TRACED` before the last external root
-// can be dropped, and the `TsIface` keeps its own `TS_TRACED` bit intact.
+// `cycle.c` never traces a `TS_OBJ_PLAIN` whose `TS_TRACED` bit is clear
+// (`layout_of` returns NULL), so an untraced plain object always has out-degree
+// zero in the cycle graph right now. If a mutable lazy layout or closure is
+// later mutated to close a cycle, its barrier sets `TS_TRACED` before the last
+// external root can be dropped, and the `TsIface` keeps its own `TS_TRACED`
+// bit intact.
 static inline int plain_currently_traced(uint32_t kind) {
-  if (kind & TS_TRACED) return 1;
-  if (__builtin_expect(__atomic_load_n(&tsi_dyn_fn_mutated, __ATOMIC_RELAXED) != 0, 0)) {
-    return tsi_plain_may_cycle(kind);
-  }
-  return 0;
+  return (kind & TS_TRACED) != 0;
+}
+
+// Whether an untraced `TS_OBJ_PLAIN` object can never acquire `TS_TRACED` in
+// the future: either it has no trace-table entry (`id >= tsi_trace_count` or
+// both `release` and `trace` are NULL) or its entry carries `TS_TRACE_IMMUTABLE`.
+static inline int plain_cannot_acquire_traced(uint32_t kind) {
+  if (kind & TS_TRACED) return 0;
+  const int32_t id = TS_KIND_TAG(kind);
+  if (id < 0 || id >= tsi_trace_count) return 1;
+  const TsTraceEntry *e = &tsi_trace_table[id];
+  if (e->release == NULL && e->trace == NULL) return 1;
+  return (e->flags & TS_TRACE_IMMUTABLE) != 0;
 }
 
 // Like `val_may_cycle_child`, for drop-time `TsIface` candidate buffering:
@@ -1801,30 +1826,43 @@ static inline int val_currently_may_cycle_child(void *val, int32_t child) {
 
 // Inline `TS_CHILD_OBJECT` check for `iface_maybe_buffer`, unwrapping up to 4
 // nested `TS_OBJ_IFACE` hops without an out-of-line call. Only clears
-// `TS_TRACED` on `h` when the target `TS_OBJ_PLAIN` can never cycle
-// (`!tsi_plain_may_cycle(ck)`), leaving `TS_TRACED` intact for mutable lazy
-// plain layouts that are not currently traced.
+// `TS_TRACED` on `h` when the target can never acquire `TS_TRACED`
+// (persistent/shared, untraced `TsIface`, or immutable/non-traceable
+// `TS_OBJ_PLAIN`), leaving `TS_TRACED` intact for mutable lazy plain layouts
+// and closures that are not currently traced.
 static inline void iface_maybe_buffer_obj(TsCounted *h, void *cur) {
   for (int hop = 0; hop < 4; hop++) {
     const TsHeader *dh = ts_header(cur);
-    if (tsi_rc_read(&dh->rc) <= 0) return;
+    if (tsi_rc_read(&dh->rc) <= 0) {
+      h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+      return;
+    }
     const uint32_t ck = (uint32_t)dh->kind;
     const uint32_t ctag = ck & TS_KIND_MASK;
     if (__builtin_expect(ctag == TS_OBJ_PLAIN, 1)) {
       if (plain_currently_traced(ck)) {
         tsi_cycle_candidate(h);
-      } else if (!tsi_plain_may_cycle(ck)) {
+      } else if (plain_cannot_acquire_traced(ck)) {
         h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
       }
       return;
     }
     if (ctag == TS_OBJ_IFACE) {
-      if (!(ck & TS_TRACED)) return;
+      if (!(ck & TS_TRACED)) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+        return;
+      }
       const TsIface *w2 = (const TsIface *)cur;
       const TsElemOps *ops2 = w2->vt[0];
-      if (!ops2 || ops2->child == TS_CHILD_NONE) return;
+      if (!ops2 || ops2->child == TS_CHILD_NONE) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+        return;
+      }
       void *next = w2->data;
-      if (!next || next == tsi_null) return;
+      if (!next || next == tsi_null) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+        return;
+      }
       if (ops2->child == TS_CHILD_OBJECT) {
         cur = next;
         continue;
@@ -1882,13 +1920,16 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
     const TsCounted *c = sub == TS_CHILD_OBJECT
         ? (const TsCounted *)__builtin_assume_aligned((const char *)bare - TS_HDR, TS_HDR)
         : (const TsCounted *)bare;
-    if (tsi_rc_read(&c->rc) <= 0) return;
+    if (tsi_rc_read(&c->rc) <= 0) {
+      h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+      return;
+    }
     const uint32_t ck = (uint32_t)c->kind;
     const uint32_t ctag = ck & TS_KIND_MASK;
     if (ctag == TS_OBJ_PLAIN) {
       if (plain_currently_traced(ck)) {
         tsi_cycle_candidate(h);
-      } else if (!tsi_plain_may_cycle(ck)) {
+      } else if (plain_cannot_acquire_traced(ck)) {
         h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
       }
       return;
@@ -1898,7 +1939,10 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
       return;
     }
     if (ctag == TS_OBJ_IFACE) {
-      if (!(ck & TS_TRACED)) return;
+      if (!(ck & TS_TRACED)) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+        return;
+      }
       if (sub == TS_CHILD_OBJECT) {
         iface_maybe_buffer_obj(h, bare);
         return;
@@ -1970,6 +2014,7 @@ void *ts_closure_new(void *code, void *env) {
   c->identity = NULL;
   c->properties = NULL;
   c->prototype_desc = -1;
+  c->sig_desc = -1;
   return c;
 }
 
@@ -2542,6 +2587,51 @@ TsArray *ts_function_property_values(void *value) {
   return own ? ts_record_values(own) : ts_array_new(tsi_elem_width(tsi_unknown_ops), 0, tsi_unknown_ops);
 }
 
+// Whether a prototype object is a compiler-laid-out `TS_OBJ_PLAIN` whose trace
+// entry carries `TS_TRACE_IMMUTABLE` (fields and rest-map provably never
+// mutated after construction).
+static inline int plain_is_immutable(void *obj, const TsElemOps *ops) {
+  if (!obj || obj == tsi_null || !ops || ops->child != TS_CHILD_OBJECT
+      || ops == &ts_elem_closure)
+    return 0;
+  const TsHeader *h = ts_header(obj);
+  const uint32_t k = (uint32_t)h->kind;
+  if ((k & TS_KIND_MASK) != TS_OBJ_PLAIN) return 0;
+  const int32_t id = TS_KIND_TAG(k);
+  if (id < 0 || id >= tsi_trace_count) return 0;
+  return (tsi_trace_table[id].flags & TS_TRACE_IMMUTABLE) != 0;
+}
+
+// Whether a non-NULL `unknown` returned by an immutable prototype's getter is
+// safe to cache as a borrowed `slot = -3` pointer (taking no extra refcount):
+// inline primitives/singletons carry no RC, and heap values are safe iff
+// persistent (`TS_RC_PERSISTENT`) or `rc >= 2` (so the immutable prototype
+// holds a live reference besides the one returned to the caller, excluding
+// freshly allocated single-owner boxes with `rc == 1`).
+static inline int fn_prop_result_borrowable(void *result) {
+  if (!result) return 0;
+  if (result == tsi_null) return 1;
+  if (!tsi_num_is_cell(result)) return 1;
+  if (!tsi_unknown_ready()) return 0;
+  const uintptr_t w = (uintptr_t)result;
+  const uintptr_t tag = w & 7u;
+  if (!tag) return 0;
+  if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return 1;
+  char *bare = (char *)(w & ~(uintptr_t)7u);
+  if (!bare) return 0;
+  const int32_t *rcp = NULL;
+  if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
+    rcp = (const int32_t *)(const void *)(bare - TS_HDR);
+  } else if (tag == tsi_unknown_tag[TSI_UNK_STR] || tag == tsi_unknown_tag[TSI_UNK_REC]
+             || tag == tsi_unknown_tag[TSI_UNK_ARR]) {
+    rcp = (const int32_t *)(const void *)bare;
+  } else {
+    return 0;
+  }
+  const int32_t rc = tsi_rc_read(rcp);
+  return rc == TS_RC_PERSISTENT || rc >= 2;
+}
+
 void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   (void)argc;
   TsClosureRef *root = function_property_receiver(value);
@@ -2550,7 +2640,8 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
                        && root->prototype_desc == -1
                        && root_props->get != NULL
                        && root_props->get != ts_function_property_get
-                       && root_props->get != ts_map_property_get, 0)) {
+                       && root_props->get != ts_map_property_get
+                       && !plain_is_immutable(root_props->value, root_props->ops), 0)) {
     return root_props->get(root_props->value, name, 1);
   }
   const int single_thread =
@@ -2571,6 +2662,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
       const int hit = fn_prop_ic_find(root_props, name, epoch);
       if (__builtin_expect(hit >= 0, 1)) {
         const int64_t slot = root_props->ic_slot[hit];
+        if (slot == -4) return NULL;
         if (slot == -1 || slot == -3) {
           void *property = root_props->ic_target[hit];
           const TsElemOps *ops = root_props->ic_ops[hit];
@@ -2672,6 +2764,17 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
               }
             }
           }
+        } else if (props->get != ts_map_property_get
+                   && plain_is_immutable(props->value, props->ops)) {
+          if (result == NULL) {
+            if (props->has != NULL && props->has(props->value, name, 1) == 0) {
+              fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL, -4, epoch);
+              cached = 1;
+            }
+          } else if (fn_prop_result_borrowable(result)) {
+            fn_prop_ic_store(root_props, name, result, tsi_unknown_ops, NULL, NULL, -3, epoch);
+            cached = 1;
+          }
         } else if (all_empty_no_ctor && props->get != ts_map_property_get) {
           root_props->leaf_target = props->value;
           root_props->leaf_get = props->get;
@@ -2754,7 +2857,8 @@ int32_t ts_function_property_query(void *value, TsString *name) {
     const int not_builtin_fn_prop = name->len != 4 && name->len != 6 && name->len != 9;
     if (__builtin_expect(not_builtin_fn_prop && !root_props->own_non_empty
                          && root_props->get != NULL
-                         && root_props->get != ts_function_property_get, 0)) {
+                         && root_props->get != ts_function_property_get
+                         && !plain_is_immutable(root_props->value, root_props->ops), 0)) {
       return root_props->has && root_props->has(root_props->value, name, 1) != 0;
     }
     if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
@@ -2767,6 +2871,7 @@ int32_t ts_function_property_query(void *value, TsString *name) {
       if (hit >= 0) {
         const int64_t slot = root_props->ic_slot[hit];
         if (slot == -1 || slot == -3) return 1;
+        if (slot == -4 && not_builtin_fn_prop) return 0;
         if (slot == -2 && not_builtin_fn_prop) {
           return root_props->ic_has[hit]
                  && root_props->ic_has[hit](root_props->ic_target[hit], name, 1) != 0;

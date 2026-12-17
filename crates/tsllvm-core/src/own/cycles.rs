@@ -94,6 +94,11 @@ pub struct Cyclic {
     /// Shapes in `lazy_shapes` whose `RValue::Object` initializers and field
     /// stores emit value-guarded promotion barriers.
     guarded_shapes: HashSet<u32>,
+    /// Traced closure environments (canonical representative and alias indices)
+    /// that are never mutated after construction and have 1..=4 followed
+    /// capture slots: allocated without `TS_TRACED` and promoted lazily by
+    /// value-guarded checks on their followed capture slots.
+    guarded_envs: std::collections::BTreeSet<u32>,
     /// `(owner, index)` pairs whose `Place::Field` writes can land on a lazy
     /// class or guarded lazy shape and therefore emit a value-guarded
     /// promotion barrier.
@@ -127,6 +132,10 @@ impl Cyclic {
 
     pub fn is_guarded_shape(&self, shape: u32) -> bool {
         self.guarded_shapes.contains(&shape)
+    }
+
+    pub fn is_guarded_env(&self, id: u32) -> bool {
+        self.guarded_envs.contains(&id)
     }
 
     pub fn is_immutable_id(&self, id: usize) -> bool {
@@ -2072,6 +2081,7 @@ struct MirFacts {
     live_cell_tys: Vec<Ty>,
     mutated_shapes: HashSet<u32>,
     mutated_tuples: HashSet<u32>,
+    mutated_envs: HashSet<u32>,
     mutated_classes_outside_ctor: HashSet<String>,
     error_family: HashSet<String>,
 }
@@ -2082,6 +2092,18 @@ fn ctor_class_name<'a>(a: &Analysis, sym: &'a str) -> Option<&'a str> {
     a.classes.contains_key(cls).then_some(cls)
 }
 
+fn is_pure_non_escaping_rvalue(rv: &RValue) -> bool {
+    matches!(
+        rv,
+        RValue::Binary(BinOp::Eq | BinOp::Ne, _, _)
+            | RValue::Unary(UnOp::Not, _)
+            | RValue::IsInstance { .. }
+            | RValue::IsExactClass { .. }
+            | RValue::UnionIndex(_)
+            | RValue::Call { func: Callee::Runtime("ts_require_property_receiver"), .. }
+    )
+}
+
 fn count_local_defs(body: &Body) -> Vec<u32> {
     let mut defs = vec![0u32; body.locals.len()];
     for &p in &body.params {
@@ -2089,9 +2111,10 @@ fn count_local_defs(body: &Body) -> Vec<u32> {
             *d += 1;
         }
     }
-    for block in &body.blocks {
+    for (bb, block) in body.blocks.iter().enumerate() {
         for st in &block.stmts {
-            if let StmtKind::Assign(Place::Local(l), _) = &st.kind
+            if let StmtKind::Assign(Place::Local(l), rv) = &st.kind
+                && !(bb == ENTRY as usize && matches!(rv, RValue::Use(Operand::Const(Const::Undef))))
                 && let Some(d) = defs.get_mut(*l as usize)
             {
                 *d += 1;
@@ -2226,6 +2249,7 @@ fn compute_non_escaping_ctors(
                                 Operand::Copy(Place::Field { base, .. })
                                 | Operand::Move(Place::Field { base, .. }),
                             ) if aliases.contains(base) => {}
+                            rv if is_pure_non_escaping_rvalue(rv) => {}
                             RValue::Call { func: Callee::Static(sym), args }
                                 if rvalue_reads_any(rv, &aliases) =>
                             {
@@ -2245,6 +2269,7 @@ fn compute_non_escaping_ctors(
                         }
                     }
                     StmtKind::Eval(rv) => match rv {
+                        rv if is_pure_non_escaping_rvalue(rv) => {}
                         RValue::Call { func: Callee::Static(sym), args }
                             if rvalue_reads_any(rv, &aliases) =>
                         {
@@ -2265,6 +2290,11 @@ fn compute_non_escaping_ctors(
                 }
             }
             match &block.term {
+                Term::Call {
+                    func: Callee::Runtime("ts_require_property_receiver"),
+                    dest: None,
+                    ..
+                } => {}
                 Term::Call { func: Callee::Static(sym), args, dest, .. } => {
                     let dest_touches = dest.as_ref().is_some_and(|p| match p {
                         Place::Local(l) => aliases.contains(l),
@@ -2404,60 +2434,310 @@ fn collect_inlined_init_writes(
     }
 
     let mut init_writes = InitWrites::default();
-    for (bi, body) in bodies.iter().enumerate() {
-        if body.blocks.is_empty() {
-            continue;
-        }
-        let mut sites: Vec<&str> = Vec::new();
-        let mut site_at: HashMap<(usize, usize), u32> = HashMap::default();
-        for (bb, blk) in body.blocks.iter().enumerate() {
-            for (si, st) in blk.stmts.iter().enumerate() {
-                if let StmtKind::Assign(Place::Local(_), RValue::New { class, .. }) = &st.kind {
-                    let id = sites.len() as u32;
-                    sites.push(class.as_str());
-                    site_at.insert((bb, si), id);
+    let mut fresh_allocators: HashMap<String, String> = HashMap::default();
+    let mut new_allocators: HashSet<String> = HashSet::default();
+
+    for round in 0..4usize {
+        let mut discovered: Vec<(String, String)> = Vec::new();
+        for (bi, body) in bodies.iter().enumerate() {
+            if body.blocks.is_empty() {
+                continue;
+            }
+            if round > 0 {
+                let calls_new = body.blocks.iter().any(|blk| {
+                    blk.stmts.iter().any(|st| {
+                        matches!(
+                            &st.kind,
+                            StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Call { func: Callee::Static(sym), .. }
+                            ) if new_allocators.contains(sym.trim_start_matches('@'))
+                        )
+                    }) || matches!(
+                        &blk.term,
+                        Term::Call {
+                            func: Callee::Static(sym),
+                            dest: Some(Place::Local(_)),
+                            ..
+                        } if new_allocators.contains(sym.trim_start_matches('@'))
+                    )
+                });
+                if !calls_new {
+                    continue;
                 }
             }
-        }
-        if sites.is_empty() {
-            continue;
-        }
-
-        // `live_in_sets` covers statement places and `terminator_reads`, but
-        // not `Term::Call`/`Term::Await` destination base/index locals; pin
-        // those as always-live so filtering at joins stays sound.
-        let live_in = crate::mir::live_in_sets(body);
-        let mut always_live: HashSet<LocalId> = HashSet::default();
-        for blk in &body.blocks {
-            if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } = &blk.term
-            {
-                match p {
-                    Place::Field { base, .. } | Place::Cell(base) => {
-                        always_live.insert(*base);
+            let mut sites: Vec<String> = Vec::new();
+            let mut site_at: HashMap<(usize, usize), u32> = HashMap::default();
+            let mut term_site_at: HashMap<usize, u32> = HashMap::default();
+            for (bb, blk) in body.blocks.iter().enumerate() {
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    match &st.kind {
+                        StmtKind::Assign(Place::Local(_), RValue::New { class, .. }) => {
+                            let id = sites.len() as u32;
+                            sites.push(class.clone());
+                            site_at.insert((bb, si), id);
+                        }
+                        StmtKind::Assign(
+                            Place::Local(_),
+                            RValue::Call { func: Callee::Static(sym), .. },
+                        ) if let Some(cls) =
+                            fresh_allocators.get(sym.trim_start_matches('@')) =>
+                        {
+                            let id = sites.len() as u32;
+                            sites.push(cls.clone());
+                            site_at.insert((bb, si), id);
+                        }
+                        _ => {}
                     }
-                    Place::Index { base, index } => {
-                        always_live.insert(*base);
-                        if let Some(l) = index.local() {
-                            always_live.insert(l);
+                }
+                if let Term::Call {
+                    func: Callee::Static(sym),
+                    dest: Some(Place::Local(_)),
+                    ..
+                } = &blk.term
+                    && let Some(cls) = fresh_allocators.get(sym.trim_start_matches('@'))
+                {
+                    let id = sites.len() as u32;
+                    sites.push(cls.clone());
+                    term_site_at.insert(bb, id);
+                }
+            }
+            if sites.is_empty() {
+                continue;
+            }
+
+            // `live_in_sets` covers statement places and `terminator_reads`, but
+            // not `Term::Call`/`Term::Await` destination base/index locals; pin
+            // those as always-live so filtering at joins stays sound.
+            let live_in = crate::mir::live_in_sets(body);
+            let mut always_live: HashSet<LocalId> = HashSet::default();
+            for blk in &body.blocks {
+                if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } =
+                    &blk.term
+                {
+                    match p {
+                        Place::Field { base, .. } | Place::Cell(base) => {
+                            always_live.insert(*base);
+                        }
+                        Place::Index { base, index } => {
+                            always_live.insert(*base);
+                            if let Some(l) = index.local() {
+                                always_live.insert(l);
+                            }
+                        }
+                        Place::Local(_) | Place::Global(_) => {}
+                    }
+                }
+            }
+
+            enum RetFresh {
+                NotReturn,
+                NonFresh,
+                Fresh(u32),
+            }
+
+            let step_block = |bb: usize,
+                              state: &mut HashMap<LocalId, u32>,
+                              mut record: Option<&mut InitWrites>|
+             -> (Vec<usize>, Vec<usize>, Vec<u32>, RetFresh) {
+                let blk = &body.blocks[bb];
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    match &st.kind {
+                        StmtKind::Dup(_)
+                        | StmtKind::Drop(_)
+                        | StmtKind::StorageLive(_)
+                        | StmtKind::StorageDead(_) => {}
+                        StmtKind::Assign(
+                            Place::Local(d),
+                            RValue::New { class, args, ctor, .. },
+                        ) => {
+                            if !state.is_empty() {
+                                for arg in args {
+                                    if let Some(l) = arg.local() {
+                                        kill_local_site(state, l);
+                                    }
+                                }
+                            }
+                            let site_id = site_at[&(bb, si)];
+                            // Invalidate any previous iteration's object from this site.
+                            kill_site(state, site_id);
+                            let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
+                            let ctor_safe = !crate::infer::Infer::runs_ctor(a, class, *ctor)
+                                || non_escaping_ctors.contains(class);
+                            if !d_is_cell && ctor_safe {
+                                state.insert(*d, site_id);
+                            } else {
+                                state.remove(d);
+                            }
+                        }
+                        StmtKind::Assign(
+                            Place::Local(d),
+                            RValue::Call { func: Callee::Static(_), args },
+                        ) if site_at.contains_key(&(bb, si)) => {
+                            if !state.is_empty() {
+                                for arg in args {
+                                    if let Some(l) = arg.local() {
+                                        kill_local_site(state, l);
+                                    }
+                                }
+                            }
+                            let site_id = site_at[&(bb, si)];
+                            kill_site(state, site_id);
+                            let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
+                            if !d_is_cell {
+                                state.insert(*d, site_id);
+                            } else {
+                                state.remove(d);
+                            }
+                        }
+                        StmtKind::Assign(Place::Local(d), rv) => {
+                            if state.is_empty() {
+                                continue;
+                            }
+                            let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
+                            match rv {
+                                RValue::Use(
+                                    Operand::Copy(Place::Local(src))
+                                    | Operand::Move(Place::Local(src)),
+                                )
+                                | RValue::Load(Place::Local(src)) => {
+                                    if let Some(&k) = state.get(src) {
+                                        if d_is_cell {
+                                            kill_site(state, k);
+                                            state.remove(d);
+                                        } else {
+                                            state.insert(*d, k);
+                                        }
+                                    } else {
+                                        state.remove(d);
+                                    }
+                                }
+                                RValue::Load(Place::Field { .. })
+                                | RValue::Use(
+                                    Operand::Copy(Place::Field { .. })
+                                    | Operand::Move(Place::Field { .. }),
+                                ) => {
+                                    state.remove(d);
+                                }
+                                rv if is_pure_non_escaping_rvalue(rv) => {
+                                    state.remove(d);
+                                }
+                                RValue::Call { func: Callee::Static(sym), args }
+                                    if ctor_class_name(a, sym)
+                                        .is_some_and(|base| non_escaping_ctors.contains(base))
+                                        && args
+                                            .first()
+                                            .and_then(|o| o.local())
+                                            .is_some_and(|l| state.contains_key(&l)) =>
+                                {
+                                    for arg in &args[1..] {
+                                        if let Some(l) = arg.local() {
+                                            kill_local_site(state, l);
+                                        }
+                                    }
+                                    state.remove(d);
+                                }
+                                _ => {
+                                    kill_rvalue_reads(state, rv);
+                                    state.remove(d);
+                                }
+                            }
+                        }
+                        StmtKind::Assign(
+                            Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
+                            rv,
+                        ) => {
+                            if state.is_empty() {
+                                continue;
+                            }
+                            // Any fresh object referenced in `rv` escapes into a heap field
+                            // (including self-stores like `this.self = this`).
+                            kill_rvalue_reads(state, rv);
+                            if let Some(&k) = state.get(base) {
+                                let new_cls = sites[k as usize].as_str();
+                                if owner_cls.as_str() == new_cls
+                                    || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
+                                {
+                                    if let Some(out) = record.as_deref_mut() {
+                                        out.stmts.insert((bi, bb, si));
+                                    }
+                                } else {
+                                    kill_site(state, k);
+                                }
+                            }
+                        }
+                        StmtKind::Assign(place, rv) => {
+                            if state.is_empty() {
+                                continue;
+                            }
+                            kill_rvalue_reads(state, rv);
+                            kill_place_reads(state, place);
+                        }
+                        StmtKind::Eval(rv) => {
+                            if state.is_empty() {
+                                continue;
+                            }
+                            match rv {
+                                rv if is_pure_non_escaping_rvalue(rv) => {}
+                                RValue::Call { func: Callee::Static(sym), args }
+                                    if ctor_class_name(a, sym)
+                                        .is_some_and(|base| non_escaping_ctors.contains(base))
+                                        && args
+                                            .first()
+                                            .and_then(|o| o.local())
+                                            .is_some_and(|l| state.contains_key(&l)) =>
+                                {
+                                    for arg in &args[1..] {
+                                        if let Some(l) = arg.local() {
+                                            kill_local_site(state, l);
+                                        }
+                                    }
+                                }
+                                _ => kill_rvalue_reads(state, rv),
+                            }
                         }
                     }
-                    Place::Local(_) | Place::Global(_) => {}
                 }
-            }
-        }
 
-        let step_block = |bb: usize,
-                          state: &mut HashMap<LocalId, u32>,
-                          mut record: Option<&mut InitWrites>|
-         -> (Vec<usize>, Vec<usize>, Option<u32>) {
-            let blk = &body.blocks[bb];
-            for (si, st) in blk.stmts.iter().enumerate() {
-                match &st.kind {
-                    StmtKind::Dup(_)
-                    | StmtKind::Drop(_)
-                    | StmtKind::StorageLive(_)
-                    | StmtKind::StorageDead(_) => {}
-                    StmtKind::Assign(Place::Local(d), RValue::New { class, args, ctor, .. }) => {
+                let ret_fresh = match &blk.term {
+                    Term::Return(None) => RetFresh::NonFresh,
+                    Term::Return(Some(op)) => op
+                        .local()
+                        .and_then(|l| state.get(&l))
+                        .map_or(RetFresh::NonFresh, |&k| RetFresh::Fresh(k)),
+                    _ => RetFresh::NotReturn,
+                };
+
+                let mut normal_edges: Vec<usize> = Vec::new();
+                let mut unwind_edges: Vec<usize> = Vec::new();
+                let mut unwind_kills: Vec<u32> = Vec::new();
+                match &blk.term {
+                    Term::Call {
+                        func: Callee::Runtime("ts_require_property_receiver"),
+                        args,
+                        dest: None,
+                        ret,
+                        unwind,
+                    } => {
+                        for arg in args {
+                            if let Some(l) = arg.local()
+                                && let Some(&k) = state.get(&l)
+                            {
+                                unwind_kills.push(k);
+                            }
+                        }
+                        normal_edges.push(*ret as usize);
+                        if let Some(u) = unwind {
+                            unwind_edges.push(*u as usize);
+                        }
+                    }
+                    Term::Call {
+                        func: Callee::Static(_),
+                        args,
+                        dest: Some(Place::Local(d)),
+                        ret,
+                        unwind,
+                    } if term_site_at.contains_key(&bb) => {
                         if !state.is_empty() {
                             for arg in args {
                                 if let Some(l) = arg.local() {
@@ -2465,299 +2745,250 @@ fn collect_inlined_init_writes(
                                 }
                             }
                         }
-                        let site_id = site_at[&(bb, si)];
-                        // Invalidate any previous iteration's object from this site.
+                        let site_id = term_site_at[&bb];
                         kill_site(state, site_id);
+                        if let Some(&old_k) = state.get(d) {
+                            unwind_kills.push(old_k);
+                        }
+                        unwind_kills.push(site_id);
                         let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
-                        let ctor_safe = !crate::infer::Infer::runs_ctor(a, class, *ctor)
-                            || non_escaping_ctors.contains(class);
-                        if !d_is_cell && ctor_safe {
+                        if !d_is_cell {
                             state.insert(*d, site_id);
                         } else {
                             state.remove(d);
                         }
-                    }
-                    StmtKind::Assign(Place::Local(d), rv) => {
-                        if state.is_empty() {
-                            continue;
+                        normal_edges.push(*ret as usize);
+                        if let Some(u) = unwind {
+                            unwind_edges.push(*u as usize);
                         }
-                        let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
-                        match rv {
-                            RValue::Use(
-                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
-                            )
-                            | RValue::Load(Place::Local(src)) => {
-                                if let Some(&k) = state.get(src) {
-                                    if d_is_cell {
-                                        kill_site(state, k);
-                                        state.remove(d);
-                                    } else {
-                                        state.insert(*d, k);
+                    }
+                    Term::Call {
+                        func: Callee::Static(sym),
+                        args,
+                        dest: None,
+                        ret,
+                        unwind,
+                    } if !state.is_empty()
+                        && ctor_class_name(a, sym)
+                            .is_some_and(|base| non_escaping_ctors.contains(base))
+                        && args
+                            .first()
+                            .and_then(|o| o.local())
+                            .is_some_and(|l| state.contains_key(&l)) =>
+                    {
+                        for arg in &args[1..] {
+                            if let Some(l) = arg.local() {
+                                kill_local_site(state, l);
+                            }
+                        }
+                        if let Some(k) = args
+                            .first()
+                            .and_then(|o| o.local())
+                            .and_then(|l| state.get(&l).copied())
+                        {
+                            unwind_kills.push(k);
+                        }
+                        normal_edges.push(*ret as usize);
+                        if let Some(u) = unwind {
+                            unwind_edges.push(*u as usize);
+                        }
+                    }
+                    Term::Call {
+                        dest: Some(Place::Field { base, owner: FieldOwner::Class(owner_cls), .. }),
+                        ret,
+                        unwind,
+                        ..
+                    } => {
+                        if !state.is_empty() {
+                            for l in terminator_reads(&blk.term) {
+                                kill_local_site(state, l);
+                            }
+                            if let Some(&k) = state.get(base) {
+                                let new_cls = sites[k as usize].as_str();
+                                if owner_cls.as_str() == new_cls
+                                    || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
+                                {
+                                    if let Some(out) = record.as_deref_mut() {
+                                        out.terms.insert((bi, bb));
                                     }
+                                    unwind_kills.push(k);
                                 } else {
-                                    state.remove(d);
+                                    kill_site(state, k);
                                 }
                             }
-                            RValue::Load(Place::Field { .. })
-                            | RValue::Use(
-                                Operand::Copy(Place::Field { .. })
-                                | Operand::Move(Place::Field { .. }),
-                            ) => {
-                                state.remove(d);
-                            }
-                            RValue::Call { func: Callee::Static(sym), args }
-                                if ctor_class_name(a, sym)
-                                    .is_some_and(|base| non_escaping_ctors.contains(base))
-                                    && args
-                                        .first()
-                                        .and_then(|o| o.local())
-                                        .is_some_and(|l| state.contains_key(&l)) =>
-                            {
-                                for arg in &args[1..] {
-                                    if let Some(l) = arg.local() {
-                                        kill_local_site(state, l);
-                                    }
-                                }
-                                state.remove(d);
-                            }
-                            _ => {
-                                kill_rvalue_reads(state, rv);
-                                state.remove(d);
-                            }
+                        }
+                        normal_edges.push(*ret as usize);
+                        if let Some(u) = unwind {
+                            unwind_edges.push(*u as usize);
                         }
                     }
-                    StmtKind::Assign(
-                        Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
-                        rv,
-                    ) => {
-                        if state.is_empty() {
-                            continue;
-                        }
-                        // Any fresh object referenced in `rv` escapes into a heap field
-                        // (including self-stores like `this.self = this`).
-                        kill_rvalue_reads(state, rv);
-                        if let Some(&k) = state.get(base) {
-                            let new_cls = sites[k as usize];
-                            if owner_cls.as_str() == new_cls
-                                || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
-                            {
-                                if let Some(out) = record.as_deref_mut() {
-                                    out.stmts.insert((bi, bb, si));
-                                }
-                            } else {
-                                kill_site(state, k);
+                    Term::Call { dest: Some(Place::Local(d)), ret, unwind, .. } => {
+                        if !state.is_empty() {
+                            for l in terminator_reads(&blk.term) {
+                                kill_local_site(state, l);
                             }
+                            if let Some(k) = state.get(d).copied() {
+                                unwind_kills.push(k);
+                            }
+                            state.remove(d);
+                        }
+                        normal_edges.push(*ret as usize);
+                        if let Some(u) = unwind {
+                            unwind_edges.push(*u as usize);
                         }
                     }
-                    StmtKind::Assign(place, rv) => {
-                        if state.is_empty() {
-                            continue;
+                    Term::Await { .. } | Term::Yield { .. } => {
+                        state.clear();
+                        for succ in blk.term.successors() {
+                            normal_edges.push(succ as usize);
                         }
-                        kill_rvalue_reads(state, rv);
-                        kill_place_reads(state, place);
                     }
-                    StmtKind::Eval(rv) => {
-                        if state.is_empty() {
-                            continue;
-                        }
-                        match rv {
-                            RValue::Call { func: Callee::Static(sym), args }
-                                if ctor_class_name(a, sym)
-                                    .is_some_and(|base| non_escaping_ctors.contains(base))
-                                    && args
-                                        .first()
-                                        .and_then(|o| o.local())
-                                        .is_some_and(|l| state.contains_key(&l)) =>
-                            {
-                                for arg in &args[1..] {
-                                    if let Some(l) = arg.local() {
-                                        kill_local_site(state, l);
-                                    }
-                                }
+                    term => {
+                        if !state.is_empty() {
+                            for l in terminator_reads(term) {
+                                kill_local_site(state, l);
                             }
-                            _ => kill_rvalue_reads(state, rv),
+                            if let Term::Call { dest: Some(p), .. } = term {
+                                kill_place_reads(state, p);
+                            }
+                        }
+                        for succ in term.successors() {
+                            normal_edges.push(succ as usize);
                         }
                     }
                 }
-            }
-
-            let mut normal_edges: Vec<usize> = Vec::new();
-            let mut unwind_edges: Vec<usize> = Vec::new();
-            let mut unwind_kill: Option<u32> = None;
-            match &blk.term {
-                Term::Call {
-                    func: Callee::Static(sym),
-                    args,
-                    dest: None,
-                    ret,
-                    unwind,
-                } if !state.is_empty()
-                    && ctor_class_name(a, sym)
-                        .is_some_and(|base| non_escaping_ctors.contains(base))
-                    && args
-                        .first()
-                        .and_then(|o| o.local())
-                        .is_some_and(|l| state.contains_key(&l)) =>
-                {
-                    for arg in &args[1..] {
-                        if let Some(l) = arg.local() {
-                            kill_local_site(state, l);
-                        }
-                    }
-                    unwind_kill = args
-                        .first()
-                        .and_then(|o| o.local())
-                        .and_then(|l| state.get(&l).copied());
-                    normal_edges.push(*ret as usize);
-                    if let Some(u) = unwind {
-                        unwind_edges.push(*u as usize);
-                    }
-                }
-                Term::Call {
-                    dest: Some(Place::Field { base, owner: FieldOwner::Class(owner_cls), .. }),
-                    ret,
-                    unwind,
-                    ..
-                } => {
-                    if !state.is_empty() {
-                        for l in terminator_reads(&blk.term) {
-                            kill_local_site(state, l);
-                        }
-                        if let Some(&k) = state.get(base) {
-                            let new_cls = sites[k as usize];
-                            if owner_cls.as_str() == new_cls
-                                || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
-                            {
-                                if let Some(out) = record.as_deref_mut() {
-                                    out.terms.insert((bi, bb));
-                                }
-                                unwind_kill = Some(k);
-                            } else {
-                                kill_site(state, k);
-                            }
-                        }
-                    }
-                    normal_edges.push(*ret as usize);
-                    if let Some(u) = unwind {
-                        unwind_edges.push(*u as usize);
-                    }
-                }
-                Term::Call { dest: Some(Place::Local(d)), ret, unwind, .. } => {
-                    if !state.is_empty() {
-                        for l in terminator_reads(&blk.term) {
-                            kill_local_site(state, l);
-                        }
-                        unwind_kill = state.get(d).copied();
-                        state.remove(d);
-                    }
-                    normal_edges.push(*ret as usize);
-                    if let Some(u) = unwind {
-                        unwind_edges.push(*u as usize);
-                    }
-                }
-                Term::Await { .. } | Term::Yield { .. } => {
-                    state.clear();
-                    for succ in blk.term.successors() {
-                        normal_edges.push(succ as usize);
-                    }
-                }
-                term => {
-                    if !state.is_empty() {
-                        for l in terminator_reads(term) {
-                            kill_local_site(state, l);
-                        }
-                        if let Term::Call { dest: Some(p), .. } = term {
-                            kill_place_reads(state, p);
-                        }
-                    }
-                    for succ in term.successors() {
-                        normal_edges.push(succ as usize);
-                    }
-                }
-            }
-            (normal_edges, unwind_edges, unwind_kill)
-        };
-
-        let n_blks = body.blocks.len();
-        let mut in_state: Vec<Option<HashMap<LocalId, u32>>> = vec![None; n_blks];
-        let mut in_work = vec![false; n_blks];
-        let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-        in_state[0] = Some(HashMap::default());
-        in_work[0] = true;
-        work.push_back(0);
-
-        let join_edge = |succ: usize,
-                         out: &HashMap<LocalId, u32>,
-                         in_state: &mut [Option<HashMap<LocalId, u32>>],
-                         work: &mut std::collections::VecDeque<usize>,
-                         in_work: &mut [bool]| {
-            let filtered: HashMap<LocalId, u32> = if out.is_empty() {
-                HashMap::default()
-            } else {
-                let live = live_in.get(&(succ as BlockId));
-                out.iter()
-                    .filter(|&(l, _)| {
-                        always_live.contains(l) || live.is_some_and(|s| s.contains(l))
-                    })
-                    .map(|(&l, &k)| (l, k))
-                    .collect()
+                (normal_edges, unwind_edges, unwind_kills, ret_fresh)
             };
-            let changed = match &mut in_state[succ] {
-                slot @ None => {
-                    *slot = Some(filtered);
-                    true
-                }
-                Some(cur) => {
-                    if cur.is_empty() {
-                        false
-                    } else {
-                        let mut killed: HashSet<u32> = HashSet::default();
-                        for (&l, &k) in cur.iter() {
-                            if filtered.get(&l) != Some(&k) {
-                                killed.insert(k);
-                            }
-                        }
-                        for (&l, &k) in &filtered {
-                            if cur.get(&l) != Some(&k) {
-                                killed.insert(k);
-                            }
-                        }
-                        if killed.is_empty() {
+
+            let n_blks = body.blocks.len();
+            let mut in_state: Vec<Option<HashMap<LocalId, u32>>> = vec![None; n_blks];
+            let mut in_work = vec![false; n_blks];
+            let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            in_state[0] = Some(HashMap::default());
+            in_work[0] = true;
+            work.push_back(0);
+
+            let join_edge = |succ: usize,
+                             out: &HashMap<LocalId, u32>,
+                             in_state: &mut [Option<HashMap<LocalId, u32>>],
+                             work: &mut std::collections::VecDeque<usize>,
+                             in_work: &mut [bool]| {
+                let filtered: HashMap<LocalId, u32> = if out.is_empty() {
+                    HashMap::default()
+                } else {
+                    let live = live_in.get(&(succ as BlockId));
+                    out.iter()
+                        .filter(|&(l, _)| {
+                            always_live.contains(l) || live.is_some_and(|s| s.contains(l))
+                        })
+                        .map(|(&l, &k)| (l, k))
+                        .collect()
+                };
+                let changed = match &mut in_state[succ] {
+                    slot @ None => {
+                        *slot = Some(filtered);
+                        true
+                    }
+                    Some(cur) => {
+                        if cur.is_empty() {
                             false
                         } else {
-                            let before = cur.len();
-                            cur.retain(|_, k| !killed.contains(k));
-                            cur.len() != before
+                            let mut killed: HashSet<u32> = HashSet::default();
+                            for (&l, &k) in cur.iter() {
+                                if filtered.get(&l) != Some(&k) {
+                                    killed.insert(k);
+                                }
+                            }
+                            for (&l, &k) in &filtered {
+                                if cur.get(&l) != Some(&k) {
+                                    killed.insert(k);
+                                }
+                            }
+                            if killed.is_empty() {
+                                false
+                            } else {
+                                let before = cur.len();
+                                cur.retain(|_, k| !killed.contains(k));
+                                cur.len() != before
+                            }
+                        }
+                    }
+                };
+                if changed && !in_work[succ] {
+                    in_work[succ] = true;
+                    work.push_back(succ);
+                }
+            };
+
+            while let Some(bb) = work.pop_front() {
+                in_work[bb] = false;
+                let Some(mut state) = in_state[bb].clone() else { continue };
+                let (normal_edges, unwind_edges, unwind_kills, _) =
+                    step_block(bb, &mut state, None);
+                for succ in normal_edges {
+                    join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
+                }
+                if !unwind_edges.is_empty() {
+                    for k in unwind_kills {
+                        kill_site(&mut state, k);
+                    }
+                    for succ in unwind_edges {
+                        join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
+                    }
+                }
+            }
+
+            let can_be_fresh_allocator = !body.is_generator
+                && !body.is_async
+                && body.coroutine.is_none()
+                && !body.is_entry
+                && !body.is_worker
+                && !body.is_teardown
+                && matches!(body.ret.0, Ty::Class(_));
+            let mut ret_ok = can_be_fresh_allocator;
+            let mut ret_count = 0usize;
+            let mut ret_cls: Option<String> = None;
+
+            for (bb, slot) in in_state.into_iter().enumerate() {
+                let Some(mut state) = slot else { continue };
+                let (_, _, _, rf) = step_block(bb, &mut state, Some(&mut init_writes));
+                if ret_ok {
+                    match rf {
+                        RetFresh::NotReturn => {}
+                        RetFresh::NonFresh => {
+                            ret_ok = false;
+                        }
+                        RetFresh::Fresh(k) => {
+                            let cls = sites[k as usize].as_str();
+                            ret_count += 1;
+                            match &ret_cls {
+                                None => ret_cls = Some(cls.to_string()),
+                                Some(prev) if prev == cls => {}
+                                Some(_) => ret_ok = false,
+                            }
                         }
                     }
                 }
-            };
-            if changed && !in_work[succ] {
-                in_work[succ] = true;
-                work.push_back(succ);
             }
-        };
 
-        while let Some(bb) = work.pop_front() {
-            in_work[bb] = false;
-            let Some(mut state) = in_state[bb].clone() else { continue };
-            let (normal_edges, unwind_edges, unwind_kill) = step_block(bb, &mut state, None);
-            for succ in normal_edges {
-                join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
-            }
-            if !unwind_edges.is_empty() {
-                if let Some(k) = unwind_kill {
-                    kill_site(&mut state, k);
-                }
-                for succ in unwind_edges {
-                    join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
+            if ret_ok
+                && ret_count > 0
+                && let Some(cls) = ret_cls
+                && body.ret.0 == Ty::Class(cls.clone())
+            {
+                let bare = body.name.trim_start_matches('@').to_string();
+                if !fresh_allocators.contains_key(&bare) {
+                    discovered.push((bare, cls));
                 }
             }
         }
-
-        for (bb, slot) in in_state.into_iter().enumerate() {
-            let Some(mut state) = slot else { continue };
-            let _ = step_block(bb, &mut state, Some(&mut init_writes));
+        if discovered.is_empty() {
+            break;
+        }
+        new_allocators.clear();
+        for (bare, cls) in discovered {
+            new_allocators.insert(bare.clone());
+            fresh_allocators.insert(bare, cls);
         }
     }
     init_writes
@@ -5218,6 +5449,7 @@ fn collect_mir_facts(
     let mut live_cell_tys: Vec<Ty> = Vec::new();
     let mut mutated_shapes: HashSet<u32> = HashSet::default();
     let mut mutated_tuples: HashSet<u32> = HashSet::default();
+    let mut mutated_envs: HashSet<u32> = HashSet::default();
     let mut mutated_classes_outside_ctor: HashSet<String> = HashSet::default();
 
     let (non_escaping_ctors, ctor_aliases) = compute_non_escaping_ctors(a, bodies);
@@ -5393,6 +5625,9 @@ fn collect_mir_facts(
                                         }
                                     }
                                 }
+                                FieldOwner::Env(e) => {
+                                    mutated_envs.insert(rep_of(reps, *e));
+                                }
                                 FieldOwner::Class(c) => {
                                     let is_ctor_self_write = ctor_cls.is_some_and(|cc| {
                                         (cc == c || crate::infer::Infer::derives_from(a, cc, c))
@@ -5421,8 +5656,17 @@ fn collect_mir_facts(
                             RValue::New { class, .. } | RValue::NativeNew { class } => {
                                 live_classes.insert(class.clone());
                             }
-                            RValue::Closure { env_shape, .. } | RValue::Member { env_shape, .. } => {
-                                live_envs.insert(rep_of(reps, *env_shape));
+                            RValue::Closure { env_shape, kind, .. } => {
+                                let rep = rep_of(reps, *env_shape);
+                                live_envs.insert(rep);
+                                if matches!(kind, ClosureKind::Founder | ClosureKind::Class) {
+                                    mutated_envs.insert(rep);
+                                }
+                            }
+                            RValue::Member { env_shape, .. } => {
+                                let rep = rep_of(reps, *env_shape);
+                                live_envs.insert(rep);
+                                mutated_envs.insert(rep);
                             }
                             RValue::Load(lp) => {
                                 note_place_ref(body, lp, reps, &mut live_envs, &mut live_cell_tys);
@@ -5440,8 +5684,17 @@ fn collect_mir_facts(
                             RValue::New { class, .. } | RValue::NativeNew { class } => {
                                 live_classes.insert(class.clone());
                             }
-                            RValue::Closure { env_shape, .. } | RValue::Member { env_shape, .. } => {
-                                live_envs.insert(rep_of(reps, *env_shape));
+                            RValue::Closure { env_shape, kind, .. } => {
+                                let rep = rep_of(reps, *env_shape);
+                                live_envs.insert(rep);
+                                if matches!(kind, ClosureKind::Founder | ClosureKind::Class) {
+                                    mutated_envs.insert(rep);
+                                }
+                            }
+                            RValue::Member { env_shape, .. } => {
+                                let rep = rep_of(reps, *env_shape);
+                                live_envs.insert(rep);
+                                mutated_envs.insert(rep);
                             }
                             RValue::Load(lp) => {
                                 note_place_ref(body, lp, reps, &mut live_envs, &mut live_cell_tys);
@@ -5500,6 +5753,9 @@ fn collect_mir_facts(
                                         }
                                     }
                                 }
+                            }
+                            FieldOwner::Env(e) => {
+                                mutated_envs.insert(rep_of(reps, *e));
                             }
                             FieldOwner::Class(c) => {
                                 let is_ctor_self_write = ctor_cls.is_some_and(|cc| {
@@ -5732,6 +5988,7 @@ fn collect_mir_facts(
         live_cell_tys,
         mutated_shapes,
         mutated_tuples,
+        mutated_envs,
         mutated_classes_outside_ctor,
         error_family,
     }
@@ -6205,20 +6462,22 @@ pub fn analyse(
         }
     }
 
-    // Value-guarded lazy `TS_TRACED` for small/immutable candidate shapes and
-    // classes: allocate without `TS_TRACED` and promote lazily on any store of
-    // a potentially cyclic value into a followed field.
+    // Value-guarded lazy `TS_TRACED` for small/immutable candidate shapes,
+    // classes, and closure environments: allocate without `TS_TRACED` and
+    // promote lazily on any store of a potentially cyclic value into a
+    // followed field.
     let mut followed_by_owner: HashMap<FieldOwner, Vec<u32>> = HashMap::default();
     for (owner, idx) in &followed {
         followed_by_owner.entry(owner.clone()).or_default().push(*idx);
     }
     let mut guarded_shapes: HashSet<u32> = HashSet::default();
     let mut lazy_classes: HashSet<String> = HashSet::default();
+    let mut guarded_envs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for owner in &full.candidate {
         let fcount = followed_by_owner.get(owner).map_or(0, Vec::len);
         match owner {
             FieldOwner::Shape(s)
-                if !facts.written_shape_rest.contains(s) && fcount <= 2 =>
+                if !facts.written_shape_rest.contains(s) && fcount <= 4 =>
             {
                 lazy_shapes.insert(*s);
                 guarded_shapes.insert(*s);
@@ -6228,11 +6487,23 @@ pub fn analyse(
                     && crate::infer::Infer::native_of(a, c).is_none()
                     && !facts.error_family.contains(c)
                     && (fcount <= 2
-                        || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 4)) =>
+                        || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 6)) =>
             {
                 lazy_classes.insert(c.clone());
             }
+            FieldOwner::Env(e)
+                if !facts.mutated_envs.contains(e) && (1..=4).contains(&fcount) =>
+            {
+                guarded_envs.insert(*e);
+            }
             _ => {}
+        }
+    }
+    if !guarded_envs.is_empty() {
+        for (i, &r) in reps.iter().enumerate() {
+            if guarded_envs.contains(&r) {
+                guarded_envs.insert(i as u32);
+            }
         }
     }
 
@@ -6382,6 +6653,7 @@ pub fn analyse(
                 }
                 FieldOwner::Tuple(t) => !facts.mutated_tuples.contains(t),
                 FieldOwner::Class(c) => !facts.mutated_classes_outside_ctor.contains(c),
+                FieldOwner::Env(e) => !facts.mutated_envs.contains(e),
                 _ => false,
             });
         if all_immutable {
@@ -6407,6 +6679,7 @@ pub fn analyse(
         lazy_shapes,
         lazy_classes,
         guarded_shapes,
+        guarded_envs,
         guarded_fields,
         immutable_ids,
         traced_ifaces: HashSet::default(),
@@ -7250,5 +7523,248 @@ mod tests {
         assert!(cyclic.followed_child(&owner, rest_slot, &crate::infer::rest_ty(), false).is_some());
         let lid = cyclic.of(&owner).expect("layout id") as usize;
         assert!(!cyclic.is_immutable_id(lid));
+    }
+
+    #[test]
+    fn env_immutable_and_guarded_up_to_four_followed_fields() {
+        use super::*;
+        use crate::ty::{FnTy, FunctionKind, Repr};
+        use std::sync::Arc;
+
+        let a = Analysis::default();
+        let fn_ty = Ty::Fn(Arc::new(FnTy::new(vec![], Ty::Void)));
+        let span = oxc_span::Span::default();
+
+        // Env 0: 3 followed captures (immutable, guarded).
+        // Env 1: 5 followed captures (immutable, NOT guarded because > 4).
+        // Env 2: 1 followed capture, mutated via Place::Field { owner: Env(2) } (NOT immutable, NOT guarded).
+        let envs = vec![
+            vec![
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+            ],
+            vec![
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
+            ],
+            vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
+        ];
+
+        let mut lam0 = Body::new("lam0".into(), (Ty::Void, Repr::Int));
+        lam0.env_shape = Some(0);
+        let p0 = lam0.new_local(Ty::Undef, Repr::F64, None);
+        lam0.params.push(p0);
+        let b0 = lam0.new_block();
+        lam0.blocks[b0 as usize].term = Term::Return(None);
+
+        let mut lam1 = Body::new("lam1".into(), (Ty::Void, Repr::Int));
+        lam1.env_shape = Some(1);
+        let p1 = lam1.new_local(Ty::Undef, Repr::F64, None);
+        lam1.params.push(p1);
+        let b1 = lam1.new_block();
+        lam1.blocks[b1 as usize].term = Term::Return(None);
+
+        let mut lam2 = Body::new("lam2".into(), (Ty::Void, Repr::Int));
+        lam2.env_shape = Some(2);
+        let p2 = lam2.new_local(Ty::Undef, Repr::F64, None);
+        let c2 = lam2.new_local(fn_ty.clone(), Repr::F64, None);
+        lam2.params.push(p2);
+        let b2 = lam2.new_block();
+        lam2.blocks[b2 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: p2, index: 0, owner: FieldOwner::Env(2) },
+                RValue::Use(Operand::Copy(Place::Local(c2))),
+            ),
+            span,
+        ));
+        lam2.blocks[b2 as usize].term = Term::Return(None);
+
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let f0 = main.new_local(fn_ty.clone(), Repr::F64, None);
+        let f1 = main.new_local(fn_ty.clone(), Repr::F64, None);
+        let f2 = main.new_local(fn_ty, Repr::F64, None);
+        let m0 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(f0),
+                    RValue::Closure {
+                        func: "lam0".into(),
+                        env: vec![
+                            Operand::Copy(Place::Local(f0)),
+                            Operand::Copy(Place::Local(f0)),
+                            Operand::Copy(Place::Local(f0)),
+                        ],
+                        env_shape: 0,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(f1),
+                    RValue::Closure {
+                        func: "lam1".into(),
+                        env: vec![
+                            Operand::Copy(Place::Local(f1)),
+                            Operand::Copy(Place::Local(f1)),
+                            Operand::Copy(Place::Local(f1)),
+                            Operand::Copy(Place::Local(f1)),
+                            Operand::Copy(Place::Local(f1)),
+                        ],
+                        env_shape: 1,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(f2),
+                    RValue::Closure {
+                        func: "lam2".into(),
+                        env: vec![Operand::Copy(Place::Local(f2))],
+                        env_shape: 2,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                span,
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Return(None);
+
+        let witnesses = std::collections::BTreeMap::new();
+        let bodies = vec![lam0, lam1, lam2, main];
+        let cyclic = analyse(&a, &bodies, &envs, &[], &witnesses, false);
+
+        assert!(cyclic.is_guarded_env(0));
+        assert!(!cyclic.is_guarded_env(1));
+        assert!(!cyclic.is_guarded_env(2));
+        let id0 = cyclic.of(&FieldOwner::Env(0)).expect("env 0 traced") as usize;
+        let id1 = cyclic.of(&FieldOwner::Env(1)).expect("env 1 traced") as usize;
+        let id2 = cyclic.of(&FieldOwner::Env(2)).expect("env 2 traced") as usize;
+        assert!(cyclic.is_immutable_id(id0));
+        assert!(cyclic.is_immutable_id(id1));
+        assert!(!cyclic.is_immutable_id(id2));
+    }
+
+    #[test]
+    fn fresh_factory_wrapper_init_writes_preserve_class_immutability() {
+        use super::*;
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Repr;
+
+        let mut a = Analysis::default();
+        let exit_ty = Ty::Class("ExitPrim".into());
+        a.classes.insert(
+            "ExitPrim".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: false,
+                index_value: None,
+                name: "ExitPrim".into(),
+                base: None,
+                fields: vec![
+                    Field {
+                        optional: false,
+                        name: "i0".into(),
+                        ty: Ty::Unknown,
+                        repr: Repr::F64,
+                    },
+                    Field {
+                        optional: false,
+                        name: "i1".into(),
+                        ty: Ty::Unknown,
+                        repr: Repr::F64,
+                    },
+                ],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 24,
+                native: None,
+            },
+        );
+        a.class_order.push("ExitPrim".into());
+        a.described.push(exit_ty.clone());
+
+        let span = oxc_span::Span::default();
+
+        // `ts.factory.ExitPrim`: allocates fresh `ExitPrim` and returns it.
+        let mut factory = Body::new("ts.factory.ExitPrim".into(), (exit_ty.clone(), Repr::F64));
+        let f_obj = factory.new_local(exit_ty.clone(), Repr::F64, None);
+        let fb0 = factory.new_block();
+        factory.blocks[fb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(f_obj),
+                RValue::New {
+                    class: "ExitPrim".into(),
+                    args: Vec::new(),
+                    on_stack: false,
+                    ctor: false,
+                },
+            ),
+            span,
+        ));
+        factory.blocks[fb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(f_obj))));
+
+        // `succeed(val)`: calls `ts.factory.ExitPrim`, initializes `i0 = val` before escape, returns `e`.
+        let mut succeed = Body::new("succeed".into(), (exit_ty.clone(), Repr::F64));
+        let val = succeed.new_local(Ty::Unknown, Repr::F64, None);
+        let e = succeed.new_local(exit_ty.clone(), Repr::F64, None);
+        succeed.params.push(val);
+        let sb0 = succeed.new_block();
+        let sb1 = succeed.new_block();
+        succeed.blocks[sb0 as usize].term = Term::Call {
+            func: Callee::Static("ts.factory.ExitPrim".into()),
+            args: Vec::new(),
+            dest: Some(Place::Local(e)),
+            ret: sb1,
+            unwind: None,
+        };
+        succeed.blocks[sb1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: e, index: 0, owner: FieldOwner::Class("ExitPrim".into()) },
+                RValue::Use(Operand::Copy(Place::Local(val))),
+            ),
+            span,
+        ));
+        succeed.blocks[sb1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(e))));
+
+        let witnesses = std::collections::BTreeMap::new();
+        let bodies = vec![factory, succeed];
+        let cyclic = analyse(&a, &bodies, &[], &[exit_ty], &witnesses, false);
+        let owner = FieldOwner::Class("ExitPrim".into());
+        assert!(cyclic.is_lazy_class("ExitPrim"));
+        let lid = cyclic.of(&owner).expect("ExitPrim layout id") as usize;
+        assert!(cyclic.is_immutable_id(lid));
     }
 }
