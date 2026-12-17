@@ -505,7 +505,11 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
             self.terminate(Term::Goto(join));
             self.start(other);
-            let fields = self.boxed_fields(value);
+            let fields = if cells {
+                self.boxed_fields_view(value)
+            } else {
+                self.boxed_fields(value)
+            };
             let given = self.into_temp(
                 RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)),
                 Ty::Bool,
@@ -544,6 +548,532 @@ impl<'a> Builder<'a> {
     /// that test and the copy of each layout's fields out in place.
     pub(in crate::build) fn boxed_fields(&mut self, value: &Operand) -> Operand {
         self.boxed_record(value, true)
+    }
+
+    /// Zero-copy COW `TsMap` view over a boxed non-widened `Shape` or
+    /// non-native `Class`, falling back to `boxed_fields` for widened shapes,
+    /// native classes, and builder-fresh descriptors, or `undefined` for
+    /// non-object values.
+    fn boxed_fields_view(&mut self, value: &Operand) -> Operand {
+        let held = crate::infer::rest_ty();
+        let name = match &self.boxed_fields_view_reader {
+            Some(name) => name.clone(),
+            None => {
+                let name = "ts.unknown.fields_view".to_string();
+                self.boxed_fields_view_reader = Some(name.clone());
+                if self.defer_witnesses {
+                    self.defer_helper(crate::build::DeferredHelper::BoxedFieldsView {
+                        name: name.clone(),
+                    });
+                } else {
+                    match self.build_boxed_fields_view_body(&name) {
+                        Ok(body) => self.extra.push(body),
+                        Err(e) => self.record(e),
+                    }
+                }
+                name
+            }
+        };
+        let call = self.user_call(name, vec![value.clone()], held.clone(), Repr::F64);
+        self.into_temp(call, held, Repr::F64)
+    }
+
+    fn ensure_shape_view_ops_helpers(&mut self) -> R<()> {
+        if self.shape_view_ops_built {
+            return Ok(());
+        }
+        self.shape_view_ops_built = true;
+        let names = crate::mir::SHAPE_VIEW_OPS_HELPERS;
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsGetStr { name: names[0].to_string() });
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsHasOwnStr { name: names[1].to_string() });
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsHasInStr { name: names[2].to_string() });
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsGetSym { name: names[3].to_string() });
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsHasSym { name: names[4].to_string() });
+            self.defer_helper(crate::build::DeferredHelper::ViewOpsMaterialize { name: names[5].to_string() });
+        } else {
+            let b0 = self.build_view_ops_get_str_body(names[0])?;
+            let b1 = self.build_view_ops_has_str_body(names[1], false)?;
+            let b2 = self.build_view_ops_has_str_body(names[2], true)?;
+            let b3 = self.build_view_ops_get_sym_body(names[3])?;
+            let b4 = self.build_view_ops_has_sym_body(names[4])?;
+            let b5 = self.build_view_ops_materialize_body(names[5]);
+            self.extra.extend([b0, b1, b2, b3, b4, b5]);
+        }
+        Ok(())
+    }
+
+    fn view_described_reader(&mut self, presence: Option<bool>) -> R<String> {
+        if let Some(name) = self.described_readers.get(&presence) {
+            return Ok(name.clone());
+        }
+        let name = format!(
+            "ts.described.{}.{}",
+            if presence.is_some() { "has" } else { "get" },
+            self.described_readers.len()
+        );
+        self.described_readers.insert(presence, name.clone());
+        let flag = presence.unwrap_or(false);
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::DescribedReader {
+                name: name.clone(),
+                presence: flag,
+            });
+            return Ok(name);
+        }
+        match self.build_described_reader_body(&name, flag) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.described_readers.remove(&presence);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_boxed_fields_view_body(&mut self, name: &str) -> R<Body> {
+        let held = crate::infer::rest_ty();
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (held.clone(), Repr::F64));
+        self.body.small = true;
+        let input_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(input_l);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let input = Operand::Copy(Place::Local(input_l));
+        let record = Ty::Dict(Arc::new(Ty::Unknown));
+
+        let mut view_ids: Vec<i64> = Vec::new();
+        let mut fallback_ids: Vec<i64> = Vec::new();
+        for (i, ty) in self.described_ids_slice().iter().enumerate() {
+            if !self.desc_allowed(ty) {
+                continue;
+            }
+            match ty {
+                Ty::Shape(s) => {
+                    if !self.a.widened.contains_key(s) {
+                        view_ids.push(i as i64);
+                    } else {
+                        fallback_ids.push(i as i64);
+                    }
+                }
+                Ty::Class(c) => {
+                    if crate::infer::Infer::native_of(self.a, c).is_none()
+                        && self.a.classes.get(c).is_some_and(|ci| ci.native.is_none())
+                    {
+                        view_ids.push(i as i64);
+                    } else {
+                        fallback_ids.push(i as i64);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_fresh_fallback = self
+            .fresh_descs
+            .iter()
+            .any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)));
+
+        let built: R<()> = (|| {
+            if view_ids.is_empty() {
+                let fields = self.boxed_fields(&input);
+                self.terminate(Term::Return(Some(fields)));
+                return Ok(());
+            }
+            self.ensure_shape_view_ops_helpers()?;
+            let out = self.temp(held.clone(), Repr::F64);
+            let join = self.fresh();
+            let none_bb = self.fresh();
+
+            let tag = self.into_temp(RValue::SumTag(input.clone()), Ty::Num, Repr::Int);
+            let boxed_tag = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
+            let is_desc = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed_tag), Ty::Bool, Repr::Int);
+            let non_null = self.into_temp(
+                RValue::Binary(BinOp::Ne, input.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let non_undef = self.into_temp(
+                RValue::Binary(BinOp::Ne, input.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let present = self.into_temp(RValue::Binary(BinOp::BitAnd, non_null, non_undef), Ty::Bool, Repr::Int);
+            let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is_desc, present), Ty::Bool, Repr::Int);
+            let read_bb = self.fresh();
+            self.terminate(Term::If { cond: both, then: read_bb, else_: none_bb });
+
+            self.start(read_bb);
+            let id = self.into_temp(RValue::DescId(input.clone()), Ty::Num, Repr::Int);
+            let view_bb = self.fresh();
+            let fallback_bb = (!fallback_ids.is_empty() || has_fresh_fallback).then(|| self.fresh());
+            let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(view_ids.len() + fallback_ids.len());
+            for did in view_ids {
+                arms.push((Const::Int(did), view_bb));
+            }
+            if let Some(fb) = fallback_bb {
+                for did in fallback_ids {
+                    arms.push((Const::Int(did), fb));
+                }
+            }
+            let switch_default = if has_fresh_fallback { self.fresh() } else { none_bb };
+            self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: switch_default });
+
+            if has_fresh_fallback {
+                self.start(switch_default);
+                let desc_len = self.described_ids_slice().len() as i64;
+                let is_fresh = self.into_temp(
+                    RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let fb = fallback_bb.expect("fresh fallback block");
+                self.terminate(Term::If { cond: is_fresh, then: fb, else_: none_bb });
+            }
+
+            self.start(view_bb);
+            let view = self.rt_call(
+                "ts_map_new_view",
+                vec![input.clone(), Operand::Const(Const::Global("ts.shape_view_ops"))],
+                record.clone(),
+                Repr::F64,
+            );
+            let view = self.into_temp(view, record.clone(), Repr::F64);
+            let (rv, _, _) = self.convert(RValue::Use(view), record, Repr::F64, &held, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+
+            if let Some(fb) = fallback_bb {
+                self.start(fb);
+                let fields = self.boxed_fields(&input);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(fields)));
+                self.terminate(Term::Goto(join));
+            }
+
+            self.start(none_bb);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            self.terminate(Term::Goto(join));
+
+            self.start(join);
+            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+            Ok(())
+        })();
+
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    pub(in crate::build) fn build_view_ops_get_str_body(&mut self, name: &str) -> R<Body> {
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let src_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([src_l, key_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let src = Operand::Copy(Place::Local(src_l));
+        let key = Operand::Copy(Place::Local(key_l));
+        let built: R<()> = (|| {
+            let out = self.described_property_get(&src, &Ty::Unknown, key)?;
+            self.terminate(Term::Return(Some(out)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    pub(in crate::build) fn build_view_ops_has_str_body(&mut self, name: &str, inherited: bool) -> R<Body> {
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Num, Repr::Int));
+        self.body.small = true;
+        let src_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([src_l, key_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let src = Operand::Copy(Place::Local(src_l));
+        let key = Operand::Copy(Place::Local(key_l));
+        let built: R<()> = (|| {
+            let reader = self.view_described_reader(Some(inherited))?;
+            let call = self.user_call(reader, vec![src, key], Ty::Num, Repr::Int);
+            let out = self.into_temp(call, Ty::Num, Repr::Int);
+            self.terminate(Term::Return(Some(out)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    pub(in crate::build) fn build_view_ops_get_sym_body(&mut self, name: &str) -> R<Body> {
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let src_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let sym_l = self.body.new_local(Ty::Symbol, Repr::F64, None);
+        self.body.params.extend([src_l, sym_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let src = Operand::Copy(Place::Local(src_l));
+        let sym = Operand::Copy(Place::Local(sym_l));
+        let built: R<()> = (|| {
+            let out = self.temp(Ty::Unknown, Repr::F64);
+            let join = self.fresh();
+            let check_rest = self.fresh();
+
+            let pkey = self.rt_call("ts_symbol_prop_key", vec![sym.clone()], Ty::Str.opt(), Repr::F64);
+            let pkey = self.into_temp(pkey, Ty::Str.opt(), Repr::F64);
+            let has_pkey = self.into_temp(
+                RValue::Binary(BinOp::Ne, pkey.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let look_pkey = self.fresh();
+            self.terminate(Term::If { cond: has_pkey, then: look_pkey, else_: check_rest });
+            self.start(look_pkey);
+            let (s_rv, _, _) = self.convert(RValue::Use(pkey), Ty::Str.opt(), Repr::F64, &Ty::Str, Repr::F64);
+            let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+            let got = self.described_property_get(&src, &Ty::Unknown, s_op)?;
+            let got_hit = self.into_temp(
+                RValue::Binary(BinOp::Ne, got.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let pkey_hit = self.fresh();
+            self.terminate(Term::If { cond: got_hit, then: pkey_hit, else_: check_rest });
+            self.start(pkey_hit);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
+            self.terminate(Term::Goto(join));
+
+            self.start(check_rest);
+            let mut rest_holders: Vec<(i64, Ty)> = Vec::new();
+            for (did, ty) in self.live_described_ids() {
+                match ty {
+                    Ty::Shape(s) if self.may_hold_rest(*s) => rest_holders.push((did, ty.clone())),
+                    Ty::Class(c)
+                        if crate::infer::Infer::native_of(self.a, c).is_none()
+                            && crate::infer::class_rest_slot(self.a, c).is_some() =>
+                    {
+                        rest_holders.push((did, ty.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            let default_bb = self.fresh();
+            if !rest_holders.is_empty() {
+                let id = self.into_temp(RValue::DescId(src.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(rest_holders.len());
+                let mut plan: Vec<(BlockId, Ty)> = Vec::with_capacity(rest_holders.len());
+                for (did, holder) in rest_holders {
+                    let bb = self.fresh();
+                    arms.push((Const::Int(did), bb));
+                    plan.push((bb, holder));
+                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default: default_bb });
+                let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                for (bb, holder) in plan {
+                    self.start(bb);
+                    let raw = self.into_temp(
+                        RValue::SumGet {
+                            value: src.clone(),
+                            ty: holder.clone(),
+                            slot: crate::ty::SumSlot::Desc,
+                        },
+                        holder.clone(),
+                        Repr::F64,
+                    );
+                    let rest = match &holder {
+                        Ty::Shape(s) => self.rest_of(&raw, *s)?,
+                        Ty::Class(c) => self.class_rest_of(&raw, c)?,
+                        _ => unreachable!("only shapes and classes hold rest"),
+                    };
+                    let has_rest = self.into_temp(
+                        RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let read_rest = self.fresh();
+                    self.terminate(Term::If { cond: has_rest, then: read_rest, else_: default_bb });
+                    self.start(read_rest);
+                    let (rv, _, _) =
+                        self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &dict_ty, Repr::F64);
+                    let rest_dict = self.into_temp(rv, dict_ty.clone(), Repr::F64);
+                    let val = self.dict_get_sym(rest_dict, sym.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), val));
+                    self.terminate(Term::Goto(join));
+                }
+            } else {
+                self.terminate(Term::Goto(default_bb));
+            }
+            self.start(default_bb);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    pub(in crate::build) fn build_view_ops_has_sym_body(&mut self, name: &str) -> R<Body> {
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Num, Repr::Int));
+        self.body.small = true;
+        let src_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let sym_l = self.body.new_local(Ty::Symbol, Repr::F64, None);
+        self.body.params.extend([src_l, sym_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let src = Operand::Copy(Place::Local(src_l));
+        let sym = Operand::Copy(Place::Local(sym_l));
+        let built: R<()> = (|| {
+            let out = self.temp(Ty::Num, Repr::Int);
+            let join = self.fresh();
+            let check_rest = self.fresh();
+
+            let pkey = self.rt_call("ts_symbol_prop_key", vec![sym.clone()], Ty::Str.opt(), Repr::F64);
+            let pkey = self.into_temp(pkey, Ty::Str.opt(), Repr::F64);
+            let has_pkey = self.into_temp(
+                RValue::Binary(BinOp::Ne, pkey.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let look_pkey = self.fresh();
+            self.terminate(Term::If { cond: has_pkey, then: look_pkey, else_: check_rest });
+            self.start(look_pkey);
+            let (s_rv, _, _) = self.convert(RValue::Use(pkey), Ty::Str.opt(), Repr::F64, &Ty::Str, Repr::F64);
+            let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+            let reader = self.view_described_reader(Some(false))?;
+            let ans = self.user_call(reader, vec![src.clone(), s_op], Ty::Num, Repr::Int);
+            let ans = self.into_temp(ans, Ty::Num, Repr::Int);
+            let hit = self.into_temp(
+                RValue::Binary(BinOp::Ne, ans, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let pkey_hit = self.fresh();
+            self.terminate(Term::If { cond: hit, then: pkey_hit, else_: check_rest });
+            self.start(pkey_hit);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(1)))));
+            self.terminate(Term::Goto(join));
+
+            self.start(check_rest);
+            let mut rest_holders: Vec<(i64, Ty)> = Vec::new();
+            for (did, ty) in self.live_described_ids() {
+                match ty {
+                    Ty::Shape(s) if self.may_hold_rest(*s) => rest_holders.push((did, ty.clone())),
+                    Ty::Class(c)
+                        if crate::infer::Infer::native_of(self.a, c).is_none()
+                            && crate::infer::class_rest_slot(self.a, c).is_some() =>
+                    {
+                        rest_holders.push((did, ty.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            let default_bb = self.fresh();
+            if !rest_holders.is_empty() {
+                let id = self.into_temp(RValue::DescId(src.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(rest_holders.len());
+                let mut plan: Vec<(BlockId, Ty)> = Vec::with_capacity(rest_holders.len());
+                for (did, holder) in rest_holders {
+                    let bb = self.fresh();
+                    arms.push((Const::Int(did), bb));
+                    plan.push((bb, holder));
+                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default: default_bb });
+                let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                for (bb, holder) in plan {
+                    self.start(bb);
+                    let raw = self.into_temp(
+                        RValue::SumGet {
+                            value: src.clone(),
+                            ty: holder.clone(),
+                            slot: crate::ty::SumSlot::Desc,
+                        },
+                        holder.clone(),
+                        Repr::F64,
+                    );
+                    let rest = match &holder {
+                        Ty::Shape(s) => self.rest_of(&raw, *s)?,
+                        Ty::Class(c) => self.class_rest_of(&raw, c)?,
+                        _ => unreachable!("only shapes and classes hold rest"),
+                    };
+                    let has_rest = self.into_temp(
+                        RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let read_rest = self.fresh();
+                    self.terminate(Term::If { cond: has_rest, then: read_rest, else_: default_bb });
+                    self.start(read_rest);
+                    let (rv, _, _) =
+                        self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &dict_ty, Repr::F64);
+                    let rest_dict = self.into_temp(rv, dict_ty.clone(), Repr::F64);
+                    let has = self.rt_call("ts_dict_has_sym", vec![rest_dict, sym.clone()], Ty::Bool, Repr::Int);
+                    let has = self.into_temp(has, Ty::Bool, Repr::Int);
+                    let rest_hit = self.fresh();
+                    self.terminate(Term::If { cond: has, then: rest_hit, else_: default_bb });
+                    self.start(rest_hit);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(1)))));
+                    self.terminate(Term::Goto(join));
+                }
+            } else {
+                self.terminate(Term::Goto(default_bb));
+            }
+            self.start(default_bb);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Int(0)))));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    pub(in crate::build) fn build_view_ops_materialize_body(&mut self, name: &str) -> Body {
+        let record = Ty::Dict(Arc::new(Ty::Unknown));
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let dst_l = self.body.new_local(record, Repr::F64, None);
+        let src_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([dst_l, src_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let dst = Operand::Copy(Place::Local(dst_l));
+        let src = Operand::Copy(Place::Local(src_l));
+        self.spread_unknown_into(&dst, &src);
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        body
     }
 
     /// The same of a boxed layout alone, for a read of an `unknown` into a
@@ -4208,13 +4738,204 @@ impl<'a> Builder<'a> {
     }
 
     fn record_shape(&mut self, record: &Operand, shape: u32) -> R<Operand> {
+        let want = self.a.shape_ty(shape);
+        let out = self.temp(want.clone(), Repr::F64);
+        let done_all = self.fresh();
+        let keeps = crate::infer::shape_rest_slot(self.a, shape).is_some();
+        let shape_log_info = crate::infer::shape_log(self.a, shape);
+
+        // Fast path A: if `record` is a zero-copy COW view whose underlying
+        // boxed `unknown` already has `shape` (or an identical layout), unwrap
+        // it directly with zero field copies or allocations.
+        let can_unwrap_view = self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+            && self.a.described.iter().any(|t| {
+                matches!(t, Ty::Shape(s) if *s == shape || self.a.same_shape_layout(*s, shape))
+            });
+        if can_unwrap_view {
+            let view_src = self.rt_call("ts_map_view_source", vec![record.clone()], Ty::Unknown, Repr::F64);
+            let view_src = self.into_temp(view_src, Ty::Unknown, Repr::F64);
+            let has_view = self.into_temp(
+                RValue::Binary(BinOp::Ne, view_src.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (check_view, after_view) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has_view, then: check_view, else_: after_view });
+            self.start(check_view);
+            if let Some(exact) = self.narrow_test(&view_src, &Ty::Unknown, &want) {
+                let unwrap_bb = self.fresh();
+                self.terminate(Term::If { cond: exact, then: unwrap_bb, else_: after_view });
+                self.start(unwrap_bb);
+                let (rv, got, repr) =
+                    self.convert_unguarded(RValue::Use(view_src), Ty::Unknown, Repr::F64, &want, Repr::F64);
+                let held = self.materialise(rv, got, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+                self.terminate(Term::Goto(done_all));
+            } else {
+                self.terminate(Term::Goto(after_view));
+            }
+            self.start(after_view);
+        }
+
+        // Fast path B: single-pass inline `TsMap` (<= 4 string keys, no proto,
+        // no symbols, unpoisoned `unknown` slots) -> `Shape(shape)` via
+        // `@ts.rec.match.<N>` (`ts_record_match_inline`) + `ts_map_inline_get`.
+        let inline_fast_fields: Option<Vec<String>> = self.a.shapes.get(shape as usize).and_then(|sh| {
+            if sh.fields.is_empty() || sh.fields.len() > 4 {
+                return None;
+            }
+            let ordered = shape_log_info.is_some();
+            let mut names = Vec::with_capacity(sh.fields.len());
+            for f in &sh.fields {
+                if f.name.starts_with("@@")
+                    || f.name.starts_with('#')
+                    || crate::infer::accessor_half(&f.name).is_some()
+                    || (ordered && f.name.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+                {
+                    return None;
+                }
+                names.push(f.name.clone());
+            }
+            Some(names)
+        });
+        if let Some(field_names) = inline_fast_fields {
+            let n = field_names.len();
+            self.used_rt.insert("ts_record_match_inline");
+            let mut match_args = Vec::with_capacity(n + 1);
+            match_args.push(record.clone());
+            for name in &field_names {
+                match_args.push(Operand::Const(Const::Str(self.intern(name))));
+            }
+            let packed = self.into_temp(
+                RValue::Call { func: Callee::Static(format!("ts.rec.match.{n}")), args: match_args },
+                Ty::Num,
+                Repr::Int,
+            );
+            let matched = self.into_temp(
+                RValue::Binary(BinOp::Ge, packed.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (inline_bb, slow_bb) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: matched, then: inline_bb, else_: slow_bb });
+            self.start(inline_bb);
+            let mut slots: Vec<LocalId> = Vec::with_capacity(n);
+            for i in 0..n {
+                let shifted = if i == 0 {
+                    packed.clone()
+                } else {
+                    self.into_temp(
+                        RValue::Binary(BinOp::Shr, packed.clone(), Operand::Const(Const::Int((i * 4) as i64))),
+                        Ty::Num,
+                        Repr::Int,
+                    )
+                };
+                let masked = self.into_temp(
+                    RValue::Binary(BinOp::BitAnd, shifted, Operand::Const(Const::Int(15))),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let slot = self.into_temp(
+                    RValue::Binary(BinOp::Sub, masked, Operand::Const(Const::Int(1))),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                slots.push(slot.local().expect("slot temp local"));
+            }
+            if keeps {
+                let matched_count = self.temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(matched_count), RValue::Use(Operand::Const(Const::Int(0)))));
+                for &slot in &slots {
+                    let present = self.into_temp(
+                        RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Int(0))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (inc, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: present, then: inc, else_: next });
+                    self.start(inc);
+                    let plus = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Add,
+                            Operand::Copy(Place::Local(matched_count)),
+                            Operand::Const(Const::Int(1)),
+                        ),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(matched_count), RValue::Use(plus)));
+                    self.terminate(Term::Goto(next));
+                    self.start(next);
+                }
+                let size_f = self.rt_call("ts_map_size", vec![record.clone()], Ty::Num, Repr::F64);
+                let size_f = self.into_temp(size_f, Ty::Num, Repr::F64);
+                let size_i = self.into_temp(RValue::Cast { op: CastOp::F64ToInt, val: size_f }, Ty::Num, Repr::Int);
+                let exact_len = self.into_temp(
+                    RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(matched_count)), size_i),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let no_extra = self.fresh();
+                self.terminate(Term::If { cond: exact_len, then: no_extra, else_: slow_bb });
+                self.start(no_extra);
+            }
+            let fast_order = shape_log_info.map(|(_, words)| {
+                let log = self.log_registers(words);
+                for pos in 0..4i64 {
+                    for (idx, &slot) in slots.iter().enumerate() {
+                        let is_here = self.into_temp(
+                            RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Int(pos))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (add, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is_here, then: add, else_: next });
+                        self.start(add);
+                        self.log_append(&log, Operand::Const(Const::Int((idx + 1) as i64)));
+                        self.terminate(Term::Goto(next));
+                        self.start(next);
+                    }
+                }
+                log
+            });
+            let mut field_i = 0usize;
+            let built_fast = self.shape_from(shape, fast_order.as_deref(), |b, _| {
+                let slot = slots[field_i];
+                field_i += 1;
+                let val = b.temp(Ty::Unknown, Repr::F64);
+                let present = b.into_temp(
+                    RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (hit, miss, join) = (b.fresh(), b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: present, then: hit, else_: miss });
+                b.start(hit);
+                let got = b.rt_call(
+                    "ts_map_inline_get",
+                    vec![record.clone(), Operand::Copy(Place::Local(slot))],
+                    Ty::Unknown,
+                    Repr::F64,
+                );
+                b.emit(StmtKind::Assign(Place::Local(val), got));
+                b.terminate(Term::Goto(join));
+                b.start(miss);
+                b.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
+                b.terminate(Term::Goto(join));
+                b.start(join);
+                Ok((Operand::Copy(Place::Local(val)), Ty::Unknown, Repr::F64))
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(built_fast)));
+            self.terminate(Term::Goto(done_all));
+            self.start(slow_bb);
+        }
+
         // The record's keys are in the order its document wrote them, which
         // is the order a layout that keeps one has to give back.
         // Whether the record has a key the layout does not declare, where the
         // layout keeps those: its keys, and the flag the walk over them sets.
         let mut others: Option<(Operand, LocalId)> = None;
-        let keeps = crate::infer::shape_rest_slot(self.a, shape).is_some();
-        let order = match crate::infer::shape_log(self.a, shape) {
+        let order = match shape_log_info {
             Some((_, words)) => {
                 let names = self.layout_names(shape);
                 let log = self.log_registers(words);
@@ -4282,7 +5003,10 @@ impl<'a> Builder<'a> {
         // a declared name to say where it stands, any undeclared own entry,
         // and the dynamic prototype chain on `rest`.
         if !keeps {
-            return Ok(built);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(built)));
+            self.terminate(Term::Goto(done_all));
+            self.start(done_all);
+            return Ok(Operand::Copy(Place::Local(out)));
         }
         let proto = self.rt_call("ts_map_get_proto", vec![record.clone()], Ty::Unknown, Repr::F64);
         let proto = self.into_temp(proto, Ty::Unknown, Repr::F64);
@@ -4371,7 +5095,10 @@ impl<'a> Builder<'a> {
         self.set_rest(&built, shape, rest);
         self.terminate(Term::Goto(done));
         self.start(done);
-        Ok(built)
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(built)));
+        self.terminate(Term::Goto(done_all));
+        self.start(done_all);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 
     /// A layout's names as the table `ts_json_read_key` and

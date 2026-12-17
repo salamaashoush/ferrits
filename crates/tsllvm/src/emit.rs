@@ -434,6 +434,10 @@ pub struct Emitter<'a> {
     used_arr_view_set: bool,
     /// Post-body `alwaysinline` array-iterator fast-path helper.
     used_iter_next_slot: bool,
+    /// Post-body `@ts.shape_view_ops` table + C-ABI `i32` thunks for COW `TsMap` views.
+    used_shape_view_ops: bool,
+    /// Post-body `alwaysinline` `@ts.rec.match.<1..=4>` inline record matchers.
+    used_rec_match: [bool; 4],
     /// Unions whose discriminant table has been emitted.
     union_tables: std::collections::BTreeSet<u32>,
     /// Constants a body asked for while it was being written, which cannot go
@@ -681,6 +685,8 @@ impl<'a> Emitter<'a> {
             used_arr_view_get: false,
             used_arr_view_set: false,
             used_iter_next_slot: false,
+            used_shape_view_ops: false,
+            used_rec_match: [false; 4],
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
@@ -1650,6 +1656,16 @@ impl<'a> Emitter<'a> {
             self.unwind_attr_used = true;
             self.rt_used("ts_iter_next_slot");
             m.push_str(iter_next_slot_thunk());
+        }
+        if self.used_shape_view_ops {
+            self.unwind_attr_used = true;
+            m.push_str(shape_view_ops_def());
+        }
+        for n in 1..=4 {
+            if self.used_rec_match[n - 1] {
+                self.rt_used("ts_record_match_inline");
+                m.push_str(&rec_match_inline_thunk(n));
+            }
         }
 
         // An array of objects walks its payload through a constant naming the
@@ -2671,6 +2687,8 @@ impl<'a> Emitter<'a> {
             used_arr_view_get: false,
             used_arr_view_set: false,
             used_iter_next_slot: false,
+            used_shape_view_ops: false,
+            used_rec_match: [false; 4],
             union_tables: std::collections::BTreeSet::new(),
             pending_globals: Vec::new(),
             deferred_globals: std::collections::BTreeMap::new(),
@@ -2770,6 +2788,10 @@ impl<'a> Emitter<'a> {
         self.used_arr_view_get |= w.used_arr_view_get;
         self.used_arr_view_set |= w.used_arr_view_set;
         self.used_iter_next_slot |= w.used_iter_next_slot;
+        self.used_shape_view_ops |= w.used_shape_view_ops;
+        for i in 0..4 {
+            self.used_rec_match[i] |= w.used_rec_match[i];
+        }
         self.deferred_globals.extend(w.deferred_globals);
         self.missed_tbaa.extend(w.missed_tbaa);
     }
@@ -13746,6 +13768,9 @@ impl<'a> Emitter<'a> {
                 if let Some(sig) = rt::find(n) {
                     self.rt_used(sig.name);
                 }
+                if *n == "ts.shape_view_ops" {
+                    self.used_shape_view_ops = true;
+                }
                 format!("@{n}")
             }
             Const::ElemOps(t) => self.elem_ops_symbol(t),
@@ -15321,6 +15346,12 @@ impl<'a> Emitter<'a> {
                     parts.push(format!("{ll} {v}"));
                 }
                 let sym = name.trim_start_matches('@');
+                if let Some(rest) = sym.strip_prefix("ts.rec.match.")
+                    && let Ok(n) = rest.parse::<usize>()
+                    && (1..=4).contains(&n)
+                {
+                    self.used_rec_match[n - 1] = true;
+                }
                 if ret_ll == "void" {
                     self.call_line("", &format!("void @{sym}({})", parts.join(", ")));
                     return (String::new(), "void".into());
@@ -17951,6 +17982,82 @@ fn iter_next_slot_thunk() -> &'static str {
      %r = tail call ptr @ts_iter_next_slot(ptr %it)\n  \
      ret ptr %r\n\
      }\n"
+}
+
+/// Rodata `TsMapViewOps` dispatch table (`@ts.shape_view_ops`) and thin
+/// C-ABI `i32` thunks bridging MIR `i64` predicate helpers to the runtime's
+/// `int32_t (*)(void *, ...)` signatures.
+fn shape_view_ops_def() -> &'static str {
+    "\ndefine internal i32 @ts.view_ops.has_own_c(ptr %src, ptr %key) #1 {\n\
+     entry:\n  \
+     %r = call i64 @ts.view_ops.has_own_str(ptr %src, ptr %key)\n  \
+     %res = trunc i64 %r to i32\n  \
+     ret i32 %res\n\
+     }\n\
+     define internal i32 @ts.view_ops.has_in_c(ptr %src, ptr %key) #1 {\n\
+     entry:\n  \
+     %r = call i64 @ts.view_ops.has_in_str(ptr %src, ptr %key)\n  \
+     %res = trunc i64 %r to i32\n  \
+     ret i32 %res\n\
+     }\n\
+     define internal i32 @ts.view_ops.has_sym_c(ptr %src, ptr %sym) #1 {\n\
+     entry:\n  \
+     %r = call i64 @ts.view_ops.has_sym(ptr %src, ptr %sym)\n  \
+     %res = trunc i64 %r to i32\n  \
+     ret i32 %res\n\
+     }\n\
+     @ts.shape_view_ops = internal constant [6 x ptr] [\
+     ptr @ts.view_ops.get_str, \
+     ptr @ts.view_ops.has_own_c, \
+     ptr @ts.view_ops.has_in_c, \
+     ptr @ts.view_ops.get_sym, \
+     ptr @ts.view_ops.has_sym_c, \
+     ptr @ts.view_ops.materialize]\n"
+}
+
+/// Inline single-pass matcher `@ts.rec.match.<N>` (`N` in `1..=4`): packs the
+/// `N` slot indices (`-1..=3`, each stored as `slot + 1` in 4 bits) into a
+/// non-negative `i64` (`bit 16 = 1`), or returns `-1` when `m` is not an
+/// inline unpoisoned `Record<string, unknown>`.
+fn rec_match_inline_thunk(n: usize) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = write!(s, "\ndefine internal i64 @ts.rec.match.{n}(ptr %m");
+    for i in 0..n {
+        let _ = write!(s, ", ptr %k{i}");
+    }
+    let _ = writeln!(s, ") alwaysinline #0 {{");
+    let _ = writeln!(s, "entry:");
+    let _ = writeln!(s, "  %keys = alloca [{n} x ptr], align 8");
+    for i in 0..n {
+        let _ = writeln!(s, "  %kp{i} = getelementptr inbounds [{n} x ptr], ptr %keys, i64 0, i64 {i}");
+        let _ = writeln!(s, "  store ptr %k{i}, ptr %kp{i}");
+    }
+    let _ = writeln!(s, "  %slots = alloca [{n} x i64], align 8");
+    let _ = writeln!(s, "  %ok = call i32 @ts_record_match_inline(ptr %m, ptr %keys, i64 {n}, ptr %slots)");
+    let _ = writeln!(s, "  %hit = icmp ne i32 %ok, 0");
+    let _ = writeln!(s, "  br i1 %hit, label %pack, label %miss");
+    let _ = writeln!(s, "pack:");
+    let mut acc = String::new();
+    for i in 0..n {
+        let _ = writeln!(s, "  %sp{i} = getelementptr inbounds [{n} x i64], ptr %slots, i64 0, i64 {i}");
+        let _ = writeln!(s, "  %s{i} = load i64, ptr %sp{i}");
+        let _ = writeln!(s, "  %e{i} = add i64 %s{i}, 1");
+        if i == 0 {
+            acc = "%e0".to_string();
+        } else {
+            let shift = i * 4;
+            let _ = writeln!(s, "  %sh{i} = shl i64 %e{i}, {shift}");
+            let _ = writeln!(s, "  %acc{i} = or i64 {acc}, %sh{i}");
+            acc = format!("%acc{i}");
+        }
+    }
+    let _ = writeln!(s, "  %res = or i64 {acc}, 65536");
+    let _ = writeln!(s, "  ret i64 %res");
+    let _ = writeln!(s, "miss:");
+    let _ = writeln!(s, "  ret i64 -1");
+    let _ = writeln!(s, "}}");
+    s
 }
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {

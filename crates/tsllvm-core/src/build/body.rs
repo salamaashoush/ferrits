@@ -1281,6 +1281,9 @@ impl<'a> Builder<'a> {
                         DeferredHelper::LayoutReader { document: false, .. }
                         | DeferredHelper::UnionReader { .. }
                         | DeferredHelper::BoxedRecord { .. }
+                        | DeferredHelper::BoxedFieldsView { .. }
+                        | DeferredHelper::ViewOpsGetSym { .. }
+                        | DeferredHelper::ViewOpsHasSym { .. }
                         | DeferredHelper::BoxedInstanceProps { .. }
                         | DeferredHelper::SpreadUnknown { .. }
                         | DeferredHelper::AddendKind { .. }
@@ -1308,6 +1311,10 @@ impl<'a> Builder<'a> {
                                 || matches!(to.inner(), Ty::Unknown | Ty::Any))
                                 && prev_lens.0 < filter_lens.0
                         }
+                        DeferredHelper::ViewOpsGetStr { .. }
+                        | DeferredHelper::ViewOpsHasOwnStr { .. }
+                        | DeferredHelper::ViewOpsHasInStr { .. }
+                        | DeferredHelper::ViewOpsMaterialize { .. } => false,
                         }
                     };
                     if needs_rebuild {
@@ -1528,6 +1535,27 @@ impl<'a> Builder<'a> {
             }
             DeferredHelper::BoxedRecord { name, include_instances } => {
                 self.build_boxed_record_body(name, *include_instances).into_helper_body()
+            }
+            DeferredHelper::BoxedFieldsView { name } => {
+                self.build_boxed_fields_view_body(name).into_helper_body()
+            }
+            DeferredHelper::ViewOpsGetStr { name } => {
+                self.build_view_ops_get_str_body(name).into_helper_body()
+            }
+            DeferredHelper::ViewOpsHasOwnStr { name } => {
+                self.build_view_ops_has_str_body(name, false).into_helper_body()
+            }
+            DeferredHelper::ViewOpsHasInStr { name } => {
+                self.build_view_ops_has_str_body(name, true).into_helper_body()
+            }
+            DeferredHelper::ViewOpsGetSym { name } => {
+                self.build_view_ops_get_sym_body(name).into_helper_body()
+            }
+            DeferredHelper::ViewOpsHasSym { name } => {
+                self.build_view_ops_has_sym_body(name).into_helper_body()
+            }
+            DeferredHelper::ViewOpsMaterialize { name } => {
+                self.build_view_ops_materialize_body(name).into_helper_body()
             }
             DeferredHelper::BoxedInstanceProps { name } => {
                 self.build_boxed_instance_props_body(name).into_helper_body()

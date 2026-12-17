@@ -4122,9 +4122,26 @@ fn operand_names(o: &Operand, out: &mut Vec<String>) {
     }
 }
 
+/// MIR helper bodies referenced through the emitter-generated
+/// `@ts.shape_view_ops` dispatch table (`TsMapViewOps`).
+pub const SHAPE_VIEW_OPS_HELPERS: [&str; 6] = [
+    "ts.view_ops.get_str",
+    "ts.view_ops.has_own_str",
+    "ts.view_ops.has_in_str",
+    "ts.view_ops.get_sym",
+    "ts.view_ops.has_sym",
+    "ts.view_ops.materialize",
+];
+
 fn const_names(c: &Const, out: &mut Vec<String>) {
-    if let Const::FnRef(n) = c {
-        out.push(n.trim_start_matches('@').to_string());
+    match c {
+        Const::FnRef(n) => out.push(n.trim_start_matches('@').to_string()),
+        Const::Global("ts.shape_view_ops") => {
+            for name in SHAPE_VIEW_OPS_HELPERS {
+                out.push(name.to_string());
+            }
+        }
+        _ => {}
     }
 }
 

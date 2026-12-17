@@ -85,6 +85,8 @@ impl<'a> Builder<'a> {
             tagged_numberers: HashMap::default(),
             container_readers: HashMap::default(),
             boxed_fields_readers: HashMap::default(),
+            boxed_fields_view_reader: None,
+            shape_view_ops_built: false,
             spread_own_layout_helpers: HashMap::default(),
             shape_spread_by_id_helper: None,
             instance_props_reader: None,

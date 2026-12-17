@@ -825,6 +825,9 @@ impl<'a> Builder<'a> {
     /// out of the index, so a hit has proved the slot and a miss is where the
     /// check is.
     pub(in crate::build) fn record_read(&mut self, recv: Operand, key: Operand, vty: &Ty, ty: Ty, repr: Repr) -> RValue {
+        if matches!(vty, Ty::Unknown | Ty::Any) && matches!(ty, Ty::Unknown | Ty::Any) {
+            return self.rt_call("ts_map_get_str_unknown", vec![recv, key], ty, Repr::F64);
+        }
         let call = self.map_slot_call(recv.clone(), MapKey::Str(key.clone()), Ty::Num, Repr::Int);
         self.map_read_slot(recv, call, vty, ty, repr, Some(key))
     }

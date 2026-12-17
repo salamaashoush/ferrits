@@ -7,6 +7,7 @@
 #define TS_RT_H
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -829,7 +830,25 @@ void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
 
 struct TsMap;
+// Read-only / COW shape-view operations table emitted as rodata by `emit.rs`.
+// A `TsMap` with `TS_MAP_VF_VIEW` holds an owned tagged `unknown` (`TSI_UNK_DESC`)
+// in `proto` and a pointer to this table in `view_ops`; reads dispatch directly
+// to `src` without allocating or copying fields, and the first mutation or
+// enumeration materializes `src`'s own fields into the `TsMap`.
+typedef struct TsMapViewOps {
+  void *(*get_str)(void *src, TsString *key);       // owned unknown (NULL = undefined if absent)
+  int32_t (*has_own_str)(void *src, TsString *key); // 1 if Object.hasOwn(src, key), else 0
+  int32_t (*has_in_str)(void *src, TsString *key);  // 1 if key in src (own + proto), else 0
+  void *(*get_sym)(void *src, void *sym);           // owned unknown (NULL if absent)
+  int32_t (*has_sym)(void *src, void *sym);         // 1 if sym in src, else 0
+  void (*materialize)(struct TsMap *dst, void *src); // spreads src's own fields into dst
+} TsMapViewOps;
 struct TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb);
+struct TsMap *ts_map_new_view(void *src, const void *ops);
+void *ts_map_get_str_unknown(struct TsMap *m, TsString *key);
+void *ts_map_view_source(struct TsMap *m);
+int32_t ts_record_match_inline(struct TsMap *m, const void *keys, int64_t nkeys, void *slots_out);
+void *ts_map_inline_get(struct TsMap *m, int64_t slot);
 struct TsGen;
 void *ts_gen_step_try_reuse(struct TsGen *g);
 void ts_gen_step_cache_set(struct TsGen *g, void *step, const TsElemOps *ops);

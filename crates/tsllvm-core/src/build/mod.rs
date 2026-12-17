@@ -336,6 +336,13 @@ pub(in crate::build) enum DeferredHelper {
     LayoutReader { name: String, shape: u32, document: bool },
     UnionReader { name: String, union_id: u32 },
     BoxedRecord { name: String, include_instances: bool },
+    BoxedFieldsView { name: String },
+    ViewOpsGetStr { name: String },
+    ViewOpsHasOwnStr { name: String },
+    ViewOpsHasInStr { name: String },
+    ViewOpsGetSym { name: String },
+    ViewOpsHasSym { name: String },
+    ViewOpsMaterialize { name: String },
     BoxedInstanceProps { name: String },
     SpreadUnknown { name: String, target: Ty },
     ShapeSpreadById { name: String },
@@ -402,6 +409,13 @@ impl DeferredHelper {
             | DeferredHelper::LayoutReader { name, .. }
             | DeferredHelper::UnionReader { name, .. }
             | DeferredHelper::BoxedRecord { name, .. }
+            | DeferredHelper::BoxedFieldsView { name }
+            | DeferredHelper::ViewOpsGetStr { name }
+            | DeferredHelper::ViewOpsHasOwnStr { name }
+            | DeferredHelper::ViewOpsHasInStr { name }
+            | DeferredHelper::ViewOpsGetSym { name }
+            | DeferredHelper::ViewOpsHasSym { name }
+            | DeferredHelper::ViewOpsMaterialize { name }
             | DeferredHelper::BoxedInstanceProps { name, .. }
             | DeferredHelper::SpreadUnknown { name, .. }
             | DeferredHelper::ShapeSpreadById { name, .. }
@@ -731,6 +745,12 @@ pub struct Builder<'a> {
     /// `ts.unknown.fields` and its layouts-only twin, by whether instances
     /// are among what they open, once something has asked for each.
     boxed_fields_readers: HashMap<bool, String>,
+    /// `ts.unknown.fields_view`: zero-copy COW `TsMap` view wrapper over boxed
+    /// shapes and non-native classes, falling back to `ts.unknown.fields`.
+    boxed_fields_view_reader: Option<String>,
+    /// Whether the 6 `ts.view_ops.*` MIR helpers backing `@ts.shape_view_ops`
+    /// have been registered.
+    shape_view_ops_built: bool,
     /// Per-layout own-field spread helpers `ts.unknown.spread_own.s<id>`,
     /// emitting a single layout's entries without `each_widened`.
     spread_own_layout_helpers: HashMap<u32, String>,
