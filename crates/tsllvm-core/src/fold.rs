@@ -271,6 +271,7 @@ struct SumDef {
     slot: crate::ty::SumSlot,
     desc: Option<Ty>,
     val: Option<Value>,
+    src: Option<LocalId>,
 }
 
 fn evaluate_with_sums(
@@ -429,29 +430,63 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
     for &p in &body.params { facts[p as usize] = Fact::Unknown; }
     for &l in &uninit { facts[l as usize] = Fact::Unknown; }
 
-    // Track single-definition `SumNew` tags/descriptors so `SumTag` and `DescIs`
-    // over freshly-boxed values fold without a runtime tag or descriptor check.
+    // Track single-definition `SumNew` tags/descriptors/sources so `SumTag`,
+    // `DescIs`, and `SumGet` over freshly-boxed values fold without a runtime
+    // tag check or intermediate boxing layer.
     let mut def_count = vec![0u32; body.locals.len()];
-    for &p in &body.params { def_count[p as usize] = 2; }
-    for &l in &uninit { def_count[l as usize] = 2; }
-    for block in &body.blocks {
-        for stmt in &block.stmts {
-            if let StmtKind::Assign(Place::Local(l), _) = &stmt.kind {
+    let mut non_entry_undef_def: Vec<Option<(usize, usize)>> = vec![None; body.locals.len()];
+    let mut non_entry_undef_count = vec![0u32; body.locals.len()];
+    let entry_has_pred = body.blocks.iter().any(|b| b.term.successors().contains(&0));
+    for &p in &body.params {
+        def_count[p as usize] = 2;
+        non_entry_undef_count[p as usize] = 2;
+    }
+    for &l in &uninit {
+        def_count[l as usize] = 2;
+        non_entry_undef_count[l as usize] = 2;
+    }
+    for (bi, block) in body.blocks.iter().enumerate() {
+        let is_pure_entry = bi == 0 && !entry_has_pred;
+        for (si, stmt) in block.stmts.iter().enumerate() {
+            if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind {
                 def_count[*l as usize] = def_count[*l as usize].saturating_add(1);
+                let is_entry_undef = is_pure_entry
+                    && matches!(rv, RValue::Use(Operand::Const(Const::Undef)));
+                if !is_entry_undef {
+                    non_entry_undef_count[*l as usize] =
+                        non_entry_undef_count[*l as usize].saturating_add(1);
+                    non_entry_undef_def[*l as usize] = Some((bi, si));
+                }
             }
         }
         if let Some(l) = crate::mir::terminator_writes(&block.term) {
             def_count[l as usize] = def_count[l as usize].saturating_add(2);
+            non_entry_undef_count[l as usize] =
+                non_entry_undef_count[l as usize].saturating_add(2);
         }
     }
+    let in_loop = crate::mir::blocks_on_a_cycle(body);
     let mut sum_defs: Vec<Option<SumDef>> = vec![None; body.locals.len()];
-    for block in &body.blocks {
-        for stmt in &block.stmts {
+    for (bi, block) in body.blocks.iter().enumerate() {
+        for (si, stmt) in block.stmts.iter().enumerate() {
             if let StmtKind::Assign(Place::Local(l), RValue::SumNew { tag, slot, value, desc, .. }) = &stmt.kind
                 && def_count[*l as usize] == 1
             {
                 let val = operand(value, &facts, strings).ok();
-                sum_defs[*l as usize] = Some(SumDef { tag: *tag, slot: *slot, desc: desc.clone(), val });
+                let src = match value {
+                    Operand::Copy(Place::Local(s))
+                        if non_entry_undef_count[*s as usize] == 1
+                            && !body.locals[*s as usize].cell
+                            && !body.locals[*s as usize].boxed
+                            && let Some((sbi, ssi)) = non_entry_undef_def[*s as usize]
+                            && ((sbi == bi && ssi < si) || !in_loop.contains(&(sbi as BlockId))) =>
+                    {
+                        Some(*s)
+                    }
+                    _ => None,
+                };
+                sum_defs[*l as usize] =
+                    Some(SumDef { tag: *tag, slot: *slot, desc: desc.clone(), val, src });
             }
         }
     }
@@ -499,16 +534,31 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
     let locals = &body.locals;
     for block in &mut body.blocks {
         for stmt in &mut block.stmts {
-            if let StmtKind::Assign(dest, rv) = &mut stmt.kind
-                && let Ok(value) = evaluate_with_sums(rv, &facts, &sum_defs, strings)
-            {
-                let repr_ok = match (dest, &value) {
-                    (Place::Local(l), Value::Int(_)) => locals[*l as usize].repr == crate::ty::Repr::Int,
-                    (Place::Local(l), Value::Float(_)) => locals[*l as usize].repr == crate::ty::Repr::F64,
-                    _ => true,
-                };
-                if repr_ok {
-                    *rv = emit(value, strings, ptr_bytes);
+            if let StmtKind::Assign(dest, rv) = &mut stmt.kind {
+                if let Ok(value) = evaluate_with_sums(rv, &facts, &sum_defs, strings) {
+                    let repr_ok = match (dest, &value) {
+                        (Place::Local(l), Value::Int(_)) => locals[*l as usize].repr == crate::ty::Repr::Int,
+                        (Place::Local(l), Value::Float(_)) => locals[*l as usize].repr == crate::ty::Repr::F64,
+                        _ => true,
+                    };
+                    if repr_ok {
+                        *rv = emit(value, strings, ptr_bytes);
+                    }
+                } else if let (
+                    Place::Local(dst),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                        slot,
+                        ..
+                    },
+                ) = (dest, &*rv)
+                    && let Some(def) = &sum_defs[*l as usize]
+                    && def.slot == *slot
+                    && let Some(src) = def.src
+                    && locals[*dst as usize].ty == locals[src as usize].ty
+                    && locals[*dst as usize].repr == locals[src as usize].repr
+                {
+                    *rv = RValue::Use(Operand::Copy(Place::Local(src)));
                 }
             }
         }

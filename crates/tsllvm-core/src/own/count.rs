@@ -543,6 +543,7 @@ fn produces_owned(body: &Body, rv: &RValue) -> bool {
         RValue::Binary(op, ..) => *op == BinOp::Concat,
         RValue::ConcatN(_) | RValue::AppendN(_) => true,
         RValue::Use(o) => o.is_move(),
+        RValue::SumRetag { value, .. } => value.is_move(),
         // A promise and a generator hand the reader a reference of its own,
         // because the bits are an integer nothing in the graph sees through.
         RValue::FromBits(..) => true,
@@ -563,7 +564,6 @@ fn produces_owned(body: &Body, rv: &RValue) -> bool {
         | RValue::IsExactClass { .. }
         | RValue::SumTag(_)
         | RValue::SumGet { .. }
-        | RValue::SumRetag { .. }
         | RValue::UnionIndex(_)
         | RValue::DescIs { .. }
         | RValue::DescWord(_)
@@ -2438,19 +2438,36 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
             }
         }
 
-        // A copy between two owned locals that is the source's last read
-        // hands its reference over. Never an interior pointer, which has to
-        // keep naming its container.
-        if let StmtKind::Assign(Place::Local(w), RValue::Use(o @ Operand::Copy(Place::Local(_)))) = &mut st.kind
-            && let Some(m) = o.local()
-            && m != *w
+        // A copy (or zero-allocation tag/retag view) between two owned locals
+        // that is the source's last read hands its reference over. Never an
+        // interior pointer, which has to keep naming its container.
+        if let StmtKind::Assign(Place::Local(w), rv) = &mut st.kind
             && owned(*w)
-            && movable(body, plan, m)
-            && !live_after.get(m)
-            && body.locals[m as usize].borrows.is_none()
+            && !body.locals[*w as usize].on_stack
         {
-            *o = Operand::Move(Place::Local(m));
-            moved.push(m);
+            let movable_src = match rv {
+                RValue::Use(o @ Operand::Copy(Place::Local(_))) => Some(o),
+                RValue::SumNew {
+                    slot: crate::ty::SumSlot::Ptr,
+                    value: o @ Operand::Copy(Place::Local(_)),
+                    ..
+                } if o.local().is_some_and(|l| !matches!(body.ty_of(l).inner(), Ty::BigInt)) => {
+                    Some(o)
+                }
+                RValue::SumRetag { value: o @ Operand::Copy(Place::Local(_)), .. } => Some(o),
+                _ => None,
+            };
+            if let Some(o) = movable_src
+                && let Some(m) = o.local()
+                && m != *w
+                && movable(body, plan, m)
+                && !live_after.get(m)
+                && body.locals[m as usize].borrows.is_none()
+                && body.locals[*w as usize].cell == body.locals[m as usize].cell
+            {
+                *o = Operand::Move(Place::Local(m));
+                moved.push(m);
+            }
         }
 
         // The other half of a container store: whatever the slot held is not
@@ -2760,12 +2777,56 @@ fn materialize_slot_copies(body: &mut Body, program: &Program) {
     }
 }
 
+/// If `to = rv` aliases `from`'s exact runtime reference-count header without
+/// allocating (direct copy/move, non-`bigint` pointer-slot `SumNew`, or
+/// `SumRetag`), returns `Some(from)`. Excludes stack-allocated and drop-flagged
+/// locals whose dup/drop semantics differ from heap RC operations.
+fn rc_alias_source(locals: &[LocalDecl], to: LocalId, rv: &RValue) -> Option<LocalId> {
+    let td = locals.get(to as usize)?;
+    if td.on_stack || td.drop_flag.is_some() {
+        return None;
+    }
+    let (from, tagged_view) = match rv {
+        RValue::Use(Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f))) => (*f, false),
+        RValue::SumNew {
+            slot: crate::ty::SumSlot::Ptr,
+            value: Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f)),
+            ..
+        } => {
+            if matches!(locals.get(*f as usize).map(|d| d.ty.inner()), Some(Ty::BigInt)) {
+                return None;
+            }
+            (*f, true)
+        }
+        RValue::SumRetag {
+            value: Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f)),
+            ..
+        } => (*f, true),
+        _ => return None,
+    };
+    if from == to {
+        return None;
+    }
+    let fd = locals.get(from as usize)?;
+    if fd.on_stack || fd.drop_flag.is_some() {
+        return None;
+    }
+    if tagged_view {
+        if fd.cell || td.cell || fd.boxed || td.boxed {
+            return None;
+        }
+    } else if fd.cell != td.cell || fd.boxed != td.boxed {
+        return None;
+    }
+    Some(from)
+}
+
 /// An increment the same block gives back before anything could look at the
 /// count: a constructor inlined into its `new` takes `this` for its body and
-/// releases it at the end. What may stand between is narrow: no call and no
-/// other count moving, since either could release the reference that kept
-/// the value alive, and no read of it but as the base of a field.
+/// releases it at the end, or a `yield` / witness construction hands an owned
+/// local's reference over instead of bumping and immediately dropping it.
 fn coalesce(body: &mut Body, report: &mut Report) {
+    let locals = &body.locals;
     for block in &mut body.blocks {
         let len = block.stmts.len();
         if len < 2 {
@@ -2773,41 +2834,111 @@ fn coalesce(body: &mut Body, report: &mut Report) {
         }
         let mut dead = vec![false; len];
         let mut any_dead = false;
+        // Per-block equivalence groups of locals currently holding the same
+        // underlying RC allocation (via `Use`, non-`bigint` `SumNew(Ptr)`, or
+        // `SumRetag`). Invalidated whenever any member is overwritten.
+        let mut group_of: HashMap<LocalId, usize> = HashMap::default();
+        let mut groups: Vec<Vec<LocalId>> = Vec::new();
+        let unbind = |l: LocalId, group_of: &mut HashMap<LocalId, usize>, groups: &mut [Vec<LocalId>]| {
+            if let Some(g) = group_of.remove(&l) {
+                groups[g].retain(|&m| m != l);
+            }
+        };
         for i in 0..len {
             if dead[i] {
                 continue;
             }
-            let StmtKind::Dup(Operand::Copy(Place::Local(first)) | Operand::Move(Place::Local(first))) = block.stmts[i].kind
-            else {
-                continue;
-            };
-            let mut aliases = vec![first];
-            let mut end = None;
-            for (j, &is_dead) in dead.iter().enumerate().skip(i + 1) {
-                if is_dead {
+            match &block.stmts[i].kind {
+                StmtKind::Assign(Place::Local(to), rv) => {
+                    let to = *to;
+                    unbind(to, &mut group_of, &mut groups);
+                    if let Some(from) = rc_alias_source(locals, to, rv) {
+                        if let Some(&g) = group_of.get(&from) {
+                            groups[g].push(to);
+                            group_of.insert(to, g);
+                        } else {
+                            let g = groups.len();
+                            groups.push(vec![from, to]);
+                            group_of.insert(from, g);
+                            group_of.insert(to, g);
+                        }
+                    }
                     continue;
                 }
-                match &block.stmts[j].kind {
-                    StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if aliases.contains(l) => {
-                        end = Some(j);
-                        break;
-                    }
-                    StmtKind::Assign(
-                        Place::Local(to),
-                        RValue::Use(Operand::Copy(Place::Local(from)) | Operand::Move(Place::Local(from))),
-                    ) if aliases.contains(from) => aliases.push(*to),
-                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
-                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &aliases) => {}
-                    _ => break,
+                StmtKind::StorageDead(l) => {
+                    unbind(*l, &mut group_of, &mut groups);
+                    continue;
                 }
-            }
-            if let Some(j) = end {
-                dead[i] = true;
-                dead[j] = true;
-                any_dead = true;
-                report.dups -= 1;
-                report.drops -= 1;
-                report.cancelled += 1;
+                StmtKind::Dup(Operand::Copy(Place::Local(first)) | Operand::Move(Place::Local(first))) => {
+                    let first = *first;
+                    if locals
+                        .get(first as usize)
+                        .is_none_or(|d| d.on_stack || d.drop_flag.is_some())
+                    {
+                        continue;
+                    }
+                    let is_region = matches!(locals[first as usize].ty, Ty::Region);
+                    let mut aliases = match group_of.get(&first) {
+                        Some(&g) => groups[g].clone(),
+                        None => vec![first],
+                    };
+                    let mut seen_other_drop = false;
+                    let mut end = None;
+                    for (j, &is_dead) in dead.iter().enumerate().skip(i + 1) {
+                        if is_dead {
+                            continue;
+                        }
+                        match &block.stmts[j].kind {
+                            StmtKind::Drop(
+                                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                            ) if aliases.contains(l) => {
+                                end = Some(j);
+                                break;
+                            }
+                            StmtKind::Drop(
+                                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                            ) if !is_region
+                                && locals
+                                    .get(*l as usize)
+                                    .is_some_and(|d| !matches!(d.ty, Ty::Region)) =>
+                            {
+                                seen_other_drop = true;
+                            }
+                            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                            StmtKind::Assign(Place::Local(to), rv)
+                                if !seen_other_drop
+                                    && rc_alias_source(locals, *to, rv)
+                                        .is_some_and(|from| aliases.contains(&from)) =>
+                            {
+                                if !aliases.contains(to) {
+                                    aliases.push(*to);
+                                }
+                            }
+                            StmtKind::Assign(place, rv)
+                                if !seen_other_drop && count_neutral(place, rv, &aliases) => {}
+                            // After releasing an unrelated local (e.g. overwriting a loop
+                            // local's previous value before storing the freshly constructed
+                            // temporary), only pure register moves that neither read nor
+                            // overwrite any alias may stand before the matching release.
+                            StmtKind::Assign(
+                                Place::Local(d),
+                                RValue::Use(
+                                    Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)),
+                                ),
+                            ) if seen_other_drop && !aliases.contains(d) && !aliases.contains(s) => {}
+                            _ => break,
+                        }
+                    }
+                    if let Some(j) = end {
+                        dead[i] = true;
+                        dead[j] = true;
+                        any_dead = true;
+                        report.dups = report.dups.saturating_sub(1);
+                        report.drops = report.drops.saturating_sub(1);
+                        report.cancelled += 1;
+                    }
+                }
+                _ => continue,
             }
         }
         if any_dead {
@@ -2835,10 +2966,7 @@ fn hand_over(body: &mut Body, report: &mut Report) {
     for blk in &body.blocks {
         for st in &blk.stmts {
             if let StmtKind::Assign(Place::Local(to), rv) = &st.kind {
-                let from = match rv {
-                    RValue::Use(Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f))) => Some(*f),
-                    _ => None,
-                };
+                let from = rc_alias_source(&body.locals, *to, rv);
                 source.entry(*to).or_default().push(from.unwrap_or(LocalId::MAX));
             }
         }
@@ -2920,8 +3048,8 @@ fn hand_over(body: &mut Body, report: &mut Report) {
             }
             dead[i] = true;
             any_dead = true;
-            report.dups -= 1;
-            report.drops -= 1;
+            report.dups = report.dups.saturating_sub(1);
+            report.drops = report.drops.saturating_sub(1);
             report.cancelled += 1;
         }
         if any_dead {
@@ -2961,6 +3089,14 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
         RValue::Call { .. } | RValue::New { .. } | RValue::NapiFrom(_) | RValue::NapiInto(_) | RValue::NapiCall(_)
         | RValue::NapiNew(_) | RValue::NapiExports(_) => return false,
         RValue::Load(Place::Field { .. }) => return true,
+        RValue::ToBits(_)
+        | RValue::IfaceNew { .. }
+        | RValue::SumNew { .. }
+        | RValue::SumRetag { .. }
+            if matches!(place, Place::Local(_)) =>
+        {
+            return true;
+        }
         _ => {}
     }
     let mut reads_alias = false;
@@ -3258,5 +3394,85 @@ mod tests {
         });
         assert!(has_dup_x);
         assert!(has_drop_w);
+    }
+
+    #[test]
+    fn coalesce_cancels_dup_tobits_drop_and_dup_ifacenew_drop() {
+        let mut body = Body::new("yield_and_wrap".into(), (Ty::Iface(2), Repr::F64));
+        let x = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let bits = body.new_local(Ty::Num, Repr::Int, None);
+        let w = body.new_local(Ty::Iface(2), Repr::F64, None);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(x))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(Operand::Copy(Place::Local(x)))),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+            Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(x))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(w),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(x)),
+                        vtable: "vt.2.iface_1".into(),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(Some(Operand::Move(Place::Local(w))));
+
+        let mut report = Report { dups: 2, drops: 2, cancelled: 0, broke_trust: false };
+        coalesce(&mut body, &mut report);
+
+        assert_eq!(report.dups, 0);
+        assert_eq!(report.drops, 0);
+        assert_eq!(report.cancelled, 2);
+        assert!(body.blocks[0]
+            .stmts
+            .iter()
+            .all(|s| !matches!(s.kind, StmtKind::Dup(_) | StmtKind::Drop(_))));
+    }
+
+    #[test]
+    fn coalesce_cancels_dup_sum_view_tobits_drop_owner() {
+        let mut body = Body::new("sum_yield".into(), (Ty::Void, Repr::Int));
+        let x = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let s = body.new_local(Ty::Unknown, Repr::F64, None);
+        let bits = body.new_local(Ty::Num, Repr::Int, None);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(s),
+                    RValue::SumNew {
+                        tag: 1,
+                        slot: crate::ty::SumSlot::Ptr,
+                        value: Operand::Copy(Place::Local(x)),
+                        desc: None,
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(s))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(Operand::Copy(Place::Local(s)))),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(None);
+
+        let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut body, &mut report);
+
+        assert_eq!(report.dups, 0);
+        assert_eq!(report.drops, 0);
+        assert_eq!(report.cancelled, 1);
     }
 }

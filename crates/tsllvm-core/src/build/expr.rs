@@ -3680,18 +3680,25 @@ impl<'a> Builder<'a> {
             let js_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: has_js };
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) {
-                sources.extend(
-                    self.a
-                        .described
-                        .iter()
-                        .chain(
-                            self.fresh_descs
-                                .iter()
-                                .filter(|s| matches!(s, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))),
-                        )
-                        .filter(|s| self.desc_or_subclass_allowed(s))
-                        .cloned(),
-                );
+                let cached_len = self.cached_described_ids.len() as i64;
+                for (id, s) in self.live_described_ids() {
+                    let include = if id >= cached_len {
+                        matches!(s, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                    } else {
+                        !matches!(s, Ty::Class(_)) || self.a.described.contains(s)
+                    };
+                    if include {
+                        sources.push(s.clone());
+                    }
+                }
+                if self.live_desc_entries.is_some() {
+                    for base in &self.live_desc_class_ancestors {
+                        let cty = Ty::Class(base.clone());
+                        if self.a.described.contains(&cty) || self.fresh_desc_index.contains_key(&cty) {
+                            sources.push(cty);
+                        }
+                    }
+                }
             }
             // A view's data is a pointer, so a number or a boolean the cell
             // holds bare has nothing to put under one: a view whose members
@@ -3823,6 +3830,27 @@ impl<'a> Builder<'a> {
             }
         }
         let handled_non_desc: HashSet<Ty> = non_desc_sources.iter().cloned().collect();
+        // Route described `Ty::Shape` candidates to the shared `Ty::Unknown`
+        // (`boxed`) witness only when the view has no required fields (like a
+        // 163-shape all-optional manifest) or more than 8 matching shape
+        // candidates, or when an open shape may hold an undeclared method in
+        // A shape matched by name against an interface view with many
+        // described shapes routes through the `Ty::Unknown` witness so large
+        // programs do not emit thousands of extra per-shape witness bodies.
+        let is_plain_fn = |source: &Ty| {
+            matches!(
+                source,
+                Ty::Fn(sig)
+                    if !sig.construct
+                        && !sig.callable_constructor
+                        && !sig.abstract_construct
+                        && sig.properties.is_none()
+                        && crate::infer::class_constructed(sig).is_none()
+            )
+        };
+        let route_to_boxed = |source: &Ty| -> bool {
+            by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(source))
+        };
         for source in non_desc_sources {
             let is = if source == want && self.a.slot_of(of, &want).is_none() {
                 self.into_temp(
@@ -3880,20 +3908,8 @@ impl<'a> Builder<'a> {
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
             let mut source_blocks: Vec<Option<BlockId>> = vec![None; desc_sources.len()];
             let mut plan: Vec<(BlockId, Ty)> = Vec::new();
-            let is_plain_fn = |source: &Ty| {
-                matches!(
-                    source,
-                    Ty::Fn(sig)
-                        if !sig.construct
-                            && !sig.callable_constructor
-                            && !sig.abstract_construct
-                            && sig.properties.is_none()
-                            && crate::infer::class_constructed(sig).is_none()
-                )
-            };
             let switch_matches: Vec<(i64, usize)> = self
-                .all_described_ids()
-                .filter(|(_, dty)| self.desc_allowed(dty))
+                .live_described_ids()
                 .filter_map(|(id_val, dty)| {
                     let sidx = desc_sources.iter().position(|source| match source {
                         Ty::Class(c) => matches!(
@@ -3907,7 +3923,7 @@ impl<'a> Builder<'a> {
                 .collect();
             for (id_val, sidx) in switch_matches {
                 let source = &desc_sources[sidx];
-                if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(source)) {
+                if route_to_boxed(source) {
                     any_boxed = true;
                     source_blocks[sidx] = Some(boxed);
                     arms.push((Const::Int(id_val), boxed));
@@ -3959,7 +3975,7 @@ impl<'a> Builder<'a> {
                     };
                     let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
                     let next = self.fresh();
-                    if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(&source)) {
+                    if route_to_boxed(&source) {
                         any_boxed = true;
                         self.terminate(Term::If { cond: is, then: boxed, else_: next });
                         self.start(next);
@@ -3984,17 +4000,8 @@ impl<'a> Builder<'a> {
                     other => crate::mir::DescAsk::Exact(other.clone()),
                 };
                 let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int);
-                let plain_fn = matches!(
-                    &source,
-                    Ty::Fn(sig)
-                        if !sig.construct
-                            && !sig.callable_constructor
-                            && !sig.abstract_construct
-                            && sig.properties.is_none()
-                            && crate::infer::class_constructed(sig).is_none()
-                );
                 let next = self.fresh();
-                if by_name && (matches!(source, Ty::Shape(_)) || plain_fn) {
+                if route_to_boxed(&source) {
                     any_boxed = true;
                     self.terminate(Term::If { cond: is, then: boxed, else_: next });
                     self.start(next);
@@ -4394,12 +4401,18 @@ impl<'a> Builder<'a> {
         let value = Operand::Copy(Place::Local(input));
         let out = self.temp(erased_ty.clone(), Repr::F64);
         let join = self.fresh();
+        let use_all = !self.defer_witnesses
+            || self.live_descs_filter.is_none()
+            || self.erased_fn_all.contains(name);
         let built = self.desc_switch(
             &value,
             Some(&Ty::Unknown),
             join,
             |b, ty| {
                 let Ty::Fn(sig) = ty else { return false };
+                if !use_all && !b.erased_fn_sources.get(name).is_some_and(|s| s.contains(ty)) {
+                    return false;
+                }
                 if !b.can_erase_fn(sig) {
                     return false;
                 }
@@ -4688,7 +4701,9 @@ impl<'a> Builder<'a> {
         self.body.params.push(input);
         let entry = self.fresh();
         self.start_entry(entry);
-        let (rv, ty, r) = self.unbox_function_tests(Operand::Copy(Place::Local(input)), of, target, wr);
+        let (rv, ty, r, has_foreign) =
+            self.unbox_function_tests(Operand::Copy(Place::Local(input)), of, target, wr);
+        self.fn_unbox_has_foreign.insert(name.to_string(), has_foreign);
         let out = self.materialise(rv, ty, r);
         self.terminate(Term::Return(Some(out)));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
@@ -4791,6 +4806,279 @@ impl<'a> Builder<'a> {
             })
     }
 
+    fn fn_unbox_source_taken(
+        &self,
+        source: &Ty,
+        target: &crate::ty::FnTy,
+        want: &Ty,
+        has_js: bool,
+        relation: &crate::relation::TypeRelation<'_>,
+        ret_rel: &crate::relation::TypeRelation<'_>,
+    ) -> bool {
+        if target.any || relation.compatible(source, want) {
+            return true;
+        }
+        // A constructible class constructor whose instance satisfies
+        // the target's return type (including through an existing
+        // interface view) can be adapted when every parameter can be
+        // read out of the target's parameter without creating a view.
+        if target.construct
+            && let Ty::Fn(sig) = source
+            && sig.construct
+        {
+            let ret_ok = matches!(target.ret.inner(), Ty::Any | Ty::Unknown)
+                || ret_rel.compatible(&sig.ret, &target.ret)
+                || (has_js
+                    && matches!(sig.ret.inner(), Ty::Class(_))
+                    && match target.ret.inner() {
+                        Ty::Iface(view) => self.class_fits_js_view(&sig.ret, *view),
+                        Ty::Sum(_) => self.a.tagged_members(target.ret.inner()).is_some_and(|members| {
+                            members.iter().any(|m| {
+                                matches!(m.inner(), Ty::Iface(view) if self.class_fits_js_view(&sig.ret, *view))
+                            })
+                        }),
+                        _ => false,
+                    });
+            let params_ok = sig.params.iter().enumerate().all(|(i, sp)| {
+                match target.params.get(i) {
+                    Some(tp) => {
+                        matches!(tp.inner(), Ty::Any | Ty::Unknown)
+                            || matches!(sp.inner(), Ty::Any | Ty::Unknown)
+                            || relation.compatible(tp, sp)
+                            || (matches!(tp.inner(), Ty::Sum(_))
+                                && self.tagged_member_for(tp.inner(), sp.inner()).is_some())
+                            || (matches!(tp.inner(), Ty::Sum(_))
+                                && matches!(sp.inner(), Ty::Sum(_))
+                                && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                    sm.iter().any(|m| self.tagged_member_for(tp.inner(), m.inner()).is_some())
+                                }))
+                            || (matches!(sp.inner(), Ty::Iface(_))
+                                && (ret_rel.compatible(tp, sp)
+                                    || (matches!(tp.inner(), Ty::Sum(_))
+                                        && self.a.tagged_members(tp.inner()).is_some_and(|ms| {
+                                            ms.iter().any(|m| {
+                                                ret_rel.compatible(m, sp)
+                                                    || (has_js
+                                                        && matches!(sp.inner(), Ty::Iface(v) if self.class_fits_js_view(m, *v)))
+                                            })
+                                        }))))
+                            || matches!(tp.inner(), Ty::Iface(view) if
+                                ret_rel.satisfies_view(sp.inner(), *view)
+                                || self.class_fits_js_view(sp, *view)
+                                || (matches!(sp.inner(), Ty::Sum(_))
+                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                        sm.iter().any(|m| ret_rel.satisfies_view(m, *view) || self.class_fits_js_view(m, *view))
+                                    })))
+                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))
+                    }
+                    None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
+                }
+            });
+            return ret_ok && params_ok;
+        }
+        // Ordinary JS functions used as constructors (e.g. Effect's
+        // `(fn as unknown) as new (...) => T`) can be adapted through
+        // `fn_adapter_body`'s `[[Construct]]` wrapper, which allocates
+        // `this`, installs `fn.prototype`, and converts the result.
+        if target.construct
+            && !target.any
+            && let Ty::Fn(sig) = source
+            && !sig.construct
+        {
+            let ret_ok = matches!(sig.ret.inner(), Ty::Void | Ty::Undef | Ty::Any | Ty::Unknown)
+                || matches!(target.ret.inner(), Ty::Any | Ty::Unknown | Ty::Void)
+                || ret_rel.compatible(&sig.ret, &target.ret)
+                || self.comparable(&sig.ret, &target.ret);
+            if ret_ok {
+                let s_fixed = sig.params.len() - usize::from(sig.rest);
+                let t_fixed = target.params.len() - usize::from(target.rest);
+                let t_rest_elem = if target.rest {
+                    target.params.last().map(|r| match r.inner() {
+                        Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Unknown,
+                    })
+                } else {
+                    None
+                };
+                let this_ok = match &sig.this_param {
+                    None => true,
+                    Some(sp) => {
+                        sp.is_opt()
+                            || matches!(
+                                sp.inner(),
+                                Ty::Any | Ty::Unknown | Ty::Dict(_) | Ty::Iface(_) | Ty::Shape(_)
+                            )
+                    }
+                };
+                let params_ok = this_ok
+                    && sig.params[..s_fixed].iter().enumerate().all(|(i, sp)| {
+                        let tp = target
+                            .params
+                            .get(i)
+                            .filter(|_| i < t_fixed)
+                            .or(t_rest_elem.as_ref());
+                        match tp {
+                            Some(tp) => {
+                                relation.compatible(tp, sp)
+                                    || self.comparable(tp, sp)
+                                    || (has_js
+                                        && ((matches!(tp.inner(), Ty::Sum(_))
+                                            && (self.tagged_member_for(tp.inner(), sp.inner()).is_some()
+                                                || (matches!(sp.inner(), Ty::Sum(_))
+                                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                                        sm.iter().any(|m| {
+                                                            self.tagged_member_for(tp.inner(), m.inner()).is_some()
+                                                        })
+                                                    }))))
+                                            || matches!(tp.inner(), Ty::Iface(view) if
+                                                ret_rel.satisfies_view(sp.inner(), *view)
+                                                || self.class_fits_js_view(sp, *view)
+                                                || (matches!(sp.inner(), Ty::Sum(_))
+                                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                                        sm.iter().any(|m| {
+                                                            ret_rel.satisfies_view(m, *view)
+                                                                || self.class_fits_js_view(m, *view)
+                                                        })
+                                                    })))
+                                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))))
+                            }
+                            None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
+                        }
+                    });
+                if params_ok {
+                    return true;
+                }
+            }
+        }
+        // Callbacks stored through `as any` / dispatch tables often
+        // widen or narrow a union/sum/interface parameter or return
+        // type (e.g. Effect's `makePrimitiveProto` returning `as any`
+        // as `Primitive`), which the function adapter narrows cleanly
+        // at call time with runtime checks.
+        if !target.construct
+            && let Ty::Fn(sig) = source
+            && !sig.construct
+        {
+            let ret_ok = matches!(target.ret.inner(), Ty::Any | Ty::Unknown | Ty::Void)
+                || matches!(sig.ret.inner(), Ty::Any | Ty::Unknown)
+                || ret_rel.compatible(&sig.ret, &target.ret)
+                || self.comparable(&sig.ret, &target.ret);
+            if ret_ok {
+                let s_fixed = sig.params.len() - usize::from(sig.rest);
+                let t_fixed = target.params.len() - usize::from(target.rest);
+                let t_rest_elem = if target.rest {
+                    target.params.last().map(|r| match r.inner() {
+                        Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Unknown,
+                    })
+                } else {
+                    None
+                };
+                let this_ok = match (&sig.this_param, &target.this_param) {
+                    (None, _) => true,
+                    (Some(sp), Some(tp)) => {
+                        matches!(tp.inner(), Ty::Any | Ty::Unknown)
+                            || matches!(sp.inner(), Ty::Any | Ty::Unknown)
+                            || relation.compatible(tp, sp)
+                            || self.comparable(tp, sp)
+                    }
+                    (Some(sp), None) => {
+                        sp.is_opt()
+                            || matches!(sp.inner(), Ty::Any | Ty::Unknown)
+                            || self.can_narrow_from_unknown(sp)
+                    }
+                };
+                let params_ok = this_ok
+                    && sig.params[..s_fixed].iter().enumerate().all(|(i, sp)| {
+                        let tp = target
+                            .params
+                            .get(i)
+                            .filter(|_| i < t_fixed)
+                            .or(t_rest_elem.as_ref());
+                        match tp {
+                            Some(tp) => {
+                                relation.compatible(tp, sp)
+                                    || self.comparable(tp, sp)
+                                    || (has_js
+                                        && ((matches!(tp.inner(), Ty::Sum(_))
+                                            && (self.tagged_member_for(tp.inner(), sp.inner()).is_some()
+                                                || (matches!(sp.inner(), Ty::Sum(_))
+                                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                                        sm.iter().any(|m| {
+                                                            self.tagged_member_for(tp.inner(), m.inner()).is_some()
+                                                        })
+                                                    }))))
+                                            || matches!(tp.inner(), Ty::Iface(view) if
+                                                ret_rel.satisfies_view(sp.inner(), *view)
+                                                || self.class_fits_js_view(sp, *view)
+                                                || (matches!(sp.inner(), Ty::Sum(_))
+                                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                                        sm.iter().any(|m| {
+                                                            ret_rel.satisfies_view(m, *view)
+                                                                || self.class_fits_js_view(m, *view)
+                                                        })
+                                                    })))
+                                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))))
+                            }
+                            None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
+                        }
+                    });
+                if params_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether any newly live function descriptor in `delta_ids` is admitted by
+    /// `unbox_function_candidates` for `target`.
+    pub(in crate::build) fn fn_unbox_delta_matches(
+        &self,
+        target: &crate::ty::FnTy,
+        delta_ids: &[i64],
+        desc_list: &[Ty],
+    ) -> bool {
+        if delta_ids.is_empty() {
+            return false;
+        }
+        if target.any {
+            return true;
+        }
+        let want = Ty::Fn(Arc::new(target.clone()));
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
+        let relation = crate::relation::TypeRelation {
+            a: self.a,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: true,
+            type_level: false,
+            js_erased: false,
+        };
+        let ret_rel = crate::relation::TypeRelation {
+            a: self.a,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: false,
+            type_level: false,
+            js_erased: false,
+        };
+        delta_ids.iter().any(|&id| {
+            let Some(source) = desc_list.get(id as usize) else { return false };
+            matches!(source, Ty::Fn(_))
+                && *source != want
+                && self.fn_unbox_source_taken(source, target, &want, has_js, &relation, &ret_rel)
+        })
+    }
+
     fn unbox_function_candidates(&self, of: &Ty, target: &crate::ty::FnTy) -> (Vec<Ty>, Vec<Ty>, bool) {
         let want = Ty::Fn(Arc::new(target.clone()));
         let boxed = std::cell::RefCell::default();
@@ -4801,16 +5089,9 @@ impl<'a> Builder<'a> {
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
             let ret_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
             let mut candidates: Vec<Ty> = self
-                .a
-                .described
-                .iter()
-                // And what only the builder boxed: a method read off a prototype
-                // is boxed at the signature its slot holds, which no checked
-                // type names (`pipe` off `ServiceProto` read through a function's
-                // prototype chain).
-                .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
-                .filter(|source| matches!(source, Ty::Fn(_)) && **source != want && self.desc_allowed(source))
-                .cloned()
+                .live_described_ids()
+                .filter(|(_, source)| matches!(source, Ty::Fn(_)) && **source != want)
+                .map(|(_, source)| source.clone())
                 .collect();
             if target.construct && *of == Ty::Unknown {
                 for (src, dst, ..) in self.fn_adapters.keys() {
@@ -4842,220 +5123,7 @@ impl<'a> Builder<'a> {
             }
             let functions = || candidates.iter();
             let taken = |source: &Ty| {
-                if target.any || relation.compatible(source, &want) {
-                    return true;
-                }
-                // A constructible class constructor whose instance satisfies
-                // the target's return type (including through an existing
-                // interface view) can be adapted when every parameter can be
-                // read out of the target's parameter without creating a view.
-                if target.construct
-                    && let Ty::Fn(sig) = source
-                    && sig.construct
-                {
-                    let ret_ok = matches!(target.ret.inner(), Ty::Any | Ty::Unknown)
-                        || ret_rel.compatible(&sig.ret, &target.ret)
-                        || (has_js
-                            && matches!(sig.ret.inner(), Ty::Class(_))
-                            && match target.ret.inner() {
-                                Ty::Iface(view) => self.class_fits_js_view(&sig.ret, *view),
-                                Ty::Sum(_) => self.a.tagged_members(target.ret.inner()).is_some_and(|members| {
-                                    members.iter().any(|m| {
-                                        matches!(m.inner(), Ty::Iface(view) if self.class_fits_js_view(&sig.ret, *view))
-                                    })
-                                }),
-                                _ => false,
-                            });
-                    let params_ok = sig.params.iter().enumerate().all(|(i, sp)| {
-                        match target.params.get(i) {
-                            Some(tp) => {
-                                matches!(tp.inner(), Ty::Any | Ty::Unknown)
-                                    || matches!(sp.inner(), Ty::Any | Ty::Unknown)
-                                    || relation.compatible(tp, sp)
-                                    || (matches!(tp.inner(), Ty::Sum(_))
-                                        && self.tagged_member_for(tp.inner(), sp.inner()).is_some())
-                                    || (matches!(tp.inner(), Ty::Sum(_))
-                                        && matches!(sp.inner(), Ty::Sum(_))
-                                        && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                            sm.iter().any(|m| self.tagged_member_for(tp.inner(), m.inner()).is_some())
-                                        }))
-                                    || (matches!(sp.inner(), Ty::Iface(_))
-                                        && (ret_rel.compatible(tp, sp)
-                                            || (matches!(tp.inner(), Ty::Sum(_))
-                                                && self.a.tagged_members(tp.inner()).is_some_and(|ms| {
-                                                    ms.iter().any(|m| {
-                                                        ret_rel.compatible(m, sp)
-                                                            || (has_js
-                                                                && matches!(sp.inner(), Ty::Iface(v) if self.class_fits_js_view(m, *v)))
-                                                    })
-                                                }))))
-                                    || matches!(tp.inner(), Ty::Iface(view) if
-                                ret_rel.satisfies_view(sp.inner(), *view)
-                                || self.class_fits_js_view(sp, *view)
-                                || (matches!(sp.inner(), Ty::Sum(_))
-                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                        sm.iter().any(|m| ret_rel.satisfies_view(m, *view) || self.class_fits_js_view(m, *view))
-                                    })))
-                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))
-                            }
-                            None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
-                        }
-                    });
-                    return ret_ok && params_ok;
-                }
-                // Ordinary JS functions used as constructors (e.g. Effect's
-                // `(fn as unknown) as new (...) => T`) can be adapted through
-                // `fn_adapter_body`'s `[[Construct]]` wrapper, which allocates
-                // `this`, installs `fn.prototype`, and converts the result.
-                if target.construct
-                    && !target.any
-                    && let Ty::Fn(sig) = source
-                    && !sig.construct
-                {
-                    let ret_ok = matches!(sig.ret.inner(), Ty::Void | Ty::Undef | Ty::Any | Ty::Unknown)
-                        || matches!(target.ret.inner(), Ty::Any | Ty::Unknown | Ty::Void)
-                        || ret_rel.compatible(&sig.ret, &target.ret)
-                        || self.comparable(&sig.ret, &target.ret);
-                    if ret_ok {
-                        let s_fixed = sig.params.len() - usize::from(sig.rest);
-                        let t_fixed = target.params.len() - usize::from(target.rest);
-                        let t_rest_elem = if target.rest {
-                            target.params.last().map(|r| match r.inner() {
-                                Ty::Array(e) => (**e).clone(),
-                                _ => Ty::Unknown,
-                            })
-                        } else {
-                            None
-                        };
-                        let this_ok = match &sig.this_param {
-                            None => true,
-                            Some(sp) => {
-                                sp.is_opt()
-                                    || matches!(
-                                        sp.inner(),
-                                        Ty::Any | Ty::Unknown | Ty::Dict(_) | Ty::Iface(_) | Ty::Shape(_)
-                                    )
-                            }
-                        };
-                        let params_ok = this_ok
-                            && sig.params[..s_fixed].iter().enumerate().all(|(i, sp)| {
-                                let tp = target
-                                    .params
-                                    .get(i)
-                                    .filter(|_| i < t_fixed)
-                                    .or(t_rest_elem.as_ref());
-                                match tp {
-                                    Some(tp) => {
-                                        relation.compatible(tp, sp)
-                                            || self.comparable(tp, sp)
-                                            || (has_js
-                                                && ((matches!(tp.inner(), Ty::Sum(_))
-                                                    && (self.tagged_member_for(tp.inner(), sp.inner()).is_some()
-                                                        || (matches!(sp.inner(), Ty::Sum(_))
-                                                            && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                                                sm.iter().any(|m| {
-                                                                    self.tagged_member_for(tp.inner(), m.inner()).is_some()
-                                                                })
-                                                            }))))
-                                                    || matches!(tp.inner(), Ty::Iface(view) if
-                                                        ret_rel.satisfies_view(sp.inner(), *view)
-                                                        || self.class_fits_js_view(sp, *view)
-                                                        || (matches!(sp.inner(), Ty::Sum(_))
-                                                            && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                                                sm.iter().any(|m| {
-                                                                    ret_rel.satisfies_view(m, *view)
-                                                                        || self.class_fits_js_view(m, *view)
-                                                                })
-                                                            })))
-                                                    || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))))
-                                    }
-                                    None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
-                                }
-                            });
-                        if params_ok {
-                            return true;
-                        }
-                    }
-                }
-                // Callbacks stored through `as any` / dispatch tables often
-                // widen or narrow a union/sum/interface parameter or return
-                // type (e.g. Effect's `makePrimitiveProto` returning `as any`
-                // as `Primitive`), which the function adapter narrows cleanly
-                // at call time with runtime checks.
-                if !target.construct
-                    && let Ty::Fn(sig) = source
-                    && !sig.construct
-                {
-                    let ret_ok = matches!(target.ret.inner(), Ty::Any | Ty::Unknown | Ty::Void)
-                        || matches!(sig.ret.inner(), Ty::Any | Ty::Unknown)
-                        || ret_rel.compatible(&sig.ret, &target.ret)
-                        || self.comparable(&sig.ret, &target.ret);
-                    if ret_ok {
-                        let s_fixed = sig.params.len() - usize::from(sig.rest);
-                        let t_fixed = target.params.len() - usize::from(target.rest);
-                        let t_rest_elem = if target.rest {
-                            target.params.last().map(|r| match r.inner() {
-                                Ty::Array(e) => (**e).clone(),
-                                _ => Ty::Unknown,
-                            })
-                        } else {
-                            None
-                        };
-                        let this_ok = match (&sig.this_param, &target.this_param) {
-                            (None, _) => true,
-                            (Some(sp), Some(tp)) => {
-                                matches!(tp.inner(), Ty::Any | Ty::Unknown)
-                                    || matches!(sp.inner(), Ty::Any | Ty::Unknown)
-                                    || relation.compatible(tp, sp)
-                                    || self.comparable(tp, sp)
-                            }
-                            (Some(sp), None) => {
-                                sp.is_opt()
-                                    || matches!(sp.inner(), Ty::Any | Ty::Unknown)
-                                    || self.can_narrow_from_unknown(sp)
-                            }
-                        };
-                        let params_ok = this_ok
-                            && sig.params[..s_fixed].iter().enumerate().all(|(i, sp)| {
-                                let tp = target
-                                    .params
-                                    .get(i)
-                                    .filter(|_| i < t_fixed)
-                                    .or(t_rest_elem.as_ref());
-                                match tp {
-                                    Some(tp) => {
-                                        relation.compatible(tp, sp)
-                                            || self.comparable(tp, sp)
-                                            || (has_js
-                                                && ((matches!(tp.inner(), Ty::Sum(_))
-                                                    && (self.tagged_member_for(tp.inner(), sp.inner()).is_some()
-                                                        || (matches!(sp.inner(), Ty::Sum(_))
-                                                            && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                                                sm.iter().any(|m| {
-                                                                    self.tagged_member_for(tp.inner(), m.inner()).is_some()
-                                                                })
-                                                            }))))
-                                                    || matches!(tp.inner(), Ty::Iface(view) if
-                                                        ret_rel.satisfies_view(sp.inner(), *view)
-                                                        || self.class_fits_js_view(sp, *view)
-                                                        || (matches!(sp.inner(), Ty::Sum(_))
-                                                            && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
-                                                                sm.iter().any(|m| {
-                                                                    ret_rel.satisfies_view(m, *view)
-                                                                        || self.class_fits_js_view(m, *view)
-                                                                })
-                                                            })))
-                                                    || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))))
-                                    }
-                                    None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
-                                }
-                            });
-                        if params_ok {
-                            return true;
-                        }
-                    }
-                }
-                false
+                self.fn_unbox_source_taken(source, target, &want, has_js, &relation, &ret_rel)
             };
             let abi_layout_same = |a: &Ty, b: &Ty| -> bool {
                 relation.same_word(a, b)
@@ -5096,12 +5164,12 @@ impl<'a> Builder<'a> {
             (adapt, same, foreign)
     }
 
-    fn unbox_function_tests(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
+    fn unbox_function_tests(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr, bool) {
         let want = Ty::Fn(Arc::new(target.clone()));
         let (sources, abi_same, has_foreign) = self.unbox_function_candidates(of, target);
         if sources.is_empty() && !has_foreign {
             let got = self.tagged_member_read(of, &want, value, repr);
-            return (RValue::Use(got), want, repr);
+            return (RValue::Use(got), want, repr, has_foreign);
         }
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
@@ -5129,6 +5197,8 @@ impl<'a> Builder<'a> {
         };
         let mut adapt_erased: Option<BlockId> = None;
         let mut adapt_erased_fixed: Option<BlockId> = None;
+        let mut erased_routed: Vec<Ty> = Vec::new();
+        let mut erased_fixed_routed: Vec<Ty> = Vec::new();
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
             let erasable = use_erased
@@ -5145,9 +5215,11 @@ impl<'a> Builder<'a> {
                     if erasable_fixed {
                         let b = *adapt_erased_fixed.get_or_insert_with(|| self.fresh());
                         switch_arms.push((Const::Int(id_val), b));
+                        erased_fixed_routed.push(source);
                     } else if erasable {
                         let b = *adapt_erased.get_or_insert_with(|| self.fresh());
                         switch_arms.push((Const::Int(id_val), b));
+                        erased_routed.push(source);
                     } else {
                         let b = self.fresh();
                         switch_arms.push((Const::Int(id_val), b));
@@ -5156,10 +5228,12 @@ impl<'a> Builder<'a> {
                 }
             } else if erasable_fixed {
                 let _ = adapt_erased_fixed.get_or_insert_with(|| self.fresh());
-                fresh_erased_fixed.push(source.clone());
+                erased_fixed_routed.push(source.clone());
+                fresh_erased_fixed.push(source);
             } else if erasable {
                 let _ = adapt_erased.get_or_insert_with(|| self.fresh());
-                fresh_erased.push(source.clone());
+                erased_routed.push(source.clone());
+                fresh_erased.push(source);
             } else {
                 fresh_adapt.push((source.clone(), (**signature).clone()));
             }
@@ -5342,6 +5416,10 @@ impl<'a> Builder<'a> {
             };
             match self.fn_to_erased_helper() {
                 Ok(helper) => {
+                    self.erased_fn_sources
+                        .entry(helper.clone())
+                        .or_default()
+                        .extend(erased_routed);
                     let call = self.user_call(helper, vec![unk], erased_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, erased_ty, Repr::F64);
                     let rv = if crate::ty::fn_abi_same(&erased_sig, target, self.a.target) {
@@ -5370,6 +5448,10 @@ impl<'a> Builder<'a> {
             };
             match self.fn_to_erased_fixed_helper(k, has_this) {
                 Ok(helper) => {
+                    self.erased_fn_sources
+                        .entry(helper.clone())
+                        .or_default()
+                        .extend(erased_fixed_routed);
                     let call = self.user_call(helper, vec![unk], fixed_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, fixed_ty, Repr::F64);
                     let rv = if crate::ty::fn_abi_same(&fixed_sig, target, self.a.target) {
@@ -5399,7 +5481,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
         self.terminate(Term::Goto(join));
         self.start(join);
-        (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
+        (RValue::Use(Operand::Copy(Place::Local(out))), want, repr, has_foreign)
     }
 
     /// The function that moves a value of one tagged type under another,
@@ -5516,8 +5598,8 @@ impl<'a> Builder<'a> {
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut plan: Vec<(BlockId, Ty)> = Vec::new();
         let matched: Vec<(i64, Ty)> = self
-            .all_described_ids()
-            .filter(|(_, ty)| self.desc_allowed(ty) && admits(self, ty))
+            .live_described_ids()
+            .filter(|(_, ty)| admits(self, ty))
             .map(|(i, ty)| (i, ty.clone()))
             .collect();
         for (id_val, ty) in matched {
@@ -7128,6 +7210,7 @@ impl<'a> Builder<'a> {
         enum ValueOpsKey {
             Num,
             Bool,
+            Runtime(&'static str),
             Exact(Ty),
         }
 
@@ -7136,6 +7219,14 @@ impl<'a> Builder<'a> {
                 ValueOpsKey::Num
             } else if t.is_bool() && !t.is_opt() {
                 ValueOpsKey::Bool
+            } else if crate::own::table::runtime_value_ops(t) {
+                if let Some(b) = crate::ty::builtin(t) {
+                    ValueOpsKey::Runtime(b.elem_ops)
+                } else if *t == Ty::Str {
+                    ValueOpsKey::Runtime("@ts_elem_str")
+                } else {
+                    ValueOpsKey::Exact(t.clone())
+                }
             } else {
                 ValueOpsKey::Exact(t.clone())
             }
@@ -7155,13 +7246,15 @@ impl<'a> Builder<'a> {
         sources.remove(&Ty::Never);
 
         let ty_key = value_ops_key(ty);
-        let target_first = !matches!(ty, Ty::NumSet(_) | Ty::BoolLit(_))
+        let target_first = !matches!(ty, Ty::NumSet(_) | Ty::BoolLit(_) | Ty::UniqueSym(_))
             || !sources.iter().any(|s| value_ops_key(s) == ty_key);
 
         let num_sources = sources.iter().filter(|s| s.is_num() && !s.is_opt()).count();
         let bool_sources = sources.iter().filter(|s| s.is_bool() && !s.is_opt()).count();
+        let sym_sources = sources.iter().filter(|s| matches!(s, Ty::Symbol | Ty::UniqueSym(_))).count();
         let has_ty_num = sources.contains(&Ty::Num);
         let has_ty_bool = sources.contains(&Ty::Bool);
+        let has_ty_sym = sources.contains(&Ty::Symbol);
 
         let mut seen_keys: HashSet<ValueOpsKey> = HashSet::default();
         if target_first {
@@ -7180,6 +7273,8 @@ impl<'a> Builder<'a> {
                 Ty::Num
             } else if source.is_bool() && !source.is_opt() && (bool_sources > 1 || has_ty_bool) {
                 Ty::Bool
+            } else if matches!(source, Ty::Symbol | Ty::UniqueSym(_)) && (sym_sources > 1 || has_ty_sym) {
+                Ty::Symbol
             } else {
                 source
             };
@@ -7195,7 +7290,16 @@ impl<'a> Builder<'a> {
         let result = self.temp(ty.clone(), repr);
         let done = self.fresh();
         let direct_bb = self.fresh();
-        if target_first {
+        // `Effect.gen` resumes typed generator yields with `sent: unknown`,
+        // so check `@vops(Ty::Unknown)` first when a generator expects a
+        // non-`unknown` type (e.g. `any` or `A`) and `Ty::Unknown` is a source.
+        // `@ts.eops.Unknown` is disjoint from every other type's `@vops`, so
+        // checking it before `ty` preserves exact semantics while putting the
+        // hot hit at #1 instead of #2.
+        let unknown_first = kind == crate::infer::ValueProducer::Generator
+            && target_first
+            && ordered_sources.first() == Some(&Ty::Unknown);
+        if target_first && !unknown_first {
             let matches_ty = self.into_temp(
                 RValue::Binary(BinOp::Eq, ops.clone(), Operand::Const(Const::ValueOps(ty.clone()))),
                 Ty::Bool,
@@ -7205,7 +7309,8 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: matches_ty, then: direct_bb, else_: check_sources });
             self.start(check_sources);
         }
-        for source in ordered_sources {
+        let ordered_len = ordered_sources.len();
+        for (idx, source) in ordered_sources.into_iter().enumerate() {
             let matches = self.into_temp(RValue::Binary(BinOp::Eq, ops.clone(),
                 Operand::Const(Const::ValueOps(source.clone()))), Ty::Bool, Repr::Int);
             let convert = self.fresh();
@@ -7268,6 +7373,16 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(result), value));
             self.terminate(Term::Goto(done));
             self.start(next);
+            if unknown_first && idx == 0 && ordered_len > 1 {
+                let matches_ty = self.into_temp(
+                    RValue::Binary(BinOp::Eq, ops.clone(), Operand::Const(Const::ValueOps(ty.clone()))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let check_rest = self.fresh();
+                self.terminate(Term::If { cond: matches_ty, then: direct_bb, else_: check_rest });
+                self.start(check_rest);
+            }
         }
         self.terminate(Term::Goto(direct_bb));
         self.start(direct_bb);

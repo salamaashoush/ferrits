@@ -2500,11 +2500,19 @@ fn finish_mir_and_emit(
     }
     let ts = std::time::Instant::now();
     fold_bodies_parallel(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    let mut bound_hits = 0usize;
     for (d, h) in direct.iter_mut().zip(devirt::devirt_bound_bodies(&mut bodies, &witnesses)) {
         *d += h;
+        bound_hits += h;
     }
     for (d, body) in direct.iter_mut().zip(bodies.iter_mut()) {
-        *d += devirt::run_local(body);
+        let h = devirt::run_local(body);
+        *d += h;
+        bound_hits += h;
+    }
+    if bound_hits > 0 {
+        crate::inline::run(&mut bodies, analysis);
+        devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
     }
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &strings);

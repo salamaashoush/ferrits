@@ -524,8 +524,17 @@ impl<'a> Builder<'a> {
         }
         let mut scanned_bodies: usize = 0;
         let mut dirty_bodies: Vec<usize> = Vec::new();
-        type HelperStamp = (usize, usize, usize, usize);
+        type HelperStamp = (usize, usize, usize, usize, usize);
         let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
+        let mut pure_cache = crate::mir::PureInitCache::default();
+        let mut live_desc_order: Vec<i64> = Vec::new();
+        let mut live_desc_seen: HashSet<i64> = HashSet::default();
+        let mut live_shape_order: Vec<u32> = Vec::new();
+        let mut live_shape_seen: HashSet<u32> = HashSet::default();
+        let mut live_class_order: Vec<String> = Vec::new();
+        let mut live_class_seen: HashSet<String> = HashSet::default();
+        let mut live_fn_desc_order: Vec<i64> = Vec::new();
+        let mut live_fn_desc_seen: HashSet<i64> = HashSet::default();
 
         let phase = std::env::var_os("TSLLVM_PHASES").is_some();
         let mut settle_round: usize = 0;
@@ -603,7 +612,7 @@ impl<'a> Builder<'a> {
                         .push(sig.ll_name.trim_start_matches('@').to_string());
                 }
             }
-            let live = {
+            let mut live = {
                 let analysis = self.a;
                 let envs = &self.envs;
                 let frames = &self.frames;
@@ -637,7 +646,7 @@ impl<'a> Builder<'a> {
                     field_ty: &field_ty,
                     collect_rt_builtins: &collect_rt_builtins,
                 };
-                crate::mir::reachable_bodies(bodies, &reach_in)
+                crate::mir::reachable_bodies_cached(bodies, &reach_in, Some(&mut pure_cache))
             };
 
             // 0. Materialize deferred per-binding lazy initialisers whose global(s)
@@ -659,9 +668,11 @@ impl<'a> Builder<'a> {
                 lazy_state.pending = remaining;
                 if !ready.is_empty() {
                     self.live_descs_filter = None;
+                    self.live_desc_entries = None;
                     self.live_desc_class_ancestors.clear();
                     self.live_shapes_filter = None;
                     self.live_classes_filter = None;
+                    pure_cache.invalidate();
                     let ready_count = ready.len();
                     let extra_before = self.extra.len();
                     for item in ready {
@@ -692,8 +703,9 @@ impl<'a> Builder<'a> {
                 }
             }
 
-            // Build effective `allowed_descs` filter for this round so deferred
-            // described-switching helpers only emit arms for reachable types.
+            // Build effective `allowed_descs` filter and pre-filtered `live_desc_entries`
+            // cache for this round so deferred described-switching helpers only iterate
+            // and emit arms for reachable types.
             let allowed_descs: HashSet<i64> = live.descs.clone();
             let mut class_ancestors: HashSet<String> = HashSet::default();
             for &id in &allowed_descs {
@@ -707,18 +719,58 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            let fn_desc_count = allowed_descs
+            let mut entries: Vec<(i64, Ty)> = allowed_descs
                 .iter()
-                .filter(|&&id| matches!(desc_list.get(id as usize), Some(Ty::Fn(_))))
-                .count();
-            let filter_lens = (allowed_descs.len(), live.shapes.len(), live.classes.len(), fn_desc_count);
+                .filter_map(|&id| {
+                    let ty = desc_list.get(id as usize)?;
+                    if let Ty::Shape(s) = ty.inner()
+                        && !live.shapes.contains(s)
+                    {
+                        return None;
+                    }
+                    if let Ty::Class(c) = ty.inner()
+                        && !live.classes.contains(c)
+                    {
+                        return None;
+                    }
+                    Some((id, ty.clone()))
+                })
+                .collect();
+            entries.sort_unstable_by_key(|(id, _)| *id);
+            for &(id, ref ty) in &entries {
+                if live_desc_seen.insert(id) {
+                    live_desc_order.push(id);
+                    if matches!(ty, Ty::Fn(_)) && live_fn_desc_seen.insert(id) {
+                        live_fn_desc_order.push(id);
+                    }
+                }
+            }
+            for &s in &live.shapes {
+                if live_shape_seen.insert(s) {
+                    live_shape_order.push(s);
+                }
+            }
+            for c in &live.classes {
+                if live_class_seen.insert(c.clone()) {
+                    live_class_order.push(c.clone());
+                }
+            }
+            let filter_lens: HelperStamp = (
+                live_desc_order.len(),
+                live_shape_order.len(),
+                live_class_order.len(),
+                live_fn_desc_order.len(),
+                0,
+            );
             if self.a.napi_addons.is_empty() {
                 self.live_descs_filter = Some(allowed_descs);
+                self.live_desc_entries = Some(entries);
                 self.live_desc_class_ancestors = class_ancestors;
                 self.live_shapes_filter = Some(live.shapes.clone());
                 self.live_classes_filter = Some(live.classes.clone());
             } else {
                 self.live_descs_filter = None;
+                self.live_desc_entries = None;
                 self.live_desc_class_ancestors.clear();
                 self.live_shapes_filter = None;
                 self.live_classes_filter = None;
@@ -726,26 +778,47 @@ impl<'a> Builder<'a> {
 
             let mut changed = false;
             let mut round_extra: usize = 0;
+            let mut newly_live_tables: Vec<String> = Vec::new();
 
-            // 1. Materialize view arms only for live views and live shapes/classes/ifaces.
+            // 1. Materialize view arms only for live views and live shapes/classes/ifaces,
+            //    immediately marking newly registered tables live for Steps 2-3 in the same round.
             let wanted_views: Vec<u32> = self.wanted_views.iter().copied().collect();
             for view in wanted_views {
                 if live.bodies.contains(&format!("ts.view.{view}"))
-                    && self.materialize_view_arms(view, &live.shapes, &live.classes, &live.live_ifaces)
+                    && self.materialize_view_arms(
+                        view,
+                        &live.shapes,
+                        &live.classes,
+                        &live.live_ifaces,
+                        &mut newly_live_tables,
+                    )
                 {
                     changed = true;
                 }
             }
+            for sym in newly_live_tables.drain(..) {
+                live.bodies.insert(sym);
+            }
 
-            // 2. Materialize recast arms only for live recast pairs and live source witnesses.
+            // 2. Materialize recast arms only for live recast pairs and live source witnesses,
+            //    immediately marking newly registered target tables live for Step 3 in the same round.
             let recast_pairs: Vec<((u32, u32), String)> =
                 self.recast_pairs.iter().map(|(&k, v)| (k, v.clone())).collect();
             for ((from, to), fallback) in recast_pairs {
                 if live.bodies.contains(&format!("ts.recast.{from}.{to}"))
-                    && self.materialize_recast_arms(from, to, &fallback, &live.bodies)
+                    && self.materialize_recast_arms(
+                        from,
+                        to,
+                        &fallback,
+                        &live.bodies,
+                        &mut newly_live_tables,
+                    )
                 {
                     changed = true;
                 }
+            }
+            for sym in newly_live_tables.drain(..) {
+                live.bodies.insert(sym);
             }
 
             // 3. Materialize witness value/entry/property adapters only for live tables & slots.
@@ -753,24 +826,13 @@ impl<'a> Builder<'a> {
                 changed = true;
             }
 
-            // 4. Materialize detached methods queued by built bodies.
-            if !self.detached_wanted.is_empty() {
-                let built = self.build_detached();
-                let kept = self.kept(built).unwrap_or_default();
-                if !kept.is_empty() {
-                    bodies.extend(kept);
-                    changed = true;
-                }
-            }
-
-            // 5. Materialize deferred described-switching helpers whose symbol is live
-            //    once Steps 1-4 have stabilized so `live.shapes` and `live.classes`
-            //    already include shapes/classes reachable through views and detached methods.
-            if !changed && !self.deferred_helpers.is_empty() {
+            // 4a. Materialize targeted/local deferred helpers in the same round alongside
+            //     Steps 1-3 so single-slot witness updates never starve them.
+            if !self.deferred_helpers.is_empty() {
                 let mut ready = Vec::new();
                 let mut pending = Vec::new();
                 for h in std::mem::take(&mut self.deferred_helpers) {
-                    if live.bodies.contains(h.name()) {
+                    if h.is_targeted() && live.bodies.contains(h.name()) {
                         ready.push(h);
                     } else {
                         pending.push(h);
@@ -784,7 +846,7 @@ impl<'a> Builder<'a> {
                             let extra_delta = self.extra.len().saturating_sub(extra_before);
                             if phase && (body.blocks.len() > 2000 || extra_delta > 20) {
                                 eprintln!(
-                                    "      step5 heavy helper: {} (blocks={}, +extra={})",
+                                    "      step5 targeted helper: {} (blocks={}, +extra={})",
                                     h.name(),
                                     body.blocks.len(),
                                     extra_delta,
@@ -800,26 +862,89 @@ impl<'a> Builder<'a> {
                 }
             }
 
+            // 4b. Materialize detached methods queued by built bodies (including Step 4a).
+            if !self.detached_wanted.is_empty() {
+                let built = self.build_detached();
+                let kept = self.kept(built).unwrap_or_default();
+                if !kept.is_empty() {
+                    bodies.extend(kept);
+                    changed = true;
+                }
+            }
+
             if !self.extra.is_empty() {
                 round_extra += self.extra.len();
                 bodies.extend(std::mem::take(&mut self.extra));
                 changed = true;
             }
 
+            // 5. Materialize broad whole-program deferred helpers once Steps 1-4 have
+            //    stabilized so `live.shapes`, `live.classes`, and `erased_fn_sources`
+            //    already include everything reachable through views, targeted helpers,
+            //    and detached methods.
+            if !changed && !self.deferred_helpers.is_empty() {
+                let mut ready = Vec::new();
+                let mut pending = Vec::new();
+                for h in std::mem::take(&mut self.deferred_helpers) {
+                    if live.bodies.contains(h.name()) {
+                        ready.push(h);
+                    } else {
+                        pending.push(h);
+                    }
+                }
+                self.deferred_helpers = pending;
+                for h in ready {
+                    let extra_before = self.extra.len();
+                    let mut stamp = filter_lens;
+                    if let DeferredHelper::FnToErased { name } = &h {
+                        stamp.4 = self.erased_fn_allowed_count(name);
+                    }
+                    match self.materialize_deferred_helper(&h) {
+                        Ok(body) => {
+                            let extra_delta = self.extra.len().saturating_sub(extra_before);
+                            if phase && (body.blocks.len() > 2000 || extra_delta > 20) {
+                                eprintln!(
+                                    "      step5 heavy helper: {} (blocks={}, +extra={})",
+                                    h.name(),
+                                    body.blocks.len(),
+                                    extra_delta,
+                                );
+                            }
+                            let idx = bodies.len();
+                            bodies.push(body);
+                            materialized_helpers.push((h, idx, stamp));
+                            changed = true;
+                        }
+                        Err(e) => self.record(e),
+                    }
+                }
+                if !self.extra.is_empty() {
+                    round_extra += self.extra.len();
+                    bodies.extend(std::mem::take(&mut self.extra));
+                    changed = true;
+                }
+            }
+
             // 6. Once this round has no new views/recasts/witnesses/detached/helpers,
-            //    re-materialize any previously built helper whose `allowed_descs`,
-            //    `live.shapes`, or `live.classes` set grew on later rounds so every
-            //    materialized helper has the exact final set of live arms.
+            //    re-materialize any previously built helper whose delta slice contains
+            //    a newly live descriptor/shape/class/fn that can actually add an arm.
             if !changed && self.live_descs_filter.is_some() {
                 let mut rebuilt_count = 0usize;
                 let step6_extra_before = self.extra.len();
                 for (h, idx, prev_lens) in &mut materialized_helpers {
-                    let needs_rebuild = match h {
+                    let mut next_stamp = filter_lens;
+                    let needs_rebuild = match &*h {
                         DeferredHelper::LayoutReader { document: true, .. } => false,
                         DeferredHelper::DescRestGetter { mode: 0, .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
                         }
                         DeferredHelper::DescRestGetter { .. } => false,
+                        DeferredHelper::DetachableThunk { cls, .. } => {
+                            prev_lens.2 < filter_lens.2
+                                && live_class_order[prev_lens.2..]
+                                    .iter()
+                                    .any(|c| crate::infer::Infer::derives_from(self.a, c, cls))
+                        }
                         DeferredHelper::TaggedConvert { pair: (from, _, to, _, _, _), .. } => {
                             let needs_shapes = matches!(to.inner(), Ty::Dict(_))
                                 && (matches!(from.inner(), Ty::Shape(s) if self.a.widened.contains_key(s))
@@ -830,33 +955,82 @@ impl<'a> Builder<'a> {
                                     }));
                             needs_shapes && prev_lens.1 < filter_lens.1
                         }
-                        DeferredHelper::ViewUnbox { of, .. } => {
+                        DeferredHelper::ViewUnbox { of, shape, .. } => {
                             let has_desc = matches!(of.inner(), Ty::Unknown | Ty::Any)
                                 || self
                                     .a
                                     .tagged_members(of.inner())
                                     .is_some_and(|ms| ms.contains(&Ty::Described));
-                            has_desc && prev_lens.0 < filter_lens.0
+                            has_desc
+                                && ((prev_lens.3 == 0 && filter_lens.3 > 0)
+                                    || (prev_lens.0 < filter_lens.0
+                                        && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                            desc_list
+                                                .get(id as usize)
+                                                .is_some_and(|t| self.view_unbox_delta_may_admit(t, *shape))
+                                        })))
                         }
                         DeferredHelper::UnknownAsSum { sum, .. } => {
-                            let has_obj = self.a.sums[*sum as usize]
-                                .members
-                                .iter()
-                                .any(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)));
-                            let has_multi_fn = self.a.sums[*sum as usize]
-                                .members
+                            let members = &self.a.sums[*sum as usize].members;
+                            let fn_count = members
                                 .iter()
                                 .filter(|m| matches!(m.inner(), Ty::Fn(_)))
-                                .count()
-                                > 1;
-                            (has_obj
-                                && (prev_lens.0 < filter_lens.0
-                                    || prev_lens.1 < filter_lens.1
-                                    || prev_lens.2 < filter_lens.2
-                                    || prev_lens.3 < filter_lens.3))
-                                || (has_multi_fn
-                                    && (prev_lens.0 < filter_lens.0
-                                        || prev_lens.3 < filter_lens.3))
+                                .count();
+                            let has_obj = members
+                                .iter()
+                                .any(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)));
+                            let fn_needs = (fn_count > 1 || (fn_count == 1 && has_obj))
+                                && prev_lens.3 < filter_lens.3
+                                && members.iter().any(|m| {
+                                    matches!(
+                                        m.inner(),
+                                        Ty::Fn(target)
+                                            if target.any
+                                                || target.construct
+                                                || self.fn_unbox_delta_matches(
+                                                    target,
+                                                    &live_fn_desc_order[prev_lens.3..],
+                                                    &desc_list,
+                                                )
+                                    )
+                                });
+                            let obj_needs = if has_obj && prev_lens.0 < filter_lens.0 {
+                                let layouts: Vec<u32> = members
+                                    .iter()
+                                    .filter_map(|m| match m {
+                                        Ty::Shape(i) if !self.a.shapes[*i as usize].iface => Some(*i),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let views: Vec<u32> = members
+                                    .iter()
+                                    .filter_map(|m| match m {
+                                        Ty::Iface(i) => Some(*i),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                    let Some(t) = desc_list.get(id as usize) else { return false };
+                                    if members.contains(t) {
+                                        return false;
+                                    }
+                                    let layout_hit = !layouts.is_empty()
+                                        && matches!(t, Ty::Shape(_) | Ty::Class(_))
+                                        && layouts.iter().any(|&i| self.reads_into(t, i));
+                                    let view_hit = !views.is_empty()
+                                        && (matches!(
+                                            t,
+                                            Ty::Class(c)
+                                                if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                                        ) || views
+                                            .iter()
+                                            .any(|&v| self.view_unbox_delta_may_admit(t, v)));
+                                    layout_hit || view_hit
+                                })
+                            } else {
+                                false
+                            };
+                            fn_needs || obj_needs
                         }
                         DeferredHelper::TaggedStringer { ty, .. }
                         | DeferredHelper::TaggedNumberer { ty, .. } => {
@@ -867,13 +1041,86 @@ impl<'a> Builder<'a> {
                                     .is_some_and(|ms| ms.contains(&Ty::Described));
                             has_desc && prev_lens.0 < filter_lens.0
                         }
-                        DeferredHelper::FnUnbox { .. }
-                        | DeferredHelper::FnToErased { .. }
-                        | DeferredHelper::UnknownFnCall { .. }
-                        | DeferredHelper::DynamicCall { .. } => prev_lens.3 < filter_lens.3,
+                        DeferredHelper::FnUnbox { name, target, .. } => {
+                            prev_lens.3 < filter_lens.3
+                                && (target.any
+                                    || target.construct
+                                    || !self.fn_unbox_has_foreign.get(name.as_str()).copied().unwrap_or(false)
+                                    || self.fn_unbox_delta_matches(
+                                        target,
+                                        &live_fn_desc_order[prev_lens.3..],
+                                        &desc_list,
+                                    ))
+                        }
+                        DeferredHelper::FnToErased { name } => {
+                            if self.erased_fn_all.contains(name.as_str()) {
+                                prev_lens.3 < filter_lens.3
+                            } else {
+                                let cur = self.erased_fn_allowed_count(name);
+                                next_stamp.4 = cur;
+                                prev_lens.4 < cur
+                            }
+                        }
+                        DeferredHelper::UnknownFnCall { .. } => {
+                            prev_lens.3 < filter_lens.3
+                                && live_fn_desc_order[prev_lens.3..].iter().any(|&id| {
+                                    matches!(
+                                        desc_list.get(id as usize),
+                                        Some(Ty::Fn(sig))
+                                            if !sig.rest
+                                                && !sig.construct
+                                                && !sig.abstract_construct
+                                                && !sig.this_param.as_deref().is_some_and(|tp| matches!(tp.inner(), Ty::Sum(_)))
+                                                && (sig.ret == Ty::Void
+                                                    || sig.ret == Ty::Never
+                                                    || self.can_widen_to_unknown(&sig.ret))
+                                    )
+                                })
+                        }
+                        DeferredHelper::DynamicCall { .. } => prev_lens.3 < filter_lens.3,
                         DeferredHelper::JsonLayoutWriter { .. } => prev_lens.1 < filter_lens.1,
+                        DeferredHelper::DescHasField { prop, .. } => {
+                            prev_lens.0 < filter_lens.0
+                                && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                    match desc_list.get(id as usize) {
+                                        Some(t @ Ty::Shape(i)) => {
+                                            self.a.member_has_field(t, prop)
+                                                || crate::infer::shape_rest_slot(self.a, *i).is_some()
+                                        }
+                                        Some(t @ Ty::Class(c)) => {
+                                            self.a.member_has_field(t, prop)
+                                                || crate::infer::class_rest_slot(self.a, c).is_some()
+                                                || self.a.classes.get(c.as_str()).is_some_and(|ci| ci.instance_proto.is_some())
+                                        }
+                                        _ => false,
+                                    }
+                                })
+                        }
+                        DeferredHelper::DescMemberGetter { prop, .. } => {
+                            (prev_lens.3 == 0 && filter_lens.3 > 0)
+                                || (prev_lens.0 < filter_lens.0
+                                    && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                        desc_list
+                                            .get(id as usize)
+                                            .is_some_and(|t| self.described_holds(t, prop))
+                                    }))
+                        }
+                        DeferredHelper::DescClassCall { prop, .. } => {
+                            (prev_lens.3 == 0 && filter_lens.3 > 0)
+                                || (prev_lens.0 < filter_lens.0
+                                    && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                        matches!(
+                                            desc_list.get(id as usize),
+                                            Some(Ty::Class(cls))
+                                                if !self.a.unbuilt_classes.contains(cls)
+                                                    && self.a.class_member_visible(cls, prop)
+                                                    && self.a.classes.get(cls).is_some_and(|ci| {
+                                                        ci.methods.contains_key(prop) && ci.field(prop).is_none()
+                                                    })
+                                        )
+                                    }))
+                        }
                         DeferredHelper::OwnSymbols { .. }
-                        | DeferredHelper::DescHasField { .. }
                         | DeferredHelper::ShapeSpreadById { .. }
                         | DeferredHelper::AnyKeyCaller { .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
@@ -892,7 +1139,6 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::UnknownIdxNumSetter { .. }
                         | DeferredHelper::UnknownDeleter { .. }
                         | DeferredHelper::PropertyAdapter { .. }
-                        | DeferredHelper::DescMemberGetter { .. }
                         | DeferredHelper::DescribedReader { .. }
                         | DeferredHelper::ProtoOfUnknown { .. }
                         | DeferredHelper::ObjToString { .. }
@@ -903,7 +1149,6 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::BoxedIterator { .. }
                         | DeferredHelper::BoxedMemberStore { .. }
                         | DeferredHelper::CtorOfUnknown { .. }
-                        | DeferredHelper::DescClassCall { .. }
                         | DeferredHelper::AnyMethodCaller { .. }
                         | DeferredHelper::AnyMethodPosCaller { .. }
                         | DeferredHelper::UnwrapIfaces { .. } => prev_lens.0 < filter_lens.0,
@@ -928,13 +1173,16 @@ impl<'a> Builder<'a> {
                                     );
                                 }
                                 bodies[*idx] = rebuilt;
-                                *prev_lens = filter_lens;
+                                pure_cache.note_replaced(*idx, &bodies[*idx]);
+                                *prev_lens = next_stamp;
                                 dirty_bodies.push(*idx);
                                 rebuilt_count += 1;
                                 changed = true;
                             }
                             Err(e) => self.record(e),
                         }
+                    } else {
+                        *prev_lens = next_stamp;
                     }
                 }
                 if phase && rebuilt_count > 0 {
@@ -998,9 +1246,79 @@ impl<'a> Builder<'a> {
             }
         }
         self.live_descs_filter = None;
+        self.live_desc_entries = None;
         self.live_desc_class_ancestors.clear();
         self.live_shapes_filter = None;
         self.live_classes_filter = None;
+    }
+
+    /// Cheap, sound upper-bound check for whether a newly live described type `t`
+    /// can possibly add an arm to a `ViewUnbox` / `UnknownAsSum` interface view.
+    fn view_unbox_delta_may_admit(&self, t: &Ty, shape: u32) -> bool {
+        if !t.is_ptr() {
+            return false;
+        }
+        let sh = &self.a.shapes[shape as usize];
+        if let Ty::Fn(sig) = t
+            && !sig.construct
+            && !sig.callable_constructor
+            && !sig.abstract_construct
+            && sig.properties.is_none()
+            && crate::infer::class_constructed(sig).is_none()
+        {
+            return sh.index_value.is_none()
+                && sh.fields.iter().all(|f| {
+                    f.optional
+                        || f.ty.is_opt()
+                        || matches!(
+                            f.name.as_str(),
+                            "name" | "length" | "prototype" | "bind" | "call" | "apply" | "toString"
+                        )
+                });
+        }
+        let view = Ty::Iface(shape);
+        if let Ty::Class(c) = t {
+            let mut cur = Some(c.as_str());
+            let mut depth = 0usize;
+            while let Some(name) = cur {
+                if self.discriminants_agree(&Ty::Class(name.to_string()), &view) {
+                    return true;
+                }
+                depth += 1;
+                if depth > 64 {
+                    return true;
+                }
+                cur = self.a.classes.get(name).and_then(|ci| ci.base.as_deref());
+            }
+            return false;
+        }
+        if !self.discriminants_agree(t, &view) {
+            return false;
+        }
+        if let Ty::Shape(s) = t
+            && crate::infer::shape_rest_slot(self.a, *s).is_none()
+        {
+            let required_ok = sh.fields.iter().all(|f| {
+                if f.optional || f.ty.is_opt() {
+                    return true;
+                }
+                let fname = match crate::infer::accessor_half(&f.name) {
+                    Some((_, p)) => p,
+                    None => f.name.as_str(),
+                };
+                fname.starts_with("@@")
+                    || matches!(
+                        fname,
+                        "toString" | "valueOf" | "hasOwnProperty" | "constructor"
+                    )
+                    || self.a.data_member(t, fname).is_some()
+                    || self.a.data_member(t, &f.name).is_some()
+            });
+            if !required_ok {
+                return false;
+            }
+        }
+        true
     }
 
     fn materialize_deferred_helper(&mut self, helper: &DeferredHelper) -> R<Body> {
@@ -1149,6 +1467,10 @@ impl<'a> Builder<'a> {
             }
             DeferredHelper::ArrayViewSet { name, from, to } => {
                 self.build_array_view_set(name, from, to).into_helper_body()
+            }
+            DeferredHelper::DetachableThunk { name, cls, member, sig, env_shape } => {
+                self.build_detachable_body(name, cls, member, sig, *env_shape)
+                    .into_helper_body()
             }
         }
     }

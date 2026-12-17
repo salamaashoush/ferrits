@@ -2429,6 +2429,8 @@ struct BoundEntrySig {
     params: Vec<&'static str>,
     ret: &'static str,
     is_vt: bool,
+    is_vt_m: bool,
+    param0_ty: Option<(Ty, Repr)>,
 }
 
 struct BodyDefInfo {
@@ -2619,15 +2621,27 @@ fn build_bound_entry_sigs(bodies: &[Body]) -> HashMap<String, BoundEntrySig> {
             .collect();
         let ret = body.ret.0.ll_ret_repr(body.ret.1);
         let bare = body.name.trim_start_matches('@');
+        let param0_ty = body.params.first().and_then(|&p| {
+            let d = &body.locals[p as usize];
+            (!d.boxed && !d.cell).then(|| (d.ty.clone(), body.repr_of(p)))
+        });
         out.insert(
             bare.to_string(),
-            BoundEntrySig { params, ret, is_vt: bare.starts_with("vt.") },
+            BoundEntrySig {
+                params,
+                ret,
+                is_vt: bare.starts_with("vt."),
+                is_vt_m: bare.starts_with("vt.m."),
+                param0_ty,
+            },
         );
     }
     out
 }
 
-fn build_mono_bound_slots(witnesses: &BTreeMap<String, WitnessTable>) -> HashMap<(u32, u32), String> {
+fn build_mono_bound_slots(
+    witnesses: &BTreeMap<String, WitnessTable>,
+) -> HashMap<(u32, u32), (String, Option<Ty>)> {
     let mut by_view: HashMap<u32, Vec<&WitnessTable>> = HashMap::default();
     for table in witnesses.values() {
         if let Some(view) = table.view {
@@ -2636,6 +2650,10 @@ fn build_mono_bound_slots(witnesses: &BTreeMap<String, WitnessTable>) -> HashMap
     }
     let mut mono = HashMap::default();
     for (view, tables) in by_view {
+        let same_receiver = tables[1..]
+            .iter()
+            .all(|t| t.receiver == tables[0].receiver)
+            .then(|| tables[0].receiver.clone());
         let max_slots = tables
             .iter()
             .map(|t| t.entries.len() + t.properties.len())
@@ -2647,7 +2665,7 @@ fn build_mono_bound_slots(witnesses: &BTreeMap<String, WitnessTable>) -> HashMap
                 continue;
             }
             if tables[1..].iter().all(|t| witness_slot_entry(t, slot) == Some(first)) {
-                mono.insert((view, slot), first.to_string());
+                mono.insert((view, slot), (first.to_string(), same_receiver.clone()));
             }
         }
     }
@@ -2695,7 +2713,7 @@ fn dest_ret_ll(body: &Body, dest: Option<&Place>) -> Option<&'static str> {
 
 enum BoundDataSource {
     Direct(Operand),
-    LoadIfaceData(LocalId),
+    LoadIfaceData(LocalId, Ty, Repr),
 }
 
 enum BoundArg {
@@ -2748,7 +2766,7 @@ fn plan_bound_call(
     body: &Body,
     defs: &BodyDefInfo,
     witnesses: &BTreeMap<String, WitnessTable>,
-    mono_slots: &HashMap<(u32, u32), String>,
+    mono_slots: &HashMap<(u32, u32), (String, Option<Ty>)>,
     entry_sigs: &HashMap<String, BoundEntrySig>,
     bb: BlockId,
     si: usize,
@@ -2810,19 +2828,29 @@ fn plan_bound_call(
     let Ty::Iface(view) = w_decl.ty else {
         return None;
     };
-    let entry_name = mono_slots.get(&(view, slot))?;
+    let (entry_name, same_receiver) = mono_slots.get(&(view, slot))?;
     let sig = entry_sigs.get(entry_name.trim_start_matches('@'))?;
-    // Only use a `Ty::Undef` borrowed `data` temp for `vt.*` thunks (which
-    // `inline.rs` treats as helpers and never inlines, and `own/count.rs` keeps
-    // in `indirect_entries` with borrowed +0 params).
-    if !sig.is_vt {
+    // For `vt.m.*` thunks (which `specialize.rs` and `inline.rs` may clone or
+    // inline), type the loaded `data` temp with the exact monomorphic receiver
+    // type so RC inference and `bind_params` see matching RC ownership. Other
+    // `vt.*` helpers remain non-inlined indirect entries and use `Ty::Undef`.
+    let (data_ty, data_repr) = if sig.is_vt_m {
+        let recv = same_receiver.as_ref()?;
+        let (p0_ty, p0_repr) = sig.param0_ty.as_ref()?;
+        if p0_ty != recv || p0_ty.ll_repr(*p0_repr) != "ptr" {
+            return None;
+        }
+        (p0_ty.clone(), *p0_repr)
+    } else if sig.is_vt {
+        (Ty::Undef, Repr::F64)
+    } else {
         return None;
-    }
+    };
     let mapped_args = match_bound_args_and_ret(body, args, dest, sig)?;
     Some(BoundEdit {
         loc,
         entry: entry_name.clone(),
-        data: BoundDataSource::LoadIfaceData(*w),
+        data: BoundDataSource::LoadIfaceData(*w, data_ty, data_repr),
         args: mapped_args,
     })
 }
@@ -2844,8 +2872,8 @@ fn apply_bound_edits(body: &mut Body, edits: Vec<BoundEdit>) -> usize {
         let mut prep = Vec::new();
         let data_op = match edit.data {
             BoundDataSource::Direct(op) => op,
-            BoundDataSource::LoadIfaceData(w) => {
-                let data_l = body.new_temp(Ty::Undef, Repr::F64);
+            BoundDataSource::LoadIfaceData(w, data_ty, data_repr) => {
+                let data_l = body.new_temp(data_ty, data_repr);
                 body.locals[data_l as usize].borrows = Some(w);
                 prep.push(Stmt::new(
                     StmtKind::Assign(
@@ -3145,6 +3173,30 @@ pub fn collapse_mir_adapters(
         return 0;
     }
 
+    // Infer `Ty::Fn` signatures of module globals from loads into typed locals
+    // so adapters assigned directly to `Place::Global` (e.g. `@g.getUnsafe =
+    // closure ts.fnadapt.XXX[...]`) can also collapse.
+    let mut global_fn_sigs: HashMap<String, Option<FnTy>> = HashMap::default();
+    for body in bodies.iter() {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind
+                    && let Ty::Fn(sig) = body.locals[*l as usize].ty.inner()
+                {
+                    match global_fn_sigs.get_mut(g) {
+                        None => {
+                            global_fn_sigs.insert(g.clone(), Some((**sig).clone()));
+                        }
+                        Some(slot) if slot.as_ref().is_some_and(|prev| prev != sig.as_ref()) => {
+                            *slot = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     // Collect existing direct `(orig_sig -> dst_sig)` adapters so double
     // adapters whose endpoints still differ in ABI can collapse to one hop.
     let mut existing: HashMap<AdapterLookupKey, (String, u32)> = HashMap::default();
@@ -3152,7 +3204,7 @@ pub fn collapse_mir_adapters(
         for blk in &body.blocks {
             for st in &blk.stmts {
                 let StmtKind::Assign(
-                    Place::Local(dst_l),
+                    dest,
                     RValue::Closure { func, env, env_shape, kind: ClosureKind::Adapter, .. },
                 ) = &st.kind
                 else {
@@ -3166,7 +3218,17 @@ pub fn collapse_mir_adapters(
                 if info.is_construct || info.env_shape != *env_shape {
                     continue;
                 }
-                let Ty::Fn(dst_sig) = body.locals[*dst_l as usize].ty.inner() else { continue };
+                let dst_sig: &FnTy = match dest {
+                    Place::Local(dst_l) => match body.locals[*dst_l as usize].ty.inner() {
+                        Ty::Fn(s) => s,
+                        _ => continue,
+                    },
+                    Place::Global(g) => match global_fn_sigs.get(g).and_then(Option::as_ref) {
+                        Some(s) => s,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
                 if dst_sig.construct {
                     continue;
                 }
@@ -3191,7 +3253,7 @@ pub fn collapse_mir_adapters(
                 let b2 = bi as BlockId;
                 for (s2, st) in blk.stmts.iter().enumerate() {
                     let StmtKind::Assign(
-                        Place::Local(l2),
+                        dest2,
                         RValue::Closure {
                             func: f2,
                             env: env2,
@@ -3206,11 +3268,21 @@ pub fn collapse_mir_adapters(
                     if env2.len() != 1 {
                         continue;
                     }
-                    let d2 = &body.locals[*l2 as usize];
-                    if d2.boxed || d2.cell {
-                        continue;
-                    }
-                    let Ty::Fn(dst_sig) = d2.ty.inner() else { continue };
+                    let (dst_sig, dest_repr_ll): (&FnTy, Option<(Repr, &'static str)>) = match dest2 {
+                        Place::Local(l2) => {
+                            let d2 = &body.locals[*l2 as usize];
+                            if d2.boxed || d2.cell {
+                                continue;
+                            }
+                            let Ty::Fn(s) = d2.ty.inner() else { continue };
+                            (s, Some((d2.repr, d2.ty.ll_repr(d2.repr))))
+                        }
+                        Place::Global(g) => {
+                            let Some(Some(s)) = global_fn_sigs.get(g) else { continue };
+                            (s, None)
+                        }
+                        _ => continue,
+                    };
                     let bare_f2 = f2.trim_start_matches('@');
                     let Some(info2) = adapters.get(bare_f2) else { continue };
                     if info2.is_construct {
@@ -3261,10 +3333,11 @@ pub fn collapse_mir_adapters(
                     {
                         continue;
                     }
-                    if crate::ty::fn_abi_same(&info1.src_sig, dst_sig, target)
-                        && d0.repr == d2.repr
-                        && d0.ty.ll_repr(d0.repr) == d2.ty.ll_repr(d2.repr)
-                    {
+                    let direct_repr_ok = match dest_repr_ll {
+                        Some((r2, ll2)) => d0.repr == r2 && d0.ty.ll_repr(d0.repr) == ll2,
+                        None => d0.ty.ll_repr(d0.repr) == "ptr",
+                    };
+                    if crate::ty::fn_abi_same(&info1.src_sig, dst_sig, target) && direct_repr_ok {
                         rewrites.push((b2, s2, RValue::Use(Operand::Copy(Place::Local(*l0)))));
                     } else if let Some((f3, f3_es)) =
                         existing.get(&adapter_lookup_key(&info1.src_sig, dst_sig))

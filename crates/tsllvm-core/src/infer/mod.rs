@@ -5919,6 +5919,12 @@ pub struct Infer<'a> {
     /// A layout whose values are made from another's, as `(source, copy)`:
     /// the copy keeps an order where the source does.
     order_edges: Vec<(u32, u32)>,
+    /// `(target_shape, merged_shape, target_was_iface)` from `Object.assign`
+    /// where extra source properties produced a new merged layout. When
+    /// `target_shape` is a view (`Ty::Iface`), `merged_shape` becomes a view
+    /// too so `assign_onto_view` converts `Iface -> Iface` rather than calling
+    /// `witness_layout` on a layout the underlying class/shape does not declare.
+    assign_merged: Vec<(u32, u32, bool)>,
     /// The properties `delete` took off a local, by the local: what
     /// `Object.assign` from it then leaves out. `delete (proto as any).toString`
     /// before `Object.assign(Class.prototype, proto)` is Effect's `YieldableError`.
@@ -7368,6 +7374,7 @@ fn typed<'a>(
         cloned: std::cell::RefCell::new(Vec::new()),
         asserted_views: std::cell::RefCell::new(Vec::new()),
         order_edges: Vec::new(),
+        assign_merged: Vec::new(),
         deleted: HashMap::default(),
         const_ctx: false,
         tuple_context: None,
@@ -8055,7 +8062,79 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();
     inf.view_class_members();
-    let viewed = inf.viewed_closed(&raw_widened);
+    let mut viewed = inf.viewed_closed(&raw_widened);
+    if !inf.assign_merged.is_empty() {
+        loop {
+            let mut added = false;
+            for &(ti, merged, was_iface) in &inf.assign_merged {
+                let target_is_view =
+                    was_iface || viewed.contains(&ti) || inf.a.shapes[ti as usize].iface;
+                if target_is_view && !viewed.contains(&merged) {
+                    inf.viewed.borrow_mut().insert(merged);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            viewed = inf.viewed_closed(&raw_widened);
+        }
+        let active_merges: Vec<(u32, u32)> = inf
+            .assign_merged
+            .iter()
+            .filter_map(|&(ti, merged, was_iface)| {
+                (was_iface || viewed.contains(&ti) || inf.a.shapes[ti as usize].iface)
+                    .then_some((ti, merged))
+            })
+            .collect();
+        if !active_merges.is_empty() {
+            // Propagate view sources and classes across Object.assign merge
+            // edges (transitively for chained assigns) and mark classes behind
+            // viewed targets as open so overflow properties stored by
+            // `assign_onto_view` have a `class_rest_slot` and satisfy the
+            // merged view.
+            let mut view_sources = inf.a.view_sources.write().unwrap();
+            let mut view_classes = inf.a.view_classes.write().unwrap();
+            let mut opened_classes: HashSet<(String, u32, u32)> = HashSet::default();
+            loop {
+                let before_s = view_sources.len();
+                let before_c = view_classes.len();
+                let mut add_sources: Vec<(u32, u32)> = Vec::new();
+                let mut add_classes: Vec<(String, u32)> = Vec::new();
+                for &(ti, merged) in &active_merges {
+                    for &(from, to) in view_sources.iter() {
+                        if to == ti {
+                            add_sources.push((from, merged));
+                        }
+                    }
+                    for (cls, to) in view_classes.iter() {
+                        if *to == ti {
+                            add_classes.push((cls.clone(), merged));
+                            opened_classes.insert((cls.clone(), ti, merged));
+                        }
+                    }
+                }
+                view_sources.extend(add_sources);
+                view_classes.extend(add_classes);
+                if view_sources.len() == before_s && view_classes.len() == before_c {
+                    break;
+                }
+            }
+            drop(view_sources);
+            drop(view_classes);
+            for (cls, ti, merged) in opened_classes {
+                let needs_open = inf.a.classes.get(&cls).is_some_and(|ci| {
+                    inf.a.shapes[merged as usize].fields.iter().any(|f| {
+                        inf.a.shapes[ti as usize].field(&f.name).is_none()
+                            && !ci.fields.iter().any(|cf| cf.name == f.name)
+                    })
+                });
+                if needs_open && let Some(ci) = inf.a.classes.get_mut(&cls) {
+                    ci.open = true;
+                }
+            }
+        }
+    }
     if phase {
         eprintln!(
             "    finish_analyze: viewed_closed {} ms (viewed={})",

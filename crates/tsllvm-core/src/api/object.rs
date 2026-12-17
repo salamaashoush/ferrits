@@ -1141,7 +1141,7 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
     }
     let ti = match target.inner() {
-        Ty::Shape(ti) => Some(*ti),
+        Ty::Shape(ti) | Ty::Iface(ti) => Some(*ti),
         Ty::Fn(signature) => signature.properties,
         _ => return Err(format!("`Object.assign` needs an object with a declared layout, got `{target}`")),
     };
@@ -1184,6 +1184,8 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         let mut signature = Arc::clone(signature);
         Arc::make_mut(&mut signature).properties = Some(properties);
         Ok(Ty::Fn(signature))
+    } else if matches!(target.inner(), Ty::Iface(_)) {
+        Ok(Ty::Iface(properties))
     } else {
         Ok(Ty::Shape(properties))
     }

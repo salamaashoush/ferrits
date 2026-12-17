@@ -5285,11 +5285,34 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        let assign_target = (m.surface == "Object" && m.name == "assign")
+            .then(|| match args.first().map(Ty::inner) {
+                Some(Ty::Shape(ti)) => Some((*ti, false)),
+                Some(Ty::Iface(ti)) => Some((*ti, true)),
+                _ => None,
+            })
+            .flatten();
         let answer = {
             let mut cx =
                 RetCtx { inf: self, member: m.name, args, type_args, names, opts, literals, recv: recv.clone(), proves, at, intl, query_reads: None };
             rule(&mut cx)
         };
+        let first_is_literal = c
+            .arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .is_some_and(|e| matches!(e.without_parentheses(), Expression::ObjectExpression(_)));
+        if !self.speculative
+            && !first_is_literal
+            && let Some((ti, was_iface)) = assign_target
+            && let Ok(Ty::Shape(merged) | Ty::Iface(merged)) = &answer
+            && *merged != ti
+        {
+            self.assign_merged.push((ti, *merged, was_iface));
+            if was_iface {
+                self.viewed.borrow_mut().insert(*merged);
+            }
+        }
         if let (Some(node), Ok(t @ Ty::Dict(v))) = (undecided, &answer)
             && **v != Ty::Never
         {

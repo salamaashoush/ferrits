@@ -366,9 +366,26 @@ pub(in crate::build) enum DeferredHelper {
     MapProtoGetter { name: String },
     ArrayViewGet { name: String, from: Ty, to: Ty },
     ArrayViewSet { name: String, from: Ty, to: Ty },
+    DetachableThunk { name: String, cls: String, member: String, sig: Box<crate::infer::FnSig>, env_shape: u32 },
 }
 
 impl DeferredHelper {
+    pub(in crate::build) fn is_targeted(&self) -> bool {
+        matches!(
+            self,
+            DeferredHelper::ViewUnbox { .. }
+                | DeferredHelper::FnUnbox { .. }
+                | DeferredHelper::DescMemberGetter { .. }
+                | DeferredHelper::DescHasField { .. }
+                | DeferredHelper::DescClassCall { .. }
+                | DeferredHelper::UnknownAsSum { .. }
+                | DeferredHelper::LayoutReader { .. }
+                | DeferredHelper::TaggedConvert { .. }
+                | DeferredHelper::PropertyAdapter { .. }
+                | DeferredHelper::DetachableThunk { .. }
+        )
+    }
+
     pub(in crate::build) fn name(&self) -> &str {
         match self {
             DeferredHelper::FnUnbox { name, .. }
@@ -414,7 +431,8 @@ impl DeferredHelper {
             | DeferredHelper::UnwrapIfaces { name, .. }
             | DeferredHelper::MapProtoGetter { name, .. }
             | DeferredHelper::ArrayViewGet { name, .. }
-            | DeferredHelper::ArrayViewSet { name, .. } => name,
+            | DeferredHelper::ArrayViewSet { name, .. }
+            | DeferredHelper::DetachableThunk { name, .. } => name,
         }
     }
 }
@@ -633,7 +651,17 @@ pub struct Builder<'a> {
     /// emitted once per `(source_ty, target_sig)` pair instead of inlining a
     /// switch over every described function type at every call site.
     fn_unboxers: HashMap<(Ty, crate::ty::FnTy, Option<Ty>), String>,
+    /// Whether each materialized `ts.unbox.fn.*` helper had `has_foreign == true`,
+    /// so Step 6 knows whether non-matching functions in the delta can flip it.
+    fn_unbox_has_foreign: HashMap<String, bool>,
     fn_to_erased_helper: Option<String>,
+    /// Exact `Ty::Fn` sources routed into each `ts.fn.to_erased*` helper by
+    /// `unbox_function_tests`, so `build_fn_to_erased_body` only emits adapter
+    /// arms for functions that actually reach that helper.
+    erased_fn_sources: HashMap<String, HashSet<Ty>>,
+    /// `ts.fn.to_erased*` helpers that must fall back to all live erasable
+    /// `Ty::Fn`s (e.g. if ever called without a `DescId` pre-switch).
+    erased_fn_all: HashSet<String>,
     /// Deferred constructor `ts.unbox.fn.*` bodies settled once all call sites
     /// have registered their `fn_adapters` and `witnesses`.
     deferred_ctor_unboxers: Vec<(String, Ty, crate::ty::FnTy)>,
@@ -823,6 +851,9 @@ pub struct Builder<'a> {
     /// When set during `settle_live_witnesses`, `desc_switch` and related
     /// described-type dispatchers emit arms only for `desc_id`s in this set.
     live_descs_filter: Option<HashSet<i64>>,
+    /// Pre-filtered, id-sorted `(desc_id, Ty)` cache for the current settle
+    /// round, avoiding full scans over `cached_described_ids` + `desc_allowed`.
+    live_desc_entries: Option<Vec<(i64, Ty)>>,
     live_shapes_filter: Option<HashSet<u32>>,
     live_classes_filter: Option<HashSet<String>>,
     /// All live classes and their ancestor classes for the current settle round,
@@ -1142,6 +1173,56 @@ impl<'a> Builder<'a> {
                     .enumerate()
                     .map(move |(k, ty)| ((cached_len + k) as i64, ty)),
             )
+    }
+
+    /// Live `(desc_id, &Ty)` entries in exact id order, reading directly from
+    /// the per-round `live_desc_entries` cache during `settle_live_witnesses`
+    /// (falling back to `all_described_ids()` filtered by `desc_allowed`).
+    pub(in crate::build) fn live_described_ids(&self) -> LiveDescIter<'_, 'a> {
+        match &self.live_desc_entries {
+            Some(entries) => LiveDescIter::Cached(entries.iter()),
+            None => LiveDescIter::All { builder: self, idx: 0 },
+        }
+    }
+
+    /// Number of currently allowed `Ty::Fn` sources recorded for a
+    /// `ts.fn.to_erased*` helper.
+    pub(in crate::build) fn erased_fn_allowed_count(&self, name: &str) -> usize {
+        self.erased_fn_sources
+            .get(name)
+            .map_or(0, |set| set.iter().filter(|ty| self.desc_allowed(ty)).count())
+    }
+}
+
+pub(in crate::build) enum LiveDescIter<'b, 'a> {
+    Cached(std::slice::Iter<'b, (i64, Ty)>),
+    All { builder: &'b Builder<'a>, idx: usize },
+}
+
+impl<'b, 'a> Iterator for LiveDescIter<'b, 'a> {
+    type Item = (i64, &'b Ty);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            LiveDescIter::Cached(it) => it.next().map(|(id, ty)| (*id, ty)),
+            LiveDescIter::All { builder, idx } => {
+                let cached_len = builder.cached_described_ids.len();
+                let total = cached_len + builder.fresh_descs.len();
+                while *idx < total {
+                    let i = *idx;
+                    *idx += 1;
+                    let ty = if i < cached_len {
+                        &builder.cached_described_ids[i]
+                    } else {
+                        &builder.fresh_descs[i - cached_len]
+                    };
+                    if builder.desc_allowed(ty) {
+                        return Some((i as i64, ty));
+                    }
+                }
+                None
+            }
+        }
     }
 }
 

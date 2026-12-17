@@ -2763,7 +2763,2453 @@ fn collect_inlined_init_writes(
     init_writes
 }
 
-fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
+fn is_dyn_class_setter_body(name: &str) -> bool {
+    name.starts_with("ts.class.eset.")
+        || name.starts_with("ts.class.dset.")
+        || name.starts_with("ts.class.set.")
+        || name.starts_with("ts.class.rest.")
+        || matches!(
+            name,
+            "ts.unknown.set"
+                | "ts.unknown.set_idx"
+                | "ts.unknown.set_idx_num"
+                | "ts.assign.described"
+        )
+}
+
+fn is_numeric_prop_name(name: &str) -> bool {
+    name.starts_with('-')
+        || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || matches!(name, "NaN" | "Infinity")
+}
+
+/// Determine which classes can actually have a declared field or rest slot
+/// written through synthesized `ts.class.eset.<C>` / `ts.class.rest.<N>`
+/// helpers at runtime.
+///
+/// `ts.unknown.set` and `ts.assign.described` emit `ts.class.eset.<C>` and
+/// `ts.class.set.<K>` -> `ts.class.rest.<N>` for every described class, which
+/// previously poisoned `written_class_rest` and `mutated_classes_outside_ctor`
+/// for immutable classes even when no dynamic write could ever target that class
+/// or match any of its field names. We track a sound over-approximation of
+/// receiver classes (`DynTarget`) and property keys (`DynKey`) using reverse-BFS
+/// scope pruning, memoized type-to-target resolution, and a worklist fixed-point
+/// over only the bodies that can reach a dynamic setter or rest-slot opener.
+fn collect_dynamic_class_mutations(
+    a: &Analysis,
+    bodies: &[Body],
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    receivers: &HashMap<u32, Vec<Ty>>,
+    direct_children: &HashMap<String, Vec<String>>,
+    written_class_rest: &mut HashSet<String>,
+    mutated_classes_outside_ctor: &mut HashSet<String>,
+) {
+    use std::rc::Rc;
+
+    const MAX_SET: usize = 32;
+    const MAX_VISITS: u32 = 64;
+    const MAX_FORWARD_HELPERS: usize = 256;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KeyGuard {
+        Unreached,
+        None,
+        Key(u32),
+        Any,
+    }
+
+    fn join_guard(lhs: KeyGuard, rhs: KeyGuard) -> KeyGuard {
+        match (lhs, rhs) {
+            (KeyGuard::Unreached, x) | (x, KeyGuard::Unreached) => x,
+            (KeyGuard::None, KeyGuard::None) => KeyGuard::None,
+            (KeyGuard::Key(x), KeyGuard::Key(y)) if x == y => KeyGuard::Key(x),
+            _ => KeyGuard::Any,
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum DynTarget {
+        None,
+        Classes(Rc<[u32]>),
+        Any,
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum DynKey {
+        Empty,
+        Known { strs: Rc<[u32]>, numeric: bool },
+        Any,
+    }
+
+    fn is_subset_sorted(sub: &[u32], sup: &[u32]) -> bool {
+        if sub.len() > sup.len() {
+            return false;
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < sub.len() && j < sup.len() {
+            match sub[i].cmp(&sup[j]) {
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        i == sub.len()
+    }
+
+    fn merge_sorted(lhs: &[u32], rhs: &[u32], max: usize) -> Option<Rc<[u32]>> {
+        let mut out = Vec::with_capacity((lhs.len() + rhs.len()).min(max + 1));
+        let (mut i, mut j) = (0, 0);
+        while i < lhs.len() && j < rhs.len() {
+            match lhs[i].cmp(&rhs[j]) {
+                std::cmp::Ordering::Less => {
+                    out.push(lhs[i]);
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    out.push(lhs[i]);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    out.push(rhs[j]);
+                    j += 1;
+                }
+            }
+            if out.len() > max {
+                return None;
+            }
+        }
+        while i < lhs.len() {
+            out.push(lhs[i]);
+            i += 1;
+            if out.len() > max {
+                return None;
+            }
+        }
+        while j < rhs.len() {
+            out.push(rhs[j]);
+            j += 1;
+            if out.len() > max {
+                return None;
+            }
+        }
+        Some(Rc::from(out))
+    }
+
+    fn intersect_sorted(lhs: &[u32], rhs: &[u32]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < lhs.len() && j < rhs.len() {
+            match lhs[i].cmp(&rhs[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Equal => {
+                    out.push(lhs[i]);
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        out
+    }
+
+    fn join_target(dst: &mut DynTarget, src: &DynTarget) -> bool {
+        match src {
+            DynTarget::None => false,
+            DynTarget::Any => {
+                if matches!(dst, DynTarget::Any) {
+                    false
+                } else {
+                    *dst = DynTarget::Any;
+                    true
+                }
+            }
+            DynTarget::Classes(b_set) => match dst {
+                DynTarget::Any => false,
+                DynTarget::None => {
+                    *dst = DynTarget::Classes(Rc::clone(b_set));
+                    true
+                }
+                DynTarget::Classes(a_set) => {
+                    if is_subset_sorted(b_set, a_set) {
+                        return false;
+                    }
+                    match merge_sorted(a_set, b_set, MAX_SET) {
+                        Some(merged) => {
+                            *a_set = merged;
+                            true
+                        }
+                        None => {
+                            *dst = DynTarget::Any;
+                            true
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn clamp_target(val: DynTarget, bound: &DynTarget) -> DynTarget {
+        match (val, bound) {
+            (v, DynTarget::Any) => v,
+            (DynTarget::None, _) | (_, DynTarget::None) => DynTarget::None,
+            (DynTarget::Any, DynTarget::Classes(b)) => DynTarget::Classes(Rc::clone(b)),
+            (DynTarget::Classes(v), DynTarget::Classes(b)) => {
+                if is_subset_sorted(&v, b) {
+                    DynTarget::Classes(v)
+                } else {
+                    let inter = intersect_sorted(&v, b);
+                    if inter.is_empty() {
+                        DynTarget::None
+                    } else {
+                        DynTarget::Classes(Rc::from(inter))
+                    }
+                }
+            }
+        }
+    }
+
+    fn join_key(dst: &mut DynKey, src: &DynKey) -> bool {
+        match src {
+            DynKey::Empty => false,
+            DynKey::Any => {
+                if matches!(dst, DynKey::Any) {
+                    false
+                } else {
+                    *dst = DynKey::Any;
+                    true
+                }
+            }
+            DynKey::Known { strs: b_strs, numeric: b_num } => match dst {
+                DynKey::Any => false,
+                DynKey::Empty => {
+                    *dst = DynKey::Known { strs: Rc::clone(b_strs), numeric: *b_num };
+                    true
+                }
+                DynKey::Known { strs: a_strs, numeric: a_num } => {
+                    let num_changed = *b_num && !*a_num;
+                    *a_num |= *b_num;
+                    if is_subset_sorted(b_strs, a_strs) {
+                        return num_changed;
+                    }
+                    match merge_sorted(a_strs, b_strs, MAX_SET) {
+                        Some(merged) => {
+                            *a_strs = merged;
+                            true
+                        }
+                        None => {
+                            *dst = DynKey::Any;
+                            true
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    fn const_key(c: &Const, empty_strs: &Rc<[u32]>) -> DynKey {
+        match c {
+            Const::Str(id) => DynKey::Known { strs: Rc::from([*id]), numeric: false },
+            Const::Int(_) | Const::F64(_) => {
+                DynKey::Known { strs: Rc::clone(empty_strs), numeric: true }
+            }
+            Const::Undef | Const::Null => DynKey::Empty,
+            _ => DynKey::Any,
+        }
+    }
+
+    struct TargetResolver<'a> {
+        a: &'a Analysis,
+        receivers: &'a HashMap<u32, Vec<Ty>>,
+        direct_children: &'a HashMap<String, Vec<String>>,
+        to_id: HashMap<String, u32>,
+        names: Vec<String>,
+        deferred_roots: HashSet<u32>,
+        family_root_cache: Vec<Option<u32>>,
+        expand_cache: Vec<Option<DynTarget>>,
+        union_cache: Vec<Option<DynTarget>>,
+        sum_cache: Vec<Option<DynTarget>>,
+        iface_cache: HashMap<u32, DynTarget>,
+        sum_fn_cache: Vec<Option<bool>>,
+        iface_fn_cache: HashMap<u32, bool>,
+    }
+
+    impl<'a> TargetResolver<'a> {
+        fn new(
+            a: &'a Analysis,
+            receivers: &'a HashMap<u32, Vec<Ty>>,
+            direct_children: &'a HashMap<String, Vec<String>>,
+        ) -> Self {
+            let mut r = Self {
+                a,
+                receivers,
+                direct_children,
+                to_id: HashMap::default(),
+                names: Vec::with_capacity(a.classes.len()),
+                deferred_roots: HashSet::default(),
+                family_root_cache: Vec::with_capacity(a.classes.len()),
+                expand_cache: Vec::with_capacity(a.classes.len()),
+                union_cache: vec![None; a.unions.len()],
+                sum_cache: vec![None; a.sums.len()],
+                iface_cache: HashMap::default(),
+                sum_fn_cache: vec![None; a.sums.len()],
+                iface_fn_cache: HashMap::default(),
+            };
+            for c in &a.class_order {
+                r.intern(c);
+            }
+            for c in a.classes.keys() {
+                r.intern(c);
+            }
+            let deferred_list: Vec<u32> =
+                a.deferred_targets.iter().map(|c| r.intern(c)).collect();
+            for cid in deferred_list {
+                let root = r.family_root(cid);
+                r.deferred_roots.insert(root);
+            }
+            r
+        }
+
+        fn intern(&mut self, name: &str) -> u32 {
+            if let Some(&id) = self.to_id.get(name) {
+                return id;
+            }
+            let id = self.names.len() as u32;
+            self.names.push(name.to_string());
+            self.to_id.insert(name.to_string(), id);
+            self.family_root_cache.push(None);
+            self.expand_cache.push(None);
+            id
+        }
+
+        fn get_id(&self, name: &str) -> Option<u32> {
+            self.to_id.get(name).copied()
+        }
+
+        fn name(&self, id: u32) -> &str {
+            &self.names[id as usize]
+        }
+
+        fn family_root(&mut self, start: u32) -> u32 {
+            if let Some(root) = self.family_root_cache[start as usize] {
+                return root;
+            }
+            let a = self.a;
+            let mut cur = start;
+            for _ in 0..=a.classes.len() {
+                let Some(base) = a.classes.get(&self.names[cur as usize]).and_then(|ci| ci.base.as_deref()) else {
+                    break;
+                };
+                cur = self.intern(base);
+            }
+            self.family_root_cache[start as usize] = Some(cur);
+            cur
+        }
+
+        fn expand_class(&mut self, cls: u32) -> DynTarget {
+            if let Some(ref cached) = self.expand_cache[cls as usize] {
+                return cached.clone();
+            }
+            let root = self.family_root(cls);
+            let start = if self.deferred_roots.contains(&root) { root } else { cls };
+            let direct_children = self.direct_children;
+            let mut set: Vec<u32> = Vec::new();
+            let mut seen: HashSet<u32> = HashSet::default();
+            let mut stack = vec![start];
+            let mut overflow = false;
+            while let Some(cur) = stack.pop() {
+                if !seen.insert(cur) {
+                    continue;
+                }
+                set.push(cur);
+                if set.len() > MAX_SET {
+                    overflow = true;
+                    break;
+                }
+                if let Some(kids) = direct_children.get(&self.names[cur as usize]) {
+                    let kid_ids: Vec<u32> = kids.iter().map(|k| self.intern(k)).collect();
+                    stack.extend(kid_ids);
+                }
+            }
+            let res = if overflow {
+                DynTarget::Any
+            } else if set.is_empty() {
+                DynTarget::None
+            } else {
+                set.sort_unstable();
+                DynTarget::Classes(Rc::from(set))
+            };
+            self.expand_cache[cls as usize] = Some(res.clone());
+            res
+        }
+
+        fn target_of_ty(&mut self, ty: &Ty) -> DynTarget {
+            match ty.inner() {
+                Ty::Class(c) => {
+                    let cid = self.intern(c);
+                    self.expand_class(cid)
+                }
+                Ty::Union(u) => {
+                    if let Some(Some(cached)) = self.union_cache.get(*u as usize) {
+                        return cached.clone();
+                    }
+                    let a = self.a;
+                    let res = match a.unions.get(*u as usize) {
+                        None => DynTarget::Any,
+                        Some(info) => {
+                            let mut acc = DynTarget::None;
+                            for (_, m) in &info.members {
+                                match m {
+                                    FieldOwner::Class(c) => {
+                                        let cid = self.intern(c);
+                                        let t = self.expand_class(cid);
+                                        let _ = join_target(&mut acc, &t);
+                                    }
+                                    FieldOwner::Shape(_)
+                                    | FieldOwner::Tuple(_)
+                                    | FieldOwner::Closure
+                                    | FieldOwner::Env(_) => {}
+                                    _ => {
+                                        acc = DynTarget::Any;
+                                        break;
+                                    }
+                                }
+                                if matches!(acc, DynTarget::Any) {
+                                    break;
+                                }
+                            }
+                            acc
+                        }
+                    };
+                    if let Some(slot) = self.union_cache.get_mut(*u as usize) {
+                        *slot = Some(res.clone());
+                    }
+                    res
+                }
+                Ty::Iface(v) => {
+                    if let Some(cached) = self.iface_cache.get(v) {
+                        return cached.clone();
+                    }
+                    let mut si = HashSet::default();
+                    let mut ss = HashSet::default();
+                    let res = self.target_of_ty_rec(ty, &mut si, &mut ss);
+                    self.iface_cache.insert(*v, res.clone());
+                    res
+                }
+                Ty::Sum(s) => {
+                    if let Some(Some(cached)) = self.sum_cache.get(*s as usize) {
+                        return cached.clone();
+                    }
+                    let mut si = HashSet::default();
+                    let mut ss = HashSet::default();
+                    let res = self.target_of_ty_rec(ty, &mut si, &mut ss);
+                    if let Some(slot) = self.sum_cache.get_mut(*s as usize) {
+                        *slot = Some(res.clone());
+                    }
+                    res
+                }
+                Ty::Unknown | Ty::Any | Ty::Described => DynTarget::Any,
+                _ => DynTarget::None,
+            }
+        }
+
+        fn target_of_ty_rec(
+            &mut self,
+            ty: &Ty,
+            seen_ifaces: &mut HashSet<u32>,
+            seen_sums: &mut HashSet<u32>,
+        ) -> DynTarget {
+            match ty.inner() {
+                Ty::Class(_) | Ty::Union(_) => self.target_of_ty(ty),
+                Ty::Iface(v) => {
+                    if let Some(cached) = self.iface_cache.get(v) {
+                        return cached.clone();
+                    }
+                    if !seen_ifaces.insert(*v) {
+                        return DynTarget::None;
+                    }
+                    let receivers = self.receivers;
+                    let mut acc = DynTarget::None;
+                    if let Some(recs) = receivers.get(v) {
+                        for r in recs {
+                            let t = self.target_of_ty_rec(r, seen_ifaces, seen_sums);
+                            let _ = join_target(&mut acc, &t);
+                            if matches!(acc, DynTarget::Any) {
+                                break;
+                            }
+                        }
+                    }
+                    acc
+                }
+                Ty::Sum(s) => {
+                    if let Some(Some(cached)) = self.sum_cache.get(*s as usize) {
+                        return cached.clone();
+                    }
+                    if !seen_sums.insert(*s) {
+                        return DynTarget::None;
+                    }
+                    let a = self.a;
+                    let Some(info) = a.sums.get(*s as usize) else {
+                        return DynTarget::Any;
+                    };
+                    let mut acc = DynTarget::None;
+                    for m in &info.members {
+                        let t = self.target_of_ty_rec(m, seen_ifaces, seen_sums);
+                        let _ = join_target(&mut acc, &t);
+                        if matches!(acc, DynTarget::Any) {
+                            break;
+                        }
+                    }
+                    acc
+                }
+                Ty::Unknown | Ty::Any | Ty::Described => DynTarget::Any,
+                _ => DynTarget::None,
+            }
+        }
+
+        fn ty_may_be_fn(&mut self, ty: &Ty) -> bool {
+            match ty.inner() {
+                Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Described => true,
+                Ty::Union(u) => self.a.unions.get(*u as usize).is_none_or(|info| {
+                    info.members.iter().any(|(_, m)| {
+                        matches!(m, FieldOwner::Closure | FieldOwner::Unknown | FieldOwner::Sum(_))
+                    })
+                }),
+                Ty::Iface(v) => {
+                    if let Some(&cached) = self.iface_fn_cache.get(v) {
+                        return cached;
+                    }
+                    let mut si = HashSet::default();
+                    let mut ss = HashSet::default();
+                    let res = self.ty_may_be_fn_rec(ty, &mut si, &mut ss);
+                    self.iface_fn_cache.insert(*v, res);
+                    res
+                }
+                Ty::Sum(s) => {
+                    if let Some(Some(cached)) = self.sum_fn_cache.get(*s as usize) {
+                        return *cached;
+                    }
+                    let mut si = HashSet::default();
+                    let mut ss = HashSet::default();
+                    let res = self.ty_may_be_fn_rec(ty, &mut si, &mut ss);
+                    if let Some(slot) = self.sum_fn_cache.get_mut(*s as usize) {
+                        *slot = Some(res);
+                    }
+                    res
+                }
+                _ => false,
+            }
+        }
+
+        fn ty_may_be_fn_rec(
+            &mut self,
+            ty: &Ty,
+            seen_ifaces: &mut HashSet<u32>,
+            seen_sums: &mut HashSet<u32>,
+        ) -> bool {
+            match ty.inner() {
+                Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Described => true,
+                Ty::Union(_) => self.ty_may_be_fn(ty),
+                Ty::Iface(v) => {
+                    if let Some(&cached) = self.iface_fn_cache.get(v) {
+                        return cached;
+                    }
+                    if !seen_ifaces.insert(*v) {
+                        return false;
+                    }
+                    let receivers = self.receivers;
+                    if let Some(recs) = receivers.get(v) {
+                        for r in recs {
+                            if self.ty_may_be_fn_rec(r, seen_ifaces, seen_sums) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                Ty::Sum(s) => {
+                    if let Some(Some(cached)) = self.sum_fn_cache.get(*s as usize) {
+                        return *cached;
+                    }
+                    if !seen_sums.insert(*s) {
+                        return false;
+                    }
+                    let a = self.a;
+                    let Some(info) = a.sums.get(*s as usize) else {
+                        return true;
+                    };
+                    for m in &info.members {
+                        if self.ty_may_be_fn_rec(m, seen_ifaces, seen_sums) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+    }
+
+    struct EsetWrite {
+        key_id: Option<u32>,
+        numeric: bool,
+    }
+
+    let mut resolver = TargetResolver::new(a, receivers, direct_children);
+    let mut eset_writes: HashMap<u32, Vec<EsetWrite>> = HashMap::default();
+    let mut eset_delegates: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut rest_opener_classes: HashMap<usize, Vec<u32>> = HashMap::default();
+    let mut any_eset = false;
+    let mut any_rest = false;
+
+    for (bi, body) in bodies.iter().enumerate() {
+        if let Some(eset_cls) = body.name.strip_prefix("ts.class.eset.") {
+            any_eset = true;
+            let eset_cid = resolver.intern(eset_cls);
+            let key_param = body.params.get(1).copied();
+            let mut key_aliases: HashSet<LocalId> = HashSet::default();
+            if let Some(kp) = key_param {
+                key_aliases.insert(kp);
+            }
+            let mut str_consts: HashMap<LocalId, u32> = HashMap::default();
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(Place::Local(d), rv) = &st.kind {
+                        match rv {
+                            RValue::Use(Operand::Const(Const::Str(id))) => {
+                                str_consts.insert(*d, *id);
+                            }
+                            RValue::Use(
+                                Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)),
+                            ) if key_aliases.contains(s) => {
+                                key_aliases.insert(*d);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let str_of = |op: &Operand| -> Option<u32> {
+                match op {
+                    Operand::Const(Const::Str(id)) => Some(*id),
+                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                        str_consts.get(l).copied()
+                    }
+                    _ => None,
+                }
+            };
+            let is_key = |op: &Operand| -> bool {
+                op.local().is_some_and(|l| key_aliases.contains(&l))
+            };
+            let mut cond_str: HashMap<LocalId, u32> = HashMap::default();
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(
+                        Place::Local(cond),
+                        RValue::Call { func: Callee::Runtime("ts_str_eq"), args },
+                    ) = &st.kind
+                        && args.len() == 2
+                    {
+                        let matched = if is_key(&args[0]) {
+                            str_of(&args[1])
+                        } else if is_key(&args[1]) {
+                            str_of(&args[0])
+                        } else {
+                            None
+                        };
+                        if let Some(id) = matched {
+                            cond_str.insert(*cond, id);
+                        }
+                    }
+                }
+            }
+
+            let n_blks = body.blocks.len();
+            let mut in_guard = vec![KeyGuard::Unreached; n_blks];
+            if n_blks > 0 {
+                let mut work = std::collections::VecDeque::new();
+                let mut in_work = vec![false; n_blks];
+                in_guard[0] = KeyGuard::None;
+                in_work[0] = true;
+                work.push_back(0usize);
+                while let Some(bb) = work.pop_front() {
+                    in_work[bb] = false;
+                    let cur = in_guard[bb];
+                    let mut push_edge = |succ: usize, g: KeyGuard| {
+                        let next = join_guard(in_guard[succ], g);
+                        if next != in_guard[succ] {
+                            in_guard[succ] = next;
+                            if !in_work[succ] {
+                                in_work[succ] = true;
+                                work.push_back(succ);
+                            }
+                        }
+                    };
+                    if let Term::If { cond, then, else_ } = &body.blocks[bb].term
+                        && let Some(id) = cond.local().and_then(|l| cond_str.get(&l).copied())
+                    {
+                        let then_g = match cur {
+                            KeyGuard::None => KeyGuard::Key(id),
+                            other => join_guard(other, KeyGuard::Key(id)),
+                        };
+                        push_edge(*then as usize, then_g);
+                        push_edge(*else_ as usize, cur);
+                    } else {
+                        for succ in body.blocks[bb].term.successors() {
+                            push_edge(succ as usize, cur);
+                        }
+                    }
+                }
+            }
+
+            let mut writes_vec: Vec<EsetWrite> = Vec::new();
+            let mut delegates_vec: Vec<u32> = Vec::new();
+            let mut note_place = |p: &Place, guard: KeyGuard| {
+                let Place::Field { owner, index, .. } = p else { return };
+                match owner {
+                    FieldOwner::Class(c) => {
+                        let key_id = match guard {
+                            KeyGuard::Key(id) => Some(id),
+                            _ => None,
+                        };
+                        let numeric = a
+                            .classes
+                            .get(c)
+                            .and_then(|ci| ci.fields.get(*index as usize))
+                            .is_none_or(|f| is_numeric_prop_name(&f.name));
+                        writes_vec.push(EsetWrite { key_id, numeric });
+                    }
+                    FieldOwner::Union(_) => {
+                        writes_vec.push(EsetWrite { key_id: None, numeric: true });
+                    }
+                    _ => {}
+                }
+            };
+            for (bb, blk) in body.blocks.iter().enumerate() {
+                if in_guard[bb] == KeyGuard::Unreached {
+                    continue;
+                }
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(p, rv) => {
+                            note_place(p, in_guard[bb]);
+                            if let RValue::Call { func: Callee::Static(sym), .. } = rv
+                                && let Some(base_cls) =
+                                    sym.trim_start_matches('@').strip_prefix("ts.class.eset.")
+                            {
+                                delegates_vec.push(resolver.intern(base_cls));
+                            }
+                        }
+                        StmtKind::Eval(RValue::Call { func: Callee::Static(sym), .. }) => {
+                            if let Some(base_cls) =
+                                sym.trim_start_matches('@').strip_prefix("ts.class.eset.")
+                            {
+                                delegates_vec.push(resolver.intern(base_cls));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match &blk.term {
+                    Term::Call { func, dest, .. } => {
+                        if let Some(p) = dest {
+                            note_place(p, in_guard[bb]);
+                        }
+                        if let Callee::Static(sym) = func
+                            && let Some(base_cls) =
+                                sym.trim_start_matches('@').strip_prefix("ts.class.eset.")
+                        {
+                            delegates_vec.push(resolver.intern(base_cls));
+                        }
+                    }
+                    Term::Await { dest: Some(p), .. } => {
+                        note_place(p, in_guard[bb]);
+                    }
+                    _ => {}
+                }
+            }
+            eset_writes.entry(eset_cid).or_default().extend(writes_vec);
+            if !delegates_vec.is_empty() {
+                eset_delegates.entry(eset_cid).or_default().extend(delegates_vec);
+            }
+        } else if body.name.starts_with("ts.class.rest.") {
+            any_rest = true;
+            let mut cids: Vec<u32> = Vec::new();
+            let mut note_rest_place = |p: &Place, res: &mut TargetResolver<'_>| {
+                let Place::Field { owner, .. } = p else { return };
+                match owner {
+                    FieldOwner::Class(c) => cids.push(res.intern(c)),
+                    FieldOwner::Union(u) => {
+                        if let Some(info) = a.unions.get(*u as usize) {
+                            for (_, m) in &info.members {
+                                if let FieldOwner::Class(c) = m {
+                                    cids.push(res.intern(c));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(p, _) = &st.kind {
+                        note_rest_place(p, &mut resolver);
+                    }
+                }
+                if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } =
+                    &blk.term
+                {
+                    note_rest_place(p, &mut resolver);
+                }
+            }
+            if cids.is_empty()
+                && let Some(&p0) = body.params.first()
+                && let Ty::Class(c) = body.ty_of(p0).inner()
+            {
+                cids.push(resolver.intern(c));
+            }
+            cids.sort_unstable();
+            cids.dedup();
+            rest_opener_classes.insert(bi, cids);
+        }
+    }
+
+    if !any_eset && !any_rest {
+        return;
+    }
+
+    let mark_all_fallback = |resolver: &TargetResolver<'_>,
+                             eset_writes: &HashMap<u32, Vec<EsetWrite>>,
+                             rest_opener_classes: &HashMap<usize, Vec<u32>>,
+                             written_rest: &mut HashSet<String>,
+                             mutated: &mut HashSet<String>| {
+        for &cid in eset_writes.keys() {
+            mutated.insert(resolver.name(cid).to_string());
+        }
+        for cids in rest_opener_classes.values() {
+            for &cid in cids {
+                let name = resolver.name(cid).to_string();
+                written_rest.insert(name.clone());
+                mutated.insert(name);
+            }
+        }
+    };
+
+    let mut indirect = crate::own::count::indirect_entries(a, bodies, witnesses);
+    let mut seen_vcalls: HashSet<(&str, u32)> = HashSet::default();
+    fn note_indirect_callee<'b>(
+        a: &Analysis,
+        func: &'b Callee,
+        seen_vcalls: &mut HashSet<(&'b str, u32)>,
+        indirect: &mut HashSet<String>,
+    ) {
+        match func {
+            Callee::Lambda { func, .. } => {
+                indirect.insert(func.trim_start_matches('@').to_string());
+            }
+            Callee::Virtual { class, slot, .. } => {
+                if seen_vcalls.insert((class.as_str(), *slot))
+                    && let Some(member) = slot
+                        .checked_sub(2)
+                        .and_then(|s| a.classes.get(class)?.vslots.get(s as usize))
+                {
+                    for sym in crate::infer::Infer::method_impls(a, class, member) {
+                        indirect.insert(sym.trim_start_matches('@').to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                    match rv {
+                        RValue::Call { func, .. } => {
+                            note_indirect_callee(a, func, &mut seen_vcalls, &mut indirect);
+                        }
+                        RValue::Member { func, .. } => {
+                            indirect.insert(func.trim_start_matches('@').to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Term::Call { func, .. } = &blk.term {
+                note_indirect_callee(a, func, &mut seen_vcalls, &mut indirect);
+            }
+        }
+    }
+
+    let is_non_rest_dyn_setter = |name: &str| {
+        name.starts_with("ts.class.eset.")
+            || name.starts_with("ts.class.dset.")
+            || name.starts_with("ts.class.set.")
+            || matches!(
+                name,
+                "ts.unknown.set"
+                    | "ts.unknown.set_idx"
+                    | "ts.unknown.set_idx_num"
+                    | "ts.assign.described"
+            )
+    };
+    if indirect.iter().any(|name| is_non_rest_dyn_setter(name)) {
+        mark_all_fallback(
+            &resolver,
+            &eset_writes,
+            &rest_opener_classes,
+            written_class_rest,
+            mutated_classes_outside_ctor,
+        );
+        return;
+    }
+    for (&ri, cids) in &rest_opener_classes {
+        if indirect.contains(bodies[ri].name.trim_start_matches('@')) {
+            for &cid in cids {
+                let name = resolver.name(cid).to_string();
+                written_class_rest.insert(name.clone());
+                mutated_classes_outside_ctor.insert(name);
+            }
+        }
+    }
+
+    let body_idx: HashMap<&str, usize> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.trim_start_matches('@'), i))
+        .collect();
+
+    let unknown_callers: Vec<bool> = bodies
+        .iter()
+        .map(|b| {
+            let norm = b.name.trim_start_matches('@');
+            b.is_entry
+                || b.is_worker
+                || b.is_teardown
+                || b.lazy_init
+                || b.is_module_init
+                || b.is_async
+                || b.is_generator
+                || b.coroutine.is_some()
+                || b.returns_bits
+                || b.argc.is_some()
+                || b.env_shape.is_some()
+                || b.blocks.is_empty()
+                || ctor_class_name(a, &b.name).is_some()
+                || indirect.contains(norm)
+        })
+        .collect();
+
+    // Pre-index witness tables that carry any `vt.set.*` property setter so
+    // the single-pass scan only tracks witness constructors for those tables.
+    let mut vt_set_to_tables: HashMap<&str, Vec<&str>> = HashMap::default();
+    let mut tables_with_vt_set: HashSet<&str> = HashSet::default();
+    let mut views_with_vt_set: HashSet<u32> = HashSet::default();
+    if !rest_opener_classes.is_empty() {
+        for (vt_name, table) in witnesses {
+            let mut has_set = false;
+            for entry in table.entries.iter().chain(&table.properties).flatten() {
+                let norm = entry.trim_start_matches('@');
+                if norm.starts_with("vt.set.") {
+                    vt_set_to_tables.entry(norm).or_default().push(vt_name.as_str());
+                    has_set = true;
+                }
+            }
+            if has_set {
+                tables_with_vt_set.insert(vt_name.as_str());
+                if let Some(v) = table.view {
+                    views_with_vt_set.insert(v);
+                }
+            }
+        }
+    }
+
+    // Single pass over all bodies: build reverse call edges, seed bodies that
+    // reach a dynamic class setter, index global writers, track `ts.class.rest.*`
+    // callers, and track `ts_function_property_{get,set,set_prototype}` sites.
+    let mut direct_callers: Vec<Vec<usize>> = vec![Vec::new(); bodies.len()];
+    let mut seed_bodies: Vec<usize> = Vec::new();
+    let mut dyn_rest_classes: HashSet<u32> = HashSet::default();
+    let mut vt_set_rest_calls: Vec<(usize, usize)> = Vec::new();
+    let mut vt_constructors: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut view_recast_bodies: HashMap<u32, Vec<usize>> = HashMap::default();
+    let mut global_write_bodies: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut fn_prop_writers: Vec<usize> = Vec::new();
+    let mut fn_prop_getters: HashSet<usize> = HashSet::default();
+    let mut fn_prop_proto_any = false;
+    let mut has_fn_prop_get: Vec<bool> = vec![false; bodies.len()];
+
+    for (bi, body) in bodies.iter().enumerate() {
+        if is_dyn_class_setter_body(&body.name) {
+            if !rest_opener_classes.is_empty() && !body.name.starts_with("ts.class.rest.") {
+                let mut note_setter_call = |func: &Callee| {
+                    if let Callee::Static(sym) = func
+                        && let Some(&ci) = body_idx.get(sym.trim_start_matches('@'))
+                        && let Some(cids) = rest_opener_classes.get(&ci)
+                    {
+                        dyn_rest_classes.extend(cids.iter().copied());
+                    }
+                };
+                for blk in &body.blocks {
+                    for st in &blk.stmts {
+                        if let StmtKind::Assign(_, RValue::Call { func, .. })
+                        | StmtKind::Eval(RValue::Call { func, .. }) = &st.kind
+                        {
+                            note_setter_call(func);
+                        }
+                    }
+                    if let Term::Call { func, .. } = &blk.term {
+                        note_setter_call(func);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let is_vt_set = body.name.starts_with("vt.set.");
+        let mut is_seed = false;
+        let mut note_call = |func: &Callee, args: &[Operand]| match func {
+            Callee::Static(sym) => {
+                let norm = sym.trim_start_matches('@');
+                if is_non_rest_dyn_setter(norm) {
+                    is_seed = true;
+                } else if let Some(&ci) = body_idx.get(norm) {
+                    if let Some(cids) = rest_opener_classes.get(&ci) {
+                        if is_vt_set {
+                            vt_set_rest_calls.push((bi, ci));
+                        } else {
+                            for &cid in cids {
+                                let name = resolver.name(cid).to_string();
+                                written_class_rest.insert(name.clone());
+                                mutated_classes_outside_ctor.insert(name);
+                            }
+                        }
+                    } else if !unknown_callers[ci] {
+                        let callers = &mut direct_callers[ci];
+                        if callers.last() != Some(&bi) {
+                            callers.push(bi);
+                        }
+                    }
+                }
+            }
+            Callee::Runtime("ts_function_property_set") => {
+                if fn_prop_writers.last() != Some(&bi) {
+                    fn_prop_writers.push(bi);
+                }
+            }
+            Callee::Runtime("ts_function_property_get") => {
+                has_fn_prop_get[bi] = true;
+            }
+            Callee::Runtime("ts_function_property_set_prototype") => match args.get(3) {
+                Some(Operand::Const(
+                    Const::Undef | Const::Null | Const::Global("ts_function_property_get"),
+                )) => {}
+                Some(Operand::Const(Const::FnRef(sym))) => {
+                    if let Some(&gi) = body_idx.get(sym.trim_start_matches('@')) {
+                        fn_prop_getters.insert(gi);
+                    } else {
+                        fn_prop_proto_any = true;
+                    }
+                }
+                _ => {
+                    fn_prop_proto_any = true;
+                }
+            },
+            _ => {}
+        };
+
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(place, rv) => {
+                        if let Place::Global(g) = place {
+                            let ws = global_write_bodies.entry(g.as_str()).or_default();
+                            if ws.last() != Some(&bi) {
+                                ws.push(bi);
+                            }
+                        }
+                        match rv {
+                            RValue::Call { func, args } => note_call(func, args),
+                            RValue::IfaceNew { vtable, .. }
+                                if tables_with_vt_set.contains(vtable.as_str()) =>
+                            {
+                                let cs = vt_constructors.entry(vtable.as_str()).or_default();
+                                if cs.last() != Some(&bi) {
+                                    cs.push(bi);
+                                }
+                            }
+                            RValue::ViewOf { view, .. } if views_with_vt_set.contains(view) => {
+                                let vs = view_recast_bodies.entry(*view).or_default();
+                                if vs.last() != Some(&bi) {
+                                    vs.push(bi);
+                                }
+                            }
+                            RValue::Recast { to, .. } if views_with_vt_set.contains(to) => {
+                                let vs = view_recast_bodies.entry(*to).or_default();
+                                if vs.last() != Some(&bi) {
+                                    vs.push(bi);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    StmtKind::Eval(rv) => match rv {
+                        RValue::Call { func, args } => note_call(func, args),
+                        RValue::IfaceNew { vtable, .. }
+                            if tables_with_vt_set.contains(vtable.as_str()) =>
+                        {
+                            let cs = vt_constructors.entry(vtable.as_str()).or_default();
+                            if cs.last() != Some(&bi) {
+                                cs.push(bi);
+                            }
+                        }
+                        RValue::ViewOf { view, .. } if views_with_vt_set.contains(view) => {
+                            let vs = view_recast_bodies.entry(*view).or_default();
+                            if vs.last() != Some(&bi) {
+                                vs.push(bi);
+                            }
+                        }
+                        RValue::Recast { to, .. } if views_with_vt_set.contains(to) => {
+                            let vs = view_recast_bodies.entry(*to).or_default();
+                            if vs.last() != Some(&bi) {
+                                vs.push(bi);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    if let Some(Place::Global(g)) = dest {
+                        let ws = global_write_bodies.entry(g.as_str()).or_default();
+                        if ws.last() != Some(&bi) {
+                            ws.push(bi);
+                        }
+                    }
+                    note_call(func, args);
+                }
+                Term::Await { dest: Some(Place::Global(g)), .. } => {
+                    let ws = global_write_bodies.entry(g.as_str()).or_default();
+                    if ws.last() != Some(&bi) {
+                        ws.push(bi);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if is_seed {
+            seed_bodies.push(bi);
+        }
+    }
+
+    // Resolve `vt.set.*` callers of `ts.class.rest.*` via the witness tables
+    // that reference them. Tables constructed only inside `ts.unbox.view.*`
+    // or via `ViewOf`/`Recast` are deferred to the target fixed-point.
+    let mut unbox_rest_guards: Vec<(u32, usize)> = Vec::new();
+    let mut view_recast_rest_guards: Vec<(u32, u32)> = Vec::new();
+    for &(vt_set_bi, rest_bi) in &vt_set_rest_calls {
+        let Some(cids) = rest_opener_classes.get(&rest_bi) else { continue };
+        let vt_set_name = bodies[vt_set_bi].name.trim_start_matches('@');
+        let mut mark_now = !direct_callers[vt_set_bi].is_empty();
+        if !mark_now {
+            match vt_set_to_tables.get(vt_set_name) {
+                None => mark_now = true,
+                Some(vt_names) => {
+                    for &vt_name in vt_names {
+                        let Some(table) = witnesses.get(vt_name) else {
+                            mark_now = true;
+                            break;
+                        };
+                        if let Some(constructors) = vt_constructors.get(vt_name) {
+                            for &cbi in constructors {
+                                if bodies[cbi].name.starts_with("ts.unbox.view.") {
+                                    if unknown_callers[cbi] {
+                                        mark_now = true;
+                                        break;
+                                    }
+                                    for &cid in cids {
+                                        unbox_rest_guards.push((cid, cbi));
+                                    }
+                                    seed_bodies.extend(direct_callers[cbi].iter().copied());
+                                } else {
+                                    mark_now = true;
+                                    break;
+                                }
+                            }
+                        } else if table.view.is_none() {
+                            mark_now = true;
+                        }
+                        if mark_now {
+                            break;
+                        }
+                        if let Some(view) = table.view
+                            && let Some(vr_bodies) = view_recast_bodies.get(&view)
+                        {
+                            for &cid in cids {
+                                view_recast_rest_guards.push((cid, view));
+                            }
+                            seed_bodies.extend(vr_bodies.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        if mark_now {
+            for &cid in cids {
+                let name = resolver.name(cid).to_string();
+                written_class_rest.insert(name.clone());
+                mutated_classes_outside_ctor.insert(name);
+            }
+        }
+    }
+    unbox_rest_guards.sort_unstable();
+    unbox_rest_guards.dedup();
+    view_recast_rest_guards.sort_unstable();
+    view_recast_rest_guards.dedup();
+
+    // Reverse-BFS scope pruning: collect only the bodies that can flow into a
+    // seed body's parameters, read globals, or `ts_function_property_get`.
+    let mut in_scope = vec![false; bodies.len()];
+    let mut bfs: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut newly_added: Vec<usize> = Vec::new();
+    let enqueue_scope = |bi: usize,
+                         in_scope: &mut [bool],
+                         bfs: &mut std::collections::VecDeque<usize>,
+                         newly_added: &mut Vec<usize>| {
+        if !is_dyn_class_setter_body(&bodies[bi].name) && !in_scope[bi] {
+            in_scope[bi] = true;
+            bfs.push_back(bi);
+            newly_added.push(bi);
+        }
+    };
+    let drain_bfs = |in_scope: &mut [bool],
+                     bfs: &mut std::collections::VecDeque<usize>,
+                     newly_added: &mut Vec<usize>| {
+        while let Some(ci) = bfs.pop_front() {
+            if !unknown_callers[ci] {
+                for &caller in &direct_callers[ci] {
+                    enqueue_scope(caller, in_scope, bfs, newly_added);
+                }
+            }
+        }
+    };
+
+    for bi in seed_bodies {
+        enqueue_scope(bi, &mut in_scope, &mut bfs, &mut newly_added);
+    }
+    drain_bfs(&mut in_scope, &mut bfs, &mut newly_added);
+
+    let mut fn_prop_pulled = false;
+    let maybe_pull_fn_props = |newly: &[usize],
+                               pulled: &mut bool,
+                               in_scope: &mut [bool],
+                               bfs: &mut std::collections::VecDeque<usize>,
+                               newly_added: &mut Vec<usize>| {
+        if *pulled || fn_prop_proto_any {
+            return;
+        }
+        if newly.iter().any(|&bi| has_fn_prop_get[bi]) {
+            *pulled = true;
+            for &wbi in &fn_prop_writers {
+                enqueue_scope(wbi, in_scope, bfs, newly_added);
+            }
+            for &gbi in &fn_prop_getters {
+                enqueue_scope(gbi, in_scope, bfs, newly_added);
+            }
+        }
+    };
+
+    // Bounded forward expansion for small helpers returning `string` or
+    // `unknown` so wrapper helpers keep full precision without pulling in the
+    // whole program. Any callee left out of scope conservatively returns
+    // `(target_of_ty(ret), DynKey::Any)`.
+    let mut forward_added = 0usize;
+    let mut forward_cursor = 0usize;
+    for _ in 0..2 {
+        let batch_end = newly_added.len();
+        if forward_cursor >= batch_end || forward_added >= MAX_FORWARD_HELPERS {
+            break;
+        }
+        let mut to_add: Vec<usize> = Vec::new();
+        for &bi in &newly_added[forward_cursor..batch_end] {
+            let body = &bodies[bi];
+            let mut note_ret_callee = |func: &Callee| {
+                if forward_added + to_add.len() >= MAX_FORWARD_HELPERS {
+                    return;
+                }
+                if let Callee::Static(sym) = func
+                    && let Some(&ci) = body_idx.get(sym.trim_start_matches('@'))
+                    && !in_scope[ci]
+                    && !is_dyn_class_setter_body(&bodies[ci].name)
+                    && bodies[ci].blocks.len() <= 16
+                    && matches!(
+                        bodies[ci].ret.0.inner(),
+                        Ty::Str | Ty::Unknown | Ty::Any | Ty::Described
+                    )
+                {
+                    to_add.push(ci);
+                }
+            };
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(
+                        Place::Local(_) | Place::Global(_),
+                        RValue::Call { func, .. },
+                    ) = &st.kind
+                    {
+                        note_ret_callee(func);
+                    }
+                }
+                if let Term::Call { func, dest: Some(Place::Local(_) | Place::Global(_)), .. } =
+                    &blk.term
+                {
+                    note_ret_callee(func);
+                }
+            }
+        }
+        forward_cursor = batch_end;
+        for ci in to_add {
+            if !in_scope[ci] {
+                forward_added += 1;
+                enqueue_scope(ci, &mut in_scope, &mut bfs, &mut newly_added);
+            }
+        }
+        drain_bfs(&mut in_scope, &mut bfs, &mut newly_added);
+    }
+
+    // Collect only module globals actually read by active bodies. Simple
+    // constant initializers are folded directly into `global_keys` without
+    // pulling their initializer bodies into the worklist.
+    let empty_strs: Rc<[u32]> = Rc::from([]);
+    let mut read_globals: HashSet<String> = HashSet::default();
+    let mut written_globals: HashSet<String> = HashSet::default();
+    let mut global_keys: HashMap<String, DynKey> = HashMap::default();
+    let mut scan_cursor = 0usize;
+    loop {
+        let batch_end = newly_added.len();
+        if scan_cursor >= batch_end {
+            break;
+        }
+        let slice_start = scan_cursor;
+        scan_cursor = batch_end;
+        let check_slice: Vec<usize> = newly_added[slice_start..batch_end].to_vec();
+        maybe_pull_fn_props(
+            &check_slice,
+            &mut fn_prop_pulled,
+            &mut in_scope,
+            &mut bfs,
+            &mut newly_added,
+        );
+        let mut new_globals: Vec<String> = Vec::new();
+        for &bi in &check_slice {
+            let body = &bodies[bi];
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                        if let RValue::Load(Place::Global(g)) = rv
+                            && !read_globals.contains(g)
+                        {
+                            read_globals.insert(g.clone());
+                            new_globals.push(g.clone());
+                        }
+                        rvalue_reads(rv, &mut |op| {
+                            if let Operand::Copy(Place::Global(g))
+                            | Operand::Move(Place::Global(g)) = op
+                                && !read_globals.contains(g)
+                            {
+                                read_globals.insert(g.clone());
+                                new_globals.push(g.clone());
+                            }
+                        });
+                    }
+                }
+                match &blk.term {
+                    Term::Call { args, .. } => {
+                        for arg in args {
+                            if let Operand::Copy(Place::Global(g))
+                            | Operand::Move(Place::Global(g)) = arg
+                                && !read_globals.contains(g)
+                            {
+                                read_globals.insert(g.clone());
+                                new_globals.push(g.clone());
+                            }
+                        }
+                    }
+                    Term::Return(Some(
+                        Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                    )) if !read_globals.contains(g) => {
+                        read_globals.insert(g.clone());
+                        new_globals.push(g.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for g in new_globals {
+            if let Some(writers) = global_write_bodies.get(g.as_str()) {
+                written_globals.insert(g.clone());
+                for &wbi in writers {
+                    if in_scope[wbi] {
+                        continue;
+                    }
+                    let mut all_const = true;
+                    let mut const_acc = DynKey::Empty;
+                    for blk in &bodies[wbi].blocks {
+                        for st in &blk.stmts {
+                            if let StmtKind::Assign(Place::Global(wg), rv) = &st.kind
+                                && wg == &g
+                            {
+                                if let RValue::Use(Operand::Const(c)) = rv {
+                                    let _ = join_key(&mut const_acc, &const_key(c, &empty_strs));
+                                } else {
+                                    all_const = false;
+                                }
+                            }
+                        }
+                        if let Term::Call { dest: Some(Place::Global(wg)), .. }
+                        | Term::Await { dest: Some(Place::Global(wg)), .. } = &blk.term
+                            && wg == &g
+                        {
+                            all_const = false;
+                        }
+                    }
+                    if all_const {
+                        let entry = global_keys.entry(g.clone()).or_insert(DynKey::Empty);
+                        let _ = join_key(entry, &const_acc);
+                    } else {
+                        enqueue_scope(wbi, &mut in_scope, &mut bfs, &mut newly_added);
+                    }
+                }
+            }
+        }
+        drain_bfs(&mut in_scope, &mut bfs, &mut newly_added);
+    }
+
+    let active_bodies: Vec<usize> = (0..bodies.len()).filter(|&i| in_scope[i]).collect();
+    if active_bodies.is_empty() {
+        return;
+    }
+    let mut slot_of: Vec<usize> = vec![usize::MAX; bodies.len()];
+    for (slot, &bi) in active_bodies.iter().enumerate() {
+        slot_of[bi] = slot;
+    }
+    let n_active = active_bodies.len();
+
+    let mut local_targets: Vec<Vec<DynTarget>> = Vec::with_capacity(n_active);
+    let mut local_may_be_fn: Vec<Vec<bool>> = Vec::with_capacity(n_active);
+    let mut local_keys: Vec<Vec<DynKey>> = Vec::with_capacity(n_active);
+    let mut local_bounds: Vec<Vec<DynTarget>> = Vec::with_capacity(n_active);
+    let mut local_fn_bounds: Vec<Vec<bool>> = Vec::with_capacity(n_active);
+    let mut ret_targets: Vec<DynTarget> = vec![DynTarget::None; n_active];
+    let mut ret_may_be_fn: Vec<bool> = vec![false; n_active];
+    let mut ret_keys: Vec<DynKey> = vec![DynKey::Empty; n_active];
+    let mut ret_bounds: Vec<DynTarget> = Vec::with_capacity(n_active);
+    let mut ret_fn_bounds: Vec<bool> = Vec::with_capacity(n_active);
+
+    for (slot, &bi) in active_bodies.iter().enumerate() {
+        let body = &bodies[bi];
+        let nl = body.locals.len();
+        let mut lt = vec![DynTarget::None; nl];
+        let mut lm = vec![false; nl];
+        let mut lk = vec![DynKey::Empty; nl];
+        let lb: Vec<DynTarget> =
+            body.locals.iter().map(|l| resolver.target_of_ty(&l.ty)).collect();
+        let lfb: Vec<bool> = body.locals.iter().map(|l| resolver.ty_may_be_fn(&l.ty)).collect();
+        let rb = resolver.target_of_ty(&body.ret.0);
+        let rfb = resolver.ty_may_be_fn(&body.ret.0);
+        if unknown_callers[bi] {
+            for &p in &body.params {
+                let pi = p as usize;
+                lt[pi] = lb[pi].clone();
+                lm[pi] = lfb[pi];
+                lk[pi] = DynKey::Any;
+            }
+            if body.is_async
+                || body.is_generator
+                || body.coroutine.is_some()
+                || body.returns_bits
+                || body.blocks.is_empty()
+            {
+                ret_targets[slot] = rb.clone();
+                ret_may_be_fn[slot] = rfb;
+                ret_keys[slot] = DynKey::Any;
+            }
+        }
+        local_targets.push(lt);
+        local_may_be_fn.push(lm);
+        local_keys.push(lk);
+        local_bounds.push(lb);
+        local_fn_bounds.push(lfb);
+        ret_bounds.push(rb);
+        ret_fn_bounds.push(rfb);
+    }
+
+    // Build reverse dependency edges inside the active set so the worklist
+    // wakes only bodies whose inputs actually changed.
+    let mut active_callers_of_ret: Vec<Vec<usize>> = vec![Vec::new(); n_active];
+    let mut active_readers_of_global: HashMap<String, Vec<usize>> = HashMap::default();
+    let mut fn_prop_readers: Vec<usize> = Vec::new();
+    for (slot, &bi) in active_bodies.iter().enumerate() {
+        if has_fn_prop_get[bi] {
+            fn_prop_readers.push(slot);
+        }
+        let body = &bodies[bi];
+        let mut note_ret_dep = |func: &Callee| {
+            if let Callee::Static(sym) = func
+                && let Some(&ci) = body_idx.get(sym.trim_start_matches('@'))
+            {
+                let cs = slot_of[ci];
+                if cs != usize::MAX && active_callers_of_ret[cs].last() != Some(&slot) {
+                    active_callers_of_ret[cs].push(slot);
+                }
+            }
+        };
+        let record_g_read = |g: &str, readers: &mut HashMap<String, Vec<usize>>| {
+            if read_globals.contains(g) {
+                if let Some(rs) = readers.get_mut(g) {
+                    if rs.last() != Some(&slot) {
+                        rs.push(slot);
+                    }
+                } else {
+                    readers.insert(g.to_string(), vec![slot]);
+                }
+            }
+        };
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(Place::Local(_) | Place::Global(_), rv) => {
+                        if let RValue::Call { func, .. } = rv {
+                            note_ret_dep(func);
+                        }
+                        if let RValue::Load(Place::Global(g)) = rv {
+                            record_g_read(g.as_str(), &mut active_readers_of_global);
+                        }
+                        rvalue_reads(rv, &mut |op| {
+                            if let Operand::Copy(Place::Global(g))
+                            | Operand::Move(Place::Global(g)) = op
+                            {
+                                record_g_read(g.as_str(), &mut active_readers_of_global);
+                            }
+                        });
+                    }
+                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => {
+                        if let RValue::Load(Place::Global(g)) = rv {
+                            record_g_read(g.as_str(), &mut active_readers_of_global);
+                        }
+                        rvalue_reads(rv, &mut |op| {
+                            if let Operand::Copy(Place::Global(g))
+                            | Operand::Move(Place::Global(g)) = op
+                            {
+                                record_g_read(g.as_str(), &mut active_readers_of_global);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    if matches!(dest, Some(Place::Local(_) | Place::Global(_))) {
+                        note_ret_dep(func);
+                    }
+                    for arg in args {
+                        if let Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) =
+                            arg
+                        {
+                            record_g_read(g.as_str(), &mut active_readers_of_global);
+                        }
+                    }
+                }
+                Term::Return(Some(
+                    Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                )) => {
+                    record_g_read(g.as_str(), &mut active_readers_of_global);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let op_target = |slot: usize, op: &Operand, lt: &[Vec<DynTarget>]| -> DynTarget {
+        match op {
+            Operand::Const(_) => DynTarget::None,
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                lt[slot][*l as usize].clone()
+            }
+            _ => DynTarget::Any,
+        }
+    };
+
+    let op_may_be_fn = |slot: usize, op: &Operand, lm: &[Vec<bool>]| -> bool {
+        match op {
+            Operand::Const(Const::FnRef(_)) => true,
+            Operand::Const(_) => false,
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                lm[slot][*l as usize]
+            }
+            _ => true,
+        }
+    };
+
+    let op_key = |slot: usize,
+                  op: &Operand,
+                  lk: &[Vec<DynKey>],
+                  gk: &HashMap<String, DynKey>,
+                  wg: &HashSet<String>|
+     -> DynKey {
+        match op {
+            Operand::Const(c) => const_key(c, &empty_strs),
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                lk[slot][*l as usize].clone()
+            }
+            Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+                if wg.contains(g) {
+                    gk.get(g).cloned().unwrap_or(DynKey::Empty)
+                } else {
+                    DynKey::Any
+                }
+            }
+            _ => DynKey::Any,
+        }
+    };
+
+    let mut fn_prop_targets = if fn_prop_proto_any { DynTarget::Any } else { DynTarget::None };
+    for &gbi in &fn_prop_getters {
+        let gs = slot_of[gbi];
+        if gs != usize::MAX {
+            let _ = join_target(&mut fn_prop_targets, &ret_targets[gs]);
+        }
+    }
+    let mut work: std::collections::VecDeque<usize> = (0..n_active).collect();
+    let mut in_work = vec![true; n_active];
+    let mut visits = vec![0u32; n_active];
+    let mut converged = true;
+
+    let wake = |target_slot: usize,
+                work: &mut std::collections::VecDeque<usize>,
+                in_work: &mut [bool]| {
+        if !in_work[target_slot] {
+            in_work[target_slot] = true;
+            work.push_back(target_slot);
+        }
+    };
+
+    while let Some(slot) = work.pop_front() {
+        in_work[slot] = false;
+        visits[slot] += 1;
+        if visits[slot] > MAX_VISITS {
+            converged = false;
+            break;
+        }
+        let bi = active_bodies[slot];
+        let body = &bodies[bi];
+        let mut self_changed = false;
+
+        let handle_call_args = |func: &Callee,
+                                    args: &[Operand],
+                                    lt: &mut [Vec<DynTarget>],
+                                    lm: &mut [Vec<bool>],
+                                    lk: &mut [Vec<DynKey>],
+                                    gk: &HashMap<String, DynKey>,
+                                    fn_props: &mut DynTarget,
+                                    work: &mut std::collections::VecDeque<usize>,
+                                    in_work: &mut [bool]| {
+            match func {
+                Callee::Static(sym) => {
+                    let norm = sym.trim_start_matches('@');
+                    match norm {
+                        "ts.unknown.set" | "ts.unknown.set_idx" if args.len() >= 3 => {
+                            if op_may_be_fn(slot, &args[0], lm) {
+                                let vt = op_target(slot, &args[2], lt);
+                                if join_target(fn_props, &vt) {
+                                    for &rs in &fn_prop_readers {
+                                        wake(rs, work, in_work);
+                                    }
+                                }
+                            }
+                        }
+                        "ts.assign.described" if !args.is_empty() => {
+                            if op_may_be_fn(slot, &args[0], lm)
+                                && join_target(fn_props, &DynTarget::Any)
+                            {
+                                for &rs in &fn_prop_readers {
+                                    wake(rs, work, in_work);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(&ci) = body_idx.get(norm)
+                                && !is_dyn_class_setter_body(&bodies[ci].name)
+                                && !unknown_callers[ci]
+                            {
+                                let cs = slot_of[ci];
+                                if cs != usize::MAX {
+                                    let mut callee_changed = false;
+                                    for (arg, &param) in args.iter().zip(&bodies[ci].params) {
+                                        let pi = param as usize;
+                                        let pt = clamp_target(
+                                            op_target(slot, arg, lt),
+                                            &local_bounds[cs][pi],
+                                        );
+                                        if join_target(&mut lt[cs][pi], &pt) {
+                                            callee_changed = true;
+                                        }
+                                        let pfn =
+                                            op_may_be_fn(slot, arg, lm) && local_fn_bounds[cs][pi];
+                                        if pfn && !lm[cs][pi] {
+                                            lm[cs][pi] = true;
+                                            callee_changed = true;
+                                        }
+                                        let pk = op_key(slot, arg, lk, gk, &written_globals);
+                                        if join_key(&mut lk[cs][pi], &pk) {
+                                            callee_changed = true;
+                                        }
+                                    }
+                                    if callee_changed {
+                                        wake(cs, work, in_work);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Callee::Runtime("ts_function_property_set") if args.len() >= 3 => {
+                    let vt = op_target(slot, &args[2], lt);
+                    if join_target(fn_props, &vt) {
+                        for &rs in &fn_prop_readers {
+                            wake(rs, work, in_work);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(Place::Local(d), rv) => {
+                        let d = *d as usize;
+                        let bound = &local_bounds[slot][d];
+                        let bound_fn = local_fn_bounds[slot][d];
+                        let t = match rv {
+                            RValue::Use(op)
+                            | RValue::SumRetag { value: op, .. }
+                            | RValue::IfaceNew { value: op, .. }
+                            | RValue::IfaceIdentity(op)
+                            | RValue::ViewOf { value: op, .. }
+                            | RValue::Recast { value: op, .. } => {
+                                op_target(slot, op, &local_targets)
+                            }
+                            RValue::SumNew {
+                                slot: crate::ty::SumSlot::Desc,
+                                desc: Some(ty),
+                                value,
+                                ..
+                            } => {
+                                let dt = resolver.target_of_ty(ty);
+                                if dt == DynTarget::Any {
+                                    op_target(slot, value, &local_targets)
+                                } else {
+                                    dt
+                                }
+                            }
+                            RValue::SumNew {
+                                slot:
+                                    crate::ty::SumSlot::Null
+                                    | crate::ty::SumSlot::Bool
+                                    | crate::ty::SumSlot::Box,
+                                ..
+                            } => DynTarget::None,
+                            RValue::SumNew { value, .. } => {
+                                op_target(slot, value, &local_targets)
+                            }
+                            RValue::SumGet { value, ty, .. } => {
+                                let dt = resolver.target_of_ty(ty);
+                                if dt == DynTarget::Any {
+                                    op_target(slot, value, &local_targets)
+                                } else {
+                                    clamp_target(op_target(slot, value, &local_targets), &dt)
+                                }
+                            }
+                            RValue::New { class, .. } | RValue::NativeNew { class } => {
+                                let cid = resolver.intern(class);
+                                DynTarget::Classes(Rc::from([cid]))
+                            }
+                            RValue::Load(Place::Local(l)) => local_targets[slot][*l as usize].clone(),
+                            RValue::Load(_) => bound.clone(),
+                            RValue::Call { func: Callee::Runtime("ts_function_property_get"), .. } => {
+                                fn_prop_targets.clone()
+                            }
+                            RValue::Call { func: Callee::Static(sym), .. } => {
+                                match body_idx.get(sym.trim_start_matches('@')).copied() {
+                                    Some(ci) => {
+                                        let cs = slot_of[ci];
+                                        if cs != usize::MAX {
+                                            ret_targets[cs].clone()
+                                        } else {
+                                            resolver.target_of_ty(&bodies[ci].ret.0)
+                                        }
+                                    }
+                                    None => bound.clone(),
+                                }
+                            }
+                            RValue::Call { .. }
+                            | RValue::FromBits(..)
+                            | RValue::NapiFrom(_)
+                            | RValue::NapiInto(_)
+                            | RValue::NapiCall(_)
+                            | RValue::NapiNew(_)
+                            | RValue::NapiExports(_) => bound.clone(),
+                            _ => DynTarget::None,
+                        };
+                        let t = clamp_target(t, bound);
+                        if join_target(&mut local_targets[slot][d], &t) {
+                            self_changed = true;
+                        }
+
+                        if bound_fn && !local_may_be_fn[slot][d] {
+                            let fn_flag = match rv {
+                                RValue::Use(op)
+                                | RValue::SumRetag { value: op, .. }
+                                | RValue::IfaceNew { value: op, .. }
+                                | RValue::IfaceIdentity(op)
+                                | RValue::ViewOf { value: op, .. }
+                                | RValue::Recast { value: op, .. } => {
+                                    op_may_be_fn(slot, op, &local_may_be_fn)
+                                }
+                                RValue::SumNew {
+                                    slot: crate::ty::SumSlot::Desc,
+                                    desc: Some(ty),
+                                    value,
+                                    ..
+                                } => {
+                                    if !resolver.ty_may_be_fn(ty) {
+                                        false
+                                    } else if matches!(ty.inner(), Ty::Fn(_)) {
+                                        true
+                                    } else {
+                                        op_may_be_fn(slot, value, &local_may_be_fn)
+                                    }
+                                }
+                                RValue::SumNew {
+                                    slot:
+                                        crate::ty::SumSlot::Null
+                                        | crate::ty::SumSlot::Bool
+                                        | crate::ty::SumSlot::Box,
+                                    ..
+                                } => false,
+                                RValue::SumNew { value, .. } => {
+                                    op_may_be_fn(slot, value, &local_may_be_fn)
+                                }
+                                RValue::SumGet { value, ty, .. } => {
+                                    op_may_be_fn(slot, value, &local_may_be_fn)
+                                        && resolver.ty_may_be_fn(ty)
+                                }
+                                RValue::New { .. } | RValue::NativeNew { .. } => false,
+                                RValue::Closure { .. } | RValue::Member { .. } => true,
+                                RValue::Load(Place::Local(l)) => local_may_be_fn[slot][*l as usize],
+                                RValue::Load(_) => true,
+                                RValue::Call { func: Callee::Static(sym), .. } => {
+                                    match body_idx.get(sym.trim_start_matches('@')).copied() {
+                                        Some(ci) => {
+                                            let cs = slot_of[ci];
+                                            if cs != usize::MAX {
+                                                ret_may_be_fn[cs]
+                                            } else {
+                                                resolver.ty_may_be_fn(&bodies[ci].ret.0)
+                                            }
+                                        }
+                                        None => true,
+                                    }
+                                }
+                                RValue::Call { .. }
+                                | RValue::FromBits(..)
+                                | RValue::NapiFrom(_)
+                                | RValue::NapiInto(_)
+                                | RValue::NapiCall(_)
+                                | RValue::NapiNew(_)
+                                | RValue::NapiExports(_) => true,
+                                _ => false,
+                            };
+                            if fn_flag {
+                                local_may_be_fn[slot][d] = true;
+                                self_changed = true;
+                            }
+                        }
+
+                        let k = match rv {
+                            RValue::Use(op)
+                            | RValue::SumNew { value: op, .. }
+                            | RValue::SumGet { value: op, .. }
+                            | RValue::SumRetag { value: op, .. } => {
+                                op_key(slot, op, &local_keys, &global_keys, &written_globals)
+                            }
+                            RValue::Load(Place::Local(l)) => local_keys[slot][*l as usize].clone(),
+                            RValue::Load(Place::Global(g)) => {
+                                if written_globals.contains(g) {
+                                    global_keys.get(g).cloned().unwrap_or(DynKey::Empty)
+                                } else {
+                                    DynKey::Any
+                                }
+                            }
+                            RValue::Call {
+                                func: Callee::Runtime("ts_int_to_str" | "ts_num_to_str"),
+                                ..
+                            } => DynKey::Known { strs: Rc::clone(&empty_strs), numeric: true },
+                            RValue::Call { func: Callee::Static(sym), .. } => {
+                                match body_idx.get(sym.trim_start_matches('@')).copied() {
+                                    Some(ci) => {
+                                        let cs = slot_of[ci];
+                                        if cs != usize::MAX {
+                                            ret_keys[cs].clone()
+                                        } else {
+                                            DynKey::Any
+                                        }
+                                    }
+                                    None => DynKey::Any,
+                                }
+                            }
+                            _ => DynKey::Any,
+                        };
+                        if join_key(&mut local_keys[slot][d], &k) {
+                            self_changed = true;
+                        }
+
+                        if let RValue::Call { func, args } = rv {
+                            handle_call_args(
+                                func,
+                                args,
+                                &mut local_targets,
+                                &mut local_may_be_fn,
+                                &mut local_keys,
+                                &global_keys,
+                                &mut fn_prop_targets,
+                                &mut work,
+                                &mut in_work,
+                            );
+                        }
+                    }
+                    StmtKind::Assign(Place::Global(g), rv) => {
+                        if read_globals.contains(g.as_str()) {
+                            let k = match rv {
+                                RValue::Use(op)
+                                | RValue::SumNew { value: op, .. }
+                                | RValue::SumGet { value: op, .. }
+                                | RValue::SumRetag { value: op, .. } => {
+                                    op_key(slot, op, &local_keys, &global_keys, &written_globals)
+                                }
+                                RValue::Load(Place::Local(l)) => {
+                                    local_keys[slot][*l as usize].clone()
+                                }
+                                RValue::Load(Place::Global(src)) => {
+                                    if written_globals.contains(src) {
+                                        global_keys.get(src).cloned().unwrap_or(DynKey::Empty)
+                                    } else {
+                                        DynKey::Any
+                                    }
+                                }
+                                RValue::Call {
+                                    func: Callee::Runtime("ts_int_to_str" | "ts_num_to_str"),
+                                    ..
+                                } => DynKey::Known { strs: Rc::clone(&empty_strs), numeric: true },
+                                RValue::Call { func: Callee::Static(sym), .. } => {
+                                    match body_idx.get(sym.trim_start_matches('@')).copied() {
+                                        Some(ci) => {
+                                            let cs = slot_of[ci];
+                                            if cs != usize::MAX {
+                                                ret_keys[cs].clone()
+                                            } else {
+                                                DynKey::Any
+                                            }
+                                        }
+                                        None => DynKey::Any,
+                                    }
+                                }
+                                _ => DynKey::Any,
+                            };
+                            let entry = global_keys.entry(g.clone()).or_insert(DynKey::Empty);
+                            if join_key(entry, &k)
+                                && let Some(readers) = active_readers_of_global.get(g.as_str())
+                            {
+                                for &rs in readers {
+                                    wake(rs, &mut work, &mut in_work);
+                                }
+                            }
+                        }
+                        if let RValue::Call { func, args } = rv {
+                            handle_call_args(
+                                func,
+                                args,
+                                &mut local_targets,
+                                &mut local_may_be_fn,
+                                &mut local_keys,
+                                &global_keys,
+                                &mut fn_prop_targets,
+                                &mut work,
+                                &mut in_work,
+                            );
+                        }
+                    }
+                    StmtKind::Assign(_, RValue::Call { func, args })
+                    | StmtKind::Eval(RValue::Call { func, args }) => {
+                        handle_call_args(
+                            func,
+                            args,
+                            &mut local_targets,
+                            &mut local_may_be_fn,
+                            &mut local_keys,
+                            &global_keys,
+                            &mut fn_prop_targets,
+                            &mut work,
+                            &mut in_work,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    handle_call_args(
+                        func,
+                        args,
+                        &mut local_targets,
+                        &mut local_may_be_fn,
+                        &mut local_keys,
+                        &global_keys,
+                        &mut fn_prop_targets,
+                        &mut work,
+                        &mut in_work,
+                    );
+                    let callee_ci = match func {
+                        Callee::Static(sym) => body_idx.get(sym.trim_start_matches('@')).copied(),
+                        _ => None,
+                    };
+                    match dest {
+                        Some(Place::Local(d)) => {
+                            let d = *d as usize;
+                            let bound = &local_bounds[slot][d];
+                            let t = if matches!(func, Callee::Runtime("ts_function_property_get")) {
+                                clamp_target(fn_prop_targets.clone(), bound)
+                            } else {
+                                match callee_ci {
+                                    Some(ci) => {
+                                        let cs = slot_of[ci];
+                                        let rt = if cs != usize::MAX {
+                                            ret_targets[cs].clone()
+                                        } else {
+                                            resolver.target_of_ty(&bodies[ci].ret.0)
+                                        };
+                                        clamp_target(rt, bound)
+                                    }
+                                    None => bound.clone(),
+                                }
+                            };
+                            if join_target(&mut local_targets[slot][d], &t) {
+                                self_changed = true;
+                            }
+                            if local_fn_bounds[slot][d] && !local_may_be_fn[slot][d] {
+                                let fn_flag = match callee_ci {
+                                    Some(ci) => {
+                                        let cs = slot_of[ci];
+                                        if cs != usize::MAX {
+                                            ret_may_be_fn[cs]
+                                        } else {
+                                            resolver.ty_may_be_fn(&bodies[ci].ret.0)
+                                        }
+                                    }
+                                    None => true,
+                                };
+                                if fn_flag {
+                                    local_may_be_fn[slot][d] = true;
+                                    self_changed = true;
+                                }
+                            }
+                            let k = match callee_ci {
+                                Some(ci) => {
+                                    let cs = slot_of[ci];
+                                    if cs != usize::MAX {
+                                        ret_keys[cs].clone()
+                                    } else {
+                                        DynKey::Any
+                                    }
+                                }
+                                None => DynKey::Any,
+                            };
+                            if join_key(&mut local_keys[slot][d], &k) {
+                                self_changed = true;
+                            }
+                        }
+                        Some(Place::Global(g)) if read_globals.contains(g.as_str()) => {
+                            let entry = global_keys.entry(g.clone()).or_insert(DynKey::Empty);
+                            let k = match callee_ci {
+                                Some(ci) => {
+                                    let cs = slot_of[ci];
+                                    if cs != usize::MAX {
+                                        ret_keys[cs].clone()
+                                    } else {
+                                        DynKey::Any
+                                    }
+                                }
+                                None => DynKey::Any,
+                            };
+                            if join_key(entry, &k)
+                                && let Some(readers) = active_readers_of_global.get(g.as_str())
+                            {
+                                for &rs in readers {
+                                    wake(rs, &mut work, &mut in_work);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Term::Await { dest: Some(Place::Local(d)), .. } => {
+                    let d = *d as usize;
+                    if join_target(&mut local_targets[slot][d], &local_bounds[slot][d]) {
+                        self_changed = true;
+                    }
+                    if local_fn_bounds[slot][d] && !local_may_be_fn[slot][d] {
+                        local_may_be_fn[slot][d] = true;
+                        self_changed = true;
+                    }
+                    if join_key(&mut local_keys[slot][d], &DynKey::Any) {
+                        self_changed = true;
+                    }
+                }
+                Term::Await { dest: Some(Place::Global(g)), .. }
+                    if read_globals.contains(g.as_str()) =>
+                {
+                    let entry = global_keys.entry(g.clone()).or_insert(DynKey::Empty);
+                    if join_key(entry, &DynKey::Any)
+                        && let Some(readers) = active_readers_of_global.get(g.as_str())
+                    {
+                        for &rs in readers {
+                            wake(rs, &mut work, &mut in_work);
+                        }
+                    }
+                }
+                Term::Return(Some(op)) => {
+                    let mut ret_changed = false;
+                    let t = clamp_target(op_target(slot, op, &local_targets), &ret_bounds[slot]);
+                    if join_target(&mut ret_targets[slot], &t) {
+                        ret_changed = true;
+                    }
+                    if ret_fn_bounds[slot]
+                        && !ret_may_be_fn[slot]
+                        && op_may_be_fn(slot, op, &local_may_be_fn)
+                    {
+                        ret_may_be_fn[slot] = true;
+                        ret_changed = true;
+                    }
+                    let k = op_key(slot, op, &local_keys, &global_keys, &written_globals);
+                    if join_key(&mut ret_keys[slot], &k) {
+                        ret_changed = true;
+                    }
+                    if ret_changed {
+                        for &caller_slot in &active_callers_of_ret[slot] {
+                            wake(caller_slot, &mut work, &mut in_work);
+                        }
+                        if fn_prop_getters.contains(&bi)
+                            && join_target(&mut fn_prop_targets, &ret_targets[slot])
+                        {
+                            for &rs in &fn_prop_readers {
+                                wake(rs, &mut work, &mut in_work);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self_changed {
+            wake(slot, &mut work, &mut in_work);
+        }
+    }
+
+    if !converged {
+        mark_all_fallback(
+            &resolver,
+            &eset_writes,
+            &rest_opener_classes,
+            written_class_rest,
+            mutated_classes_outside_ctor,
+        );
+        return;
+    }
+
+    let mut all_eset_classes: HashSet<u32> = eset_writes.keys().copied().collect();
+    let mut all_dyn_rest_classes: HashSet<u32> = dyn_rest_classes.clone();
+    for c in a.classes.keys() {
+        let mut cur = Some(c.as_str());
+        let mut hit_eset = false;
+        let mut hit_rest = false;
+        for _ in 0..=a.classes.len() {
+            let Some(name) = cur else { break };
+            if let Some(id) = resolver.get_id(name) {
+                if eset_writes.contains_key(&id) {
+                    hit_eset = true;
+                }
+                if dyn_rest_classes.contains(&id) {
+                    hit_rest = true;
+                }
+            }
+            if hit_eset && hit_rest {
+                break;
+            }
+            cur = a.classes.get(name).and_then(|ci| ci.base.as_deref());
+        }
+        if hit_eset || hit_rest {
+            let cid = resolver.intern(c);
+            if hit_eset {
+                all_eset_classes.insert(cid);
+            }
+            if hit_rest {
+                all_dyn_rest_classes.insert(cid);
+            }
+        }
+    }
+
+    let key_matches_write = |key: &DynKey, w: &EsetWrite| -> bool {
+        match key {
+            DynKey::Empty => false,
+            DynKey::Any => true,
+            DynKey::Known { strs, numeric } => {
+                w.key_id.is_none_or(|id| strs.binary_search(&id).is_ok())
+                    || (*numeric && w.numeric)
+            }
+        }
+    };
+
+    let class_hit_by_key = |cls_id: u32, key: &DynKey, resolver: &TargetResolver<'_>| -> bool {
+        let mut seen: HashSet<u32> = HashSet::default();
+        let mut stack: Vec<u32> = vec![cls_id];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(writes) = eset_writes.get(&cur)
+                && writes.iter().any(|w| key_matches_write(key, w))
+            {
+                return true;
+            }
+            if let Some(dels) = eset_delegates.get(&cur) {
+                stack.extend(dels.iter().copied());
+            }
+            if let Some(base) = a.classes.get(resolver.name(cur)).and_then(|ci| ci.base.as_deref())
+                && let Some(base_id) = resolver.get_id(base)
+            {
+                stack.push(base_id);
+            }
+        }
+        false
+    };
+
+    let apply_write = |target: DynTarget,
+                       key: DynKey,
+                       affects_rest: bool,
+                       resolver: &TargetResolver<'_>,
+                       written_rest: &mut HashSet<String>,
+                       mutated: &mut HashSet<String>| {
+        if matches!(key, DynKey::Empty) || matches!(target, DynTarget::None) {
+            return;
+        }
+        match target {
+            DynTarget::None => {}
+            DynTarget::Classes(set) => {
+                for &cid in set.iter() {
+                    let cname = resolver.name(cid);
+                    if affects_rest && all_dyn_rest_classes.contains(&cid) {
+                        written_rest.insert(cname.to_string());
+                        mutated.insert(cname.to_string());
+                    } else if !mutated.contains(cname) && class_hit_by_key(cid, &key, resolver) {
+                        mutated.insert(cname.to_string());
+                    }
+                }
+            }
+            DynTarget::Any => {
+                for &cid in &all_eset_classes {
+                    let cname = resolver.name(cid);
+                    if !mutated.contains(cname) && class_hit_by_key(cid, &key, resolver) {
+                        mutated.insert(cname.to_string());
+                    }
+                }
+                if affects_rest {
+                    for &cid in &all_dyn_rest_classes {
+                        let cname = resolver.name(cid);
+                        written_rest.insert(cname.to_string());
+                        mutated.insert(cname.to_string());
+                    }
+                }
+            }
+        }
+    };
+
+    let mut unbox_guards_by_body: HashMap<usize, Vec<u32>> = HashMap::default();
+    for (cid, ui) in unbox_rest_guards {
+        unbox_guards_by_body.entry(ui).or_default().push(cid);
+    }
+    let mut view_guards_by_view: HashMap<u32, Vec<u32>> = HashMap::default();
+    for (cid, view) in view_recast_rest_guards {
+        view_guards_by_view.entry(view).or_default().push(cid);
+    }
+
+    let check_target_hits_guards = |target: &DynTarget,
+                                    cids: &[u32],
+                                    resolver: &TargetResolver<'_>,
+                                    written_rest: &mut HashSet<String>,
+                                    mutated: &mut HashSet<String>| {
+        match target {
+            DynTarget::None => {}
+            DynTarget::Any => {
+                for &cid in cids {
+                    let name = resolver.name(cid).to_string();
+                    written_rest.insert(name.clone());
+                    mutated.insert(name);
+                }
+            }
+            DynTarget::Classes(set) => {
+                for &cid in cids {
+                    if set.binary_search(&cid).is_ok() {
+                        let name = resolver.name(cid).to_string();
+                        written_rest.insert(name.clone());
+                        mutated.insert(name);
+                    }
+                }
+            }
+        }
+    };
+
+    let check_call = |slot: usize,
+                      func: &Callee,
+                      args: &[Operand],
+                      resolver: &mut TargetResolver<'_>,
+                      written_rest: &mut HashSet<String>,
+                      mutated: &mut HashSet<String>| {
+        let Callee::Static(sym) = func else { return };
+        let sym = sym.trim_start_matches('@');
+        match sym {
+            "ts.unknown.set" if args.len() >= 2 => {
+                let target = op_target(slot, &args[0], &local_targets);
+                let key = op_key(slot, &args[1], &local_keys, &global_keys, &written_globals);
+                apply_write(target, key, true, resolver, written_rest, mutated);
+            }
+            "ts.unknown.set_idx" | "ts.unknown.set_idx_num" if !args.is_empty() => {
+                let target = op_target(slot, &args[0], &local_targets);
+                apply_write(
+                    target,
+                    DynKey::Known { strs: Rc::clone(&empty_strs), numeric: true },
+                    true,
+                    resolver,
+                    written_rest,
+                    mutated,
+                );
+            }
+            "ts.assign.described" if !args.is_empty() => {
+                let target = op_target(slot, &args[0], &local_targets);
+                apply_write(target, DynKey::Any, true, resolver, written_rest, mutated);
+            }
+            s if (s.starts_with("ts.class.dset.")
+                || s.starts_with("ts.class.set.")
+                || s.starts_with("ts.class.eset."))
+                && args.len() >= 2 =>
+            {
+                let p0_target = body_idx
+                    .get(s)
+                    .and_then(|&ci| {
+                        let p0 = *bodies[ci].params.first()?;
+                        Some(resolver.target_of_ty(bodies[ci].ty_of(p0)))
+                    })
+                    .unwrap_or(DynTarget::Any);
+                let target = clamp_target(op_target(slot, &args[0], &local_targets), &p0_target);
+                let key = op_key(slot, &args[1], &local_keys, &global_keys, &written_globals);
+                let affects_rest = s.starts_with("ts.class.set.");
+                apply_write(target, key, affects_rest, resolver, written_rest, mutated);
+            }
+            _ => {
+                if !unbox_guards_by_body.is_empty()
+                    && !args.is_empty()
+                    && let Some(&ci) = body_idx.get(sym)
+                    && let Some(cids) = unbox_guards_by_body.get(&ci)
+                {
+                    let target = op_target(slot, &args[0], &local_targets);
+                    check_target_hits_guards(&target, cids, resolver, written_rest, mutated);
+                }
+            }
+        }
+    };
+
+    for (slot, &bi) in active_bodies.iter().enumerate() {
+        let body = &bodies[bi];
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                    match rv {
+                        RValue::Call { func, args } => check_call(
+                            slot,
+                            func,
+                            args,
+                            &mut resolver,
+                            written_class_rest,
+                            mutated_classes_outside_ctor,
+                        ),
+                        RValue::ViewOf { value, view } => {
+                            if let Some(cids) = view_guards_by_view.get(view) {
+                                let target = op_target(slot, value, &local_targets);
+                                check_target_hits_guards(
+                                    &target,
+                                    cids,
+                                    &resolver,
+                                    written_class_rest,
+                                    mutated_classes_outside_ctor,
+                                );
+                            }
+                        }
+                        RValue::Recast { value, to, .. } => {
+                            if let Some(cids) = view_guards_by_view.get(to) {
+                                let target = op_target(slot, value, &local_targets);
+                                check_target_hits_guards(
+                                    &target,
+                                    cids,
+                                    &resolver,
+                                    written_class_rest,
+                                    mutated_classes_outside_ctor,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Term::Call { func, args, .. } = &blk.term {
+                check_call(
+                    slot,
+                    func,
+                    args,
+                    &mut resolver,
+                    written_class_rest,
+                    mutated_classes_outside_ctor,
+                );
+            }
+        }
+    }
+}
+
+fn collect_mir_facts(
+    a: &Analysis,
+    bodies: &[Body],
+    reps: &[u32],
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    receivers: &HashMap<u32, Vec<Ty>>,
+) -> MirFacts {
     let mut live_classes: HashSet<String> = HashSet::default();
     let mut written_class_fields: HashMap<String, HashSet<u32>> = HashMap::default();
     let mut written_class_rest: HashSet<String> = HashSet::default();
@@ -2899,6 +5345,8 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
     }
 
     for (bi, body) in bodies.iter().enumerate() {
+        let is_eset_body = body.name.starts_with("ts.class.eset.");
+        let is_class_rest_body = body.name.starts_with("ts.class.rest.");
         let ctor_cls = ctor_class_name(a, &body.name).filter(|c| non_escaping_ctors.contains(*c));
         let body_ctor_aliases = ctor_cls.and_then(|_| ctor_aliases.get(&bi));
         if let Some(es) = body.env_shape {
@@ -2909,14 +5357,16 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                 match &st.kind {
                     StmtKind::Assign(p, rv) => {
                         note_place_ref(body, p, reps, &mut live_envs, &mut live_cell_tys);
-                        record_write(
-                            a,
-                            p,
-                            !is_null_or_undef(rv),
-                            &mut written_class_fields,
-                            &mut written_class_rest,
-                            &mut raw_shape_rest,
-                        );
+                        if !is_class_rest_body {
+                            record_write(
+                                a,
+                                p,
+                                !is_null_or_undef(rv),
+                                &mut written_class_fields,
+                                &mut written_class_rest,
+                                &mut raw_shape_rest,
+                            );
+                        }
                         if let Place::Field { base, owner, .. } = p {
                             match owner {
                                 FieldOwner::Shape(s) => {
@@ -2950,7 +5400,11 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                                                 .is_some_and(|al| al.contains(base))
                                     });
                                     let is_inlined_init = init_writes.stmts.contains(&(bi, bb, si));
-                                    if !is_ctor_self_write && !is_inlined_init {
+                                    if !is_eset_body
+                                        && !is_class_rest_body
+                                        && !is_ctor_self_write
+                                        && !is_inlined_init
+                                    {
                                         mutated_classes_outside_ctor.insert(c.clone());
                                     }
                                 }
@@ -3011,14 +5465,16 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
             match &block.term {
                 Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => {
                     note_place_ref(body, p, reps, &mut live_envs, &mut live_cell_tys);
-                    record_write(
-                        a,
-                        p,
-                        true,
-                        &mut written_class_fields,
-                        &mut written_class_rest,
-                        &mut raw_shape_rest,
-                    );
+                    if !is_class_rest_body {
+                        record_write(
+                            a,
+                            p,
+                            true,
+                            &mut written_class_fields,
+                            &mut written_class_rest,
+                            &mut raw_shape_rest,
+                        );
+                    }
                     if let Place::Field { base, owner, .. } = p {
                         match owner {
                             FieldOwner::Shape(s) => {
@@ -3052,7 +5508,11 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                                             .is_some_and(|al| al.contains(base))
                                 });
                                 let is_inlined_init = init_writes.terms.contains(&(bi, bb));
-                                if !is_ctor_self_write && !is_inlined_init {
+                                if !is_eset_body
+                                    && !is_class_rest_body
+                                    && !is_ctor_self_write
+                                    && !is_inlined_init
+                                {
                                     mutated_classes_outside_ctor.insert(c.clone());
                                 }
                             }
@@ -3087,6 +5547,19 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
             direct_children.entry(base.to_string()).or_default().push(k.clone());
         }
     }
+
+    // Refine dynamic class writes through synthesized `ts.class.eset.<C>` and
+    // `ts.class.rest.<N>` helpers before propagating `written_class_rest` and
+    // class mutability across deferred families and inheritance chains.
+    collect_dynamic_class_mutations(
+        a,
+        bodies,
+        witnesses,
+        receivers,
+        &direct_children,
+        &mut written_class_rest,
+        &mut mutated_classes_outside_ctor,
+    );
 
     // A deferred downcast target can hold a base or sibling at runtime, so a
     // write through it can land on any live member of its hierarchy.
@@ -3641,7 +6114,7 @@ pub fn analyse(
     }
 
     let reps = crate::mir::env_representatives(envs);
-    let facts = collect_mir_facts(a, bodies, &reps);
+    let facts = collect_mir_facts(a, bodies, &reps, witnesses, &receivers);
     let ctx = AnalyseCtx {
         a,
         bodies,
@@ -4131,5 +6604,456 @@ mod tests {
         assert!(cyclic_nodes(&edges).iter().all(|cyclic| !cyclic));
         edges[n - 1].push(0);
         assert!(cyclic_nodes(&edges).iter().all(|cyclic| *cyclic));
+    }
+
+    #[test]
+    fn eset_does_not_poison_immutable_class_on_disjoint_target_or_key() {
+        use super::*;
+        use crate::ty::Repr;
+        use oxc_span::Span;
+
+        let span = Span::default();
+        // Synthesized `ts.class.eset.ExitPrim`: writes field 0 iff key == Str(10).
+        let mut eset = Body::new("ts.class.eset.ExitPrim".into(), (Ty::Bool, Repr::Int));
+        let obj = eset.new_local(Ty::Class("ExitPrim".into()), Repr::F64, None);
+        let key = eset.new_local(Ty::Str, Repr::F64, None);
+        let val = eset.new_local(Ty::Unknown, Repr::F64, None);
+        let same = eset.new_local(Ty::Bool, Repr::Int, None);
+        eset.params.extend([obj, key, val]);
+        let bb0 = eset.new_block();
+        let bb_hit = eset.new_block();
+        let bb_miss = eset.new_block();
+        eset.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(same),
+                RValue::Call {
+                    func: Callee::Runtime("ts_str_eq"),
+                    args: vec![Operand::Copy(Place::Local(key)), Operand::Const(Const::Str(10))],
+                },
+            ),
+            span,
+        ));
+        eset.blocks[bb0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(same)), then: bb_hit, else_: bb_miss };
+        eset.blocks[bb_hit as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: obj, index: 0, owner: FieldOwner::Class("ExitPrim".into()) },
+                RValue::Use(Operand::Copy(Place::Local(val))),
+            ),
+            span,
+        ));
+        eset.blocks[bb_hit as usize].term = Term::Return(Some(Operand::Const(Const::Bool(true))));
+        eset.blocks[bb_miss as usize].term =
+            Term::Return(Some(Operand::Const(Const::Bool(false))));
+
+        // Entry calls `ts.unknown.set` with:
+        //  (1) `Error` target + dynamic key (disjoint target)
+        //  (2) `unknown` target + Str(20) (disjoint key)
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let err_raw = main.new_local(Ty::Class("Error".into()), Repr::F64, None);
+        let err_unk = main.new_local(Ty::Unknown, Repr::F64, None);
+        let dyn_key = main.new_local(Ty::Str, Repr::F64, None);
+        let unk_recv = main.new_local(Ty::Unknown, Repr::F64, None);
+        let unk_val = main.new_local(Ty::Unknown, Repr::F64, None);
+        let m0 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(err_unk),
+                    RValue::SumNew {
+                        tag: 1,
+                        slot: crate::ty::SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(err_raw)),
+                        desc: Some(Ty::Class("Error".into())),
+                        on_stack: false,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(dyn_key),
+                    RValue::Call { func: Callee::Runtime("ts_str_empty"), args: vec![] },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unknown.set".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(err_unk)),
+                        Operand::Copy(Place::Local(dyn_key)),
+                        Operand::Copy(Place::Local(unk_val)),
+                    ],
+                }),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(unk_recv),
+                    RValue::Call { func: Callee::Runtime("ts_global_this"), args: vec![] },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unknown.set".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(unk_recv)),
+                        Operand::Const(Const::Str(20)),
+                        Operand::Copy(Place::Local(unk_val)),
+                    ],
+                }),
+                span,
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Return(None);
+
+        let a = Analysis::default();
+        let bodies = vec![eset.clone(), main];
+        let witnesses = std::collections::BTreeMap::new();
+        let receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+        let direct_children: HashMap<String, Vec<String>> = HashMap::default();
+        let mut written_rest: HashSet<String> = HashSet::default();
+        let mut mutated: HashSet<String> = HashSet::default();
+        collect_dynamic_class_mutations(
+            &a,
+            &bodies,
+            &witnesses,
+            &receivers,
+            &direct_children,
+            &mut written_rest,
+            &mut mutated,
+        );
+        assert!(!mutated.contains("ExitPrim"));
+
+        // Now add a call with `unknown` target + matching key Str(10): MUST mark `ExitPrim`.
+        let mut mut_main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        mut_main.is_entry = true;
+        let r = mut_main.new_local(Ty::Unknown, Repr::F64, None);
+        let v = mut_main.new_local(Ty::Unknown, Repr::F64, None);
+        let b0 = mut_main.new_block();
+        mut_main.blocks[b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(r),
+                    RValue::Call { func: Callee::Runtime("ts_global_this"), args: vec![] },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unknown.set".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(r)),
+                        Operand::Const(Const::Str(10)),
+                        Operand::Copy(Place::Local(v)),
+                    ],
+                }),
+                span,
+            ),
+        ]);
+        mut_main.blocks[b0 as usize].term = Term::Return(None);
+
+        let bodies2 = vec![eset, mut_main];
+        let mut written_rest2: HashSet<String> = HashSet::default();
+        let mut mutated2: HashSet<String> = HashSet::default();
+        collect_dynamic_class_mutations(
+            &a,
+            &bodies2,
+            &witnesses,
+            &receivers,
+            &direct_children,
+            &mut written_rest2,
+            &mut mutated2,
+        );
+        assert!(mutated2.contains("ExitPrim"));
+    }
+
+    #[test]
+    fn rest_opener_and_ts_user_fn_do_not_poison_immutable_open_class() {
+        use super::*;
+        use crate::ty::Repr;
+        use oxc_span::Span;
+
+        let span = Span::default();
+        // `ts.class.eset.ExitOpen`: writes field 0 iff key == Str(10).
+        let mut eset = Body::new("ts.class.eset.ExitOpen".into(), (Ty::Bool, Repr::Int));
+        let obj = eset.new_local(Ty::Class("ExitOpen".into()), Repr::F64, None);
+        let key = eset.new_local(Ty::Str, Repr::F64, None);
+        let val = eset.new_local(Ty::Unknown, Repr::F64, None);
+        let same = eset.new_local(Ty::Bool, Repr::Int, None);
+        eset.params.extend([obj, key, val]);
+        let bb0 = eset.new_block();
+        let bb_hit = eset.new_block();
+        let bb_miss = eset.new_block();
+        eset.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(same),
+                RValue::Call {
+                    func: Callee::Runtime("ts_str_eq"),
+                    args: vec![Operand::Copy(Place::Local(key)), Operand::Const(Const::Str(10))],
+                },
+            ),
+            span,
+        ));
+        eset.blocks[bb0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(same)), then: bb_hit, else_: bb_miss };
+        eset.blocks[bb_hit as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: obj, index: 0, owner: FieldOwner::Class("ExitOpen".into()) },
+                RValue::Use(Operand::Copy(Place::Local(val))),
+            ),
+            span,
+        ));
+        eset.blocks[bb_hit as usize].term = Term::Return(Some(Operand::Const(Const::Bool(true))));
+        eset.blocks[bb_miss as usize].term =
+            Term::Return(Some(Operand::Const(Const::Bool(false))));
+
+        // `ts.class.rest.0`: writes rest slot (index 1) of `ExitOpen`.
+        let mut rest = Body::new("ts.class.rest.0".into(), (crate::infer::rest_ty(), Repr::F64));
+        let r_obj = rest.new_local(Ty::Class("ExitOpen".into()), Repr::F64, None);
+        let r_val = rest.new_local(crate::infer::rest_ty(), Repr::F64, None);
+        rest.params.push(r_obj);
+        let rbb = rest.new_block();
+        rest.blocks[rbb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: r_obj, index: 1, owner: FieldOwner::Class("ExitOpen".into()) },
+                RValue::Use(Operand::Copy(Place::Local(r_val))),
+            ),
+            span,
+        ));
+        rest.blocks[rbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(r_val))));
+
+        // `ts.class.set.0`: calls `ts.class.eset.ExitOpen` then `ts.class.rest.0`.
+        let mut cset = Body::new("ts.class.set.0".into(), (Ty::Void, Repr::Int));
+        let cs_obj = cset.new_local(Ty::Class("ExitOpen".into()), Repr::F64, None);
+        let cs_key = cset.new_local(Ty::Str, Repr::F64, None);
+        let cs_val = cset.new_local(Ty::Unknown, Repr::F64, None);
+        cset.params.extend([cs_obj, cs_key, cs_val]);
+        let cbb = cset.new_block();
+        cset.blocks[cbb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.class.eset.ExitOpen".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(cs_obj)),
+                        Operand::Copy(Place::Local(cs_key)),
+                        Operand::Copy(Place::Local(cs_val)),
+                    ],
+                }),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.class.rest.0".into()),
+                    args: vec![Operand::Copy(Place::Local(cs_obj))],
+                }),
+                span,
+            ),
+        ]);
+        cset.blocks[cbb as usize].term = Term::Return(None);
+
+        // User function `ts.assignProperties(self: Unknown, src: Unknown)` calling
+        // `ts.assign.described(self, src)`. Its name starts with `ts.`, but its only
+        // caller passes `ErrSub`, so it must NOT poison `ExitOpen`.
+        let mut assign_props = Body::new("ts.assignProperties".into(), (Ty::Void, Repr::Int));
+        let ap_self = assign_props.new_local(Ty::Unknown, Repr::F64, None);
+        let ap_src = assign_props.new_local(Ty::Unknown, Repr::F64, None);
+        assign_props.params.extend([ap_self, ap_src]);
+        let apb = assign_props.new_block();
+        assign_props.blocks[apb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.assign.described".into()),
+                args: vec![
+                    Operand::Copy(Place::Local(ap_self)),
+                    Operand::Copy(Place::Local(ap_src)),
+                ],
+            }),
+            span,
+        ));
+        assign_props.blocks[apb as usize].term = Term::Return(None);
+
+        // `vt.set.0` calls `ts.class.rest.0`, owned only by `vt.1.ExitOpen`,
+        // which is only built inside `ts.unbox.view.0`.
+        let mut vt_set = Body::new("vt.set.0".into(), (Ty::Void, Repr::Int));
+        let vs_obj = vt_set.new_local(Ty::Class("ExitOpen".into()), Repr::F64, None);
+        vt_set.params.push(vs_obj);
+        let vsb = vt_set.new_block();
+        vt_set.blocks[vsb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.class.rest.0".into()),
+                args: vec![Operand::Copy(Place::Local(vs_obj))],
+            }),
+            span,
+        ));
+        vt_set.blocks[vsb as usize].term = Term::Return(None);
+
+        let mut unbox = Body::new("ts.unbox.view.0".into(), (Ty::Iface(1), Repr::F64));
+        let ub_in = unbox.new_local(Ty::Unknown, Repr::F64, None);
+        let ub_out = unbox.new_local(Ty::Iface(1), Repr::F64, None);
+        unbox.params.push(ub_in);
+        let ubb = unbox.new_block();
+        unbox.blocks[ubb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(ub_out),
+                RValue::IfaceNew {
+                    value: Operand::Copy(Place::Local(ub_in)),
+                    vtable: "vt.1.ExitOpen".into(),
+                    on_stack: false,
+                },
+            ),
+            span,
+        ));
+        unbox.blocks[ubb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(ub_out))));
+
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let err_raw = main.new_local(Ty::Class("ErrSub".into()), Repr::F64, None);
+        let err_unk = main.new_local(Ty::Unknown, Repr::F64, None);
+        let fn_proto = main.new_local(Ty::Unknown, Repr::F64, None);
+        let unk_val = main.new_local(Ty::Unknown, Repr::F64, None);
+        let m0 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(err_unk),
+                    RValue::SumNew {
+                        tag: 1,
+                        slot: crate::ty::SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(err_raw)),
+                        desc: Some(Ty::Class("ErrSub".into())),
+                        on_stack: false,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.assignProperties".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(err_unk)),
+                        Operand::Copy(Place::Local(unk_val)),
+                    ],
+                }),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(fn_proto),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_function_property_get"),
+                        args: vec![
+                            Operand::Copy(Place::Local(unk_val)),
+                            Operand::Const(Const::Str(20)),
+                            Operand::Const(Const::Int(1)),
+                        ],
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unknown.set".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(fn_proto)),
+                        Operand::Const(Const::Str(21)),
+                        Operand::Copy(Place::Local(unk_val)),
+                    ],
+                }),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unbox.view.0".into()),
+                    args: vec![Operand::Copy(Place::Local(err_unk))],
+                }),
+                span,
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Return(None);
+
+        let a = Analysis::default();
+        let mut witnesses = std::collections::BTreeMap::new();
+        witnesses.insert(
+            "vt.1.ExitOpen".to_string(),
+            WitnessTable {
+                view: Some(1),
+                receiver: Ty::Class("ExitOpen".into()),
+                value: None,
+                entries: vec![Some("vt.set.0".into())],
+                properties: Vec::new(),
+            },
+        );
+        let receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+        let direct_children: HashMap<String, Vec<String>> = HashMap::default();
+        let bodies = vec![
+            eset.clone(),
+            rest.clone(),
+            cset.clone(),
+            assign_props.clone(),
+            vt_set.clone(),
+            unbox.clone(),
+            main,
+        ];
+        let mut written_rest: HashSet<String> = HashSet::default();
+        let mut mutated: HashSet<String> = HashSet::default();
+        collect_dynamic_class_mutations(
+            &a,
+            &bodies,
+            &witnesses,
+            &receivers,
+            &direct_children,
+            &mut written_rest,
+            &mut mutated,
+        );
+        assert!(!written_rest.contains("ExitOpen"));
+        assert!(!mutated.contains("ExitOpen"));
+
+        // Passing `ExitOpen` into `ts.unbox.view.0` MUST mark `ExitOpen`'s rest slot written.
+        let mut hit_main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        hit_main.is_entry = true;
+        let eo_raw = hit_main.new_local(Ty::Class("ExitOpen".into()), Repr::F64, None);
+        let eo_unk = hit_main.new_local(Ty::Unknown, Repr::F64, None);
+        let hm0 = hit_main.new_block();
+        hit_main.blocks[hm0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(eo_unk),
+                    RValue::SumNew {
+                        tag: 1,
+                        slot: crate::ty::SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(eo_raw)),
+                        desc: Some(Ty::Class("ExitOpen".into())),
+                        on_stack: false,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unbox.view.0".into()),
+                    args: vec![Operand::Copy(Place::Local(eo_unk))],
+                }),
+                span,
+            ),
+        ]);
+        hit_main.blocks[hm0 as usize].term = Term::Return(None);
+
+        let bodies2 = vec![eset, rest, cset, assign_props, vt_set, unbox, hit_main];
+        let mut written_rest2: HashSet<String> = HashSet::default();
+        let mut mutated2: HashSet<String> = HashSet::default();
+        collect_dynamic_class_mutations(
+            &a,
+            &bodies2,
+            &witnesses,
+            &receivers,
+            &direct_children,
+            &mut written_rest2,
+            &mut mutated2,
+        );
+        assert!(written_rest2.contains("ExitOpen"));
+        assert!(mutated2.contains("ExitOpen"));
     }
 }

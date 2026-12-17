@@ -2300,12 +2300,34 @@ impl<'a> Builder<'a> {
     fn detachable_thunk(&mut self, cls: &str, member: &str, sig: &crate::infer::FnSig, env_shape: u32) -> R<String> {
         let func = format!("ts.{cls}.{}.detachable", crate::infer::symbolic(member));
         if self.bound_thunks.insert(func.clone()) {
-            let saved = self.swap_out();
-            let built = self.detachable_body(&func, cls, member, sig, env_shape);
-            self.swap_in(saved);
-            self.extra.push(built?);
+            if self.defer_witnesses {
+                self.defer_helper(DeferredHelper::DetachableThunk {
+                    name: func.clone(),
+                    cls: cls.to_string(),
+                    member: member.to_string(),
+                    sig: Box::new(sig.clone()),
+                    env_shape,
+                });
+                return Ok(func);
+            }
+            let built = self.build_detachable_body(&func, cls, member, sig, env_shape)?;
+            self.extra.push(built);
         }
         Ok(func)
+    }
+
+    pub(in crate::build) fn build_detachable_body(
+        &mut self,
+        func: &str,
+        cls: &str,
+        member: &str,
+        sig: &crate::infer::FnSig,
+        env_shape: u32,
+    ) -> R<Body> {
+        let saved = self.swap_out();
+        let built = self.detachable_body(func, cls, member, sig, env_shape);
+        self.swap_in(saved);
+        built
     }
 
     fn detachable_body(&mut self, func: &str, cls: &str, member: &str, sig: &crate::infer::FnSig, env_shape: u32) -> R<Body> {
@@ -2352,6 +2374,11 @@ impl<'a> Builder<'a> {
         let mut arms: Vec<(Const, BlockId, String)> = Vec::new();
         for candidate in self.a.class_order.clone() {
             if !self.a.instantiated.contains(&candidate) || !crate::infer::Infer::derives_from(self.a, &candidate, cls) {
+                continue;
+            }
+            if let Some(ref live_classes) = self.live_classes_filter
+                && !live_classes.contains(&candidate)
+            {
                 continue;
             }
             let Some(chosen) = self.a.slot_sig(&candidate, &slot) else { continue };
@@ -2929,17 +2956,20 @@ impl<'a> Builder<'a> {
         live_shapes: &HashSet<u32>,
         live_classes: &HashSet<String>,
         live_ifaces: &HashSet<u32>,
+        newly_live_tables: &mut Vec<String>,
     ) -> bool {
         let mut changed = false;
         let absent = crate::mir::absent_witness(view);
         if !self.witnesses.contains_key(&absent) {
             self.ensure_witness_table(&absent, &Ty::Undef, view);
+            newly_live_tables.push(absent.trim_start_matches('@').to_string());
             changed = true;
         }
         if self.a.shapes.get(view as usize).is_some_and(|s| s.index_value.is_none()) {
             let rec = crate::mir::record_witness(view);
             if !self.witnesses.contains_key(&rec) {
                 self.ensure_witness_table(&rec, &Ty::Dict(Arc::new(Ty::Unknown)), view);
+                newly_live_tables.push(rec.trim_start_matches('@').to_string());
                 changed = true;
             }
         }
@@ -3016,13 +3046,19 @@ impl<'a> Builder<'a> {
         let mut new_arms = Vec::new();
         for (is_view, id, ty) in candidates {
             let symbol = format!("vt.{}.{}", view, crate::ty::sanitise_ty(&format!("{}", ty.inner())));
+            let mut added_live = false;
             if !self.witnesses.contains_key(&symbol) {
                 self.ensure_witness_table(&symbol, &ty, view);
+                added_live = true;
                 changed = true;
             }
             if !existing.contains(&symbol) {
-                new_arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
+                added_live = true;
+                new_arms.push(crate::mir::ViewArm { is_view, id, table: symbol.clone() });
                 changed = true;
+            }
+            if added_live {
+                newly_live_tables.push(symbol.trim_start_matches('@').to_string());
             }
         }
         if !new_arms.is_empty() {
@@ -3041,6 +3077,7 @@ impl<'a> Builder<'a> {
         to: u32,
         fallback: &str,
         live_bodies: &HashSet<String>,
+        newly_live_tables: &mut Vec<String>,
     ) -> bool {
         let fits = |me: &Self, t: &Ty, to: u32| {
             let wanted = &me.a.shapes[to as usize];
@@ -3086,6 +3123,10 @@ impl<'a> Builder<'a> {
             }
         };
         let mut changed = false;
+        let fb_bare = fallback.trim_start_matches('@');
+        if !live_bodies.contains(fb_bare) && self.witnesses.contains_key(fb_bare) {
+            newly_live_tables.push(fb_bare.to_string());
+        }
         let existing: HashSet<(String, String)> = self
             .recasts
             .get(&(from, to))
@@ -3101,14 +3142,20 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
+            let mut added_live = false;
             if !self.witnesses.contains_key(&target) {
                 self.ensure_witness_table(&target, &receiver, to);
+                added_live = true;
                 changed = true;
             }
-            let pair = (symbol, target);
+            let pair = (symbol, target.clone());
             if !existing.contains(&pair) {
+                added_live = true;
                 new_arms.push(pair);
                 changed = true;
+            }
+            if added_live {
+                newly_live_tables.push(target.trim_start_matches('@').to_string());
             }
         }
         let entry = self
