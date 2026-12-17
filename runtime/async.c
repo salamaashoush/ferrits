@@ -3612,42 +3612,59 @@ void ts_next_tick(void *closure) { tick_push(callback_task(closure)); }
 // scheduler when the promise it waits on settles; a generator is driven by
 // whoever calls `next()`, one value at a time, and may never end.
 
+#define TS_GEN_YIELDED     (1u << 0) // set by ts_gen_yield, cleared before each entry
+#define TS_GEN_DONE        (1u << 1)
+#define TS_GEN_STARTED     (1u << 2)
+#define TS_GEN_RETURNED    (1u << 3) // set by ts_gen_return: `value` is what the body returned
+#define TS_GEN_FAILED      (1u << 4)
+#define TS_GEN_HAS_PENDING (1u << 5)
+#define TS_GEN_THROWING    (1u << 6)
+#define TS_GEN_CLOSING     (1u << 7)
+#define TS_GEN_VALUE_DUP   (1u << 8) // cached `value_ops && value_ops->dup`
+#define TS_GEN_VALUE_DROP  (1u << 9) // cached `value_ops && value_ops->drop`
+
 typedef struct TsGen {
+  // Cache line 0 (64 bytes): everything touched on a hot turn.
   int32_t rc;
   int32_t kind;
   void (*resume)(void *);
   void *frame;
-  void (*drop_frame)(void *);
   // The value the last `yield` handed over, as raw bits, and how to count it,
   // from the yielded type. Once the body has returned a value it is that
   // value and its type's operations instead, until the step reporting the end
   // has been read.
   uint64_t value;
-  const TsElemOps *value_ops;
   // What `next(v)` sent, which the `yield` it resumes reads, tagged with the
   // operations of the type the caller sent it as. The body takes it during
   // that resumption or it is released when the resumption ends.
   uint64_t sent;
   const TsElemOps *sent_ops;
-  int32_t yielded;  // set by ts_gen_yield, cleared before each entry
-  int32_t returned; // set by ts_gen_return: `value` is what the body returned
-  int32_t done;
-  int32_t started;
-  int32_t closing;
-  int32_t failed;
+  // Cached `{ done, value }` step object (`iter_step_shape`) for Perceus
+  // in-place reuse across consecutive generator turns when the caller did not
+  // retain the previous step (`rc == 1`). Always NULL once `TS_GEN_DONE` is set.
+  void *step_cache;
+  uint32_t flags;
+  uint32_t pad_;
+  // Cache line 1: cold / teardown / abnormal-completion fields.
+  const TsElemOps *value_ops;
+  void (*drop_frame)(void *);
   // What `return(v)` or `throw(e)` handed over, held for the resumption it
   // asks for: the value the step reports where the body leaves without a
   // `return` of its own, or the error its `yield` throws.
   uint64_t pending;
   const TsElemOps *pending_ops;
-  int32_t has_pending;
-  int32_t throwing;
-  // Cached `{ done, value }` step object (`iter_step_shape`) for Perceus
-  // in-place reuse across consecutive generator turns when the caller did not
-  // retain the previous step (`rc == 1`).
-  void *step_cache;
   const TsElemOps *step_cache_ops;
 } TsGen;
+
+static inline void gen_set_value_ops(TsGen *g, const TsElemOps *ops) {
+  g->value_ops = ops;
+  uint32_t f = g->flags & ~(TS_GEN_VALUE_DUP | TS_GEN_VALUE_DROP);
+  if (ops) {
+    if (ops->dup) f |= TS_GEN_VALUE_DUP;
+    if (ops->drop) f |= TS_GEN_VALUE_DROP;
+  }
+  g->flags = f;
+}
 
 void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
                  const TsElemOps *value_ops) {
@@ -3658,30 +3675,54 @@ void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *)
   g->resume = resume;
   g->frame = frame;
   g->drop_frame = drop_frame;
-  g->value_ops = value_ops;
+  gen_set_value_ops(g, value_ops);
   return g;
 }
 
 static void gen_release_bits(uint64_t *bits, const TsElemOps *ops) {
-  if (!ops || !ops->drop || !*bits) {
-    *bits = 0;
-    return;
-  }
-  void *v;
-  memcpy(&v, bits, sizeof v);
-  ops->drop(v);
+  uint64_t raw = *bits;
+  if (!raw) return;
   *bits = 0;
+  if (!ops || !ops->drop) return;
+  void *v;
+  memcpy(&v, &raw, sizeof v);
+  ops->drop(v);
+}
+
+__attribute__((noinline))
+static void gen_drop_value(TsGen *g) {
+  uint64_t raw = g->value;
+  g->value = 0;
+  void *v;
+  memcpy(&v, &raw, sizeof v);
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK) && TSI_NUM_INLINE
+  if (g->value_ops->any == TSI_ANY_UNKNOWN && (intptr_t)v <= 0) return;
+#endif
+  g->value_ops->drop(v);
 }
 
 // What the generator is still holding from its last `yield` or its `return`.
 static void gen_release_value(TsGen *g) {
-  gen_release_bits(&g->value, g->value_ops);
-  g->returned = 0;
+  uint64_t raw = g->value;
+  g->flags &= ~TS_GEN_RETURNED;
+  if (!raw) return;
+  if (g->flags & TS_GEN_VALUE_DROP) {
+    gen_drop_value(g);
+    return;
+  }
+  g->value = 0;
 }
 
 static void gen_release_sent(TsGen *g) {
-  gen_release_bits(&g->sent, g->sent_ops);
+  uint64_t raw = g->sent;
+  const TsElemOps *ops = g->sent_ops;
+  g->sent = 0;
   g->sent_ops = NULL;
+  if (raw && ops && ops->drop) {
+    void *v;
+    memcpy(&v, &raw, sizeof v);
+    ops->drop(v);
+  }
 }
 
 static void gen_release_step_cache(TsGen *g) {
@@ -3698,11 +3739,15 @@ static void gen_release_step_cache(TsGen *g) {
 // and `g->step_cache` is uniquely held by this cache (`rc == 1`), returning
 // an owned reference (`rc == 2`: 1 kept by cache, 1 handed to caller) so the
 // caller can overwrite `done` and `value` in place with zero allocation.
+//
+// Every path that sets `TS_GEN_DONE` releases `g->step_cache` to NULL and
+// `ts_gen_step_cache_set` refuses to cache once done, so `!p` also covers done.
 void *ts_gen_step_try_reuse(TsGen *g) {
-  if (!g || g->done || !g->step_cache) return NULL;
+  if (__builtin_expect(!g, 0)) return NULL;
   void *p = g->step_cache;
+  if (__builtin_expect(!p, 0)) return NULL;
   TsHeader *h = ts_header(p);
-  if (tsi_rc_read(&h->rc) != 1) return NULL;
+  if (__builtin_expect(tsi_rc_read(&h->rc) != 1, 0)) return NULL;
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   ts_obj_dup(p);
 #else
@@ -3714,7 +3759,10 @@ void *ts_gen_step_try_reuse(TsGen *g) {
 // Cache a freshly allocated `iter_step_shape` object on `g` for reuse on the
 // next turn. Releases any previously cached (escaped) step object.
 void ts_gen_step_cache_set(TsGen *g, void *step, const TsElemOps *ops) {
-  if (!g || g->done || !step || !ops || !ops->dup || !ops->drop) return;
+  if (__builtin_expect(!g || (g->flags & TS_GEN_DONE) || !step || !ops ||
+                           !ops->dup || !ops->drop,
+                       0))
+    return;
   if (g->step_cache == step) return;
   ops->dup(step);
   gen_release_step_cache(g);
@@ -3723,7 +3771,7 @@ void ts_gen_step_cache_set(TsGen *g, void *step, const TsElemOps *ops) {
 }
 
 void ts_gen_dup(TsGen *g) {
-  if (!g || g->rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(!g || g->rc == TS_RC_PERSISTENT, 0)) return;
 #ifdef TS_RC_CHECK
   if (g->rc < 0) rc_fail("dup of a generator whose count is already negative", g);
   if (g->kind != TS_OBJ_GEN)
@@ -3732,16 +3780,8 @@ void ts_gen_dup(TsGen *g) {
   g->rc++;
 }
 
-// A generator dropped part way through still owns everything its frame spilled
-// at the `yield` it stopped at, which is what releasing the frame lets go.
-void ts_gen_drop(TsGen *g) {
-  if (!g || g->rc == TS_RC_PERSISTENT) return;
-#ifdef TS_RC_CHECK
-  if (g->rc < 0) rc_fail("drop of a generator whose count is already negative", g);
-  if (g->kind != TS_OBJ_GEN)
-    rc_fail("drop of a generator with a corrupt kind, probably already freed", g);
-#endif
-  if (--g->rc > 0) return;
+__attribute__((noinline))
+static void gen_destroy(TsGen *g) {
   gen_release_value(g);
   gen_release_sent(g);
   gen_release_bits(&g->pending, g->pending_ops);
@@ -3751,57 +3791,92 @@ void ts_gen_drop(TsGen *g) {
   tsi_bump_free(g, sizeof(TsGen));
 }
 
+// A generator dropped part way through still owns everything its frame spilled
+// at the `yield` it stopped at, which is what releasing the frame lets go.
+void ts_gen_drop(TsGen *g) {
+  if (__builtin_expect(!g || g->rc == TS_RC_PERSISTENT, 0)) return;
+#ifdef TS_RC_CHECK
+  if (g->rc < 0) rc_fail("drop of a generator whose count is already negative", g);
+  if (g->kind != TS_OBJ_GEN)
+    rc_fail("drop of a generator with a corrupt kind, probably already freed", g);
+#endif
+  if (--g->rc > 0) return;
+  gen_destroy(g);
+}
+
 TS_ELEM_OPS(ts_elem_gen, TsGen, ts_gen_dup, ts_gen_drop);
 
-// Run to the next `yield`, or to the end. Answers whether a value came back.
-int32_t ts_gen_next(TsGen *g) {
-  TsLoop *lp = cur_loop();
+__attribute__((noinline, cold))
+static int32_t gen_next_done(TsGen *g) {
   if (!g) return 0;
-  // The previous turn's value has been read by now, and the generator is the
-  // only thing still holding it. A finished generator's steps carry nothing
-  // after the one that reported its end.
+  // A finished generator's steps carry nothing after the one that reported its
+  // end.
   gen_release_value(g);
-  if (g->done) {
-    gen_release_sent(g);
-    return 0;
-  }
-  TsGen *prev = lp->cur_gen;
-  lp->cur_gen = g;
-  g->yielded = 0;
-  g->started = 1;
-  g->resume(g->frame);
-  lp->cur_gen = prev;
+  gen_release_sent(g);
+  return 0;
+}
+
+__attribute__((noinline, cold))
+static int32_t gen_next_slow(TsGen *g) {
   // What was sent and not read is the caller's value nobody took.
   gen_release_sent(g);
-  if (g->has_pending && !g->throwing && !g->yielded && !g->returned) {
+  if ((g->flags & (TS_GEN_HAS_PENDING | TS_GEN_THROWING | TS_GEN_YIELDED |
+                   TS_GEN_RETURNED)) == TS_GEN_HAS_PENDING) {
     // A `return(v)` the body ran its `finally` blocks for and did not
     // override with a `return` of its own reports `v`.
     gen_release_value(g);
     g->value = g->pending;
-    g->value_ops = g->pending_ops;
+    gen_set_value_ops(g, g->pending_ops);
     g->pending = 0;
-    g->returned = 1;
+    g->flags |= TS_GEN_RETURNED;
   }
   gen_release_bits(&g->pending, g->pending_ops);
-  g->has_pending = 0;
-  g->throwing = 0;
-  if (!g->yielded) {
-    g->done = 1;
-    if (!g->returned) gen_release_value(g);
+  g->flags &= ~(TS_GEN_HAS_PENDING | TS_GEN_THROWING);
+  if (!(g->flags & TS_GEN_YIELDED)) {
+    g->flags |= TS_GEN_DONE;
+    if (!(g->flags & TS_GEN_RETURNED)) gen_release_value(g);
     gen_release_step_cache(g);
     // Nothing is live across the end of the body, so the frame can go now
     // rather than waiting for the last reference to the generator.
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
     g->frame = NULL;
   }
-  if (g->failed) ts_throw(tsi_exc, tsi_exc_ops);
-  return g->yielded;
+  if (g->flags & TS_GEN_FAILED) ts_throw(tsi_exc, tsi_exc_ops);
+  return (g->flags & TS_GEN_YIELDED) != 0;
 }
 
-// `next(v)`: what the `yield` it resumes evaluates to. The generator owns it
-// until that `yield` takes it.
-void ts_gen_send(TsGen *g, uint64_t bits, const TsElemOps *ops) {
-  if (!g || g->done) {
+// Run to the next `yield`, or to the end. Answers whether a value came back.
+int32_t ts_gen_next(TsGen *g) {
+  if (__builtin_expect(!g || (g->flags & TS_GEN_DONE), 0))
+    return gen_next_done(g);
+  // The previous turn's value has been read by now, and the generator is the
+  // only thing still holding it. When `TS_GEN_VALUE_DROP` is clear, every exit
+  // path either overwrites `g->value` (yield / return) or zeroes it in
+  // `gen_next_slow`.
+  uint32_t flags = g->flags;
+  g->flags = (flags & ~(TS_GEN_YIELDED | TS_GEN_RETURNED)) | TS_GEN_STARTED;
+  if (__builtin_expect((flags & TS_GEN_VALUE_DROP) && g->value != 0, 0))
+    gen_drop_value(g);
+  TsLoop *lp = cur_loop();
+  TsGen *prev = lp->cur_gen;
+  lp->cur_gen = g;
+  g->resume(g->frame);
+  lp->cur_gen = prev;
+  // Invariant: `g->pending != 0` implies `TS_GEN_HAS_PENDING` is set, so when
+  // only `TS_GEN_YIELDED` is set and `g->sent == 0`, clearing `g->sent_ops`
+  // completes the turn with no cold-path cleanup needed.
+  uint32_t post = g->flags & (TS_GEN_YIELDED | TS_GEN_HAS_PENDING |
+                              TS_GEN_THROWING | TS_GEN_FAILED);
+  if (__builtin_expect(((uint64_t)(post ^ TS_GEN_YIELDED) | g->sent) == 0, 1)) {
+    g->sent_ops = NULL;
+    return 1;
+  }
+  return gen_next_slow(g);
+}
+
+__attribute__((noinline, cold))
+static void gen_send_slow(TsGen *g, uint64_t bits, const TsElemOps *ops) {
+  if (!g || (g->flags & TS_GEN_DONE)) {
     gen_release_bits(&bits, ops);
     return;
   }
@@ -3810,11 +3885,23 @@ void ts_gen_send(TsGen *g, uint64_t bits, const TsElemOps *ops) {
   g->sent_ops = ops;
 }
 
+// `next(v)`: what the `yield` it resumes evaluates to. The generator owns it
+// until that `yield` takes it.
+void ts_gen_send(TsGen *g, uint64_t bits, const TsElemOps *ops) {
+  if (__builtin_expect(!g, 0) ||
+      __builtin_expect(((uint64_t)(g->flags & TS_GEN_DONE) | g->sent) != 0, 0)) {
+    gen_send_slow(g, bits, ops);
+    return;
+  }
+  g->sent = bits;
+  g->sent_ops = ops;
+}
+
 // The value the running generator was resumed with, handed to the `yield`
 // that reads it, which owns it from here. `undefined` where nothing was sent.
 uint64_t ts_gen_take_sent(void) {
   TsGen *g = cur_loop()->cur_gen;
-  if (!g) return 0;
+  if (__builtin_expect(!g, 0)) return 0;
   uint64_t bits = g->sent;
   g->sent = 0;
   return bits;
@@ -3823,14 +3910,15 @@ uint64_t ts_gen_take_sent(void) {
 // What the sent value was sent as, which the `yield` reading it converts from.
 const TsElemOps *ts_gen_sent_ops(void) {
   TsGen *g = cur_loop()->cur_gen;
-  return g ? g->sent_ops : NULL;
+  if (__builtin_expect(!g, 0)) return NULL;
+  return g->sent_ops;
 }
 
 // `yield*` passing on to the generator it delegates to what the running one
 // was resumed with.
 void ts_gen_forward_sent(TsGen *inner) {
   TsGen *g = cur_loop()->cur_gen;
-  if (!g || !inner) return;
+  if (__builtin_expect(!g || !inner, 0)) return;
   uint64_t bits = g->sent;
   const TsElemOps *ops = g->sent_ops;
   g->sent = 0;
@@ -3848,35 +3936,40 @@ void ts_gen_return(uint64_t bits, const TsElemOps *ops) {
   }
   gen_release_value(g);
   g->value = bits;
-  g->value_ops = ops;
-  g->returned = 1;
+  gen_set_value_ops(g, ops);
+  g->flags |= TS_GEN_RETURNED;
 }
 
 // Whether the step just taken ended on a value the body returned.
-int32_t ts_gen_returned(TsGen *g) { return g && g->returned; }
+int32_t ts_gen_returned(TsGen *g) {
+  return g != NULL && (g->flags & TS_GEN_RETURNED) != 0;
+}
 
 void ts_gen_reject_current(void) {
   TsGen *g = cur_loop()->cur_gen;
-  if (g) g->failed = 1;
+  if (g) g->flags |= TS_GEN_FAILED;
 }
 
 // As with a promise: the reference comes with the value, because the bits
 // carry nothing that would keep the generator alive until the caller has read
 // them.
 uint64_t ts_gen_value(TsGen *g) {
-  if (g->value_ops && g->value_ops->dup && g->value) {
+  uint64_t v = g->value;
+  if ((g->flags & TS_GEN_VALUE_DUP) && v) {
     void *raw;
-    memcpy(&raw, &g->value, sizeof raw);
+    memcpy(&raw, &v, sizeof raw);
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK) && TSI_NUM_INLINE
+    if (g->value_ops->any == TSI_ANY_UNKNOWN && (intptr_t)raw <= 0) return v;
+#endif
     g->value_ops->dup(raw);
   }
-  return g->value;
+  return v;
 }
 
 // Transfer ownership of the last yielded or returned value directly out of
 // `g`, avoiding a dup/drop pair across consecutive generator turns. Zeroing
-// `g->value` makes the subsequent `gen_release_value` in `ts_gen_next` or
-// `ts_gen_drop` skip calling `g->value_ops->drop` (`gen_release_bits` is a
-// no-op when `*bits == 0`).
+// `g->value` makes the subsequent value release in `ts_gen_next` or
+// `ts_gen_drop` skip calling `g->value_ops->drop`.
 uint64_t ts_gen_take_value(TsGen *g) {
   uint64_t v = g->value;
   g->value = 0;
@@ -3888,13 +3981,13 @@ const TsElemOps *ts_gen_value_ops(const TsGen *g) {
 }
 
 void ts_gen_yield(uint64_t bits) {
-  TsLoop *lp = cur_loop();
-  if (!lp->cur_gen) return;
-  lp->cur_gen->value = bits;
-  lp->cur_gen->yielded = 1;
+  TsGen *g = cur_loop()->cur_gen;
+  if (__builtin_expect(!g, 0)) return;
+  g->value = bits;
+  g->flags |= TS_GEN_YIELDED;
 }
 
-int32_t ts_gen_done(TsGen *g) { return g->done; }
+int32_t ts_gen_done(TsGen *g) { return (g->flags & TS_GEN_DONE) != 0; }
 
 // A generator over a builtin's iterator, which is what an array, a `Set` or a
 // `Map` is held as where the program declared an `Iterable<T>` or an
@@ -3909,7 +4002,7 @@ typedef struct GenOverIter {
 static void gen_over_iter_resume(void *frame) {
   GenOverIter *f = frame;
   void *slot = ts_iter_next_slot(f->it);
-  if (!slot) return;
+  if (__builtin_expect(!slot, 0)) return;
   TsGen *g = cur_loop()->cur_gen;
   uint64_t bits = 0;
   memcpy(&bits, slot, (size_t)tsi_iter_slot_width(f->it));
@@ -3918,10 +4011,11 @@ static void gen_over_iter_resume(void *frame) {
     memcpy(&n, &bits, sizeof n);
     double d = (double)n;
     memcpy(&bits, &d, sizeof bits);
-  } else if (g->value_ops && g->value_ops->dup && bits) {
+  } else if ((g->flags & TS_GEN_VALUE_DUP) && bits) {
     g->value_ops->dup(tsi_word_ptr(bits));
   }
-  ts_gen_yield(bits);
+  g->value = bits;
+  g->flags |= TS_GEN_YIELDED;
 }
 
 static void gen_over_iter_drop(void *frame) {
@@ -3946,17 +4040,15 @@ void *ts_gen_over_iter(TsIter *it, const TsElemOps *ops, int32_t widen) {
 // `finally` blocks, or to throw there, where it may catch it. One that has not
 // started, or has finished, is done at once: a return reports `v` and a throw
 // reaches the caller. Answers what `ts_gen_next` does, whether it yielded.
-static void gen_over_iter_resume(void *frame);
-
 int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops) {
   if (!g) return 0;
   if (g->resume == gen_over_iter_resume) {
     gen_release_bits(&bits, ops);
     tsi_throw_named("TypeError", how == 1 ? "iterator.return is not a function" : "iterator.throw is not a function");
   }
-  if (g->done || !g->started) {
-    if (!g->done) {
-      g->done = 1;
+  if ((g->flags & TS_GEN_DONE) || !(g->flags & TS_GEN_STARTED)) {
+    if (!(g->flags & TS_GEN_DONE)) {
+      g->flags |= TS_GEN_DONE;
       gen_release_step_cache(g);
       if (g->frame && g->drop_frame) g->drop_frame(g->frame);
       g->frame = NULL;
@@ -3968,16 +4060,14 @@ int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops
       ts_throw(err, ops);
     }
     g->value = bits;
-    g->value_ops = ops;
-    g->returned = 1;
+    gen_set_value_ops(g, ops);
+    g->flags |= TS_GEN_RETURNED;
     return 0;
   }
   gen_release_bits(&g->pending, g->pending_ops);
   g->pending = bits;
   g->pending_ops = ops;
-  g->has_pending = 1;
-  if (how == 2) g->throwing = 1;
-  else g->closing = 1;
+  g->flags |= TS_GEN_HAS_PENDING | (how == 2 ? TS_GEN_THROWING : TS_GEN_CLOSING);
   return ts_gen_next(g);
 }
 
@@ -3990,8 +4080,7 @@ int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops
   const TsElemOps *ops = g->pending_ops;
   g->pending = 0;
   g->pending_ops = NULL;
-  g->has_pending = 0;
-  g->throwing = 0;
+  g->flags &= ~(TS_GEN_HAS_PENDING | TS_GEN_THROWING);
   ts_throw(err, ops);
 }
 
@@ -4000,42 +4089,43 @@ int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops
 // no `yield` to throw at, so it is thrown here.
 void ts_gen_forward_throw(TsGen *inner) {
   TsGen *g = cur_loop()->cur_gen;
-  if (!inner || inner->done || !inner->started) ts_gen_throw_pending();
+  if (!inner || (inner->flags & TS_GEN_DONE) || !(inner->flags & TS_GEN_STARTED))
+    ts_gen_throw_pending();
   gen_release_bits(&inner->pending, inner->pending_ops);
   inner->pending = g->pending;
   inner->pending_ops = g->pending_ops;
-  inner->has_pending = 1;
-  inner->throwing = 1;
+  inner->flags |= TS_GEN_HAS_PENDING | TS_GEN_THROWING;
   g->pending = 0;
   g->pending_ops = NULL;
-  g->has_pending = 0;
-  g->throwing = 0;
+  g->flags &= ~(TS_GEN_HAS_PENDING | TS_GEN_THROWING);
 }
 
 int32_t ts_gen_throwing(void) {
   TsGen *g = cur_loop()->cur_gen;
-  return g && g->throwing;
+  if (__builtin_expect(!g, 0)) return 0;
+  return (g->flags & TS_GEN_THROWING) != 0;
 }
 
 int32_t ts_gen_take_close(void) {
   TsGen *g = cur_loop()->cur_gen;
-  if (!g) return 0;
-  int32_t closing = g->closing;
-  g->closing = 0;
-  return closing;
+  if (__builtin_expect(!g, 0)) return 0;
+  uint32_t flags = g->flags;
+  if (__builtin_expect((flags & TS_GEN_CLOSING) == 0, 1)) return 0;
+  g->flags = flags & ~TS_GEN_CLOSING;
+  return 1;
 }
 
 void ts_gen_close(void *value) {
   TsGen *g = value;
-  if (!g || g->done) return;
-  if (!g->started) {
-    g->done = 1;
+  if (!g || (g->flags & TS_GEN_DONE)) return;
+  if (!(g->flags & TS_GEN_STARTED)) {
+    g->flags |= TS_GEN_DONE;
     gen_release_step_cache(g);
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
     g->frame = NULL;
     return;
   }
-  g->closing = 1;
+  g->flags |= TS_GEN_CLOSING;
   ts_gen_next(g);
 }
 
@@ -5033,12 +5123,12 @@ int32_t ts_agen_throwing(void) {
 // finished has none to throw at, so it is thrown here.
 void ts_agen_forward_throw(TsGen *inner) {
   TsAsyncGen *g = cur_agen_of(cur_loop()->cur_task);
-  if (!inner || inner->done || !inner->started) ts_agen_throw_pending();
+  if (!inner || (inner->flags & TS_GEN_DONE) || !(inner->flags & TS_GEN_STARTED))
+    ts_agen_throw_pending();
   gen_release_bits(&inner->pending, inner->pending_ops);
   inner->pending = g->pending;
   inner->pending_ops = g->pending_ops;
-  inner->has_pending = 1;
-  inner->throwing = 1;
+  inner->flags |= TS_GEN_HAS_PENDING | TS_GEN_THROWING;
   g->pending = 0;
   g->pending_ops = NULL;
   g->throwing = 0;

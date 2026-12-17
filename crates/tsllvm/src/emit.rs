@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -298,6 +298,18 @@ struct DescSwitchLutPlan {
     ity: &'static str,
 }
 
+/// Whole-body plan for borrowed `FieldUnknownDup` `@ts.dgic` calls whose
+/// result is dropped on every exit of a dominated, acyclic, pure forward region.
+#[derive(Default)]
+struct BodyBorrowedDgicPlan {
+    /// `(def_bb, def_si) -> entry-block alloca i1 slot name` (e.g. `"%dgic.own.0"`).
+    defs: HashMap<(BlockId, usize), String>,
+    /// `(drop_bb, drop_si) -> entry-block alloca i1 slot name`.
+    drops: HashMap<(BlockId, usize), String>,
+    /// Entry-block `alloca i1` slot names to emit in `entry`.
+    slots: Vec<String>,
+}
+
 /// Strategy for mapping a union member's layout ID to its discriminant string literal.
 enum UnionTagLookup {
     Empty,
@@ -523,14 +535,18 @@ pub struct Emitter<'a> {
     active_call_key_ic: Option<CallKeyIcCtx>,
     /// `TSI_UNK_DESC` tag cached for self-certifying view-unbox and unknown-sum ICs.
     ic_desc_tag: u8,
-    /// Bare `ts.unbox.view.<N>` helpers eligible for per-call-site 1-slot ICs.
-    view_unbox_ic_targets: Arc<HashSet<String>>,
+    /// Bare `ts.unbox.view.<N>` helpers eligible for per-call-site 2-slot ICs,
+    /// mapping bare helper name -> whether the body inspects per-instance
+    /// prototypes (requiring `chk_proto` in `@ts.uvic.fill`).
+    view_unbox_ic_targets: Arc<HashMap<String, bool>>,
     /// `ts.unknown.sum.*` helpers eligible for per-call-site 2-slot ICs,
     /// mapping bare helper name -> whether the body inspects per-instance
     /// prototypes (requiring `chk_proto` in `@ts.usic.fill`).
     unknown_sum_ic_targets: Arc<HashMap<String, bool>>,
     /// Whether any emitted IC referenced `@ts.uvic.fill`.
     used_uvic_fill: bool,
+    /// Whether any emitted IC referenced `@ts.uvic.fill.plain`.
+    used_uvic_fill_plain: bool,
     /// Whether any emitted IC referenced `@ts.usic.fill`.
     used_usic_fill: bool,
     /// Whether any emitted IC referenced `@ts.usic.fill.plain`.
@@ -879,9 +895,10 @@ impl<'a> Emitter<'a> {
             used_ckic_fill: false,
             active_call_key_ic: None,
             ic_desc_tag: 0,
-            view_unbox_ic_targets: Arc::new(HashSet::default()),
+            view_unbox_ic_targets: Arc::new(HashMap::default()),
             unknown_sum_ic_targets: Arc::new(HashMap::default()),
             used_uvic_fill: false,
+            used_uvic_fill_plain: false,
             used_usic_fill: false,
             used_usic_fill_plain: false,
             ic_consume_input: None,
@@ -1826,7 +1843,10 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.emit_ckic_fill_helper());
         }
         if self.used_uvic_fill {
-            m.push_str(&self.emit_uvic_fill_helper());
+            m.push_str(&self.emit_uvic_fill_helper(true));
+        }
+        if self.used_uvic_fill_plain {
+            m.push_str(&self.emit_uvic_fill_helper(false));
         }
         if self.used_usic_fill {
             m.push_str(&self.emit_usic_fill_helper(true));
@@ -2954,6 +2974,7 @@ impl<'a> Emitter<'a> {
             view_unbox_ic_targets: Arc::clone(&self.view_unbox_ic_targets),
             unknown_sum_ic_targets: Arc::clone(&self.unknown_sum_ic_targets),
             used_uvic_fill: false,
+            used_uvic_fill_plain: false,
             used_usic_fill: false,
             used_usic_fill_plain: false,
             ic_consume_input: None,
@@ -3100,6 +3121,7 @@ impl<'a> Emitter<'a> {
         self.used_fn_prop_epoch |= w.used_fn_prop_epoch;
         self.used_ckic_fill |= w.used_ckic_fill;
         self.used_uvic_fill |= w.used_uvic_fill;
+        self.used_uvic_fill_plain |= w.used_uvic_fill_plain;
         self.used_usic_fill |= w.used_usic_fill;
         self.used_usic_fill_plain |= w.used_usic_fill_plain;
         for i in 0..4 {
@@ -3519,6 +3541,22 @@ impl<'a> Emitter<'a> {
         } else {
             false
         };
+        let block_allow_prop_ic: Vec<bool> = (0..b.blocks.len())
+            .map(|i| {
+                let id = i as BlockId;
+                !b.cold
+                    && !b.lazy_init
+                    && !pads.contains(&id)
+                    && can_return[i]
+                    && !((entry_init || large_ctor || large_body) && !in_loop[i])
+                    && (!b.small || in_loop[i])
+            })
+            .collect();
+        let borrowed_dgic =
+            self.plan_body_borrowed_dgics(b, &reachable, &pads, &block_allow_prop_ic);
+        for slot in &borrowed_dgic.slots {
+            let _ = writeln!(entry, "  {slot} = alloca i1");
+        }
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -3556,26 +3594,22 @@ impl<'a> Emitter<'a> {
                 && can_return[i]
                 && !((large_ctor || large_body) && !in_loop[i])
                 && (!b.small || b.blocks.len() <= 12);
-            self.allow_prop_ic = !b.cold
-                && !b.lazy_init
-                && !pads.contains(&id)
-                && can_return[i]
-                && !((entry_init || large_ctor || large_body) && !in_loop[i])
-                && (!b.small || in_loop[i]);
+            self.allow_prop_ic = block_allow_prop_ic[i];
             self.desc_id_local = None;
             self.last_desc_id_bare = None;
             let deferred_desc = self.plan_deferred_desc_switch(b, id, blk);
             let mut skip_stmts: HashSet<usize> = HashSet::default();
-            let mut borrowed_dgic_flags: HashMap<usize, String> = HashMap::default();
             for (si, s) in blk.stmts.iter().enumerate() {
                 if skip_stmts.remove(&si) {
                     self.desc_id_local = None;
                     self.last_desc_id_bare = None;
                     continue;
                 }
-                if let Some(owned_reg) = borrowed_dgic_flags.remove(&si) {
+                if let Some(slot) = borrowed_dgic.drops.get(&(id, si)) {
                     self.desc_id_local = None;
                     self.last_desc_id_bare = None;
+                    let owned_reg = self.t();
+                    self.line_fmt(format_args!("{owned_reg} = load i1, ptr {slot}"));
                     let did = self.label_id();
                     let (drop_lbl, keep_lbl) =
                         (format!("dgic.drop.{did}"), format!("dgic.keep.{did}"));
@@ -3599,7 +3633,7 @@ impl<'a> Emitter<'a> {
                     continue;
                 }
                 if let Some((drop_idx, u_ty)) = self.plan_ic_consume_input(b, blk, si)
-                    && !borrowed_dgic_flags.contains_key(&drop_idx)
+                    && !borrowed_dgic.drops.contains_key(&(id, drop_idx))
                 {
                     self.ic_consume_input = Some(u_ty);
                     self.stmt(b, &s.kind);
@@ -3609,13 +3643,15 @@ impl<'a> Emitter<'a> {
                     }
                     continue;
                 }
-                if let Some(drop_idx) = self.plan_borrowed_dgic(b, blk, si) {
+                if let Some(slot) = borrowed_dgic.defs.get(&(id, si)) {
                     self.ic_borrow_prop = true;
                     self.ic_borrow_owned = None;
                     self.stmt(b, &s.kind);
                     self.ic_borrow_prop = false;
                     if let Some(owned_reg) = self.ic_borrow_owned.take() {
-                        borrowed_dgic_flags.insert(drop_idx, owned_reg);
+                        self.line_fmt(format_args!("store i1 {owned_reg}, ptr {slot}"));
+                    } else {
+                        self.line_fmt(format_args!("store i1 true, ptr {slot}"));
                     }
                     continue;
                 }
@@ -16590,8 +16626,8 @@ impl<'a> Emitter<'a> {
                         return self.emit_prop_ic_call(b, sym, &helper, &arg_vals, &parts);
                     }
                     if arg_vals.len() == 1 && arg_vals[0].1 == "ptr" && ret_ll == "ptr" {
-                        if self.view_unbox_ic_targets.contains(sym) {
-                            return self.emit_view_unbox_ic_call(b, sym, &arg_vals[0].0);
+                        if let Some(&has_proto) = self.view_unbox_ic_targets.get(sym) {
+                            return self.emit_view_unbox_ic_call(b, sym, &arg_vals[0].0, has_proto);
                         }
                         if let Some(&has_proto) = self.unknown_sum_ic_targets.get(sym) {
                             return self.emit_unknown_sum_ic_call(b, sym, &arg_vals[0].0, has_proto);
@@ -17938,7 +17974,7 @@ impl<'a> Emitter<'a> {
             return;
         };
         self.ic_desc_tag = desc_tag;
-        let mut view_targets: HashSet<String> = HashSet::default();
+        let mut view_targets: HashMap<String, bool> = HashMap::default();
         let mut sum_targets: HashMap<String, bool> = HashMap::default();
         for b in bodies {
             if b.is_async
@@ -17980,10 +18016,10 @@ impl<'a> Emitter<'a> {
             if !body_borrows_param0_and_returns_owned(b, p0) {
                 continue;
             }
+            let has_proto = helper_has_proto_dispatch(b);
             if is_bare_view {
-                view_targets.insert(bare.to_string());
+                view_targets.insert(bare.to_string(), has_proto);
             } else {
-                let has_proto = unknown_sum_has_proto_dispatch(b);
                 sum_targets.insert(bare.to_string(), has_proto);
             }
         }
@@ -19711,7 +19747,7 @@ impl<'a> Emitter<'a> {
         if b.name.trim_start_matches('@') == sym {
             return None;
         }
-        if !self.view_unbox_ic_targets.contains(sym)
+        if !self.view_unbox_ic_targets.contains_key(sym)
             && !self.unknown_sum_ic_targets.contains_key(sym)
         {
             return None;
@@ -19752,82 +19788,463 @@ impl<'a> Emitter<'a> {
         None
     }
 
-    /// Check whether `blk.stmts[si]` is a `FieldUnknownDup` `@ts.dgic` call
-    /// whose result `w` is dropped in the same basic block after only pure,
-    /// non-mutating, non-escaping statements that keep receiver `u` live.
-    fn plan_borrowed_dgic(&self, b: &Body, blk: &Block, si: usize) -> Option<usize> {
-        if !self.allow_prop_ic || self.a.target.wasm || self.a.target.ptr_bytes != 8 {
-            return None;
-        }
-        let StmtKind::Assign(
-            Place::Local(w),
-            RValue::Call { func: Callee::Static(name), args },
-        ) = &blk.stmts[si].kind
-        else {
-            return None;
-        };
-        let sym = name.trim_start_matches('@');
-        if b.name.trim_start_matches('@') == sym {
-            return None;
-        }
-        let helper = self.pure_prop_helpers.get(sym)?;
-        if !helper.field_unknown_dup
-            || helper.ret_ll != "ptr"
-            || args.len() != helper.param_count
+    /// Whole-body pre-pass that finds every `FieldUnknownDup` `@ts.dgic` call
+    /// whose result `w` is dropped on every path inside a dominated, acyclic,
+    /// pure forward region (up to 12 blocks) where receiver `u` stays live and
+    /// unmutated. Each planned site receives an entry-block `alloca i1` slot
+    /// storing whether the slow path ran (`true`) or the IC hit borrowed `w`
+    /// (`false`), which guards every corresponding `Drop(w)` site.
+    fn plan_body_borrowed_dgics(
+        &self,
+        b: &Body,
+        reachable: &HashSet<BlockId>,
+        pads: &BTreeSet<BlockId>,
+        block_allow_prop_ic: &[bool],
+    ) -> BodyBorrowedDgicPlan {
+        let mut plan = BodyBorrowedDgicPlan::default();
+        if self.a.target.wasm
+            || self.a.target.ptr_bytes != 8
+            || b.cold
+            || b.lazy_init
+            || self.pure_prop_helpers.is_empty()
         {
-            return None;
+            return plan;
         }
-        let (Operand::Copy(Place::Local(u)) | Operand::Move(Place::Local(u))) = &args[0] else {
-            return None;
-        };
-        if u == w {
-            return None;
-        }
-        let u_decl = b.locals.get(*u as usize)?;
-        if u_decl.boxed || u_decl.cell || !matches!(u_decl.ty, Ty::Unknown | Ty::Any) {
-            return None;
-        }
-        let w_decl = b.locals.get(*w as usize)?;
-        if w_decl.boxed
-            || w_decl.cell
-            || w_decl.on_stack
-            || w_decl.drop_flag.is_some()
-            || w_decl.region.is_some()
-            || !matches!(w_decl.ty, Ty::Unknown | Ty::Any)
-        {
-            return None;
-        }
-        if self.result_ll(&place_ty(b, &Place::Local(*w))) != "ptr" {
-            return None;
-        }
-        for (j, st) in blk.stmts.iter().enumerate().skip(si + 1) {
-            match &st.kind {
-                StmtKind::Drop(Operand::Copy(Place::Local(dw)) | Operand::Move(Place::Local(dw)))
-                    if dw == w =>
-                {
-                    return Some(j);
+        let body_bare = b.name.trim_start_matches('@');
+        let mut pad_dropped: Option<HashSet<LocalId>> = None;
+        let mut preds_cache: Option<Vec<Vec<BlockId>>> = None;
+
+        for (i, blk) in b.blocks.iter().enumerate() {
+            let def_bb = i as BlockId;
+            if !reachable.contains(&def_bb) || !block_allow_prop_ic[i] {
+                continue;
+            }
+            for (def_si, st) in blk.stmts.iter().enumerate() {
+                let StmtKind::Assign(
+                    Place::Local(w),
+                    RValue::Call { func: Callee::Static(name), args },
+                ) = &st.kind
+                else {
+                    continue;
+                };
+                let sym = name.trim_start_matches('@');
+                if body_bare == sym {
+                    continue;
                 }
-                StmtKind::StorageLive(_) => continue,
-                StmtKind::StorageDead(dl) if dl != u && dl != w => continue,
-                StmtKind::Drop(
-                    Operand::Copy(Place::Local(other)) | Operand::Move(Place::Local(other)),
-                ) if other != u && other != w => continue,
-                StmtKind::Assign(Place::Local(dst), rv) if dst != u && dst != w => {
-                    if !self.is_dgic_borrow_safe_rvalue(rv, *u, *w) {
+                let Some(helper) = self.pure_prop_helpers.get(sym) else {
+                    continue;
+                };
+                if !helper.field_unknown_dup
+                    || helper.ret_ll != "ptr"
+                    || args.len() != helper.param_count
+                {
+                    continue;
+                }
+                let (Operand::Copy(Place::Local(u)) | Operand::Move(Place::Local(u))) = &args[0]
+                else {
+                    continue;
+                };
+                if u == w {
+                    continue;
+                }
+                let Some(u_decl) = b.locals.get(*u as usize) else {
+                    continue;
+                };
+                if u_decl.boxed
+                    || u_decl.cell
+                    || !matches!(u_decl.ty, Ty::Unknown | Ty::Any)
+                    || self.result_ll(&place_ty(b, &Place::Local(*u))) != "ptr"
+                {
+                    continue;
+                }
+                let Some(w_decl) = b.locals.get(*w as usize) else {
+                    continue;
+                };
+                if w_decl.boxed
+                    || w_decl.cell
+                    || w_decl.on_stack
+                    || w_decl.drop_flag.is_some()
+                    || w_decl.region.is_some()
+                    || !matches!(w_decl.ty, Ty::Unknown | Ty::Any)
+                    || self.result_ll(&place_ty(b, &Place::Local(*w))) != "ptr"
+                {
+                    continue;
+                }
+                let pad_drops = pad_dropped.get_or_insert_with(|| {
+                    let mut set = HashSet::default();
+                    for &pid in pads {
+                        if let Some(pblk) = b.blocks.get(pid as usize) {
+                            for pst in &pblk.stmts {
+                                if let StmtKind::Drop(
+                                    Operand::Copy(Place::Local(l))
+                                    | Operand::Move(Place::Local(l)),
+                                ) = &pst.kind
+                                {
+                                    set.insert(*l);
+                                }
+                            }
+                        }
+                    }
+                    set
+                });
+                if pad_drops.contains(w) {
+                    continue;
+                }
+                let Some(drop_sites) = self.find_borrowed_dgic_drops(
+                    b,
+                    (def_bb, def_si),
+                    (*u, *w),
+                    pads,
+                    &mut preds_cache,
+                ) else {
+                    continue;
+                };
+                if drop_sites.is_empty()
+                    || plan.defs.contains_key(&(def_bb, def_si))
+                    || drop_sites.iter().any(|ds| plan.drops.contains_key(ds))
+                {
+                    continue;
+                }
+                let slot = format!("%dgic.own.{}", plan.slots.len());
+                plan.slots.push(slot.clone());
+                plan.defs.insert((def_bb, def_si), slot.clone());
+                for ds in drop_sites {
+                    plan.drops.insert(ds, slot.clone());
+                }
+            }
+        }
+        plan
+    }
+
+    fn find_borrowed_dgic_drops(
+        &self,
+        b: &Body,
+        def: (BlockId, usize),
+        u_w: (LocalId, LocalId),
+        pads: &BTreeSet<BlockId>,
+        preds_cache: &mut Option<Vec<Vec<BlockId>>>,
+    ) -> Option<Vec<(BlockId, usize)>> {
+        const MAX_BLOCKS: usize = 12;
+        let (def_bb, def_si) = def;
+        let (u, w) = u_w;
+        let mut derived: Vec<LocalId> = Vec::new();
+        let mut region_blocks: HashSet<BlockId> = HashSet::default();
+        region_blocks.insert(def_bb);
+        let mut live_out_blocks: HashSet<BlockId> = HashSet::default();
+        let mut drop_sites: Vec<(BlockId, usize)> = Vec::new();
+        let mut drop_at: HashMap<BlockId, usize> = HashMap::default();
+        let mut edges: Vec<(BlockId, BlockId)> = Vec::new();
+        let mut queue: VecDeque<BlockId> = VecDeque::new();
+        queue.push_back(def_bb);
+
+        while let Some(cur_bb) = queue.pop_front() {
+            if cur_bb != def_bb && pads.contains(&cur_bb) {
+                return None;
+            }
+            let blk = b.blocks.get(cur_bb as usize)?;
+            let start_si = if cur_bb == def_bb { def_si + 1 } else { 0 };
+            let mut found_drop: Option<usize> = None;
+            for (j, st) in blk.stmts.iter().enumerate().skip(start_si) {
+                match &st.kind {
+                    StmtKind::Drop(
+                        Operand::Copy(Place::Local(dw)) | Operand::Move(Place::Local(dw)),
+                    ) if *dw == w => {
+                        found_drop = Some(j);
+                        break;
+                    }
+                    StmtKind::StorageLive(_) => continue,
+                    StmtKind::StorageDead(dl) if *dl != u && *dl != w => continue,
+                    StmtKind::Drop(
+                        Operand::Copy(Place::Local(other)) | Operand::Move(Place::Local(other)),
+                    ) if *other != u && *other != w && !derived.contains(other) => continue,
+                    StmtKind::Assign(Place::Local(dst), rv) if *dst != u && *dst != w => {
+                        if !self.is_dgic_borrow_safe_rvalue(b, rv, *dst, u_w, &mut derived) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            if let Some(drop_si) = found_drop {
+                drop_sites.push((cur_bb, drop_si));
+                drop_at.insert(cur_bb, drop_si);
+                continue;
+            }
+            live_out_blocks.insert(cur_bb);
+            let op_moves_tracked = |op: &Operand| {
+                operand_moves_any(op, u, w)
+                    || derived.iter().any(|&d| operand_moves_local(op, d))
+            };
+            let mut succs: Vec<BlockId> = Vec::new();
+            match &blk.term {
+                Term::Goto(t) => succs.push(*t),
+                Term::If { cond, then, else_ } => {
+                    if op_moves_tracked(cond) {
                         return None;
+                    }
+                    succs.push(*then);
+                    if *else_ != *then {
+                        succs.push(*else_);
+                    }
+                }
+                Term::Switch { scrutinee, arms, default } => {
+                    if op_moves_tracked(scrutinee) {
+                        return None;
+                    }
+                    for (_, t) in arms {
+                        if !succs.contains(t) {
+                            succs.push(*t);
+                        }
+                    }
+                    if !succs.contains(default) {
+                        succs.push(*default);
                     }
                 }
                 _ => return None,
             }
+            for t in succs {
+                if t == def_bb
+                    || t == ENTRY
+                    || (t as usize) >= b.blocks.len()
+                    || pads.contains(&t)
+                {
+                    return None;
+                }
+                edges.push((cur_bb, t));
+                if region_blocks.insert(t) {
+                    if region_blocks.len() > MAX_BLOCKS {
+                        return None;
+                    }
+                    queue.push_back(t);
+                }
+            }
         }
-        None
+
+        if drop_sites.is_empty() {
+            return None;
+        }
+        if region_blocks.len() > 1 {
+            let preds = preds_cache.get_or_insert_with(|| {
+                let mut p = vec![Vec::new(); b.blocks.len()];
+                for (src, blk) in b.blocks.iter().enumerate() {
+                    for succ in blk.term.successors() {
+                        if (succ as usize) < b.blocks.len() {
+                            p[succ as usize].push(src as BlockId);
+                        }
+                    }
+                }
+                p
+            });
+            // Every non-entry block in the region must only be reachable from
+            // live-out region blocks (proving `def_bb` strictly dominates every
+            // successor block and no path can re-enter after `Drop(w)`).
+            for &bb in &region_blocks {
+                if bb == def_bb {
+                    continue;
+                }
+                let bb_preds = &preds[bb as usize];
+                if bb_preds.is_empty() || !bb_preds.iter().all(|p| live_out_blocks.contains(p)) {
+                    return None;
+                }
+            }
+            // Verify the forward region is acyclic (Kahn's topological sort).
+            let mut indeg: HashMap<BlockId, usize> = HashMap::default();
+            for &bb in &region_blocks {
+                indeg.insert(bb, 0);
+            }
+            let mut adj: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
+            for &(src, dst) in &edges {
+                *indeg.entry(dst).or_insert(0) += 1;
+                adj.entry(src).or_default().push(dst);
+            }
+            let mut topo_q: VecDeque<BlockId> = indeg
+                .iter()
+                .filter_map(|(&bb, &deg)| (deg == 0).then_some(bb))
+                .collect();
+            let mut visited = 0usize;
+            while let Some(bb) = topo_q.pop_front() {
+                visited += 1;
+                if let Some(nexts) = adj.get(&bb) {
+                    for &nxt in nexts {
+                        let deg = indeg.get_mut(&nxt)?;
+                        *deg -= 1;
+                        if *deg == 0 {
+                            topo_q.push_back(nxt);
+                        }
+                    }
+                }
+            }
+            if visited != region_blocks.len() {
+                return None;
+            }
+        }
+        if !derived.is_empty()
+            && !self.derived_locals_contained_in_region(
+                b,
+                def,
+                u_w,
+                (&region_blocks, &drop_at),
+                &derived,
+            )
+        {
+            return None;
+        }
+        Some(drop_sites)
     }
 
-    fn is_dgic_borrow_safe_rvalue(&self, rv: &RValue, u: LocalId, w: LocalId) -> bool {
-        let no_move = |op: &Operand| !operand_moves_any(op, u, w);
+    fn derived_locals_contained_in_region(
+        &self,
+        b: &Body,
+        def: (BlockId, usize),
+        u_w: (LocalId, LocalId),
+        region_and_drops: (&HashSet<BlockId>, &HashMap<BlockId, usize>),
+        derived: &[LocalId],
+    ) -> bool {
+        let (def_bb, def_si) = def;
+        let (region_blocks, drop_at) = region_and_drops;
+        let touches_outside = |st: &Stmt| {
+            derived.iter().any(|&d| stmt_reads_local(&st.kind, d))
+                || matches!(&st.kind, StmtKind::Assign(Place::Local(dst), _) if derived.contains(dst))
+        };
+        for (bid_idx, blk) in b.blocks.iter().enumerate() {
+            let bid = bid_idx as BlockId;
+            if !region_blocks.contains(&bid) {
+                if blk.stmts.iter().any(touches_outside)
+                    || derived.iter().any(|&d| term_reads_local(&blk.term, d))
+                {
+                    return false;
+                }
+                continue;
+            }
+            let start = if bid == def_bb { def_si + 1 } else { 0 };
+            let end = drop_at.get(&bid).copied().unwrap_or(blk.stmts.len());
+            if bid == def_bb && blk.stmts[..=def_si].iter().any(touches_outside) {
+                return false;
+            }
+            if let Some(&drop_si) = drop_at.get(&bid)
+                && (blk.stmts[drop_si + 1..].iter().any(touches_outside)
+                    || derived.iter().any(|&d| term_reads_local(&blk.term, d)))
+            {
+                return false;
+            }
+            // Re-verify active statements against the complete `derived` set
+            // so BFS visitation order cannot hide a drop or escape.
+            for st in &blk.stmts[start..end] {
+                match &st.kind {
+                    StmtKind::Drop(o) | StmtKind::Dup(o) => {
+                        if derived.iter().any(|&d| operand_reads_local(o, d)) {
+                            return false;
+                        }
+                    }
+                    StmtKind::Assign(Place::Local(dst), rv) => {
+                        if let RValue::SumGet {
+                            value: a,
+                            slot: crate::ty::SumSlot::Ptr | crate::ty::SumSlot::Desc,
+                            ..
+                        } = rv
+                        {
+                            let reads_tracked = operand_reads_local(a, u_w.1)
+                                || derived.iter().any(|&d| operand_reads_local(a, d));
+                            if reads_tracked && !derived.contains(dst) {
+                                return false;
+                            }
+                        } else if derived.contains(dst) {
+                            return false;
+                        }
+                        if !self.is_dgic_borrow_safe_rvalue_readonly(rv, u_w, derived) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !drop_at.contains_key(&bid) {
+                let term_op = match &blk.term {
+                    Term::If { cond, .. } => Some(cond),
+                    Term::Switch { scrutinee, .. } => Some(scrutinee),
+                    _ => None,
+                };
+                if let Some(op) = term_op
+                    && derived.iter().any(|&d| operand_moves_local(op, d))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn is_dgic_borrow_safe_rvalue(
+        &self,
+        b: &Body,
+        rv: &RValue,
+        dst: LocalId,
+        u_w: (LocalId, LocalId),
+        derived: &mut Vec<LocalId>,
+    ) -> bool {
+        let (u, w) = u_w;
+        if derived.contains(&dst)
+            && !matches!(
+                rv,
+                RValue::SumGet {
+                    slot: crate::ty::SumSlot::Ptr | crate::ty::SumSlot::Desc,
+                    ..
+                }
+            )
+        {
+            return false;
+        }
+        if let RValue::SumGet {
+            value: a,
+            slot: crate::ty::SumSlot::Ptr | crate::ty::SumSlot::Desc,
+            ..
+        } = rv
+        {
+            if operand_moves_any(a, u, w) || derived.iter().any(|&d| operand_moves_local(a, d)) {
+                return false;
+            }
+            let reads_tracked =
+                operand_reads_local(a, w) || derived.iter().any(|&d| operand_reads_local(a, d));
+            if reads_tracked {
+                let Some(dd) = b.locals.get(dst as usize) else {
+                    return false;
+                };
+                if dd.boxed
+                    || dd.cell
+                    || dd.on_stack
+                    || dd.drop_flag.is_some()
+                    || dd.region.is_some()
+                {
+                    return false;
+                }
+                if !derived.contains(&dst) {
+                    derived.push(dst);
+                }
+            }
+            return true;
+        }
+        self.is_dgic_borrow_safe_rvalue_readonly(rv, u_w, derived)
+    }
+
+    fn is_dgic_borrow_safe_rvalue_readonly(
+        &self,
+        rv: &RValue,
+        u_w: (LocalId, LocalId),
+        derived: &[LocalId],
+    ) -> bool {
+        let (u, w) = u_w;
+        let no_move = |op: &Operand| {
+            !operand_moves_any(op, u, w) && !derived.iter().any(|&d| operand_moves_local(op, d))
+        };
+        let reads_tracked = |op: &Operand| {
+            operand_reads_local(op, w) || derived.iter().any(|&d| operand_reads_local(op, d))
+        };
         match rv {
             RValue::Use(Operand::Const(_)) => true,
-            RValue::Use(Operand::Copy(Place::Local(x))) => *x != w,
+            RValue::Use(Operand::Copy(Place::Local(x))) => *x != w && !derived.contains(x),
+            RValue::Use(Operand::Move(Place::Local(x))) => {
+                *x != u && *x != w && !derived.contains(x)
+            }
             RValue::Binary(op, a, c) => *op != BinOp::Concat && no_move(a) && no_move(c),
             RValue::Unary(_, a)
             | RValue::Cast { val: a, .. }
@@ -19839,13 +20256,14 @@ impl<'a> Emitter<'a> {
             | RValue::IsInstance { value: a, .. }
             | RValue::IsExactClass { value: a, .. }
             | RValue::UnionIndex(a) => no_move(a),
+            RValue::SumGet { value: a, .. } => no_move(a),
             RValue::Call { func: Callee::Static(callee), args } => {
                 if !args.iter().all(no_move) {
                     return false;
                 }
                 let c = callee.trim_start_matches('@');
                 if self.pure_prop_helpers.get(c).is_some_and(|h| h.no_user_call) {
-                    args.iter().skip(1).all(|a| !operand_reads_local(a, w))
+                    args.iter().skip(1).all(|a| !reads_tracked(a))
                 } else {
                     c.starts_with("ts.desc.word.is.")
                         || c.starts_with("ts.desc.is.")
@@ -19863,9 +20281,15 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Self-certifying 1-slot `thread_local(localexec)` inline cache for a bare
-    /// `ts.unbox.view.<N>(u: unknown) -> Ty::Iface` call.
-    fn emit_view_unbox_ic_call(&mut self, b: &Body, sym: &str, u_val: &str) -> (String, String) {
+    /// Self-certifying 2-slot polymorphic `thread_local(localexec)` inline cache
+    /// for a bare `ts.unbox.view.<N>(u: unknown) -> Ty::Iface` call.
+    fn emit_view_unbox_ic_call(
+        &mut self,
+        b: &Body,
+        sym: &str,
+        u_val: &str,
+        has_proto: bool,
+    ) -> (String, String) {
         let consume_u = self.ic_consume_input.take();
         let desc_tag = self.ic_desc_tag;
         let site = self.prop_ic_site;
@@ -19873,20 +20297,27 @@ impl<'a> Emitter<'a> {
         let bhash = fnv128_hex(b.name.trim_start_matches('@').as_bytes());
         let ic_sym = format!("ts.uvic.{}.{site}", &bhash[..16]);
         let ic_def = format!(
-            "@{ic_sym} = internal thread_local(localexec) global i32 -1, align 4\n"
+            "@{ic_sym} = internal thread_local(localexec) global {{ i32, i32 }} {{ i32 -1, i32 -1 }}, align 8\n"
         );
         self.emit_deferred_or_pending(format!("@{ic_sym}"), ic_def);
         self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
         if consume_u.is_none() {
             self.rt_used("ts_obj_dup");
         }
-        self.used_uvic_fill = true;
+        let fill_sym = if has_proto {
+            self.used_uvic_fill = true;
+            "ts.uvic.fill"
+        } else {
+            self.used_uvic_fill_plain = true;
+            "ts.uvic.fill.plain"
+        };
 
         let inv = self.invoke.take();
         let id = self.label_id();
-        let (ent_lbl, chk_lbl, hit_lbl, miss_lbl, dn_lbl) = (
+        let (ent_lbl, chk_lbl, chk1_lbl, hit_lbl, miss_lbl, dn_lbl) = (
             format!("uv{id}.ent"),
             format!("uv{id}.chk"),
+            format!("uv{id}.chk1"),
             format!("uv{id}.hit"),
             format!("uv{id}.ms"),
             format!("uv{id}.dn"),
@@ -19918,16 +20349,29 @@ impl<'a> Emitter<'a> {
         let kp = self.t();
         let rawk = self.t();
         let k = self.t();
-        let ck = self.t();
-        let hit = self.t();
+        let ck0 = self.t();
+        let hit0 = self.t();
         self.line_fmt(format_args!("{bare} = inttoptr i64 {bare_i} to ptr"));
         self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
         self.line_fmt(format_args!("{rawk} = load i32, ptr {kp}"));
         self.line_fmt(format_args!("{k} = and i32 {rawk}, 134217727"));
-        self.line_fmt(format_args!("{ck} = load i32, ptr {ic}"));
-        self.line_fmt(format_args!("{hit} = icmp eq i32 {k}, {ck}"));
+        self.line_fmt(format_args!("{ck0} = load i32, ptr {ic}"));
+        self.line_fmt(format_args!("{hit0} = icmp eq i32 {k}, {ck0}"));
         self.line_fmt(format_args!(
-            "br i1 {hit}, label %{hit_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
+            "br i1 {hit0}, label %{hit_lbl}, label %{chk1_lbl}, !prof !{MD_WARM}"
+        ));
+
+        let _ = writeln!(self.body, "{chk1_lbl}:");
+        let k1p = self.t();
+        let ck1 = self.t();
+        let hit1 = self.t();
+        self.line_fmt(format_args!(
+            "{k1p} = getelementptr inbounds {{ i32, i32 }}, ptr {ic}, i32 0, i32 1"
+        ));
+        self.line_fmt(format_args!("{ck1} = load i32, ptr {k1p}"));
+        self.line_fmt(format_args!("{hit1} = icmp eq i32 {k}, {ck1}"));
+        self.line_fmt(format_args!(
+            "br i1 {hit1}, label %{hit_lbl}, label %{miss_lbl}, !prof !{MD_WARM}"
         ));
 
         let _ = writeln!(self.body, "{hit_lbl}:");
@@ -19942,14 +20386,14 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(self.body, "{miss_lbl}:");
         let km = self.t();
         let bm = self.t();
-        self.line_fmt(format_args!("{km} = phi i32 [ -1, %{ent_lbl} ], [ {k}, %{chk_lbl} ]"));
-        self.line_fmt(format_args!("{bm} = phi ptr [ null, %{ent_lbl} ], [ {bare}, %{chk_lbl} ]"));
+        self.line_fmt(format_args!("{km} = phi i32 [ -1, %{ent_lbl} ], [ {k}, %{chk1_lbl} ]"));
+        self.line_fmt(format_args!("{bm} = phi ptr [ null, %{ent_lbl} ], [ {bare}, %{chk1_lbl} ]"));
         let sr = self.t();
         let miss_pred = match inv {
             None => {
                 self.line_fmt(format_args!("{sr} = call ptr @{sym}(ptr {u_val})"));
                 self.line_fmt(format_args!(
-                    "call void @ts.uvic.fill(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
+                    "call void @{fill_sym}(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
                 ));
                 if let Some(u_ty) = &consume_u {
                     self.emit_release(u_val, u_ty);
@@ -19969,7 +20413,7 @@ impl<'a> Emitter<'a> {
                 ));
                 let _ = writeln!(self.body, "{cont}:");
                 self.line_fmt(format_args!(
-                    "call void @ts.uvic.fill(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
+                    "call void @{fill_sym}(ptr {ic}, i32 {km}, ptr {bm}, ptr {sr})"
                 ));
                 if let Some(u_ty) = &consume_u {
                     self.emit_release(u_val, u_ty);
@@ -20177,7 +20621,46 @@ impl<'a> Emitter<'a> {
         (out, "ptr".into())
     }
 
-    fn emit_uvic_fill_helper(&self) -> String {
+    /// Layout keys (`TS_OBJ_PLAIN | (lid << 8)`) for classes carrying a
+    /// per-instance dynamic prototype (`instance_proto.is_some()` on the class
+    /// or an ancestor), rejected by prototype-sensitive `@ts.uvic.fill` /
+    /// `@ts.usic.fill`.
+    fn proto_class_keys(&self) -> Vec<u32> {
+        let mut proto_keys: Vec<u32> = Vec::new();
+        for (lid, &did) in self.layout_to_desc.iter().enumerate() {
+            if did < 0 {
+                continue;
+            }
+            if let Some(Ty::Class(c)) = self.desc_types.get(did as usize) {
+                let mut has_proto = false;
+                let mut cur = Some(c.as_str());
+                let mut depth = 0usize;
+                while let Some(name) = cur {
+                    depth += 1;
+                    if depth > 64 {
+                        break;
+                    }
+                    let Some(ci) = self.a.classes.get(name) else {
+                        break;
+                    };
+                    if ci.instance_proto.is_some() {
+                        has_proto = true;
+                        break;
+                    }
+                    cur = ci.base.as_deref();
+                }
+                if has_proto {
+                    proto_keys.push(TS_OBJ_PLAIN | (((lid as u32) & 524287) << 8));
+                }
+            }
+        }
+        proto_keys.sort_unstable();
+        proto_keys.dedup();
+        proto_keys
+    }
+
+    fn emit_uvic_fill_helper(&self, check_proto: bool) -> String {
+        let fn_name = if check_proto { "ts.uvic.fill" } else { "ts.uvic.fill.plain" };
         let (clo_check, final_cond) = if let Some(clid) = self.closure_inline_lid {
             let clo_k = TS_OBJ_PLAIN | ((clid & 524287) << 8);
             (
@@ -20187,8 +20670,24 @@ impl<'a> Emitter<'a> {
         } else {
             (String::new(), "%c3")
         };
+        let proto_keys = if check_proto { self.proto_class_keys() } else { Vec::new() };
+        let (ok_target, proto_block) = if proto_keys.is_empty() {
+            ("store", String::new())
+        } else {
+            let cases: Vec<String> = proto_keys
+                .iter()
+                .map(|k| format!("i32 {k}, label %done"))
+                .collect();
+            (
+                "chk_proto",
+                format!(
+                    "chk_proto:\n  switch i32 %k, label %store [ {} ]\n",
+                    cases.join(" ")
+                ),
+            )
+        };
         format!(
-            "\ndefine internal void @ts.uvic.fill(ptr %ic, i32 %k, ptr %bare, ptr %res) cold noinline #0 {{\n\
+            "\ndefine internal void @{fn_name}(ptr %ic, i32 %k, ptr %bare, ptr %res) cold noinline #0 {{\n\
              entry:\n  \
              %k_ok = icmp sge i32 %k, 0\n  \
              %ktag = and i32 %k, 255\n  \
@@ -20199,8 +20698,12 @@ impl<'a> Emitter<'a> {
              %c2 = and i1 %c1, %same\n  \
              %c3 = and i1 %c2, %nz\n\
              {clo_check}  \
-             br i1 {final_cond}, label %store, label %done\n\
+             br i1 {final_cond}, label %{ok_target}, label %done\n\
+             {proto_block}\
              store:\n  \
+             %old_k0 = load i32, ptr %ic\n  \
+             %kp1 = getelementptr inbounds {{ i32, i32 }}, ptr %ic, i32 0, i32 1\n  \
+             store i32 %old_k0, ptr %kp1\n  \
              store i32 %k, ptr %ic\n  \
              br label %done\n\
              done:\n  \
@@ -20219,44 +20722,7 @@ impl<'a> Emitter<'a> {
         } else {
             (String::new(), "%c3")
         };
-        // When `check_proto` is true, reject `TS_OBJ_PLAIN` classes carrying a
-        // per-instance dynamic prototype (`instance_proto.is_some()` on the
-        // class or an ancestor), because `unknown_as_sum_inline`'s `ProtoClass`
-        // arm dispatches by runtime prototype/field values rather than layout
-        // id alone. Helpers with no prototype-dependent dispatch call
-        // `@ts.usic.fill.plain` and cache those classes cleanly.
-        let mut proto_keys: Vec<u32> = Vec::new();
-        if check_proto {
-            for (lid, &did) in self.layout_to_desc.iter().enumerate() {
-                if did < 0 {
-                    continue;
-                }
-                if let Some(Ty::Class(c)) = self.desc_types.get(did as usize) {
-                    let mut has_proto = false;
-                    let mut cur = Some(c.as_str());
-                    let mut depth = 0usize;
-                    while let Some(name) = cur {
-                        depth += 1;
-                        if depth > 64 {
-                            break;
-                        }
-                        let Some(ci) = self.a.classes.get(name) else {
-                            break;
-                        };
-                        if ci.instance_proto.is_some() {
-                            has_proto = true;
-                            break;
-                        }
-                        cur = ci.base.as_deref();
-                    }
-                    if has_proto {
-                        proto_keys.push(TS_OBJ_PLAIN | (((lid as u32) & 524287) << 8));
-                    }
-                }
-            }
-            proto_keys.sort_unstable();
-            proto_keys.dedup();
-        }
+        let proto_keys = if check_proto { self.proto_class_keys() } else { Vec::new() };
         let (ok_target, proto_block) = if proto_keys.is_empty() {
             ("store", String::new())
         } else {
@@ -21050,7 +21516,7 @@ fn operand_moves_any(op: &Operand, a: LocalId, b: LocalId) -> bool {
     }
 }
 
-fn unknown_sum_has_proto_dispatch(b: &Body) -> bool {
+fn helper_has_proto_dispatch(b: &Body) -> bool {
     let place_is_class_field =
         |p: &Place| matches!(p, Place::Field { owner: FieldOwner::Class(_), .. });
     let callee_is_proto = |func: &Callee| match func {
