@@ -22,6 +22,50 @@ pub(in crate::build) fn function_getter() -> Ty {
     Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown)))
 }
 
+fn ll_size_align(ll: &str, ptr_bytes: u64) -> (u64, u64) {
+    match ll {
+        "i1" => (1, 1),
+        "i32" => (4, 4),
+        "double" | "i64" => (8, 8),
+        _ => (ptr_bytes, ptr_bytes),
+    }
+}
+
+/// Physical byte offset of an open shape's trailing `rest` pointer in `%S.<w>`,
+/// matching `emit.rs`'s struct layout so open layouts with identical offsets
+/// share one switch target block.
+fn shape_rest_byte_offset(a: &Analysis, w: u32) -> Option<u64> {
+    crate::infer::shape_rest_slot(a, w)?;
+    let sh = a.shapes.get(w as usize)?;
+    let ptr_bytes = a.target.ptr_bytes;
+    let mut off = 0u64;
+    let advance = |off: &mut u64, sz: u64, align: u64| {
+        *off = (*off + align - 1) & !(align - 1);
+        *off += sz;
+    };
+    for f in &sh.fields {
+        let (sz, al) = ll_size_align(f.ty.ll_held(f.repr), ptr_bytes);
+        advance(&mut off, sz, al);
+    }
+    let i32_words = crate::infer::shape_presence_words(a, w)
+        + u32::from(crate::infer::shape_order_slot(a, w).is_some())
+        + crate::infer::shape_log(a, w).map_or(0, |(_, words)| words);
+    for _ in 0..i32_words {
+        advance(&mut off, 4, 4);
+    }
+    Some((off + ptr_bytes - 1) & !(ptr_bytes - 1))
+}
+
+/// Physical byte offset of an open class's prefix `rest` pointer in `%C.<c>`,
+/// matching `emit.rs`'s struct layout (`[vtable?], [presence...], rest, ...`).
+fn class_rest_byte_offset(a: &Analysis, c: &str) -> Option<u64> {
+    crate::infer::class_rest_slot(a, c)?;
+    let ci = a.classes.get(c)?;
+    let ptr_bytes = a.target.ptr_bytes;
+    let prefix = if ci.polymorphic { ptr_bytes } else { 0 } + u64::from(ci.presence_words) * 4;
+    Some((prefix + ptr_bytes - 1) & !(ptr_bytes - 1))
+}
+
 impl<'a> Builder<'a> {
     /// Program-wide shared overflow-dict fallback helper for described member reads.
     ///
@@ -110,21 +154,24 @@ impl<'a> Builder<'a> {
             let out = self.temp(Ty::Unknown, Repr::F64);
             let miss_bb = self.fresh();
             let join = self.fresh();
-            // Collect all live described open shapes (with deduplicated live
+            // Collect all live described open shapes (splitting direct
+            // non-widened shapes from widened shapes with deduplicated live
             // wider open layouts), open classes, and boxed function `DescId`s
-            // into a single O(1) `DescId` switch, borrowing the receiver and
-            // overflow `rest` pointer from `subject_l` so `rest == null` returns
-            // `undefined` with zero RC traffic or runtime calls.
-            let mut open_desc_shapes: Vec<(i64, u32)> = Vec::new();
+            // into a single O(1) `DescId` switch, grouping layouts sharing the
+            // same `(rest_byte_offset, is_class)` into one target block so
+            // `try_emit_switch_lut` emits a compact O(1) LUT jump with zero RC
+            // traffic on the borrowed receiver/rest pointer.
+            let mut direct_open_shapes: Vec<(i64, u32)> = Vec::new();
+            let mut widened_open_shapes: Vec<(i64, u32)> = Vec::new();
             let mut open_layouts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
             let mut rest_only_classes: Vec<(i64, String)> = Vec::new();
             let mut ip_classes: Vec<(i64, String, bool)> = Vec::new();
             for (id, holder) in self.live_described_ids() {
                 match holder {
                     Ty::Shape(s) if crate::infer::shape_rest_slot(self.a, *s).is_some() => {
-                        open_desc_shapes.push((id, *s));
-                        open_layouts.insert(*s);
                         if let Some(wider) = self.a.widened.get(s) {
+                            widened_open_shapes.push((id, *s));
+                            open_layouts.insert(*s);
                             for &w in wider.iter() {
                                 if matches!(self.a.shape_ty(w), Ty::Shape(_))
                                     && crate::infer::shape_rest_slot(self.a, w).is_some()
@@ -133,6 +180,8 @@ impl<'a> Builder<'a> {
                                     open_layouts.insert(w);
                                 }
                             }
+                        } else {
+                            direct_open_shapes.push((id, *s));
                         }
                     }
                     Ty::Class(c) => {
@@ -157,24 +206,34 @@ impl<'a> Builder<'a> {
                 .filter_map(|(i, t)| matches!(t, Ty::Fn(_)).then_some(i as i64))
                 .collect();
             let any_fn = !fn_ids.is_empty();
-            let any_shared_rest = !open_desc_shapes.is_empty() || !rest_only_classes.is_empty();
+            let any_shared_rest = !direct_open_shapes.is_empty()
+                || !widened_open_shapes.is_empty()
+                || !rest_only_classes.is_empty();
             if any_shared_rest || !ip_classes.is_empty() || any_fn {
                 let id_val = self.into_temp(RValue::DescId(subject.clone()), Ty::Num, Repr::Int);
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                let shape_bb = if !open_desc_shapes.is_empty() {
+                let mut direct_shape_groups: std::collections::BTreeMap<u64, (BlockId, u32)> =
+                    std::collections::BTreeMap::new();
+                for (did, s) in direct_open_shapes {
+                    let off = shape_rest_byte_offset(self.a, s).expect("open shape");
+                    let bb = direct_shape_groups.entry(off).or_insert_with(|| (self.fresh(), s)).0;
+                    arms.push((Const::Int(did), bb));
+                }
+                let shape_bb = if !widened_open_shapes.is_empty() {
                     let bb = self.fresh();
-                    for (did, _) in &open_desc_shapes {
+                    for (did, _) in &widened_open_shapes {
                         arms.push((Const::Int(*did), bb));
                     }
-                    Some((bb, open_desc_shapes[0].1))
+                    Some((bb, widened_open_shapes[0].1))
                 } else {
                     None
                 };
-                let mut rest_class_arms: Vec<(BlockId, String)> = Vec::new();
+                let mut rest_class_groups: std::collections::BTreeMap<u64, (BlockId, String)> =
+                    std::collections::BTreeMap::new();
                 for (did, c) in rest_only_classes {
-                    let bb = self.fresh();
+                    let off = class_rest_byte_offset(self.a, &c).expect("open class");
+                    let bb = rest_class_groups.entry(off).or_insert_with(|| (self.fresh(), c)).0;
                     arms.push((Const::Int(did), bb));
-                    rest_class_arms.push((bb, c));
                 }
                 let mut ip_class_arms: Vec<(BlockId, String, bool)> = Vec::new();
                 for (did, c, has_rest) in ip_classes {
@@ -204,6 +263,33 @@ impl<'a> Builder<'a> {
                 } else {
                     None
                 };
+                if let Some((_, rest_out, read_bb)) = shared_rest.as_ref() {
+                    let rest_out = *rest_out;
+                    let read_bb = *read_bb;
+                    for (bb, rep_s) in direct_shape_groups.into_values() {
+                        self.start(bb);
+                        let sty = Ty::Shape(rep_s);
+                        let raw_op = self.borrow_temp(
+                            RValue::SumGet {
+                                value: subject.clone(),
+                                ty: sty.clone(),
+                                slot: crate::ty::SumSlot::Desc,
+                            },
+                            sty,
+                            Repr::F64,
+                            subject_l,
+                        );
+                        let base = raw_op.local().expect("borrowed shape");
+                        let index = crate::infer::shape_rest_slot(self.a, rep_s).expect("open shape");
+                        let rv = RValue::Load(Place::Field {
+                            base,
+                            index,
+                            owner: FieldOwner::Shape(rep_s),
+                        });
+                        self.emit(StmtKind::Assign(Place::Local(rest_out), rv));
+                        self.terminate(Term::Goto(read_bb));
+                    }
+                }
                 if let (Some((bb, first_shape)), Some((_, rest_out, read_bb))) = (shape_bb, shared_rest.as_ref()) {
                     let rest_out = *rest_out;
                     let read_bb = *read_bb;
@@ -220,17 +306,21 @@ impl<'a> Builder<'a> {
                         subject_l,
                     );
                     let which = self.into_temp(RValue::UnionIndex(raw_op.clone()), Ty::Num, Repr::Int);
-                    let layout_arms: Vec<(u32, BlockId)> =
-                        open_layouts.into_iter().map(|w| (w, self.fresh())).collect();
-                    let switch_arms: Vec<(Const, BlockId)> =
-                        layout_arms.iter().map(|(w, b)| (Const::Int(i64::from(*w)), *b)).collect();
+                    let mut layout_groups: std::collections::BTreeMap<u64, (BlockId, u32)> =
+                        std::collections::BTreeMap::new();
+                    let mut switch_arms: Vec<(Const, BlockId)> = Vec::new();
+                    for w in open_layouts {
+                        let off = shape_rest_byte_offset(self.a, w).expect("open layout");
+                        let lbb = layout_groups.entry(off).or_insert_with(|| (self.fresh(), w)).0;
+                        switch_arms.push((Const::Int(i64::from(w)), lbb));
+                    }
                     self.terminate(Term::Switch { scrutinee: which, arms: switch_arms, default: miss_bb });
-                    for (w, lbb) in layout_arms {
+                    for (lbb, rep_w) in layout_groups.into_values() {
                         self.start(lbb);
-                        let index = crate::infer::shape_rest_slot(self.a, w).expect("open layout");
-                        let at = self.borrow_temp(RValue::Use(raw_op.clone()), Ty::Shape(w), Repr::F64, subject_l);
+                        let index = crate::infer::shape_rest_slot(self.a, rep_w).expect("open layout");
+                        let at = self.borrow_temp(RValue::Use(raw_op.clone()), Ty::Shape(rep_w), Repr::F64, subject_l);
                         let at_local = at.local().expect("borrowed shape");
-                        let rv = RValue::Load(Place::Field { base: at_local, index, owner: FieldOwner::Shape(w) });
+                        let rv = RValue::Load(Place::Field { base: at_local, index, owner: FieldOwner::Shape(rep_w) });
                         self.emit(StmtKind::Assign(Place::Local(rest_out), rv));
                         self.terminate(Term::Goto(read_bb));
                     }
@@ -238,7 +328,7 @@ impl<'a> Builder<'a> {
                 if let Some((_, rest_out, read_bb)) = shared_rest.as_ref() {
                     let rest_out = *rest_out;
                     let read_bb = *read_bb;
-                    for (bb, class) in rest_class_arms {
+                    for (bb, class) in rest_class_groups.into_values() {
                         self.start(bb);
                         let cty = Ty::Class(class.clone());
                         let object = self.borrow_temp(
@@ -488,44 +578,66 @@ impl<'a> Builder<'a> {
             }
             let out = self.temp(Ty::Unknown, Repr::F64);
             let join = self.fresh();
-            self.desc_switch(
-                &subject,
-                None,
-                join,
-                |b, t| b.described_holds(t, prop),
-                |b, object, holder| {
-                    let (rv, t, r) = if mode == 3
-                        && let Ty::Class(cls) = holder
-                        && let Some(info) = b.a.classes.get(cls)
-                        && !info.getters.contains_key(prop)
-                        && info.field(prop).is_none()
-                        && b.a.proto_slot(cls, prop).is_none()
-                        && (info.own_slot(prop).is_some() || info.methods.contains_key(prop))
-                    {
-                        b.class_method_value(
-                            cls,
-                            prop,
-                            object,
-                            &Ty::Unknown,
-                            Repr::F64,
-                            Span::default(),
-                            MethodThis::Object,
-                        )?
-                    } else {
-                        b.member_on_as(
-                            (object, holder.clone(), Repr::F64),
-                            prop,
-                            Ty::Unknown,
-                            Repr::F64,
-                            None,
-                            Span::default(),
-                        )?
-                    };
-                    let (rv, _, _) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                    b.emit(StmtKind::Assign(Place::Local(out), rv));
-                    Ok(())
-                },
-            )?;
+            let default = self.fresh();
+            let id = self.into_temp(RValue::DescId(subject.clone()), Ty::Num, Repr::Int);
+            let matched: Vec<(i64, Ty)> = self
+                .live_described_ids()
+                .filter(|(_, ty)| self.described_holds(ty, prop))
+                .map(|(i, ty)| (i, ty.clone()))
+                .collect();
+            let arm_count = matched.len();
+            let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(arm_count);
+            let mut plan: Vec<(BlockId, Ty)> = Vec::with_capacity(arm_count);
+            for (id_val, ty) in matched {
+                let b = self.fresh();
+                arms.push((Const::Int(id_val), b));
+                plan.push((b, ty));
+            }
+            self.terminate(Term::Switch { scrutinee: id, arms, default });
+            for (arm_bb, holder) in plan {
+                self.start(arm_bb);
+                let object = self.borrow_temp(
+                    RValue::SumGet {
+                        value: subject.clone(),
+                        ty: holder.clone(),
+                        slot: crate::ty::SumSlot::Desc,
+                    },
+                    holder.clone(),
+                    Repr::F64,
+                    subject_l,
+                );
+                let (rv, t, r) = if mode == 3
+                    && let Ty::Class(cls) = &holder
+                    && let Some(info) = self.a.classes.get(cls)
+                    && !info.getters.contains_key(prop)
+                    && info.field(prop).is_none()
+                    && self.a.proto_slot(cls, prop).is_none()
+                    && (info.own_slot(prop).is_some() || info.methods.contains_key(prop))
+                {
+                    self.class_method_value(
+                        cls,
+                        prop,
+                        object,
+                        &Ty::Unknown,
+                        Repr::F64,
+                        Span::default(),
+                        MethodThis::Object,
+                    )?
+                } else {
+                    self.member_on_as(
+                        (object, holder, Repr::F64),
+                        prop,
+                        Ty::Unknown,
+                        Repr::F64,
+                        None,
+                        Span::default(),
+                    )?
+                };
+                let (rv, _, _) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
             if let Some(rest_fn) = rest_fn {
                 let key = Operand::Const(Const::Str(self.intern(prop)));
                 let rv = self.user_call(rest_fn, vec![subject, key], Ty::Unknown, Repr::F64);
@@ -543,6 +655,12 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+            // Allow small live getters (`<= 6` arms and compact block count) to
+            // emit normal inlineable IR without `optsize minsize` / `compact_rc`,
+            // while keeping high-cardinality dispatchers compact.
+            if arm_count <= 6 && self.body.blocks.len() <= 32 {
+                self.body.small = false;
+            }
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
@@ -639,15 +757,15 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: is_step, then: hit, else_: miss });
 
             self.start(hit);
-            let raw = self.into_temp(
-                RValue::SumGet {
-                    value: subject.clone(),
-                    ty: step_ty,
-                    slot: crate::ty::SumSlot::Desc,
-                },
-                Ty::Shape(sid),
-                Repr::F64,
-            );
+            let raw_rv = RValue::SumGet {
+                value: subject.clone(),
+                ty: step_ty,
+                slot: crate::ty::SumSlot::Desc,
+            };
+            let raw = match subject.local() {
+                Some(sl) => self.borrow_temp(raw_rv, Ty::Shape(sid), Repr::F64, sl),
+                None => self.into_temp(raw_rv, Ty::Shape(sid), Repr::F64),
+            };
             let raw_local = raw.local().expect("temp local");
             let place = Place::Field {
                 base: raw_local,
@@ -931,6 +1049,9 @@ impl<'a> Builder<'a> {
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)
             }
             ChainElement::ComputedMemberExpression(m) => {
+                if let Some(got) = self.global_const_slot_read(m)? {
+                    return Ok(got);
+                }
                 let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
                 self.index_on(base, &m.expression, m.node_id(), m.span)
             }
@@ -1136,8 +1257,12 @@ impl<'a> Builder<'a> {
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
             }
             Expression::ComputedMemberExpression(m) => {
-                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
-                self.index_on(base, &m.expression, m.node_id(), m.span)?
+                if let Some(got) = self.global_const_slot_read(m)? {
+                    got
+                } else {
+                    let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
+                    self.index_on(base, &m.expression, m.node_id(), m.span)?
+                }
             }
             // A call in the middle of the chain, `s?.split(",")[0]`, whose own
             // links stop the whole chain rather than answering `undefined`
@@ -3009,7 +3134,52 @@ impl<'a> Builder<'a> {
         Ok((RValue::Array { elem, elem_repr, items, on_stack: false }, ty, repr))
     }
 
+    /// Cached direct module-global slot for a constant-key `globalThis[K]` /
+    /// `global[K]` access when `globalThis` never escapes dynamically.
+    pub(in crate::build) fn global_const_slot_for(
+        &self,
+        m: &ComputedMemberExpression<'a>,
+    ) -> Option<&String> {
+        if self.a.global_record_dynamic {
+            return None;
+        }
+        let (root, _) = crate::loader::global_object(&m.object)?;
+        if self.sym_of_ref(root).is_some() {
+            return None;
+        }
+        let key = self.a.global_const_key_nodes.get(&m.node_id())?;
+        self.a.global_const_slots.get(key)
+    }
+
+    fn global_const_slot_read(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(slot) = self.global_const_slot_for(m).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(
+            m.expression.without_parentheses(),
+            Expression::StringLiteral(_) | Expression::Identifier(_)
+        ) {
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            self.materialise(krv, kt, kr);
+        }
+        let want = self.node_ty(m.node_id());
+        let wr = self.node_repr(m.node_id());
+        Ok(Some(self.convert(
+            RValue::Load(Place::Global(slot)),
+            Ty::Unknown,
+            Repr::F64,
+            &want,
+            wr,
+        )))
+    }
+
     pub(in crate::build) fn computed_member(&mut self, m: &'a ComputedMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if let Some(got) = self.global_const_slot_read(m)? {
+            return Ok(got);
+        }
         if let Some(name) = self.a.function_any_keys.get(&m.node_id()).cloned() {
             let function = self.closure_under_any(&m.object)?;
             return Ok(self.function_property_get(function, &name, &Ty::Unknown, Repr::F64));

@@ -473,6 +473,492 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Scan all evaluated non-declaration modules (before `erase_literal_types`)
+    /// to identify constant-key `globalThis[K]` / `global[K]` accesses that can
+    /// lower directly to cached module-global `Ty::Unknown` slots (`g.gslot.<hash>`)
+    /// instead of `ts_global_record` + `ts_map_slot_str` + `ts.unknown.set`.
+    ///
+    /// Soundness invariant: if an unshadowed `globalThis` / `global` escapes as
+    /// a value anywhere, or is dynamically indexed / deleted / tested via `in`,
+    /// `global_record_dynamic` is set to `true` and `global_const_slots` stays
+    /// empty so direct slots can never desync with `ts_global_record`. Any key
+    /// also reached by static dot access, `ext_globals`, `in`, `delete`, update,
+    /// call, or destructuring is excluded.
+    pub(super) fn collect_global_const_slots(&mut self) {
+        enum ConstKey {
+            Str(String),
+            Symbol,
+        }
+
+        fn fnv1a_64(bytes: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h
+        }
+
+        fn is_reserved_global_key(a: &Analysis, k: &str) -> bool {
+            crate::api::global_typeof(k).is_some()
+                || crate::api::libs::global_source(k).is_some()
+                || crate::api::find("globalThis", k).is_some()
+                || crate::api::find("", k).is_some()
+                || crate::api::surface_name(k).is_some()
+                || crate::api::nested_surface("globalThis", k).is_some()
+                || crate::infer::global_module(k).is_some()
+                || crate::ty::builtin_ctor_name(k).is_some()
+                || crate::ty::builtin_named(k).is_some()
+                || a.ext_globals.contains_key(k)
+                || a.global_values.keys().any(|(_, name)| name == k)
+                || matches!(
+                    k,
+                    "globalThis"
+                        | "global"
+                        | "self"
+                        | "window"
+                        | "undefined"
+                        | "NaN"
+                        | "Infinity"
+                        | "eval"
+                        | "isNaN"
+                        | "isFinite"
+                        | "parseInt"
+                        | "parseFloat"
+                        | "encodeURI"
+                        | "decodeURI"
+                        | "encodeURIComponent"
+                        | "decodeURIComponent"
+                        | "escape"
+                        | "unescape"
+                        | "__proto__"
+                        | "constructor"
+                        | "toString"
+                        | "valueOf"
+                        | "hasOwnProperty"
+                        | "isPrototypeOf"
+                        | "propertyIsEnumerable"
+                        | "toLocaleString"
+                        | "prototype"
+                        | "__defineGetter__"
+                        | "__defineSetter__"
+                        | "__lookupGetter__"
+                        | "__lookupSetter__"
+                )
+        }
+
+        struct Walk<'w, 'a> {
+            a: &'w Analysis,
+            semantic: &'w Semantic<'a>,
+            sym_base: usize,
+            dynamic: bool,
+            in_unsupported_target: bool,
+            candidates: HashSet<String>,
+            excluded_keys: HashSet<String>,
+            key_nodes: HashMap<NodeId, String>,
+        }
+
+        impl<'w, 'a> Walk<'w, 'a> {
+            fn is_unshadowed_global_ident(&self, id: &IdentifierReference<'_>) -> bool {
+                matches!(id.name.as_str(), "globalThis" | "global")
+                    && id
+                        .reference_id
+                        .get()
+                        .and_then(|rid| self.semantic.scoping().get_reference(rid).symbol_id())
+                        .is_none()
+            }
+
+            fn is_global_obj(&self, e: &Expression<'_>) -> bool {
+                crate::loader::global_object(e)
+                    .is_some_and(|(root, _)| self.is_unshadowed_global_ident(root))
+            }
+
+            fn resolve_const_key(&self, expr: &Expression<'_>) -> Option<ConstKey> {
+                let mut inner = expr.without_parentheses();
+                while let Expression::TSAsExpression(a) = inner {
+                    inner = a.expression.without_parentheses();
+                }
+                match inner {
+                    Expression::StringLiteral(s) => {
+                        return Some(ConstKey::Str(s.value.as_str().to_string()));
+                    }
+                    Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+                        if let Some(cooked) = t.quasis.first().and_then(|q| q.value.cooked) {
+                            return Some(ConstKey::Str(cooked.as_str().to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+                let node = expr.node_id();
+                let mut str_lit: Option<String> = None;
+                let mut all_sym = true;
+                let mut any_ty = false;
+                let consider_ty =
+                    |t: &Ty, any_ty: &mut bool, all_sym: &mut bool, str_lit: &mut Option<String>| -> bool {
+                        *any_ty = true;
+                        match t.inner() {
+                            Ty::StrLit(s) if !t.is_opt() => {
+                                *all_sym = false;
+                                match str_lit {
+                                    None => {
+                                        *str_lit = Some(s.clone());
+                                        true
+                                    }
+                                    Some(prev) => prev.as_str() == s.as_str(),
+                                }
+                            }
+                            Ty::Symbol | Ty::UniqueSym(_) if !t.is_opt() => str_lit.is_none(),
+                            _ => {
+                                *all_sym = false;
+                                false
+                            }
+                        }
+                    };
+                let mut ok = true;
+                if let Some(t) = self.a.ty.get(&node) {
+                    ok = consider_ty(t, &mut any_ty, &mut all_sym, &mut str_lit);
+                }
+                if ok {
+                    for (&(_, nid), t) in &self.a.scoped_ty {
+                        if nid == node && !consider_ty(t, &mut any_ty, &mut all_sym, &mut str_lit) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !any_ty
+                    && let Expression::Identifier(id) = inner
+                    && let Some(local) = id
+                        .reference_id
+                        .get()
+                        .and_then(|rid| self.semantic.scoping().get_reference(rid).symbol_id())
+                {
+                    let sym = self.a.aliased(SymbolId::from_usize(local.index() + self.sym_base));
+                    if let Some(t) = self.a.var_ty.get(&sym) {
+                        ok = consider_ty(t, &mut any_ty, &mut all_sym, &mut str_lit);
+                    }
+                }
+                if ok && any_ty {
+                    if let Some(s) = str_lit {
+                        return Some(ConstKey::Str(s));
+                    }
+                    if all_sym {
+                        return Some(ConstKey::Symbol);
+                    }
+                }
+                if !any_ty || !ok {
+                    // Fall back to `index_key` if every recorded scope agrees on one name
+                    // and the node is not typed as a symbol.
+                    let mut named: Option<&str> = None;
+                    let mut idx_ok = true;
+                    if let Some(crate::infer::IndexKey::Named(s)) = self.a.index_key.get(&node) {
+                        named = Some(s.as_str());
+                    }
+                    for (&(_, nid), k) in &self.a.scoped_index_key {
+                        if nid == node {
+                            match k {
+                                crate::infer::IndexKey::Named(s) => match named {
+                                    None => named = Some(s.as_str()),
+                                    Some(prev) if prev == s.as_str() => {}
+                                    _ => {
+                                        idx_ok = false;
+                                        break;
+                                    }
+                                },
+                                _ => {
+                                    idx_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if idx_ok
+                        && let Some(s) = named
+                        && !matches!(
+                            self.a.ty.get(&node).map(Ty::inner),
+                            Some(Ty::Symbol | Ty::UniqueSym(_))
+                        )
+                    {
+                        return Some(ConstKey::Str(s.to_string()));
+                    }
+                }
+                None
+            }
+
+            fn record_excluded_computed<'x>(&mut self, m: &ComputedMemberExpression<'x>) {
+                let saved = self.in_unsupported_target;
+                self.in_unsupported_target = false;
+                oxc_ast_visit::Visit::visit_expression(self, &m.expression);
+                self.in_unsupported_target = saved;
+                match self.resolve_const_key(&m.expression) {
+                    Some(ConstKey::Str(k)) => {
+                        self.excluded_keys.insert(k);
+                    }
+                    Some(ConstKey::Symbol) => {}
+                    None => {
+                        self.dynamic = true;
+                    }
+                }
+            }
+        }
+
+        impl<'x> oxc_ast_visit::Visit<'x> for Walk<'_, '_> {
+            fn visit_ts_type(&mut self, _: &TSType<'x>) {}
+            fn visit_ts_interface_declaration(&mut self, _: &TSInterfaceDeclaration<'x>) {}
+            fn visit_ts_type_alias_declaration(&mut self, _: &TSTypeAliasDeclaration<'x>) {}
+            fn visit_ts_class_implements(&mut self, _: &TSClassImplements<'x>) {}
+            fn visit_ts_global_declaration(&mut self, _: &TSGlobalDeclaration<'x>) {}
+            fn visit_ts_external_module_declaration(&mut self, _: &TSExternalModuleDeclaration<'x>) {}
+
+            fn visit_ts_namespace_declaration(&mut self, it: &TSNamespaceDeclaration<'x>) {
+                if !it.declare {
+                    oxc_ast_visit::walk::walk_ts_namespace_declaration(self, it);
+                }
+            }
+
+            fn visit_function(
+                &mut self,
+                it: &Function<'x>,
+                flags: oxc_syntax::scope::ScopeFlags,
+            ) {
+                if !it.declare && it.body.is_some() {
+                    oxc_ast_visit::walk::walk_function(self, it, flags);
+                }
+            }
+
+            fn visit_class(&mut self, it: &Class<'x>) {
+                if !it.declare {
+                    oxc_ast_visit::walk::walk_class(self, it);
+                }
+            }
+
+            fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'x>) {
+                if self.is_global_obj(&m.object) {
+                    let prop = m.property.name.as_str();
+                    if matches!(
+                        prop,
+                        "globalThis"
+                            | "global"
+                            | "self"
+                            | "window"
+                            | "hasOwnProperty"
+                            | "propertyIsEnumerable"
+                            | "__lookupGetter__"
+                            | "__lookupSetter__"
+                            | "__defineGetter__"
+                            | "__defineSetter__"
+                    ) {
+                        self.dynamic = true;
+                    } else {
+                        self.excluded_keys.insert(prop.to_string());
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_static_member_expression(self, m);
+            }
+
+            fn visit_computed_member_expression(&mut self, m: &ComputedMemberExpression<'x>) {
+                if self.is_global_obj(&m.object) {
+                    let saved = self.in_unsupported_target;
+                    self.in_unsupported_target = false;
+                    oxc_ast_visit::Visit::visit_expression(self, &m.expression);
+                    self.in_unsupported_target = saved;
+                    match self.resolve_const_key(&m.expression) {
+                        Some(ConstKey::Str(k)) => {
+                            if self.in_unsupported_target || is_reserved_global_key(self.a, &k) {
+                                self.excluded_keys.insert(k);
+                            } else {
+                                self.candidates.insert(k.clone());
+                                self.key_nodes.insert(m.node_id(), k);
+                            }
+                        }
+                        Some(ConstKey::Symbol) => {}
+                        None => {
+                            self.dynamic = true;
+                        }
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_computed_member_expression(self, m);
+            }
+
+            fn visit_binary_expression(&mut self, b: &BinaryExpression<'x>) {
+                if b.operator == BinaryOperator::In && self.is_global_obj(&b.right) {
+                    let saved = self.in_unsupported_target;
+                    self.in_unsupported_target = false;
+                    oxc_ast_visit::Visit::visit_expression(self, &b.left);
+                    self.in_unsupported_target = saved;
+                    match self.resolve_const_key(&b.left) {
+                        Some(ConstKey::Str(k)) => {
+                            self.excluded_keys.insert(k);
+                        }
+                        Some(ConstKey::Symbol) => {}
+                        None => {
+                            self.dynamic = true;
+                        }
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_binary_expression(self, b);
+            }
+
+            fn visit_unary_expression(&mut self, u: &UnaryExpression<'x>) {
+                if u.operator == UnaryOperator::Delete
+                    && let Expression::ComputedMemberExpression(m) = u.argument.without_parentheses()
+                    && self.is_global_obj(&m.object)
+                {
+                    self.record_excluded_computed(m);
+                    return;
+                }
+                oxc_ast_visit::walk::walk_unary_expression(self, u);
+            }
+
+            fn visit_update_expression(&mut self, u: &UpdateExpression<'x>) {
+                if let SimpleAssignmentTarget::ComputedMemberExpression(m) = &u.argument
+                    && self.is_global_obj(&m.object)
+                {
+                    self.record_excluded_computed(m);
+                    return;
+                }
+                oxc_ast_visit::walk::walk_update_expression(self, u);
+            }
+
+            fn visit_call_expression(&mut self, c: &CallExpression<'x>) {
+                if let Expression::ComputedMemberExpression(m) = c.callee.without_parentheses()
+                    && self.is_global_obj(&m.object)
+                {
+                    self.record_excluded_computed(m);
+                    for arg in &c.arguments {
+                        oxc_ast_visit::Visit::visit_argument(self, arg);
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_call_expression(self, c);
+            }
+
+            fn visit_new_expression(&mut self, n: &NewExpression<'x>) {
+                if let Expression::ComputedMemberExpression(m) = n.callee.without_parentheses()
+                    && self.is_global_obj(&m.object)
+                {
+                    self.record_excluded_computed(m);
+                    for arg in &n.arguments {
+                        oxc_ast_visit::Visit::visit_argument(self, arg);
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_new_expression(self, n);
+            }
+
+            fn visit_assignment_target_pattern(&mut self, it: &AssignmentTargetPattern<'x>) {
+                let saved = self.in_unsupported_target;
+                self.in_unsupported_target = true;
+                oxc_ast_visit::walk::walk_assignment_target_pattern(self, it);
+                self.in_unsupported_target = saved;
+            }
+
+            fn visit_assignment_target_with_default(
+                &mut self,
+                it: &AssignmentTargetWithDefault<'x>,
+            ) {
+                oxc_ast_visit::Visit::visit_assignment_target(self, &it.binding);
+                let saved = self.in_unsupported_target;
+                self.in_unsupported_target = false;
+                oxc_ast_visit::Visit::visit_expression(self, &it.init);
+                self.in_unsupported_target = saved;
+            }
+
+            fn visit_for_in_statement(&mut self, it: &ForInStatement<'x>) {
+                let saved = self.in_unsupported_target;
+                self.in_unsupported_target = true;
+                oxc_ast_visit::Visit::visit_for_statement_left(self, &it.left);
+                self.in_unsupported_target = false;
+                oxc_ast_visit::Visit::visit_expression(self, &it.right);
+                oxc_ast_visit::Visit::visit_statement(self, &it.body);
+                self.in_unsupported_target = saved;
+            }
+
+            fn visit_for_of_statement(&mut self, it: &ForOfStatement<'x>) {
+                let saved = self.in_unsupported_target;
+                self.in_unsupported_target = true;
+                oxc_ast_visit::Visit::visit_for_statement_left(self, &it.left);
+                self.in_unsupported_target = false;
+                oxc_ast_visit::Visit::visit_expression(self, &it.right);
+                oxc_ast_visit::Visit::visit_statement(self, &it.body);
+                self.in_unsupported_target = saved;
+            }
+
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'x>) {
+                if self.is_unshadowed_global_ident(id) {
+                    self.dynamic = true;
+                }
+            }
+        }
+
+        let evaluated = self.graph.evaluated();
+        let mut dynamic = false;
+        let mut candidates: HashSet<String> = HashSet::default();
+        let mut excluded_keys: HashSet<String> = HashSet::default();
+        let mut key_nodes: HashMap<NodeId, String> = HashMap::default();
+
+        for &f in &self.graph.order {
+            let unit = self.graph.unit(f);
+            if unit.declaration || !evaluated.contains(&f) {
+                continue;
+            }
+            let mut w = Walk {
+                a: &self.a,
+                semantic: &unit.semantic,
+                sym_base: unit.sym_base,
+                dynamic: false,
+                in_unsupported_target: false,
+                candidates: HashSet::default(),
+                excluded_keys: HashSet::default(),
+                key_nodes: HashMap::default(),
+            };
+            for st in &unit.program.body {
+                oxc_ast_visit::Visit::visit_statement(&mut w, st);
+            }
+            if w.dynamic {
+                dynamic = true;
+                break;
+            }
+            candidates.extend(w.candidates);
+            excluded_keys.extend(w.excluded_keys);
+            key_nodes.extend(w.key_nodes);
+        }
+
+        self.a.global_record_dynamic = dynamic;
+        if dynamic {
+            self.a.global_const_slots.clear();
+            self.a.global_const_key_nodes.clear();
+            return;
+        }
+        let mut keys: Vec<String> = candidates
+            .into_iter()
+            .filter(|k| !excluded_keys.contains(k) && !is_reserved_global_key(&self.a, k))
+            .collect();
+        keys.sort();
+        let mut used_slots: HashSet<String> = HashSet::default();
+        for k in keys {
+            let base = format!("g.gslot.{:016x}", fnv1a_64(k.as_bytes()));
+            let slot = if used_slots.insert(base.clone()) {
+                base
+            } else {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{base}.{n}");
+                    if used_slots.insert(cand.clone()) {
+                        break cand;
+                    }
+                    n += 1;
+                }
+            };
+            self.a.global_const_slots.insert(k, slot);
+        }
+        key_nodes.retain(|_, k| self.a.global_const_slots.contains_key(k));
+        self.a.global_const_key_nodes = key_nodes;
+    }
+
     fn collect_ext_decls(&mut self, body: &'a [Statement<'a>]) {
         for d in global_interfaces(body) {
             let iface = d.id.name.as_str();

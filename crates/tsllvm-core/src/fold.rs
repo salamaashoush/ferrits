@@ -265,13 +265,172 @@ fn runtime(name: &str, args: &[Operand], facts: &[Fact], strings: &[String]) -> 
     if value.bits() > MAX_BITS { Err(Fact::Unknown) } else { Ok(Value::Big(value)) }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SumConst<'a> {
+    Int(i64),
+    F64(u64),
+    Bool(bool),
+    Str(&'a str),
+}
+
+fn sum_const_as_f64(v: SumConst<'_>) -> Option<f64> {
+    match v {
+        SumConst::F64(bits) => Some(f64::from_bits(bits)),
+        SumConst::Int(n) => Some(n as f64),
+        _ => None,
+    }
+}
+
+fn valid_prim_sum(slot: crate::ty::SumSlot, val: SumConst<'_>) -> bool {
+    matches!(
+        (slot, val),
+        (crate::ty::SumSlot::Box, SumConst::Int(_) | SumConst::F64(_))
+            | (crate::ty::SumSlot::Ptr, SumConst::Str(_))
+            | (crate::ty::SumSlot::Bool, SumConst::Bool(_))
+    )
+}
+
+pub(crate) fn eval_const_sum_eq(
+    a: (u8, crate::ty::SumSlot, SumConst<'_>),
+    b: (u8, crate::ty::SumSlot, SumConst<'_>),
+    sa: i64,
+    sb: i64,
+    mode: i64,
+) -> Option<bool> {
+    if !valid_prim_sum(a.1, a.2) || !valid_prim_sum(b.1, b.2) {
+        return None;
+    }
+    let ka = (sa >> (4 * a.0 as i64)) & 15;
+    let kb = (sb >> (4 * b.0 as i64)) & 15;
+    // Only fold primitive sum kinds (WORD=0, STR=1, NUM=2).
+    if ka > 2 || kb > 2 {
+        return None;
+    }
+    if ka != kb {
+        return Some(false);
+    }
+    match ka {
+        1 => {
+            let (SumConst::Str(sa_str), SumConst::Str(sb_str)) = (a.2, b.2) else {
+                return None;
+            };
+            Some(sa_str == sb_str)
+        }
+        2 => {
+            let (p, q) = (sum_const_as_f64(a.2)?, sum_const_as_f64(b.2)?);
+            Some(if mode == 2 {
+                p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan())
+            } else {
+                p == q || (mode != 0 && p.is_nan() && q.is_nan())
+            })
+        }
+        0 => match (a.1, b.1, a.2, b.2) {
+            (crate::ty::SumSlot::Bool, crate::ty::SumSlot::Bool, SumConst::Bool(pa), SumConst::Bool(pb)) => {
+                Some(pa == pb)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn value_as_sum_const(v: &Value) -> Option<SumConst<'_>> {
+    match v {
+        Value::Int(n) => Some(SumConst::Int(*n)),
+        Value::Float(bits) => Some(SumConst::F64(*bits)),
+        Value::Bool(b) => Some(SumConst::Bool(*b)),
+        Value::Str(s) => Some(SumConst::Str(s.as_str())),
+        Value::Big(_) => None,
+    }
+}
+
 #[derive(Clone)]
 struct SumDef {
     tag: u8,
     slot: crate::ty::SumSlot,
     desc: Option<Ty>,
-    val: Option<Value>,
+    val: Operand,
     src: Option<LocalId>,
+}
+
+fn sum_def_of<'a>(op: &Operand, sum_defs: &'a [Option<SumDef>]) -> Option<&'a SumDef> {
+    match op {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            sum_defs[*l as usize].as_ref()
+        }
+        _ => None,
+    }
+}
+
+fn runtime_with_sums(
+    name: &str,
+    args: &[Operand],
+    facts: &[Fact],
+    sum_defs: &[Option<SumDef>],
+    strings: &[String],
+) -> Answer {
+    match (name, args) {
+        ("ts_sum_eq", [a, b, sa, sb, mode]) => {
+            let (Some(da), Some(db)) = (sum_def_of(a, sum_defs), sum_def_of(b, sum_defs)) else {
+                return Err(Fact::Unknown);
+            };
+            if da.desc.is_some() || db.desc.is_some() {
+                return Err(Fact::Unknown);
+            }
+            let va = operand(&da.val, facts, strings)?;
+            let vb = operand(&db.val, facts, strings)?;
+            let sa = int(operand(sa, facts, strings)?)?;
+            let sb = int(operand(sb, facts, strings)?)?;
+            let mode = int(operand(mode, facts, strings)?)?;
+            let (Some(ca), Some(cb)) = (value_as_sum_const(&va), value_as_sum_const(&vb)) else {
+                return Err(Fact::Unknown);
+            };
+            eval_const_sum_eq((da.tag, da.slot, ca), (db.tag, db.slot, cb), sa, sb, mode)
+                .map(Value::Bool)
+                .ok_or(Fact::Unknown)
+        }
+        ("ts_sum_eq_num", [u, d, tag]) => {
+            let Some(du) = sum_def_of(u, sum_defs) else {
+                return Err(Fact::Unknown);
+            };
+            let tag = int(operand(tag, facts, strings)?)?;
+            if du.tag as i64 != tag {
+                return Ok(Value::Bool(false));
+            }
+            if du.desc.is_some() || du.slot != crate::ty::SumSlot::Box {
+                return Err(Fact::Unknown);
+            }
+            let vu = operand(&du.val, facts, strings)?;
+            let vd = operand(d, facts, strings)?;
+            let (Some(cu), Some(cd)) = (value_as_sum_const(&vu), value_as_sum_const(&vd)) else {
+                return Err(Fact::Unknown);
+            };
+            let (Some(p), Some(q)) = (sum_const_as_f64(cu), sum_const_as_f64(cd)) else {
+                return Err(Fact::Unknown);
+            };
+            Ok(Value::Bool(p == q))
+        }
+        ("ts_sum_eq_str", [u, s, tag]) => {
+            let Some(du) = sum_def_of(u, sum_defs) else {
+                return Err(Fact::Unknown);
+            };
+            let tag = int(operand(tag, facts, strings)?)?;
+            let Value::Str(ss) = operand(s, facts, strings)? else {
+                return Err(Fact::Unknown);
+            };
+            if du.tag as i64 != tag {
+                return Ok(Value::Bool(false));
+            }
+            if du.desc.is_some() || du.slot != crate::ty::SumSlot::Ptr {
+                return Err(Fact::Unknown);
+            }
+            let Value::Str(su) = operand(&du.val, facts, strings)? else {
+                return Err(Fact::Unknown);
+            };
+            Ok(Value::Bool(su == ss))
+        }
+        _ => runtime(name, args, facts, strings),
+    }
 }
 
 fn evaluate_with_sums(
@@ -292,7 +451,7 @@ fn evaluate_with_sums(
             slot,
             ..
         } => match &sum_defs[*l as usize] {
-            Some(def) if def.slot == *slot => def.val.clone().ok_or(Fact::Unknown),
+            Some(def) if def.slot == *slot => operand(&def.val, facts, strings),
             _ => Err(Fact::Unknown),
         },
         RValue::DescIs {
@@ -322,6 +481,9 @@ fn evaluate_with_sums(
             },
             _ => Err(Fact::Unknown),
         },
+        RValue::Call { func: Callee::Runtime(name), args } => {
+            runtime_with_sums(name, args, facts, sum_defs, strings)
+        }
         _ => evaluate(rv, facts, strings),
     }
 }
@@ -472,7 +634,6 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             if let StmtKind::Assign(Place::Local(l), RValue::SumNew { tag, slot, value, desc, .. }) = &stmt.kind
                 && def_count[*l as usize] == 1
             {
-                let val = operand(value, &facts, strings).ok();
                 let src = match value {
                     Operand::Copy(Place::Local(s))
                         if non_entry_undef_count[*s as usize] == 1
@@ -486,7 +647,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
                     _ => None,
                 };
                 sum_defs[*l as usize] =
-                    Some(SumDef { tag: *tag, slot: *slot, desc: desc.clone(), val, src });
+                    Some(SumDef { tag: *tag, slot: *slot, desc: desc.clone(), val: value.clone(), src });
             }
         }
     }
@@ -522,7 +683,9 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             }
             if let Some(l) = crate::mir::terminator_writes(&block.term) {
                 let value = match &block.term {
-                    Term::Call { func: Callee::Runtime(name), args, .. } => runtime(name, args, &facts, strings),
+                    Term::Call { func: Callee::Runtime(name), args, .. } => {
+                        runtime_with_sums(name, args, &facts, &sum_defs, strings)
+                    }
                     _ => Err(Fact::Unknown),
                 };
                 changed |= facts[l as usize].merge(value.map_or_else(|f| f, Fact::Known));
@@ -563,7 +726,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             }
         }
         if let Term::Call { func: Callee::Runtime(name), args, dest, ret, .. } = &block.term
-            && let Ok(value) = runtime(name, args, &facts, strings)
+            && let Ok(value) = runtime_with_sums(name, args, &facts, &sum_defs, strings)
         {
             if let Some(dest) = dest {
                 block.stmts.push(Stmt::new(StmtKind::Assign(dest.clone(), emit(value, strings, ptr_bytes)), block.span));
@@ -648,5 +811,214 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
             });
         }
         if !changed { break; }
+    }
+}
+
+#[cfg(test)]
+mod sum_eq_tests {
+    use super::*;
+    use crate::ty::{Repr, SumSlot, Ty};
+
+    fn sum_new_f64(dst: LocalId, tag: u8, val: Operand) -> Stmt {
+        Stmt::new(
+            StmtKind::Assign(
+                Place::Local(dst),
+                RValue::SumNew { tag, slot: SumSlot::Box, value: val, desc: None, on_stack: false },
+            ),
+            oxc_span::Span::default(),
+        )
+    }
+
+    #[test]
+    fn folds_ts_sum_eq_switch_and_prunes_dead_arms() {
+        let mut body = Body::new("dual_fold".into(), (Ty::Void, Repr::Int));
+        let b0 = body.new_block();
+        let b_chk1 = body.new_block();
+        let b_chk2 = body.new_block();
+        let b_chk3 = body.new_block();
+        let b_arm0 = body.new_block();
+        let b_arm1 = body.new_block();
+        let b_arm2 = body.new_block();
+        let b_arm3 = body.new_block();
+        let b_default = body.new_block();
+
+        let num_tag: u8 = 1;
+        // Pack kind NUM=2 at nibble for tag 1.
+        let kinds = 2i64 << (4 * num_tag as i64);
+
+        let n_two = body.new_temp(Ty::Num, Repr::F64);
+        let arity = body.new_temp(Ty::Unknown, Repr::Int);
+        let c0 = body.new_temp(Ty::Unknown, Repr::Int);
+        let c1 = body.new_temp(Ty::Unknown, Repr::Int);
+        let c2 = body.new_temp(Ty::Unknown, Repr::Int);
+        let c3 = body.new_temp(Ty::Unknown, Repr::Int);
+        let eq0 = body.new_temp(Ty::Bool, Repr::Int);
+        let eq1 = body.new_temp(Ty::Bool, Repr::Int);
+        let eq2 = body.new_temp(Ty::Bool, Repr::Int);
+        let eq3 = body.new_temp(Ty::Bool, Repr::Int);
+
+        // arity = SumNew(Cast(IntToF64, 2)) to verify Fact::Known propagation through SumNew.
+        body.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(n_two),
+                RValue::Cast { op: CastOp::IntToF64, val: Operand::Const(Const::Int(2)) },
+            ),
+            oxc_span::Span::default(),
+        ));
+        body.blocks[b0 as usize]
+            .stmts
+            .push(sum_new_f64(arity, num_tag, Operand::Copy(Place::Local(n_two))));
+
+        let mk_eq = |dst: LocalId, rhs: LocalId| {
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(dst),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_sum_eq"),
+                        args: vec![
+                            Operand::Copy(Place::Local(arity)),
+                            Operand::Copy(Place::Local(rhs)),
+                            Operand::Const(Const::Int(kinds)),
+                            Operand::Const(Const::Int(kinds)),
+                            Operand::Const(Const::Int(0)),
+                        ],
+                    },
+                ),
+                oxc_span::Span::default(),
+            )
+        };
+
+        body.blocks[b0 as usize]
+            .stmts
+            .push(sum_new_f64(c0, num_tag, Operand::Const(Const::F64(0.0_f64.to_bits()))));
+        body.blocks[b0 as usize].stmts.push(mk_eq(eq0, c0));
+        body.blocks[b0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(eq0)), then: b_arm0, else_: b_chk1 };
+
+        body.blocks[b_chk1 as usize]
+            .stmts
+            .push(sum_new_f64(c1, num_tag, Operand::Const(Const::F64(1.0_f64.to_bits()))));
+        body.blocks[b_chk1 as usize].stmts.push(mk_eq(eq1, c1));
+        body.blocks[b_chk1 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(eq1)), then: b_arm1, else_: b_chk2 };
+
+        body.blocks[b_chk2 as usize]
+            .stmts
+            .push(sum_new_f64(c2, num_tag, Operand::Const(Const::F64(2.0_f64.to_bits()))));
+        body.blocks[b_chk2 as usize].stmts.push(mk_eq(eq2, c2));
+        body.blocks[b_chk2 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(eq2)), then: b_arm2, else_: b_chk3 };
+
+        body.blocks[b_chk3 as usize]
+            .stmts
+            .push(sum_new_f64(c3, num_tag, Operand::Const(Const::F64(3.0_f64.to_bits()))));
+        body.blocks[b_chk3 as usize].stmts.push(mk_eq(eq3, c3));
+        body.blocks[b_chk3 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(eq3)), then: b_arm3, else_: b_default };
+
+        for (blk, name) in [
+            (b_arm0, "arm0"),
+            (b_arm1, "arm1"),
+            (b_arm2, "arm2"),
+            (b_arm3, "arm3"),
+            (b_default, "default"),
+        ] {
+            body.blocks[blk as usize].stmts.push(Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static(name.into()),
+                    args: Vec::new(),
+                }),
+                oxc_span::Span::default(),
+            ));
+            body.blocks[blk as usize].term = Term::Return(None);
+        }
+
+        run(&mut body, &mut Vec::new(), 8);
+
+        // No runtime `ts_sum_eq` calls remain anywhere in the body.
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                assert!(
+                    !matches!(
+                        &st.kind,
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_sum_eq"), .. })
+                    ),
+                    "ts_sum_eq should have been folded away"
+                );
+            }
+        }
+        // Only arm2 remains live; arm0, arm1, arm3, and default are pruned.
+        assert_eq!(body.blocks[b_arm2 as usize].stmts.len(), 1);
+        for dead in [b_arm0, b_arm1, b_arm3, b_default] {
+            assert!(body.blocks[dead as usize].stmts.is_empty());
+            assert!(matches!(body.blocks[dead as usize].term, Term::Unreachable));
+        }
+    }
+
+    #[test]
+    fn eval_const_sum_eq_respects_js_semantics() {
+        let num_kinds = 2i64 << 4; // tag 1 => NUM(2)
+        let str_kinds = 1i64 << 8; // tag 2 => STR(1)
+        let nan = (1u8, SumSlot::Box, SumConst::F64(f64::NAN.to_bits()));
+        let pos0 = (1u8, SumSlot::Box, SumConst::F64(0.0_f64.to_bits()));
+        let neg0 = (1u8, SumSlot::Box, SumConst::F64((-0.0_f64).to_bits()));
+        let num2 = (1u8, SumSlot::Box, SumConst::F64(2.0_f64.to_bits()));
+        let str2 = (2u8, SumSlot::Ptr, SumConst::Str("2"));
+
+        // NaN !== NaN under === (mode 0), true under SameValueZero (1) and SameValue (2).
+        assert_eq!(eval_const_sum_eq(nan, nan, num_kinds, num_kinds, 0), Some(false));
+        assert_eq!(eval_const_sum_eq(nan, nan, num_kinds, num_kinds, 1), Some(true));
+        assert_eq!(eval_const_sum_eq(nan, nan, num_kinds, num_kinds, 2), Some(true));
+
+        // -0 === +0 under === (0) and SameValueZero (1), false under SameValue (2).
+        assert_eq!(eval_const_sum_eq(neg0, pos0, num_kinds, num_kinds, 0), Some(true));
+        assert_eq!(eval_const_sum_eq(neg0, pos0, num_kinds, num_kinds, 1), Some(true));
+        assert_eq!(eval_const_sum_eq(neg0, pos0, num_kinds, num_kinds, 2), Some(false));
+
+        // String vs number are never equal.
+        assert_eq!(eval_const_sum_eq(num2, str2, num_kinds, str_kinds, 0), Some(false));
+    }
+
+    #[test]
+    fn does_not_fold_ts_sum_eq_with_unknown_operand() {
+        let mut body = Body::new("unknown_sum".into(), (Ty::Bool, Repr::Int));
+        let b0 = body.new_block();
+        let param = body.new_local(Ty::Num, Repr::F64, Some("p".into()));
+        body.params.push(param);
+        let a = body.new_temp(Ty::Unknown, Repr::Int);
+        let b = body.new_temp(Ty::Unknown, Repr::Int);
+        let eq = body.new_temp(Ty::Bool, Repr::Int);
+        let kinds = 2i64 << 4;
+
+        body.blocks[b0 as usize]
+            .stmts
+            .push(sum_new_f64(a, 1, Operand::Copy(Place::Local(param))));
+        body.blocks[b0 as usize]
+            .stmts
+            .push(sum_new_f64(b, 1, Operand::Const(Const::F64(2.0_f64.to_bits()))));
+        body.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(eq),
+                RValue::Call {
+                    func: Callee::Runtime("ts_sum_eq"),
+                    args: vec![
+                        Operand::Copy(Place::Local(a)),
+                        Operand::Copy(Place::Local(b)),
+                        Operand::Const(Const::Int(kinds)),
+                        Operand::Const(Const::Int(kinds)),
+                        Operand::Const(Const::Int(0)),
+                    ],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        body.blocks[b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(eq))));
+
+        run(&mut body, &mut Vec::new(), 8);
+
+        assert!(body.blocks[b0 as usize].stmts.iter().any(|st| matches!(
+            &st.kind,
+            StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_sum_eq"), .. })
+        )));
     }
 }

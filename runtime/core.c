@@ -799,8 +799,9 @@ void *tsi_unknown_desc(void *v, int64_t id) {
   if (v) {
     const TsHeader *h = ts_header(v);
     if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
-      uint32_t lid = ((uint32_t)h->kind >> 8) & TS_ID_MASK;
-      if (lid < (uint32_t)tsi_layout_to_desc_count && tsi_layout_to_desc[lid] >= 0) {
+      int32_t lid = TS_KIND_TAG(h->kind);
+      int64_t d = (lid >= 0 && lid < tsi_layout_to_desc_count) ? tsi_layout_to_desc[lid] : -1;
+      if (d >= 0 || (d == -2 && id >= 0 && (int64_t)((const TsClosureRef *)v)->sig_desc == id)) {
         return tsi_unknown(v, TSI_UNK_DESC);
       }
     }
@@ -2384,7 +2385,9 @@ static void mark_traced_unknown_at(void *val, int depth) {
   TsHeader *h = ts_header(bare);
   uint32_t tag = (uint32_t)h->kind & TS_KIND_MASK;
   if (tag == TS_OBJ_PLAIN) {
-    mark_traced_plain_fields(&h->rc, &h->kind, 0);
+    int32_t lid = TS_KIND_TAG(h->kind);
+    int is_clo = (lid >= 0 && lid < tsi_layout_to_desc_count && tsi_layout_to_desc[lid] == -2);
+    mark_traced_plain_fields(&h->rc, &h->kind, is_clo);
     return;
   }
   const TsElemOps *ops = NULL;
@@ -3325,6 +3328,10 @@ int32_t ts_iface_unwrap(void *p, void **out) {
       if (slot == TSI_UNK_DESC) {
         TsHeader *h = ts_header(bare);
         if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+          int32_t lid = TS_KIND_TAG(h->kind);
+          if (lid >= 0 && lid < tsi_layout_to_desc_count && tsi_layout_to_desc[lid] == -2) {
+            return 0;
+          }
           *out = bare;
           return 1;
         }

@@ -606,22 +606,33 @@ void tsi_cycle_free(TsCounted *h) {
   }
   struct Collector *const k = &cc;
   if (k->collecting) return;
+  const size_t n = k->roots_len;
+  if (n >= 1) {
+    if (k->roots[n - 1] == h) {
+      reclaim_root_at(k, h, n - 1, kind);
+      return;
+    }
+    if (n >= 2 && k->roots[n - 2] == h) {
+      reclaim_root_at(k, h, n - 2, kind);
+      return;
+    }
+  }
   if (k->root_hint) {
     const uint32_t mask = k->root_hint_mask;
     const uint32_t b0 = tsi_root_hash(h, mask);
     const uint32_t h0 = k->root_hint[b0];
-    if (h0 < k->roots_len && k->roots[h0] == h) {
+    if (h0 < n && k->roots[h0] == h) {
       reclaim_root_at(k, h, h0, kind);
       return;
     }
     const uint32_t h1 = k->root_hint[(b0 + 1u) & mask];
-    if (h1 < k->roots_len && k->roots[h1] == h) {
+    if (h1 < n && k->roots[h1] == h) {
       reclaim_root_at(k, h, h1, kind);
       return;
     }
   }
-  const size_t low = k->roots_len > TS_RECLAIM_WINDOW ? k->roots_len - TS_RECLAIM_WINDOW : 0;
-  for (size_t i = k->roots_len; i-- > low;) {
+  const size_t low = n > TS_RECLAIM_WINDOW ? n - TS_RECLAIM_WINDOW : 0;
+  for (size_t i = n > 2 ? n - 2 : 0; i-- > low;) {
     if (k->roots[i] != h) continue;
     reclaim_root_at(k, h, i, kind);
     return;

@@ -4780,6 +4780,13 @@ fn collect_dynamic_class_mutations(
                             RValue::Call { func: Callee::Runtime("ts_function_property_get"), .. } => {
                                 fn_prop_targets.clone()
                             }
+                            RValue::Call {
+                                func: Callee::Runtime("ts_iface_value" | "ts_obj_dup"),
+                                args,
+                            } if !args.is_empty() => op_target(slot, &args[0], &local_targets),
+                            RValue::Call { func: Callee::Runtime("ts_map_new"), .. } => {
+                                DynTarget::None
+                            }
                             RValue::Call { func: Callee::Static(sym), .. } => {
                                 match body_idx.get(sym.trim_start_matches('@')).copied() {
                                     Some(ci) => {
@@ -4849,6 +4856,13 @@ fn collect_dynamic_class_mutations(
                                 RValue::Closure { .. } | RValue::Member { .. } => true,
                                 RValue::Load(Place::Local(l)) => local_may_be_fn[slot][*l as usize],
                                 RValue::Load(_) => true,
+                                RValue::Call {
+                                    func: Callee::Runtime("ts_iface_value" | "ts_obj_dup"),
+                                    args,
+                                } if !args.is_empty() => {
+                                    op_may_be_fn(slot, &args[0], &local_may_be_fn)
+                                }
+                                RValue::Call { func: Callee::Runtime("ts_map_new"), .. } => false,
                                 RValue::Call { func: Callee::Static(sym), .. } => {
                                     match body_idx.get(sym.trim_start_matches('@')).copied() {
                                         Some(ci) => {
@@ -5028,10 +5042,17 @@ fn collect_dynamic_class_mutations(
                         Some(Place::Local(d)) => {
                             let d = *d as usize;
                             let bound = &local_bounds[slot][d];
-                            let t = if matches!(func, Callee::Runtime("ts_function_property_get")) {
-                                clamp_target(fn_prop_targets.clone(), bound)
-                            } else {
-                                match callee_ci {
+                            let t = match func {
+                                Callee::Runtime("ts_function_property_get") => {
+                                    clamp_target(fn_prop_targets.clone(), bound)
+                                }
+                                Callee::Runtime("ts_iface_value" | "ts_obj_dup")
+                                    if !args.is_empty() =>
+                                {
+                                    clamp_target(op_target(slot, &args[0], &local_targets), bound)
+                                }
+                                Callee::Runtime("ts_map_new") => DynTarget::None,
+                                _ => match callee_ci {
                                     Some(ci) => {
                                         let cs = slot_of[ci];
                                         let rt = if cs != usize::MAX {
@@ -5042,22 +5063,30 @@ fn collect_dynamic_class_mutations(
                                         clamp_target(rt, bound)
                                     }
                                     None => bound.clone(),
-                                }
+                                },
                             };
                             if join_target(&mut local_targets[slot][d], &t) {
                                 self_changed = true;
                             }
                             if local_fn_bounds[slot][d] && !local_may_be_fn[slot][d] {
-                                let fn_flag = match callee_ci {
-                                    Some(ci) => {
-                                        let cs = slot_of[ci];
-                                        if cs != usize::MAX {
-                                            ret_may_be_fn[cs]
-                                        } else {
-                                            resolver.ty_may_be_fn(&bodies[ci].ret.0)
-                                        }
+                                let fn_flag = match func {
+                                    Callee::Runtime("ts_iface_value" | "ts_obj_dup")
+                                        if !args.is_empty() =>
+                                    {
+                                        op_may_be_fn(slot, &args[0], &local_may_be_fn)
                                     }
-                                    None => true,
+                                    Callee::Runtime("ts_map_new") => false,
+                                    _ => match callee_ci {
+                                        Some(ci) => {
+                                            let cs = slot_of[ci];
+                                            if cs != usize::MAX {
+                                                ret_may_be_fn[cs]
+                                            } else {
+                                                resolver.ty_may_be_fn(&bodies[ci].ret.0)
+                                            }
+                                        }
+                                        None => true,
+                                    },
                                 };
                                 if fn_flag {
                                     local_may_be_fn[slot][d] = true;
@@ -7766,5 +7795,150 @@ mod tests {
         assert!(cyclic.is_lazy_class("ExitPrim"));
         let lid = cyclic.of(&owner).expect("ExitPrim layout id") as usize;
         assert!(cyclic.is_immutable_id(lid));
+    }
+
+    #[test]
+    fn ts_iface_value_on_concrete_iface_does_not_poison_unrelated_open_classes() {
+        use super::*;
+        use crate::ty::Repr;
+
+        let span = oxc_span::Span::default();
+
+        // Two open classes with rest openers reachable from `ts.unknown.set`.
+        let mut rest_exit = Body::new("ts.class.rest.0".into(), (Ty::Void, Repr::Int));
+        let re_obj = rest_exit.new_local(Ty::Class("ExitPrim".into()), Repr::F64, None);
+        rest_exit.params.push(re_obj);
+        let reb = rest_exit.new_block();
+        rest_exit.blocks[reb as usize].term = Term::Return(None);
+
+        let mut rest_svc = Body::new("ts.class.rest.1".into(), (Ty::Void, Repr::Int));
+        let rs_obj = rest_svc.new_local(Ty::Class("ServiceMap".into()), Repr::F64, None);
+        rest_svc.params.push(rs_obj);
+        let rsb = rest_svc.new_block();
+        rest_svc.blocks[rsb as usize].term = Term::Return(None);
+
+        let mut unk_set = Body::new("ts.unknown.set".into(), (Ty::Void, Repr::Int));
+        let us_obj = unk_set.new_local(Ty::Unknown, Repr::F64, None);
+        let us_key = unk_set.new_local(Ty::Str, Repr::F64, None);
+        let us_val = unk_set.new_local(Ty::Unknown, Repr::F64, None);
+        unk_set.params.extend([us_obj, us_key, us_val]);
+        let usb = unk_set.new_block();
+        unk_set.blocks[usb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.class.rest.0".into()),
+                    args: vec![Operand::Copy(Place::Local(us_obj))],
+                }),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.class.rest.1".into()),
+                    args: vec![Operand::Copy(Place::Local(us_obj))],
+                }),
+                span,
+            ),
+        ]);
+        unk_set.blocks[usb as usize].term = Term::Return(None);
+
+        // `setContext(ctx: Iface(1), val: unknown)` unwraps `ctx` via `ts_iface_value`
+        // (and duplicates via `ts_obj_dup`), plus allocates a fresh map via `ts_map_new`,
+        // then dynamically writes `"_fiberCache"` via `ts.unknown.set`.
+        let mut set_ctx = Body::new("setContext".into(), (Ty::Void, Repr::Int));
+        set_ctx.is_entry = true;
+        let ctx_p = set_ctx.new_local(Ty::Iface(1), Repr::F64, None);
+        let val_p = set_ctx.new_local(Ty::Unknown, Repr::F64, None);
+        let erased = set_ctx.new_local(Ty::Unknown, Repr::F64, None);
+        let duped = set_ctx.new_local(Ty::Unknown, Repr::F64, None);
+        let map_u = set_ctx.new_local(Ty::Unknown, Repr::F64, None);
+        set_ctx.params.extend([ctx_p, val_p]);
+        let b0 = set_ctx.new_block();
+        let b1 = set_ctx.new_block();
+        set_ctx.blocks[b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(erased),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_iface_value"),
+                        args: vec![Operand::Copy(Place::Local(ctx_p))],
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(duped),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_obj_dup"),
+                        args: vec![Operand::Copy(Place::Local(erased))],
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unknown.set".into()),
+                    args: vec![
+                        Operand::Copy(Place::Local(duped)),
+                        Operand::Const(Const::Str(42)),
+                        Operand::Copy(Place::Local(val_p)),
+                    ],
+                }),
+                span,
+            ),
+        ]);
+        set_ctx.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Runtime("ts_map_new"),
+            args: Vec::new(),
+            dest: Some(Place::Local(map_u)),
+            ret: b1,
+            unwind: None,
+        };
+        set_ctx.blocks[b1 as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.unknown.set".into()),
+                args: vec![
+                    Operand::Copy(Place::Local(map_u)),
+                    Operand::Const(Const::Str(43)),
+                    Operand::Copy(Place::Local(val_p)),
+                ],
+            }),
+            span,
+        ));
+        set_ctx.blocks[b1 as usize].term = Term::Return(None);
+
+        let a = Analysis::default();
+        let mut witnesses = std::collections::BTreeMap::new();
+        witnesses.insert(
+            "vt.1.ServiceMap".to_string(),
+            WitnessTable {
+                view: Some(1),
+                receiver: Ty::Class("ServiceMap".into()),
+                value: Some("vt.value.0".into()),
+                entries: Vec::new(),
+                properties: Vec::new(),
+            },
+        );
+        let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+        receivers.insert(1, vec![Ty::Class("ServiceMap".into())]);
+        let direct_children: HashMap<String, Vec<String>> = HashMap::default();
+        let bodies = vec![rest_exit, rest_svc, unk_set, set_ctx];
+
+        let mut written_rest: HashSet<String> = HashSet::default();
+        let mut mutated: HashSet<String> = HashSet::default();
+        collect_dynamic_class_mutations(
+            &a,
+            &bodies,
+            &witnesses,
+            &receivers,
+            &direct_children,
+            &mut written_rest,
+            &mut mutated,
+        );
+
+        assert!(written_rest.contains("ServiceMap"));
+        assert!(mutated.contains("ServiceMap"));
+        assert!(!written_rest.contains("ExitPrim"));
+        assert!(!mutated.contains("ExitPrim"));
     }
 }

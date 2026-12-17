@@ -297,6 +297,18 @@ impl<'a> Builder<'a> {
                 self.static_globals.insert(g, (slot_ty.ll_repr(Repr::F64), slot_ty.clone()));
             }
         }
+        // Direct module-global slots backing constant-key `globalThis[K]`
+        // accesses when `globalThis` never escapes dynamically. Each starts
+        // as `undefined` (`zeroinitializer` for `Ty::Unknown` `ptr`), is
+        // tracked in `static_globals` so `global_types()` / RC counting drops
+        // overwritten values cleanly, and is thread-local (and torn down at
+        // worker exit) whenever workers exist.
+        for slot in self.a.global_const_slots.values() {
+            if !self.graph.per_thread.is_empty() {
+                self.worker_globals.insert(slot.clone(), (Ty::Unknown, Repr::F64));
+            }
+            self.static_globals.insert(slot.clone(), ("ptr", Ty::Unknown));
+        }
     }
 
     /// Two files may each have a top-level `count`, and they are two
@@ -524,8 +536,9 @@ impl<'a> Builder<'a> {
         }
         let mut scanned_bodies: usize = 0;
         let mut dirty_bodies: Vec<usize> = Vec::new();
-        type HelperStamp = (usize, usize, usize, usize, usize);
+        type HelperStamp = (usize, usize, usize, usize, usize, usize);
         let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
+        let mut view_unbox_fresh_rebuilds: HashMap<usize, u8> = HashMap::default();
         let mut pure_cache = crate::mir::PureInitCache::default();
         let mut live_desc_order: Vec<i64> = Vec::new();
         let mut live_desc_seen: HashSet<i64> = HashSet::default();
@@ -761,6 +774,7 @@ impl<'a> Builder<'a> {
                 live_class_order.len(),
                 live_fn_desc_order.len(),
                 0,
+                self.fresh_descs.len(),
             );
             if self.a.napi_addons.is_empty() {
                 self.live_descs_filter = Some(allowed_descs);
@@ -826,13 +840,19 @@ impl<'a> Builder<'a> {
                 changed = true;
             }
 
-            // 4a. Materialize targeted/local deferred helpers in the same round alongside
-            //     Steps 1-3 so single-slot witness updates never starve them.
+            // 4a. Materialize targeted/local deferred helpers (excluding
+            //     `ViewUnbox`) in the same round alongside Steps 1-3 so
+            //     single-slot witness updates never starve them, while letting
+            //     non-`ViewUnbox` helpers and their `fresh_descs` additions
+            //     settle before `ViewUnbox` freezes `total_desc_len`.
             if !self.deferred_helpers.is_empty() {
                 let mut ready = Vec::new();
                 let mut pending = Vec::new();
                 for h in std::mem::take(&mut self.deferred_helpers) {
-                    if h.is_targeted() && live.bodies.contains(h.name()) {
+                    if h.is_targeted()
+                        && !matches!(h, DeferredHelper::ViewUnbox { .. })
+                        && live.bodies.contains(h.name())
+                    {
                         ready.push(h);
                     } else {
                         pending.push(h);
@@ -881,17 +901,30 @@ impl<'a> Builder<'a> {
             // 5. Materialize broad whole-program deferred helpers once Steps 1-4 have
             //    stabilized so `live.shapes`, `live.classes`, and `erased_fn_sources`
             //    already include everything reachable through views, targeted helpers,
-            //    and detached methods.
+            //    and detached methods. Drain non-`ViewUnbox` helpers first so every
+            //    descriptor they box enters `self.fresh_descs` before `ViewUnbox`
+            //    builds its O(1) `DescId` switch table.
             if !changed && !self.deferred_helpers.is_empty() {
-                let mut ready = Vec::new();
+                let mut ready_non_view = Vec::new();
+                let mut ready_view = Vec::new();
                 let mut pending = Vec::new();
                 for h in std::mem::take(&mut self.deferred_helpers) {
                     if live.bodies.contains(h.name()) {
-                        ready.push(h);
+                        if matches!(h, DeferredHelper::ViewUnbox { .. }) {
+                            ready_view.push(h);
+                        } else {
+                            ready_non_view.push(h);
+                        }
                     } else {
                         pending.push(h);
                     }
                 }
+                let ready = if !ready_non_view.is_empty() {
+                    pending.extend(ready_view);
+                    ready_non_view
+                } else {
+                    ready_view
+                };
                 self.deferred_helpers = pending;
                 for h in ready {
                     let extra_before = self.extra.len();
@@ -927,13 +960,35 @@ impl<'a> Builder<'a> {
 
             // 6. Once this round has no new views/recasts/witnesses/detached/helpers,
             //    re-materialize any previously built helper whose delta slice contains
-            //    a newly live descriptor/shape/class/fn that can actually add an arm.
-            if !changed && self.live_descs_filter.is_some() {
+            //    a newly live descriptor/shape/class/fn that can actually add an arm
+            //    (or any `ViewUnbox` whose `total_desc_len` predates later `fresh_descs`).
+            if !changed && (self.live_descs_filter.is_some() || !self.fresh_descs.is_empty()) {
+                let has_filter = self.live_descs_filter.is_some();
                 let mut rebuilt_count = 0usize;
                 let step6_extra_before = self.extra.len();
                 for (h, idx, prev_lens) in &mut materialized_helpers {
                     let mut next_stamp = filter_lens;
-                    let needs_rebuild = match &*h {
+                    let needs_rebuild = if !has_filter {
+                        if let DeferredHelper::ViewUnbox { of, .. } = &*h {
+                            let has_desc = matches!(of.inner(), Ty::Unknown | Ty::Any)
+                                || self
+                                    .a
+                                    .tagged_members(of.inner())
+                                    .is_some_and(|ms| ms.contains(&Ty::Described));
+                            if has_desc
+                                && prev_lens.5 < filter_lens.5
+                                && *view_unbox_fresh_rebuilds.get(idx).unwrap_or(&0) < 2
+                            {
+                                *view_unbox_fresh_rebuilds.entry(*idx).or_insert(0) += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        match &*h {
                         DeferredHelper::LayoutReader { document: true, .. } => false,
                         DeferredHelper::DescRestGetter { mode: 0, .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
@@ -961,14 +1016,22 @@ impl<'a> Builder<'a> {
                                     .a
                                     .tagged_members(of.inner())
                                     .is_some_and(|ms| ms.contains(&Ty::Described));
-                            has_desc
+                            let live_delta = has_desc
                                 && ((prev_lens.3 == 0 && filter_lens.3 > 0)
                                     || (prev_lens.0 < filter_lens.0
                                         && live_desc_order[prev_lens.0..].iter().any(|&id| {
                                             desc_list
                                                 .get(id as usize)
                                                 .is_some_and(|t| self.view_unbox_delta_may_admit(t, *shape))
-                                        })))
+                                        })));
+                            let fresh_delta = !live_delta
+                                && has_desc
+                                && prev_lens.5 < filter_lens.5
+                                && *view_unbox_fresh_rebuilds.get(idx).unwrap_or(&0) < 2;
+                            if fresh_delta {
+                                *view_unbox_fresh_rebuilds.entry(*idx).or_insert(0) += 1;
+                            }
+                            live_delta || fresh_delta
                         }
                         DeferredHelper::UnknownAsSum { sum, .. } => {
                             let members = &self.a.sums[*sum as usize].members;
@@ -1204,6 +1267,7 @@ impl<'a> Builder<'a> {
                             (matches!(from.inner(), Ty::Unknown | Ty::Any)
                                 || matches!(to.inner(), Ty::Unknown | Ty::Any))
                                 && prev_lens.0 < filter_lens.0
+                        }
                         }
                     };
                     if needs_rebuild {

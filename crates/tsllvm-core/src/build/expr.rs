@@ -4069,7 +4069,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            let fallback_sources: Vec<Ty> = desc_sources
+            let mut fallback_sources: Vec<Ty> = desc_sources
                 .into_iter()
                 .enumerate()
                 .filter_map(|(sidx, source)| {
@@ -4082,6 +4082,14 @@ impl<'a> Builder<'a> {
                     }
                 })
                 .collect();
+            // Test leaf/final classes (and exact non-class descriptors, which
+            // emit a 1-instruction `cmp` instead of an out-of-line
+            // `ts.desc.is.*` call) before polymorphic base classes while
+            // preserving the stable `Reverse(depth)` order within each bucket.
+            fallback_sources.sort_by_key(|source| match source {
+                Ty::Class(c) if crate::infer::Infer::has_descendant(self.a, c) => 1u8,
+                _ => 0u8,
+            });
             let needs_fresh = !fallback_sources.is_empty() || fn_props_bb.is_some() || allow_desc_sym;
             let default_bb = if needs_fresh { self.fresh() } else { fail_bb };
             if arms.is_empty() {

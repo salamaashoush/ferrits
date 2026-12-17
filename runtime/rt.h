@@ -1229,8 +1229,10 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // keeps.
 void *tsi_unknown_desc(void *v, int64_t id);
 // Mapping from `TS_OBJ_PLAIN` layout id (bits 8..26 of `TsHeader.kind`) to
-// `desc_id` (`-1` when not inlineable). Non-native classes and unique shapes
-// travel directly under `TSI_UNK_DESC` with zero 16-byte wrapper allocation.
+// `desc_id` (`-1` when not inlineable, `-2` for inline `TsClosureRef` carrying
+// its `sig_desc` in the struct). Non-native classes, unique shapes, and
+// matching closures travel directly under `TSI_UNK_DESC` with zero 16-byte
+// wrapper allocation.
 extern const TsElemOps *const tsi_desc_ops[];
 extern const int32_t tsi_desc_count;
 extern const int64_t tsi_layout_to_desc[];
@@ -1243,8 +1245,9 @@ static inline void tsi_desc_unpack(void *bare, int64_t *id, void **held) {
   }
   const TsHeader *h = ts_header(bare);
   if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
-    uint32_t lid = ((uint32_t)h->kind >> 8) & TS_ID_MASK;
-    *id = lid < (uint32_t)tsi_layout_to_desc_count ? tsi_layout_to_desc[lid] : -1;
+    int32_t lid = TS_KIND_TAG(h->kind);
+    int64_t d = (lid >= 0 && lid < tsi_layout_to_desc_count) ? tsi_layout_to_desc[lid] : -1;
+    *id = d == -2 ? (int64_t)((const TsClosureRef *)bare)->sig_desc : d;
     *held = bare;
     return;
   }

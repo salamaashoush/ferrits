@@ -3851,6 +3851,19 @@ pub struct Analysis {
     /// A global a `declare global { var x: T }` declared and an assignment
     /// gave a value, by the name a program reads it under.
     pub ext_globals: HashMap<String, ExtGlobal>,
+    /// Direct module-global slots backing constant-key `globalThis[K]` reads
+    /// and writes when `globalThis` never escapes dynamically. Maps constant
+    /// key `K` -> global symbol name (`g.gslot.<hash>`), held at `Ty::Unknown`
+    /// initialized to `undefined` (`zeroinitializer`), thread-local when
+    /// workers exist.
+    pub global_const_slots: HashMap<String, String>,
+    /// True when `globalThis` / `global` escapes as a value or is indexed
+    /// dynamically, disabling `global_const_slots` so direct slots can never
+    /// desync with `ts_global_record`.
+    pub global_record_dynamic: bool,
+    /// Constant string key resolved before `erase_literal_types` for each
+    /// eligible `ComputedMemberExpression` node on `globalThis` / `global`.
+    pub global_const_key_nodes: HashMap<NodeId, String>,
     pub unchecked_index: bool,
     /// What the program is being built for. Every byte count the compiler
     /// computes of its own reads the pointer width from here.
@@ -8042,6 +8055,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         }
     }
     inf.detect_single_shot_iterables();
+    inf.collect_global_const_slots();
     erase_literal_types(&mut inf.a);
 
     // Tuples borrow the structural-layout machinery, so every tuple type that

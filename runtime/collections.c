@@ -175,7 +175,10 @@ static inline __attribute__((always_inline)) void elem_drop_unknown_fast(void *v
       TsArray *a = (TsArray *)bare;
       int32_t rc = tsi_rc_read(&a->rc);
       if (rc == TS_RC_PERSISTENT) return;
-      if (__builtin_expect(rc > 1 && (!a->eops || !a->eops->child || ((uint32_t)a->kind & TS_BUFFERED) || a->owner), 1)) {
+      if (__builtin_expect(rc > 1
+                           && (((uint32_t)a->kind & TS_BUFFERED) || a->owner
+                               || (!((uint32_t)a->kind & TS_ARRAY_VIEW)
+                                   && (a->len == 0 || !a->eops || !a->eops->child))), 1)) {
         a->rc = rc - 1;
         return;
       }
@@ -456,6 +459,10 @@ static inline int unknown_is_live_traced(void *v, int32_t child) {
 // would follow. An array with none has out-degree zero in the cycle graph and
 // cannot lie on a cycle.
 static inline int array_has_traced_child(const TsArray *a) {
+  if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+    const TsArrayView *v = (const TsArrayView *)(const void *)a;
+    return v->backing && child_is_live_traced((TsCounted *)v->backing);
+  }
   if (a->len == 0) return 0;
   if (a->len > 16) return 1;
   const char *at = a->data;
@@ -474,6 +481,7 @@ static inline int array_has_traced_child(const TsArray *a) {
 }
 
 __attribute__((noinline)) static void array_maybe_buffer(TsArray *a) {
+  if (a->len == 0 && !((uint32_t)a->kind & TS_ARRAY_VIEW)) return;
   if (array_has_traced_child(a)) tsi_cycle_candidate((TsCounted *)a);
 }
 
@@ -503,7 +511,7 @@ void ts_array_drop(TsArray *a) {
     // costs no call. A compiled checker's arrays of types were released
     // millions of times between collections, each a call that returned.
     if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner
-        && (((uint32_t)a->kind & TS_ARRAY_VIEW) || (a->eops && a->eops->child)))
+        && (((uint32_t)a->kind & TS_ARRAY_VIEW) || (a->len != 0 && a->eops && a->eops->child)))
       array_maybe_buffer(a);
     return;
   }
@@ -2259,17 +2267,48 @@ static inline int val_may_cycle(const TsElemOps *ops, void *val) {
   return val_may_cycle_at(ops, val, 0);
 }
 
-static inline void map_mark_traced_val(TsMap *m, const TsElemOps *ops, void *val) {
-  if (__builtin_expect(((uint32_t)m->kind & TS_TRACED) != 0 || m->rc <= 0, 0)) return;
+__attribute__((noinline)) static void map_mark_traced_slow(TsMap *m, const TsElemOps *ops, void *val) {
   if (val_may_cycle(ops, val)) m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
 }
 
-static inline void map_mark_traced_word(TsMap *m, const TsElemOps *ops, uint64_t bits) {
+static inline void map_mark_traced_val(TsMap *m, const TsElemOps *ops, void *val) {
+  if (!ops || ops->child == TS_CHILD_NONE) return;
+  if (__builtin_expect(((uint32_t)m->kind & TS_TRACED) != 0 || m->rc <= 0, 0)) return;
+#if TSI_NUM_INLINE
+  if ((intptr_t)val <= 0 || val == tsi_null) return;
+#else
+  if (!val || val == tsi_null) return;
+#endif
+  if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+    const int slot = tsi_unknown_slot[(uintptr_t)val & 7u];
+    if (slot == TSI_UNK_STR || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL)
+      return;
+  } else if ((ops->child & 3) == TS_CHILD_TAGGED) {
+    if ((((uint32_t)ops->child >> (2u + 2u * (uint32_t)((uintptr_t)val & 7u))) & 3u) == TS_CHILD_NONE)
+      return;
+  }
+  map_mark_traced_slow(m, ops, val);
+}
+
+static inline __attribute__((always_inline)) void map_mark_traced_word(TsMap *m, const TsElemOps *ops, uint64_t bits) {
   if (!ops || ops->child == TS_CHILD_NONE) return;
   if (((uint32_t)m->kind & TS_TRACED) != 0 || m->rc <= 0) return;
-  void *val;
-  memcpy(&val, &bits, sizeof val);
-  if (val_may_cycle(ops, val)) m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+#if TSI_NUM_INLINE
+  if ((int64_t)bits <= 0) return;
+#else
+  if (bits == 0) return;
+#endif
+  void *val = tsi_word_ptr(bits);
+  if (!val || val == tsi_null) return;
+  if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+    const int slot = tsi_unknown_slot[(uintptr_t)val & 7u];
+    if (slot == TSI_UNK_STR || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL)
+      return;
+  } else if ((ops->child & 3) == TS_CHILD_TAGGED) {
+    if ((((uint32_t)ops->child >> (2u + 2u * (uint32_t)((uintptr_t)val & 7u))) & 3u) == TS_CHILD_NONE)
+      return;
+  }
+  map_mark_traced_slow(m, ops, val);
 }
 
 void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }

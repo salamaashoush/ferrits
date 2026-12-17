@@ -1,6 +1,6 @@
 //! Constant-argument HOF and closure-factory specialization.
 //!
-//! Two complementary, strictly bounded specializations:
+//! Three complementary, strictly bounded specializations:
 //!
 //! - **Case A (Constant scalar controlling branch)**: when a callee `F` has a
 //!   fixed parameter `p_i` that flows into a `Term::Switch` or `Term::If` and a
@@ -10,13 +10,22 @@
 //!   the call site to `F.spec.N`.
 //! - **Case B (Closure-factory specialization)**: when a factory `F` (or
 //!   `F.spec.N`) returns a `ClosureKind::Fresh` closure `H` capturing a
-//!   parameter `p_j` that the call site supplies as a known `ClosureKind::Static`
-//!   closure `g`, clones `H -> H.spec.M` (preserving `fn_meta`), replaces
-//!   `Load(Field(env, k))` in `H.spec.M` with `Closure { func: g, env: [], kind:
-//!   Static }`, runs `devirt::run_local` on `H.spec.M`, and shrinks `H.spec.M`
-//!   to an empty env layout when no env loads remain. Each distinct factory call
-//!   site gets its own `H.spec.M` clone, and non-init or looped call sites keep
+//!   parameter `p_j` that the call site supplies as a known `ClosureKind::Static`,
+//!   zero-capture `ClosureKind::Fresh`, or `ClosureKind::Adapter` closure `g`,
+//!   clones `H -> H.spec.M` (preserving `fn_meta`), substitutes `Static` slots or
+//!   devirtualizes `Fresh`/`Adapter` slots via `devirt_env_slot_calls`, runs
+//!   `devirt::run_local` on `H.spec.M`, and shrinks `H.spec.M` to an empty env
+//!   layout when no env loads remain. Each distinct factory call site gets its
+//!   own `H.spec.M` clone, and non-init or looped call sites keep
 //!   `ClosureKind::Fresh` so JavaScript `===` function identity is preserved.
+//! - **Case C (Direct constant-env closure specialization in init bodies)**:
+//!   when an init body directly constructs a non-loop `ClosureKind::Fresh` or
+//!   `ClosureKind::Adapter` closure `H` flowing (through 0–2 outer adapters) into
+//!   a single-write `Place::Global(g)` and capturing a known `Static`,
+//!   zero-capture `Fresh`, or `Adapter`-over-(known `Static`/zero-capture `Fresh`)
+//!   closure that `H` calls, specializes any inner adapter, `H`, and wrapping
+//!   outer adapters with fresh env shapes so whole-program devirtualisation and
+//!   inlining collapse the full chain.
 
 use std::collections::BTreeMap;
 
@@ -247,6 +256,17 @@ impl ScalarVal {
             ScalarVal::Str(v) => Const::Str(*v),
         }
     }
+
+    fn as_sum_const<'a>(&self, strings: &'a [String]) -> Option<crate::fold::SumConst<'a>> {
+        match self {
+            ScalarVal::Int(v) => Some(crate::fold::SumConst::Int(*v)),
+            ScalarVal::F64(v) => Some(crate::fold::SumConst::F64(*v)),
+            ScalarVal::Bool(v) => Some(crate::fold::SumConst::Bool(*v)),
+            ScalarVal::Str(id) => {
+                strings.get(*id as usize).map(|s| crate::fold::SumConst::Str(s.as_str()))
+            }
+        }
+    }
 }
 
 fn sum_slot_code(slot: SumSlot) -> u8 {
@@ -300,26 +320,108 @@ struct SimpleDefs {
 impl SimpleDefs {
     fn compute(body: &Body) -> Self {
         let n = body.locals.len();
+        let mut is_param = vec![false; n];
         let mut def_count = vec![0u32; n];
         let mut def_stmt = vec![None; n];
+        let mut entry_undef = vec![false; n];
+        let mut real_count = vec![0u32; n];
+        let mut real_stmt = vec![None; n];
         for &p in &body.params {
+            is_param[p as usize] = true;
             def_count[p as usize] = 1;
         }
         for (bi, blk) in body.blocks.iter().enumerate() {
             let bb = bi as BlockId;
             for (si, st) in blk.stmts.iter().enumerate() {
                 if let Some(w) = crate::mir::statement_effects(&st.kind).1 {
-                    def_count[w as usize] = def_count[w as usize].saturating_add(1);
-                    if def_count[w as usize] == 1 {
-                        def_stmt[w as usize] = Some((bb, si));
+                    let wi = w as usize;
+                    def_count[wi] = def_count[wi].saturating_add(1);
+                    if def_count[wi] == 1 {
+                        def_stmt[wi] = Some((bb, si));
                     } else {
-                        def_stmt[w as usize] = None;
+                        def_stmt[wi] = None;
+                    }
+                    let is_entry_undef = bb == 0
+                        && matches!(
+                            &st.kind,
+                            StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Use(Operand::Const(Const::Undef))
+                            )
+                        );
+                    if is_entry_undef {
+                        entry_undef[wi] = true;
+                    } else {
+                        real_count[wi] = real_count[wi].saturating_add(1);
+                        if real_count[wi] == 1 {
+                            real_stmt[wi] = Some((bb, si));
+                        } else {
+                            real_stmt[wi] = None;
+                        }
                     }
                 }
             }
             if let Some(w) = crate::mir::terminator_writes(&blk.term) {
-                def_count[w as usize] = def_count[w as usize].saturating_add(2);
-                def_stmt[w as usize] = None;
+                let wi = w as usize;
+                def_count[wi] = def_count[wi].saturating_add(2);
+                def_stmt[wi] = None;
+                real_count[wi] = real_count[wi].saturating_add(2);
+                real_stmt[wi] = None;
+            }
+        }
+        // Ignore `bb0: _l = undefined` entry initialisers whenever `_l` has
+        // one real definition that strictly dominates every reachable read.
+        let mut candidates = Vec::new();
+        for l in 0..n {
+            if !is_param[l] && entry_undef[l] && real_count[l] == 1 && real_stmt[l].is_some() {
+                candidates.push(l as LocalId);
+            }
+        }
+        if !candidates.is_empty() {
+            let idom = crate::mir::immediate_dominators(body);
+            let mut dominated_ok = vec![true; n];
+            for (bi, blk) in body.blocks.iter().enumerate() {
+                let bb = bi as BlockId;
+                if bb != 0 && idom.get(bi).copied().flatten().is_none() {
+                    continue;
+                }
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    for r in crate::mir::statement_effects(&st.kind).0 {
+                        let ri = r as usize;
+                        if let Some((def_bb, def_si)) = real_stmt[ri]
+                            && entry_undef[ri]
+                            && real_count[ri] == 1
+                        {
+                            let ok = if def_bb == bb {
+                                def_si < si
+                            } else {
+                                crate::mir::dominates(&idom, def_bb, bb)
+                            };
+                            if !ok {
+                                dominated_ok[ri] = false;
+                            }
+                        }
+                    }
+                }
+                for r in crate::mir::terminator_reads(&blk.term) {
+                    let ri = r as usize;
+                    if let Some((def_bb, _)) = real_stmt[ri]
+                        && entry_undef[ri]
+                        && real_count[ri] == 1
+                    {
+                        let ok = def_bb == bb || crate::mir::dominates(&idom, def_bb, bb);
+                        if !ok {
+                            dominated_ok[ri] = false;
+                        }
+                    }
+                }
+            }
+            for l in candidates {
+                let li = l as usize;
+                if dominated_ok[li] {
+                    def_count[li] = 1;
+                    def_stmt[li] = real_stmt[li];
+                }
             }
         }
         Self { def_count, def_stmt }
@@ -344,7 +446,7 @@ impl SimpleDefs {
     }
 }
 
-fn collect_static_closure_globals(bodies: &[Body]) -> HashMap<String, StaticGlobalInfo> {
+fn count_global_writes(bodies: &[Body]) -> HashMap<String, usize> {
     let mut writes: HashMap<String, usize> = HashMap::default();
     for body in bodies {
         if body.is_teardown {
@@ -363,6 +465,13 @@ fn collect_static_closure_globals(bodies: &[Body]) -> HashMap<String, StaticGlob
             }
         }
     }
+    writes
+}
+
+fn collect_static_closure_globals(
+    bodies: &[Body],
+    writes: &HashMap<String, usize>,
+) -> HashMap<String, StaticGlobalInfo> {
     let mut out = HashMap::default();
     let mut global_aliases: Vec<(String, String, usize, BlockId, usize)> = Vec::new();
     for (bi, body) in bodies.iter().enumerate() {
@@ -827,6 +936,10 @@ fn resolve_scalar_arg(
 #[derive(Clone)]
 enum KnownClosureArg {
     Static(StaticClosureInfo),
+    /// Zero-capture `ClosureKind::Fresh`: devirtualizable via
+    /// `devirt_env_slot_calls` while preserving `ClosureKind::Fresh` at its
+    /// allocation site so JS `===` pointer identity stays intact.
+    Fresh { func: String },
     Adapter { func: String },
 }
 
@@ -893,6 +1006,10 @@ fn resolve_closure_arg(
     }
     let (dbb, dsi) = defs.def_stmt[l as usize]?;
     match &caller.blocks[dbb as usize].stmts[dsi].kind {
+        StmtKind::Assign(
+            Place::Local(_),
+            RValue::Closure { func, env, kind: ClosureKind::Fresh, .. },
+        ) if env.is_empty() => Some(KnownClosureArg::Fresh { func: func.clone() }),
         StmtKind::Assign(
             Place::Local(_),
             RValue::Closure { func, kind: ClosureKind::Adapter, .. },
@@ -1376,48 +1493,6 @@ fn scalar_as_f64(v: &ScalarVal) -> Option<f64> {
     }
 }
 
-fn eval_const_sum_eq(
-    a: &(u8, SumSlot, ScalarVal),
-    b: &(u8, SumSlot, ScalarVal),
-    sa: i64,
-    sb: i64,
-    mode: i64,
-    strings: &[String],
-) -> Option<bool> {
-    let ka = (sa >> (4 * a.0 as i64)) & 15;
-    let kb = (sb >> (4 * b.0 as i64)) & 15;
-    // Only fold primitive sum kinds (WORD=0, STR=1, NUM=2).
-    if ka > 2 || kb > 2 {
-        return None;
-    }
-    if ka != kb {
-        return Some(false);
-    }
-    match ka {
-        1 => {
-            let (ScalarVal::Str(sa_id), ScalarVal::Str(sb_id)) = (&a.2, &b.2) else {
-                return None;
-            };
-            Some(strings.get(*sa_id as usize)? == strings.get(*sb_id as usize)?)
-        }
-        2 => {
-            let (p, q) = (scalar_as_f64(&a.2)?, scalar_as_f64(&b.2)?);
-            Some(if mode == 2 {
-                p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan())
-            } else {
-                p == q || (mode != 0 && p.is_nan() && q.is_nan())
-            })
-        }
-        0 => match (&a.1, &b.1, &a.2, &b.2) {
-            (SumSlot::Bool, SumSlot::Bool, ScalarVal::Bool(pa), ScalarVal::Bool(pb)) => {
-                Some(*pa == *pb)
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn fold_sum_eq_in_body(body: &mut Body, strings: &[String]) {
     let defs = SimpleDefs::compute(body);
     let mut sum_consts: HashMap<LocalId, (u8, SumSlot, ScalarVal)> = HashMap::default();
@@ -1473,8 +1548,10 @@ fn fold_sum_eq_in_body(body: &mut Body, strings: &[String]) {
                         resolve_int(sa),
                         resolve_int(sb),
                         resolve_int(mode),
-                    ) {
-                        eval_const_sum_eq(&va, &vb, sa, sb, mode, strings)
+                    ) && let (Some(ca), Some(cb)) =
+                        (va.2.as_sum_const(strings), vb.2.as_sum_const(strings))
+                    {
+                        crate::fold::eval_const_sum_eq((va.0, va.1, ca), (vb.0, vb.1, cb), sa, sb, mode)
                     } else {
                         None
                     }
@@ -1774,6 +1851,649 @@ fn static_vt_arg0_rc_ok(caller: &Body, callee: &Body, args: &[Operand]) -> bool 
     true
 }
 
+struct SpecCtx<'a> {
+    bodies: &'a [Body],
+    by_name: &'a HashMap<String, usize>,
+    cyclic: &'a [bool],
+    envs: &'a mut Vec<Vec<EnvSlot>>,
+    fn_meta: &'a mut BTreeMap<String, crate::build::FnMeta>,
+    per_base: &'a mut HashMap<String, usize>,
+    per_base_closure: &'a mut HashMap<String, usize>,
+    total_clones: &'a mut usize,
+    max_clones: usize,
+    new_bodies: &'a mut Vec<Body>,
+    new_by_name: &'a mut HashMap<String, usize>,
+}
+
+#[derive(Clone, Copy)]
+enum TargetBody {
+    Orig(usize),
+    New(usize),
+}
+
+fn specialize_single_adapter(
+    ctx: &mut SpecCtx<'_>,
+    adapter: &OuterAdapter,
+    target_name: &str,
+    target_body: TargetBody,
+) -> Option<(String, usize, RValue)> {
+    let bare_a = adapter.func.trim_start_matches('@');
+    let a_count = ctx.per_base_closure.get(bare_a).copied().unwrap_or(0);
+    if *ctx.total_clones >= ctx.max_clones || a_count >= MAX_PER_BASE {
+        return None;
+    }
+    let &a_idx = ctx.by_name.get(bare_a)?;
+    if !spec_eligible_closure(&ctx.bodies[a_idx], a_idx, ctx.cyclic)
+        || ctx.bodies[a_idx].env_shape != Some(adapter.env_shape)
+    {
+        return None;
+    }
+    let a_env_slots = ctx.envs.get(adapter.env_shape as usize).cloned()?;
+    if a_env_slots.len() != 1
+        || a_env_slots[0].cell
+        || !closure_calls_env_slot(&ctx.bodies[a_idx], adapter.env_shape, 0)
+    {
+        return None;
+    }
+    let tgt = match target_body {
+        TargetBody::Orig(i) => &ctx.bodies[i],
+        TargetBody::New(i) => &ctx.new_bodies[i],
+    };
+    if !adapter_target_compatible(&ctx.bodies[a_idx], adapter.env_shape, 0, tgt) {
+        return None;
+    }
+    let a_id = *ctx.per_base.get(bare_a).unwrap_or(&0);
+    let a_spec_name = format!("{bare_a}.spec.{a_id}");
+    *ctx.per_base.entry(bare_a.to_string()).or_default() += 1;
+    *ctx.per_base_closure.entry(bare_a.to_string()).or_default() += 1;
+    *ctx.total_clones += 1;
+    if let Some(meta) = ctx.fn_meta.get(bare_a).cloned() {
+        ctx.fn_meta.insert(a_spec_name.clone(), meta);
+    }
+    let mut a_clone = ctx.bodies[a_idx].clone();
+    a_clone.name = a_spec_name.clone();
+    devirt_env_slot_calls(&mut a_clone, adapter.env_shape, 0, target_name);
+    let a_fresh_shape = ctx.envs.len() as u32;
+    ctx.envs.push(a_env_slots);
+    rewrite_env_shape_in_body(&mut a_clone, adapter.env_shape, a_fresh_shape);
+    a_clone.env_shape = Some(a_fresh_shape);
+    let rv = RValue::Closure {
+        func: a_spec_name.clone(),
+        env: vec![adapter.env_op.clone()],
+        env_shape: a_fresh_shape,
+        kind: ClosureKind::Adapter,
+        function_kind: adapter.fn_kind,
+    };
+    let a_pos = ctx.new_bodies.len();
+    ctx.new_by_name.insert(a_spec_name.clone(), a_pos);
+    ctx.new_bodies.push(a_clone);
+    Some((a_spec_name, a_pos, rv))
+}
+
+/// Specializes a chain of single-slot `ClosureKind::Adapter` wrappers (ordered
+/// innermost-first) around a newly created closure clone, giving each adapter a
+/// fresh env shape and devirtualized inner call. Returns `(bb, si, new_rv)`
+/// rewrites for the enclosing body.
+fn specialize_outer_adapters(
+    ctx: &mut SpecCtx<'_>,
+    outer_adapters: &[OuterAdapter],
+    init_target_name: String,
+    init_target_pos: usize,
+) -> Vec<(BlockId, usize, RValue)> {
+    let mut rewrites = Vec::new();
+    let mut cur_target_name = init_target_name;
+    let mut cur_target_pos = init_target_pos;
+    for outer in outer_adapters {
+        if let Some((a_spec_name, a_pos, rv)) = specialize_single_adapter(
+            ctx,
+            outer,
+            &cur_target_name,
+            TargetBody::New(cur_target_pos),
+        ) {
+            rewrites.push((outer.bb, outer.si, rv));
+            cur_target_name = a_spec_name;
+            cur_target_pos = a_pos;
+        } else {
+            break;
+        }
+    }
+    rewrites
+}
+
+struct CaseCCandidate {
+    clo_bb: BlockId,
+    clo_si: usize,
+    h_name: String,
+    h_env_ops: Vec<Operand>,
+    h_env_shape: u32,
+    h_kind: ClosureKind,
+    h_fn_kind: FunctionKind,
+    /// Innermost-first single-slot outer adapters wrapping `H`.
+    outer_adapters: Vec<OuterAdapter>,
+}
+
+enum CaseCSlotPlan {
+    Static(StaticClosureInfo),
+    Devirt { func: String },
+    InnerAdapter {
+        adapter: OuterAdapter,
+        b_func: String,
+        b_idx: usize,
+    },
+}
+
+enum CaseCResolvedSlot {
+    Static(StaticClosureInfo),
+    Devirt(String),
+}
+
+fn is_peelable_inner_closure(
+    body: &Body,
+    defs: &SimpleDefs,
+    in_loop: &HashSet<BlockId>,
+    l: LocalId,
+) -> bool {
+    if defs.def_count[l as usize] != 1 {
+        return false;
+    }
+    let Some((bb, si)) = defs.def_stmt[l as usize] else { return false };
+    if in_loop.contains(&bb) {
+        return false;
+    }
+    matches!(
+        &body.blocks[bb as usize].stmts[si].kind,
+        StmtKind::Assign(
+            Place::Local(_),
+            RValue::Closure {
+                env,
+                kind: ClosureKind::Fresh | ClosureKind::Adapter,
+                ..
+            },
+        ) if !env.is_empty()
+    )
+}
+
+fn inspect_case_c_global_store(
+    caller: &Body,
+    defs: &SimpleDefs,
+    in_loop: &HashSet<BlockId>,
+    store_bb: BlockId,
+    store_si: usize,
+) -> Option<CaseCCandidate> {
+    let StmtKind::Assign(Place::Global(_), rv) =
+        &caller.blocks[store_bb as usize].stmts[store_si].kind
+    else {
+        return None;
+    };
+    let mut outer_adapters = Vec::new();
+    let mut clo_l = match rv {
+        RValue::Closure {
+            func,
+            env,
+            env_shape,
+            kind: kind @ (ClosureKind::Fresh | ClosureKind::Adapter),
+            function_kind,
+        } if !env.is_empty() && !in_loop.contains(&store_bb) => {
+            if *kind == ClosureKind::Adapter
+                && env.len() == 1
+                && let Operand::Copy(Place::Local(inner_l)) | Operand::Move(Place::Local(inner_l)) =
+                    defs.resolve_copy(caller, env[0].clone())
+                && is_peelable_inner_closure(caller, defs, in_loop, inner_l)
+            {
+                outer_adapters.push(OuterAdapter {
+                    bb: store_bb,
+                    si: store_si,
+                    func: func.clone(),
+                    env_op: env[0].clone(),
+                    env_shape: *env_shape,
+                    fn_kind: *function_kind,
+                });
+                inner_l
+            } else {
+                return Some(CaseCCandidate {
+                    clo_bb: store_bb,
+                    clo_si: store_si,
+                    h_name: func.clone(),
+                    h_env_ops: env.clone(),
+                    h_env_shape: *env_shape,
+                    h_kind: *kind,
+                    h_fn_kind: *function_kind,
+                    outer_adapters: Vec::new(),
+                });
+            }
+        }
+        RValue::Use(op) => {
+            let resolved = defs.resolve_copy(caller, op.clone());
+            let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = resolved else {
+                return None;
+            };
+            l
+        }
+        _ => return None,
+    };
+    for _ in 0..2 {
+        if defs.def_count[clo_l as usize] != 1 {
+            return None;
+        }
+        let (bb, si) = defs.def_stmt[clo_l as usize]?;
+        if in_loop.contains(&bb) {
+            return None;
+        }
+        if let StmtKind::Assign(
+            Place::Local(_),
+            RValue::Closure {
+                func,
+                env,
+                env_shape,
+                kind: ClosureKind::Adapter,
+                function_kind,
+            },
+        ) = &caller.blocks[bb as usize].stmts[si].kind
+            && env.len() == 1
+            && let Operand::Copy(Place::Local(inner_l)) | Operand::Move(Place::Local(inner_l)) =
+                defs.resolve_copy(caller, env[0].clone())
+            && is_peelable_inner_closure(caller, defs, in_loop, inner_l)
+        {
+            outer_adapters.push(OuterAdapter {
+                bb,
+                si,
+                func: func.clone(),
+                env_op: env[0].clone(),
+                env_shape: *env_shape,
+                fn_kind: *function_kind,
+            });
+            clo_l = inner_l;
+        } else {
+            break;
+        }
+    }
+    outer_adapters.reverse();
+    if defs.def_count[clo_l as usize] != 1 {
+        return None;
+    }
+    let (clo_bb, clo_si) = defs.def_stmt[clo_l as usize]?;
+    if in_loop.contains(&clo_bb) {
+        return None;
+    }
+    let StmtKind::Assign(
+        Place::Local(_),
+        RValue::Closure {
+            func: h_name,
+            env: h_env_ops,
+            env_shape: h_env_shape,
+            kind: h_kind @ (ClosureKind::Fresh | ClosureKind::Adapter),
+            function_kind: h_fn_kind,
+        },
+    ) = &caller.blocks[clo_bb as usize].stmts[clo_si].kind
+    else {
+        return None;
+    };
+    if h_env_ops.is_empty() {
+        return None;
+    }
+    Some(CaseCCandidate {
+        clo_bb,
+        clo_si,
+        h_name: h_name.clone(),
+        h_env_ops: h_env_ops.clone(),
+        h_env_shape: *h_env_shape,
+        h_kind: *h_kind,
+        h_fn_kind: *h_fn_kind,
+        outer_adapters,
+    })
+}
+
+struct CallerFlow<'a> {
+    idx: usize,
+    defs: &'a SimpleDefs,
+    idom: &'a [Option<BlockId>],
+    in_loop: &'a HashSet<BlockId>,
+    const_globals: &'a HashMap<String, StaticGlobalInfo>,
+    global_writes: &'a HashMap<String, usize>,
+}
+
+fn run_case_c_for_caller(
+    ctx: &mut SpecCtx<'_>,
+    flow: &CallerFlow<'_>,
+) -> (Vec<(BlockId, usize, RValue)>, usize) {
+    let bodies = ctx.bodies;
+    let caller = &bodies[flow.idx];
+    let mut rewrites: Vec<(BlockId, usize, RValue)> = Vec::new();
+    let mut rewritten_stmts: HashSet<(BlockId, usize)> = HashSet::default();
+    let mut inner_adapter_cache: HashMap<(BlockId, usize), (String, usize)> = HashMap::default();
+    let mut hits = 0usize;
+
+    let mut candidates: Vec<CaseCCandidate> = Vec::new();
+    for (bi, blk) in caller.blocks.iter().enumerate() {
+        let bb = bi as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            if let StmtKind::Assign(Place::Global(g), _) = &st.kind
+                && flow.global_writes.get(g) == Some(&1)
+                && let Some(cand) =
+                    inspect_case_c_global_store(caller, flow.defs, flow.in_loop, bb, si)
+            {
+                candidates.push(cand);
+            }
+        }
+    }
+
+    for cand in candidates {
+        if *ctx.total_clones >= ctx.max_clones {
+            break;
+        }
+        if rewritten_stmts.contains(&(cand.clo_bb, cand.clo_si)) {
+            continue;
+        }
+        let bare_h = cand.h_name.trim_start_matches('@');
+        let Some(&h_idx) = ctx.by_name.get(bare_h) else { continue };
+        if !spec_eligible_closure(&ctx.bodies[h_idx], h_idx, ctx.cyclic)
+            || ctx.bodies[h_idx].env_shape != Some(cand.h_env_shape)
+        {
+            continue;
+        }
+        let Some(env_slots) = ctx.envs.get(cand.h_env_shape as usize).cloned() else { continue };
+        if env_slots.len() != cand.h_env_ops.len() {
+            continue;
+        }
+        let h_count = ctx.per_base_closure.get(bare_h).copied().unwrap_or(0);
+        if h_count >= MAX_PER_BASE {
+            continue;
+        }
+
+        let mut slot_plans: Vec<(u32, CaseCSlotPlan)> = Vec::new();
+        for (k, op) in cand.h_env_ops.iter().enumerate() {
+            let slot = k as u32;
+            if env_slots[k].cell {
+                continue;
+            }
+            if !closure_calls_env_slot(&ctx.bodies[h_idx], cand.h_env_shape, slot) {
+                continue;
+            }
+            if let Some(info) = resolve_static_closure_info(
+                caller,
+                flow.idx,
+                flow.defs,
+                flow.idom,
+                flow.const_globals,
+                op,
+                (cand.clo_bb, cand.clo_si),
+            ) {
+                if cand.h_kind == ClosureKind::Fresh {
+                    slot_plans.push((slot, CaseCSlotPlan::Static(info)));
+                } else {
+                    let bare_g = info.func.trim_start_matches('@');
+                    if let Some(&g_idx) = ctx.by_name.get(bare_g)
+                        && adapter_target_compatible(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            &ctx.bodies[g_idx],
+                        )
+                    {
+                        slot_plans.push((slot, CaseCSlotPlan::Devirt { func: info.func }));
+                    }
+                }
+                continue;
+            }
+            let resolved = flow.defs.resolve_copy(caller, op.clone());
+            let (Operand::Copy(Place::Local(al)) | Operand::Move(Place::Local(al))) = resolved
+            else {
+                continue;
+            };
+            if flow.defs.def_count[al as usize] != 1 {
+                continue;
+            }
+            let Some((a_bb, a_si)) = flow.defs.def_stmt[al as usize] else { continue };
+            match &caller.blocks[a_bb as usize].stmts[a_si].kind {
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Closure { func, env, kind: ClosureKind::Fresh, .. },
+                ) if env.is_empty() => {
+                    let bare_g = func.trim_start_matches('@');
+                    if let Some(&g_idx) = ctx.by_name.get(bare_g)
+                        && adapter_target_compatible(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            &ctx.bodies[g_idx],
+                        )
+                    {
+                        slot_plans.push((slot, CaseCSlotPlan::Devirt { func: func.clone() }));
+                    }
+                }
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Closure {
+                        func: a_func,
+                        env: a_env,
+                        env_shape: a_shape,
+                        kind: ClosureKind::Adapter,
+                        function_kind: a_fn_kind,
+                    },
+                ) if a_env.len() == 1 && !flow.in_loop.contains(&a_bb) => {
+                    if let Some((cached_name, cached_pos)) = inner_adapter_cache.get(&(a_bb, a_si))
+                    {
+                        if adapter_target_compatible(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            &ctx.new_bodies[*cached_pos],
+                        ) {
+                            slot_plans.push((
+                                slot,
+                                CaseCSlotPlan::Devirt { func: cached_name.clone() },
+                            ));
+                        }
+                        continue;
+                    }
+                    let bare_a = a_func.trim_start_matches('@');
+                    let Some(&a_idx) = ctx.by_name.get(bare_a) else { continue };
+                    if !adapter_target_compatible(
+                        &ctx.bodies[h_idx],
+                        cand.h_env_shape,
+                        slot,
+                        &ctx.bodies[a_idx],
+                    ) {
+                        continue;
+                    }
+                    if bare_a.contains(".spec.") {
+                        slot_plans.push((slot, CaseCSlotPlan::Devirt { func: a_func.clone() }));
+                        continue;
+                    }
+                    let Some(inner_arg) = resolve_closure_arg(
+                        caller,
+                        flow.idx,
+                        flow.defs,
+                        flow.idom,
+                        flow.const_globals,
+                        &a_env[0],
+                        (a_bb, a_si),
+                    ) else {
+                        continue;
+                    };
+                    let b_func = match inner_arg {
+                        KnownClosureArg::Static(info) => info.func,
+                        KnownClosureArg::Fresh { func } => func,
+                        KnownClosureArg::Adapter { .. } => continue,
+                    };
+                    let bare_b = b_func.trim_start_matches('@');
+                    let Some(&b_idx) = ctx.by_name.get(bare_b) else { continue };
+                    let a_count = ctx.per_base_closure.get(bare_a).copied().unwrap_or(0);
+                    if a_count < MAX_PER_BASE
+                        && spec_eligible_closure(&ctx.bodies[a_idx], a_idx, ctx.cyclic)
+                        && ctx.bodies[a_idx].env_shape == Some(*a_shape)
+                        && let Some(a_env_slots) = ctx.envs.get(*a_shape as usize)
+                        && a_env_slots.len() == 1
+                        && !a_env_slots[0].cell
+                        && closure_calls_env_slot(&ctx.bodies[a_idx], *a_shape, 0)
+                        && adapter_target_compatible(
+                            &ctx.bodies[a_idx],
+                            *a_shape,
+                            0,
+                            &ctx.bodies[b_idx],
+                        )
+                    {
+                        slot_plans.push((
+                            slot,
+                            CaseCSlotPlan::InnerAdapter {
+                                adapter: OuterAdapter {
+                                    bb: a_bb,
+                                    si: a_si,
+                                    func: a_func.clone(),
+                                    env_op: a_env[0].clone(),
+                                    env_shape: *a_shape,
+                                    fn_kind: *a_fn_kind,
+                                },
+                                b_func,
+                                b_idx,
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if slot_plans.is_empty() {
+            continue;
+        }
+        let mut unique_inner: HashSet<(BlockId, usize)> = HashSet::default();
+        for (_, plan) in &slot_plans {
+            if let CaseCSlotPlan::InnerAdapter { adapter, .. } = plan {
+                unique_inner.insert((adapter.bb, adapter.si));
+            }
+        }
+        if *ctx.total_clones + unique_inner.len() + 1 > ctx.max_clones {
+            continue;
+        }
+
+        let mut resolved_slots: Vec<(u32, CaseCResolvedSlot)> = Vec::new();
+        for (slot, plan) in slot_plans {
+            match plan {
+                CaseCSlotPlan::Static(info) => {
+                    resolved_slots.push((slot, CaseCResolvedSlot::Static(info)));
+                }
+                CaseCSlotPlan::Devirt { func } => {
+                    resolved_slots.push((slot, CaseCResolvedSlot::Devirt(func)));
+                }
+                CaseCSlotPlan::InnerAdapter { adapter, b_func, b_idx } => {
+                    if let Some((cached_name, _)) =
+                        inner_adapter_cache.get(&(adapter.bb, adapter.si))
+                    {
+                        resolved_slots.push((slot, CaseCResolvedSlot::Devirt(cached_name.clone())));
+                    } else if let Some((a_spec_name, a_pos, a_rv)) =
+                        specialize_single_adapter(ctx, &adapter, &b_func, TargetBody::Orig(b_idx))
+                    {
+                        rewrites.push((adapter.bb, adapter.si, a_rv));
+                        rewritten_stmts.insert((adapter.bb, adapter.si));
+                        inner_adapter_cache
+                            .insert((adapter.bb, adapter.si), (a_spec_name.clone(), a_pos));
+                        resolved_slots.push((slot, CaseCResolvedSlot::Devirt(a_spec_name)));
+                    }
+                }
+            }
+        }
+        if resolved_slots.is_empty() {
+            continue;
+        }
+
+        let h_id = *ctx.per_base.get(bare_h).unwrap_or(&0);
+        let h_spec_name = format!("{bare_h}.spec.{h_id}");
+        *ctx.per_base.entry(bare_h.to_string()).or_default() += 1;
+        *ctx.per_base_closure.entry(bare_h.to_string()).or_default() += 1;
+        *ctx.total_clones += 1;
+        if let Some(meta) = ctx.fn_meta.get(bare_h).cloned() {
+            ctx.fn_meta.insert(h_spec_name.clone(), meta);
+        }
+
+        let mut h_clone = ctx.bodies[h_idx].clone();
+        h_clone.name = h_spec_name.clone();
+        if cand.h_kind == ClosureKind::Fresh {
+            for blk in &mut h_clone.blocks {
+                for st in &mut blk.stmts {
+                    if let StmtKind::Assign(
+                        Place::Local(dst),
+                        RValue::Load(Place::Field {
+                            base: 0,
+                            index,
+                            owner: FieldOwner::Env(es),
+                        }),
+                    ) = &st.kind
+                        && *es == cand.h_env_shape
+                        && let Some((_, CaseCResolvedSlot::Static(g_info))) =
+                            resolved_slots.iter().find(|(k, _)| k == index)
+                    {
+                        let dst_l = *dst;
+                        st.kind = StmtKind::Assign(
+                            Place::Local(dst_l),
+                            RValue::Closure {
+                                func: g_info.func.clone(),
+                                env: Vec::new(),
+                                env_shape: g_info.env_shape,
+                                kind: ClosureKind::Static,
+                                function_kind: g_info.function_kind,
+                            },
+                        );
+                        h_clone.locals[dst_l as usize].borrows = None;
+                    }
+                }
+            }
+        }
+        for (slot, res) in &resolved_slots {
+            if let CaseCResolvedSlot::Devirt(target_func) = res {
+                devirt_env_slot_calls(&mut h_clone, cand.h_env_shape, *slot, target_func);
+            }
+        }
+        crate::devirt::run_local(&mut h_clone);
+
+        let (new_env, new_env_shape, new_kind) =
+            if cand.h_kind == ClosureKind::Fresh && !body_uses_env_param(&h_clone) {
+                let empty_shape =
+                    ctx.envs.iter().position(|e| e.is_empty()).unwrap_or_else(|| {
+                        let id = ctx.envs.len();
+                        ctx.envs.push(Vec::new());
+                        id
+                    }) as u32;
+                h_clone.env_shape = Some(empty_shape);
+                (Vec::new(), empty_shape, ClosureKind::Static)
+            } else {
+                let fresh_shape = ctx.envs.len() as u32;
+                ctx.envs.push(env_slots);
+                rewrite_env_shape_in_body(&mut h_clone, cand.h_env_shape, fresh_shape);
+                h_clone.env_shape = Some(fresh_shape);
+                (cand.h_env_ops.clone(), fresh_shape, cand.h_kind)
+            };
+
+        let h_pos = ctx.new_bodies.len();
+        ctx.new_by_name.insert(h_spec_name.clone(), h_pos);
+        ctx.new_bodies.push(h_clone);
+
+        rewrites.push((
+            cand.clo_bb,
+            cand.clo_si,
+            RValue::Closure {
+                func: h_spec_name.clone(),
+                env: new_env,
+                env_shape: new_env_shape,
+                kind: new_kind,
+                function_kind: cand.h_fn_kind,
+            },
+        ));
+        rewritten_stmts.insert((cand.clo_bb, cand.clo_si));
+
+        let outer_rewrites =
+            specialize_outer_adapters(ctx, &cand.outer_adapters, h_spec_name, h_pos);
+        for (bb, si, rv) in outer_rewrites {
+            if rewritten_stmts.insert((bb, si)) {
+                rewrites.push((bb, si, rv));
+            }
+        }
+        hits += 1;
+    }
+
+    (rewrites, hits)
+}
+
 /// Runs bounded constant-argument HOF and closure-factory specialization across
 /// the program's MIR bodies. Returns the number of call sites specialized.
 pub fn run(
@@ -1807,7 +2527,8 @@ pub fn run_with_budget(
         .map(|(i, b)| (b.name.trim_start_matches('@').to_string(), i))
         .collect();
     let cyclic = compute_cyclic_bodies(bodies);
-    let const_globals = collect_static_closure_globals(bodies);
+    let global_writes = count_global_writes(bodies);
+    let const_globals = collect_static_closure_globals(bodies, &global_writes);
 
     // Precompute which parameters of each eligible function control a branch.
     // Callees above `MAX_SPEC_COST` are only eligible when they have at least
@@ -1864,7 +2585,17 @@ pub fn run_with_budget(
                 _ => false,
             }
         };
-        // Quick skip if caller has no calls to eligible functions.
+        let caller_is_init = caller.is_entry || caller.is_module_init || caller.lazy_init;
+        let has_case_c_candidate = caller_is_init
+            && caller.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| {
+                    matches!(
+                        &st.kind,
+                        StmtKind::Assign(Place::Global(g), _) if global_writes.get(g) == Some(&1)
+                    )
+                })
+            });
+        // Quick skip if caller has neither calls to eligible functions nor Case C candidates.
         let has_eligible_call = caller.blocks.iter().any(|blk| {
             let term_hit = matches!(&blk.term, Term::Call { func, .. } if callee_matches(func));
             term_hit
@@ -1877,60 +2608,61 @@ pub fn run_with_budget(
                     )
                 })
         });
-        if !has_eligible_call {
+        if !has_eligible_call && !has_case_c_candidate {
             continue;
         }
 
         let defs = SimpleDefs::compute(caller);
         let idom = crate::mir::immediate_dominators(caller);
         let in_loop = crate::mir::blocks_on_a_cycle(caller);
-        let caller_is_init = caller.is_entry || caller.is_module_init || caller.lazy_init;
 
         let mut sites: Vec<(CallSiteLoc, BlockId, usize, SiteKind, String, Vec<Operand>)> =
             Vec::new();
-        let mut push_site =
-            |loc: CallSiteLoc, bb: BlockId, si: usize, func: &Callee, args: &[Operand]| match func {
-                Callee::Static(n) => {
-                    sites.push((loc, bb, si, SiteKind::Static, n.clone(), args.to_vec()));
-                }
-                Callee::Lambda { func: n, .. } => {
-                    sites.push((loc, bb, si, SiteKind::Lambda, n.clone(), args.to_vec()));
-                }
-                Callee::Closure(op) if has_eligible_lambda => {
-                    if let Some(info) = resolve_static_closure_info(
-                        caller,
-                        caller_idx,
-                        &defs,
-                        &idom,
-                        &const_globals,
-                        op,
-                        (bb, si),
-                    ) {
-                        sites.push((
-                            loc,
-                            bb,
-                            si,
-                            SiteKind::ClosureToLambda,
-                            info.func,
-                            args.to_vec(),
-                        ));
+        if has_eligible_call {
+            let mut push_site =
+                |loc: CallSiteLoc, bb: BlockId, si: usize, func: &Callee, args: &[Operand]| match func {
+                    Callee::Static(n) => {
+                        sites.push((loc, bb, si, SiteKind::Static, n.clone(), args.to_vec()));
                     }
-                }
-                _ => {}
-            };
-        for (bi, blk) in caller.blocks.iter().enumerate() {
-            let bb = bi as BlockId;
-            for (si, st) in blk.stmts.iter().enumerate() {
-                match &st.kind {
-                    StmtKind::Assign(_, RValue::Call { func, args })
-                    | StmtKind::Eval(RValue::Call { func, args }) => {
-                        push_site(CallSiteLoc::Stmt(bb, si), bb, si, func, args);
+                    Callee::Lambda { func: n, .. } => {
+                        sites.push((loc, bb, si, SiteKind::Lambda, n.clone(), args.to_vec()));
+                    }
+                    Callee::Closure(op) if has_eligible_lambda => {
+                        if let Some(info) = resolve_static_closure_info(
+                            caller,
+                            caller_idx,
+                            &defs,
+                            &idom,
+                            &const_globals,
+                            op,
+                            (bb, si),
+                        ) {
+                            sites.push((
+                                loc,
+                                bb,
+                                si,
+                                SiteKind::ClosureToLambda,
+                                info.func,
+                                args.to_vec(),
+                            ));
+                        }
                     }
                     _ => {}
+                };
+            for (bi, blk) in caller.blocks.iter().enumerate() {
+                let bb = bi as BlockId;
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    match &st.kind {
+                        StmtKind::Assign(_, RValue::Call { func, args })
+                        | StmtKind::Eval(RValue::Call { func, args }) => {
+                            push_site(CallSiteLoc::Stmt(bb, si), bb, si, func, args);
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            if let Term::Call { func, args, .. } = &blk.term {
-                push_site(CallSiteLoc::Term(bb), bb, blk.stmts.len(), func, args);
+                if let Term::Call { func, args, .. } = &blk.term {
+                    push_site(CallSiteLoc::Term(bb), bb, blk.stmts.len(), func, args);
+                }
             }
         }
 
@@ -2070,7 +2802,7 @@ pub fn run_with_budget(
                         };
                         match &arg_kind {
                             KnownClosureArg::Static(_) => spec_slots.push((slot, arg_kind)),
-                            KnownClosureArg::Adapter { func } => {
+                            KnownClosureArg::Fresh { func } | KnownClosureArg::Adapter { func } => {
                                 let bare_g = func.trim_start_matches('@');
                                 if let Some(&g_idx) = by_name.get(bare_g)
                                     && adapter_target_compatible(
@@ -2142,7 +2874,9 @@ pub fn run_with_budget(
                             }
                         }
                         for (slot, arg_kind) in &spec_slots {
-                            if let KnownClosureArg::Adapter { func } = arg_kind {
+                            if let KnownClosureArg::Fresh { func }
+                            | KnownClosureArg::Adapter { func } = arg_kind
+                            {
                                 devirt_env_slot_calls(
                                     &mut h_clone,
                                     factory.h_env_shape,
@@ -2207,71 +2941,32 @@ pub fn run_with_budget(
                         new_by_name.insert(h_spec_name.clone(), h_pos);
                         new_bodies.push(h_clone);
 
-                        let mut cur_target_name = h_spec_name;
-                        let mut cur_target_pos = h_pos;
-                        for outer in &factory.outer_adapters {
-                            let bare_a = outer.func.trim_start_matches('@');
-                            let a_b_count = per_base_case_b.get(bare_a).copied().unwrap_or(0);
-                            if total_clones < max_clones
-                                && a_b_count < MAX_PER_BASE
-                                && let Some(&a_idx) = by_name.get(bare_a)
-                                && spec_eligible_closure(&bodies[a_idx], a_idx, &cyclic)
-                                && bodies[a_idx].env_shape == Some(outer.env_shape)
-                                && let Some(a_env_slots) = envs.get(outer.env_shape as usize).cloned()
-                                && a_env_slots.len() == 1
-                                && !a_env_slots[0].cell
-                                && closure_calls_env_slot(&bodies[a_idx], outer.env_shape, 0)
-                                && adapter_target_compatible(
-                                    &bodies[a_idx],
-                                    outer.env_shape,
-                                    0,
-                                    &new_bodies[cur_target_pos],
-                                )
+                        let outer_rewrites = {
+                            let mut ctx = SpecCtx {
+                                bodies,
+                                by_name: &by_name,
+                                cyclic: &cyclic,
+                                envs,
+                                fn_meta,
+                                per_base: &mut per_base,
+                                per_base_closure: &mut per_base_case_b,
+                                total_clones: &mut total_clones,
+                                max_clones,
+                                new_bodies: &mut new_bodies,
+                                new_by_name: &mut new_by_name,
+                            };
+                            specialize_outer_adapters(
+                                &mut ctx,
+                                &factory.outer_adapters,
+                                h_spec_name,
+                                h_pos,
+                            )
+                        };
+                        for (bb, si, rv) in outer_rewrites {
+                            if let StmtKind::Assign(_, dst_rv) =
+                                &mut f_clone.blocks[bb as usize].stmts[si].kind
                             {
-                                let a_id = *per_base.get(bare_a).unwrap_or(&0);
-                                let a_spec_name = format!("{bare_a}.spec.{a_id}");
-                                *per_base.entry(bare_a.to_string()).or_default() += 1;
-                                *per_base_case_b.entry(bare_a.to_string()).or_default() += 1;
-                                total_clones += 1;
-                                if let Some(meta) = fn_meta.get(bare_a).cloned() {
-                                    fn_meta.insert(a_spec_name.clone(), meta);
-                                }
-                                let mut a_clone = bodies[a_idx].clone();
-                                a_clone.name = a_spec_name.clone();
-                                devirt_env_slot_calls(
-                                    &mut a_clone,
-                                    outer.env_shape,
-                                    0,
-                                    &cur_target_name,
-                                );
-                                let a_fresh_shape = envs.len() as u32;
-                                envs.push(a_env_slots);
-                                rewrite_env_shape_in_body(
-                                    &mut a_clone,
-                                    outer.env_shape,
-                                    a_fresh_shape,
-                                );
-                                a_clone.env_shape = Some(a_fresh_shape);
-                                if let StmtKind::Assign(_, rv) = &mut f_clone.blocks
-                                    [outer.bb as usize]
-                                    .stmts[outer.si]
-                                    .kind
-                                {
-                                    *rv = RValue::Closure {
-                                        func: a_spec_name.clone(),
-                                        env: vec![outer.env_op.clone()],
-                                        env_shape: a_fresh_shape,
-                                        kind: ClosureKind::Adapter,
-                                        function_kind: outer.fn_kind,
-                                    };
-                                }
-                                let a_pos = new_bodies.len();
-                                new_by_name.insert(a_spec_name.clone(), a_pos);
-                                new_bodies.push(a_clone);
-                                cur_target_name = a_spec_name;
-                                cur_target_pos = a_pos;
-                            } else {
-                                break;
+                                *dst_rv = rv;
                             }
                         }
 
@@ -2317,6 +3012,35 @@ pub fn run_with_budget(
             }
         }
 
+        let case_c_rewrites = if has_case_c_candidate && total_clones < max_clones {
+            let mut ctx = SpecCtx {
+                bodies,
+                by_name: &by_name,
+                cyclic: &cyclic,
+                envs,
+                fn_meta,
+                per_base: &mut per_base,
+                per_base_closure: &mut per_base_case_b,
+                total_clones: &mut total_clones,
+                max_clones,
+                new_bodies: &mut new_bodies,
+                new_by_name: &mut new_by_name,
+            };
+            let flow = CallerFlow {
+                idx: caller_idx,
+                defs: &defs,
+                idom: &idom,
+                in_loop: &in_loop,
+                const_globals: &const_globals,
+                global_writes: &global_writes,
+            };
+            let (c_rewrites, c_hits) = run_case_c_for_caller(&mut ctx, &flow);
+            specialized_sites += c_hits;
+            c_rewrites
+        } else {
+            Vec::new()
+        };
+
         for (loc, site_kind, target_name) in rewrites {
             let rewrite_callee = |func: &mut Callee| match (site_kind, func) {
                 (SiteKind::Static, f) => *f = Callee::Static(target_name.clone()),
@@ -2343,6 +3067,14 @@ pub fn run_with_budget(
                         rewrite_callee(func);
                     }
                 }
+            }
+        }
+
+        for (bb, si, rv) in case_c_rewrites {
+            if let StmtKind::Assign(_, dst_rv) =
+                &mut bodies[caller_idx].blocks[bb as usize].stmts[si].kind
+            {
+                *dst_rv = rv;
             }
         }
     }
@@ -2485,4 +3217,215 @@ pub fn run_with_budget(
     }
 
     specialized_sites
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::ty::FnTy;
+
+    fn make_forwarding_closure(name: &str, env_shape: u32, fn_ty: Ty) -> Body {
+        let mut body = Body::new(name.into(), (Ty::Num, Repr::F64));
+        body.env_shape = Some(env_shape);
+        let env_p = body.new_local(Ty::Unknown, Repr::Int, Some("env".into()));
+        let x_p = body.new_local(Ty::Num, Repr::F64, Some("x".into()));
+        let argc_p = body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        body.params = vec![env_p, x_p, argc_p];
+        body.argc = Some(argc_p);
+
+        let b0 = body.new_block();
+        let callee = body.new_temp(fn_ty, Repr::Int);
+        let res = body.new_temp(Ty::Num, Repr::F64);
+        body.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(callee),
+                RValue::Load(Place::Field {
+                    base: env_p,
+                    index: 0,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+            ),
+            oxc_span::Span::default(),
+        ));
+        body.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(res),
+                RValue::Call {
+                    func: Callee::Closure(Operand::Copy(Place::Local(callee))),
+                    args: vec![
+                        Operand::Copy(Place::Local(x_p)),
+                        Operand::Copy(Place::Local(argc_p)),
+                    ],
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        body.blocks[b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+        body
+    }
+
+    #[test]
+    fn case_c_specializes_adapter_fresh_adapter_fresh_chain_to_global() {
+        let fn_ty = Ty::Fn(Arc::new(FnTy::new(vec![Ty::Num], Ty::Num)));
+        let slot = EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false };
+        let mut envs: Vec<Vec<EnvSlot>> = vec![
+            Vec::new(),        // 0: empty env for B
+            vec![slot.clone()], // 1: inner adapter A
+            vec![slot.clone()], // 2: dual body H
+            vec![slot],         // 3: outer adapter A_outer
+        ];
+
+        // B: zero-capture leaf lambda.
+        let mut b_body = Body::new("lambda.b".into(), (Ty::Num, Repr::F64));
+        b_body.env_shape = Some(0);
+        let b_env = b_body.new_local(Ty::Unknown, Repr::Int, Some("env".into()));
+        let b_x = b_body.new_local(Ty::Num, Repr::F64, Some("x".into()));
+        let b_argc = b_body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        b_body.params = vec![b_env, b_x, b_argc];
+        b_body.argc = Some(b_argc);
+        let bb0 = b_body.new_block();
+        b_body.blocks[bb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(b_x))));
+
+        // Inner adapter A, dual wrapper H, and outer adapter A_outer.
+        let a_inner = make_forwarding_closure("ts.fnadapt.inner", 1, fn_ty.clone());
+        let h_body = make_forwarding_closure("lambda.dual2", 2, fn_ty.clone());
+        let a_outer = make_forwarding_closure("ts.fnadapt.outer", 3, fn_ty.clone());
+
+        // Init body building Adapter(Fresh(H, [Adapter(A, [Fresh(B, [])])])) -> Global(g).
+        let mut init = Body::new("ts.init.g.getUnsafe".into(), (Ty::Void, Repr::Int));
+        init.lazy_init = true;
+        let ib0 = init.new_block();
+        let l_b = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_a0 = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_h = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_a1 = init.new_temp(fn_ty, Repr::Int);
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(l_b),
+                RValue::Closure {
+                    func: "lambda.b".into(),
+                    env: Vec::new(),
+                    env_shape: 0,
+                    kind: ClosureKind::Fresh,
+                    function_kind: FunctionKind::Arrow,
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(l_a0),
+                RValue::Closure {
+                    func: "ts.fnadapt.inner".into(),
+                    env: vec![Operand::Copy(Place::Local(l_b))],
+                    env_shape: 1,
+                    kind: ClosureKind::Adapter,
+                    function_kind: FunctionKind::Ordinary,
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(l_h),
+                RValue::Closure {
+                    func: "lambda.dual2".into(),
+                    env: vec![Operand::Copy(Place::Local(l_a0))],
+                    env_shape: 2,
+                    kind: ClosureKind::Fresh,
+                    function_kind: FunctionKind::Ordinary,
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(l_a1),
+                RValue::Closure {
+                    func: "ts.fnadapt.outer".into(),
+                    env: vec![Operand::Copy(Place::Local(l_h))],
+                    env_shape: 3,
+                    kind: ClosureKind::Adapter,
+                    function_kind: FunctionKind::Ordinary,
+                },
+            ),
+            oxc_span::Span::default(),
+        ));
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Global("@g.getUnsafe".into()),
+                RValue::Use(Operand::Copy(Place::Local(l_a1))),
+            ),
+            oxc_span::Span::default(),
+        ));
+        init.blocks[ib0 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![b_body, a_inner, h_body, a_outer, init];
+        let mut fn_meta = BTreeMap::new();
+        for name in ["ts.fnadapt.inner", "lambda.dual2", "ts.fnadapt.outer"] {
+            fn_meta.insert(
+                name.to_string(),
+                crate::build::FnMeta {
+                    name: 0,
+                    length: 1,
+                    kind: crate::build::FnKind::Plain,
+                    base: None,
+                },
+            );
+        }
+        let mut strings = Vec::new();
+
+        let hits = run_with_budget(&mut bodies, &mut envs, &mut fn_meta, &mut strings, 8, 64);
+        assert_eq!(hits, 1);
+
+        // Verify init body statements:
+        // - b0 stays ClosureKind::Fresh (preserving JS `===` pointer identity)
+        // - a0, d0, a1 point to their `.spec.0` clones with distinct fresh env shapes.
+        let init_stmts = &bodies[4].blocks[0].stmts;
+        assert!(matches!(
+            &init_stmts[0].kind,
+            StmtKind::Assign(_, RValue::Closure { func, kind: ClosureKind::Fresh, env, .. })
+                if func == "lambda.b" && env.is_empty()
+        ));
+        assert!(matches!(
+            &init_stmts[1].kind,
+            StmtKind::Assign(_, RValue::Closure { func, kind: ClosureKind::Adapter, env_shape, .. })
+                if func == "ts.fnadapt.inner.spec.0" && *env_shape != 1
+        ));
+        assert!(matches!(
+            &init_stmts[2].kind,
+            StmtKind::Assign(_, RValue::Closure { func, kind: ClosureKind::Fresh, env_shape, .. })
+                if func == "lambda.dual2.spec.0" && *env_shape != 2
+        ));
+        assert!(matches!(
+            &init_stmts[3].kind,
+            StmtKind::Assign(_, RValue::Closure { func, kind: ClosureKind::Adapter, env_shape, .. })
+                if func == "ts.fnadapt.outer.spec.0" && *env_shape != 3
+        ));
+
+        // Verify each specialized body devirtualized its env-slot call to the next link.
+        let find_body = |name: &str| bodies.iter().find(|b| b.name == name).expect("spec body");
+        let check_lambda_call = |body: &Body, expected_callee: &str| {
+            assert!(
+                body.blocks[0].stmts.iter().any(|st| matches!(
+                    &st.kind,
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Lambda { func, .. }, .. })
+                        if func == expected_callee
+                )),
+                "expected {} to devirtualize call to {}",
+                body.name,
+                expected_callee
+            );
+        };
+        check_lambda_call(find_body("ts.fnadapt.inner.spec.0"), "lambda.b");
+        check_lambda_call(find_body("lambda.dual2.spec.0"), "ts.fnadapt.inner.spec.0");
+        check_lambda_call(find_body("ts.fnadapt.outer.spec.0"), "lambda.dual2.spec.0");
+
+        // Verify fn_meta was cloned for all three specialized bodies.
+        assert!(fn_meta.contains_key("ts.fnadapt.inner.spec.0"));
+        assert!(fn_meta.contains_key("lambda.dual2.spec.0"));
+        assert!(fn_meta.contains_key("ts.fnadapt.outer.spec.0"));
+    }
 }

@@ -208,7 +208,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
-    crate::own::storage::run(&mut all, analysis, &b.witnesses);
+    crate::own::storage::run(&mut all, analysis, &mut b.witnesses);
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
@@ -2516,11 +2516,23 @@ fn finish_mir_and_emit(
         &mut fn_meta,
         &mut strings,
         analysis.target.ptr_bytes,
-        128,
+        256,
     );
     if spec_hits > 0 {
         direct.resize(bodies.len(), 0);
         devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+        let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
+            global_types.iter().cloned().collect();
+        let devirt_ctx = devirt::DevirtCtx {
+            analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_type_map,
+        };
+        for (d, h) in direct.iter_mut().zip(devirt::run_whole_program(&mut bodies, &devirt_ctx, true)) {
+            *d += h;
+        }
     }
     if bound_hits > 0 || spec_hits > 0 {
         crate::inline::run(&mut bodies, analysis);
@@ -2535,7 +2547,7 @@ fn finish_mir_and_emit(
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    crate::own::storage::run(&mut bodies, analysis, &witnesses);
+    crate::own::storage::run(&mut bodies, analysis, &mut witnesses);
     if phase {
         eprintln!("  storage: {} ms", ts.elapsed().as_millis());
     }

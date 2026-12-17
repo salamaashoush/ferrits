@@ -251,6 +251,10 @@ pub struct Emitter<'a> {
     /// `desc_id`s in `desc_types` that are always stored inline as bare `TS_OBJ_PLAIN`
     /// pointers rather than wrapped in a 16-byte `TS_OBJ_DESC` box.
     inline_desc_ids: Arc<rustc_hash::FxHashSet<i64>>,
+    /// Dedicated `TS_OBJ_PLAIN` layout id carrying sentinel `-2` in
+    /// `layout_to_desc` for inline `TsClosureRef` values whose `sig_desc` sits
+    /// in field 6 (`offset 44`), or `None` when no live `Ty::Fn` is described.
+    closure_inline_lid: Option<u32>,
     /// What the program asks a described box about, and under which tag: two
     /// tagged types carrying a box number it differently.
     desc_tests: BTreeSet<(crate::mir::DescAsk, u8)>,
@@ -561,6 +565,7 @@ impl<'a> Emitter<'a> {
             desc_types: Arc::from([]),
             layout_to_desc: Arc::from([]),
             inline_desc_ids: Arc::new(rustc_hash::FxHashSet::default()),
+            closure_inline_lid: None,
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_strings: BTreeSet::new(),
@@ -1452,7 +1457,7 @@ impl<'a> Emitter<'a> {
             }
             if self.used_promote_head {
                 self.rt_used("ts_obj_promote_if_cyclic");
-                m.push_str(&promote_head_thunk());
+                m.push_str(&promote_head_thunk(trace_len));
             }
         }
         if self.used_arr_unk_at
@@ -2513,6 +2518,7 @@ impl<'a> Emitter<'a> {
             desc_types: Arc::clone(&self.desc_types),
             layout_to_desc: Arc::clone(&self.layout_to_desc),
             inline_desc_ids: Arc::clone(&self.inline_desc_ids),
+            closure_inline_lid: self.closure_inline_lid,
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_strings: BTreeSet::new(),
@@ -5937,6 +5943,7 @@ impl<'a> Emitter<'a> {
         let mut class_desc_map: HashMap<String, i64> = HashMap::default();
         let mut pairs: Vec<(u32, i64)> = Vec::new();
         let mut max_lid: usize = 0;
+        let mut has_live_fn = false;
 
         for (idx, ty) in self.desc_types.iter().enumerate() {
             if !self.desc_live(ty) { continue; }
@@ -5971,6 +5978,9 @@ impl<'a> Emitter<'a> {
                         max_lid = max_lid.max(lid as usize + 1);
                     }
                 }
+                Ty::Fn(_) => {
+                    has_live_fn = true;
+                }
                 _ => {}
             }
         }
@@ -6002,12 +6012,34 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        let closure_inline_lid = if has_live_fn {
+            let clid = self.cyclic.of(&FieldOwner::Closure).unwrap_or_else(|| {
+                (self.a.layout_ids() as usize).max(self.cyclic.table.len()).max(1) as u32
+            });
+            if clid < (1 << 19) {
+                max_lid = max_lid.max(clid as usize + 1);
+                Some(clid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut table = vec![-1i64; max_lid];
         for (lid, did) in pairs {
             table[lid as usize] = did;
         }
+        if let Some(clid) = closure_inline_lid {
+            debug_assert_eq!(table[clid as usize], -1, "closure inline layout id collided");
+            table[clid as usize] = -2;
+        }
         self.layout_to_desc = Arc::from(table);
         self.inline_desc_ids = Arc::new(inline_ids);
+        self.closure_inline_lid = closure_inline_lid;
+    }
+
+    fn has_inline_desc(&self) -> bool {
+        !self.inline_desc_ids.is_empty() || self.closure_inline_lid.is_some()
     }
 
     fn is_inline_desc(&self, ty: &Ty) -> bool {
@@ -6023,8 +6055,13 @@ impl<'a> Emitter<'a> {
             return "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline #0 {\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %read\nread:\n  %id = load i64, ptr %bare\n  ret i64 %id\nnone:\n  ret i64 -1\n}\n".into();
         }
         let n = self.layout_to_desc.len();
+        let lookup_tail = if self.closure_inline_lid.is_some() {
+            "  %is_clo = icmp eq i64 %did, -2\n  br i1 %is_clo, label %clo, label %ret_did\nclo:\n  %sp = getelementptr inbounds %TsClosure, ptr %bare, i32 0, i32 6\n  %sd = load i32, ptr %sp\n  %sd64 = sext i32 %sd to i64\n  ret i64 %sd64\nret_did:\n  ret i64 %did\n"
+        } else {
+            "  ret i64 %did\n"
+        };
         format!(
-            "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %inline, label %boxed\ninline:\n  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %ok = icmp ult i32 %lid, {n}\n  br i1 %ok, label %lookup, label %none\nlookup:\n  %idx = zext i32 %lid to i64\n  %slot = getelementptr inbounds [{n} x i64], ptr @tsi_layout_to_desc, i64 0, i64 %idx\n  %did = load i64, ptr %slot\n  ret i64 %did\nboxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n\ndefine internal ptr @ts.desc.unbox(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %ret_null, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %ret_bare, label %boxed\nret_bare:\n  ret ptr %bare\nboxed:\n  %slot = getelementptr inbounds i8, ptr %bare, i64 8\n  %val = load ptr, ptr %slot\n  ret ptr %val\nret_null:\n  ret ptr null\n}}\n"
+            "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %inline, label %boxed\ninline:\n  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %ok = icmp ult i32 %lid, {n}\n  br i1 %ok, label %lookup, label %none\nlookup:\n  %idx = zext i32 %lid to i64\n  %slot = getelementptr inbounds [{n} x i64], ptr @tsi_layout_to_desc, i64 0, i64 %idx\n  %did = load i64, ptr %slot\n{lookup_tail}boxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n\ndefine internal ptr @ts.desc.unbox(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %ret_null, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %ret_bare, label %boxed\nret_bare:\n  ret ptr %bare\nboxed:\n  %slot = getelementptr inbounds i8, ptr %bare, i64 8\n  %val = load ptr, ptr %slot\n  ret ptr %val\nret_null:\n  ret ptr null\n}}\n"
         )
     }
 
@@ -6092,13 +6129,78 @@ impl<'a> Emitter<'a> {
             .copied()
             .filter(|id| !self.inline_desc_ids.contains(id))
             .collect();
-        let plain_lids: Vec<u32> = self
+        let mut plain_lids: Vec<u32> = self
             .layout_to_desc
             .iter()
             .enumerate()
             .filter(|(_, did)| **did >= 0 && hit_set.contains(*did))
             .map(|(lid, _)| lid as u32)
             .collect();
+        let fn_hit_ids: Vec<i64> = if self.closure_inline_lid.is_some() {
+            hit_ids
+                .iter()
+                .copied()
+                .filter(|&id| matches!(self.desc_types.get(id as usize), Some(Ty::Fn(_))))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut clo_sig_check: Option<(u32, String, String, bool)> = None;
+        if let Some(clid) = self.closure_inline_lid
+            && !fn_hit_ids.is_empty()
+        {
+            if matches!(ask, crate::mir::DescAsk::Word("function")) {
+                plain_lids.push(clid);
+            } else {
+                let (clo_tbl_def, clo_body, clo_needs_yes) = if fn_hit_ids.len() <= 3 {
+                    let mut s = String::new();
+                    let mut acc = String::new();
+                    for (i, &id) in fn_hit_ids.iter().enumerate() {
+                        let _ = writeln!(s, "  %cm{i} = icmp eq i32 %csd, {id}");
+                        if i == 0 {
+                            acc = format!("%cm{i}");
+                        } else {
+                            let _ = writeln!(s, "  %cmo{i} = or i1 {acc}, %cm{i}");
+                            acc = format!("%cmo{i}");
+                        }
+                    }
+                    let _ = writeln!(s, "  ret i1 {acc}");
+                    (String::new(), s, false)
+                } else if fn_hit_ids.len() >= 8
+                    && let Some(max_id) = fn_hit_ids.iter().copied().max()
+                    && (64..131072).contains(&max_id)
+                {
+                    let bytes = (max_id as usize / 8) + 1;
+                    let mut tbl = vec![0u8; bytes];
+                    for &id in &fn_hit_ids {
+                        let u = id as usize;
+                        tbl[u >> 3] |= 1u8 << (u & 7);
+                    }
+                    (
+                        format!(
+                            "\n@{sym}.clo.tbl = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
+                            escape(&tbl)
+                        ),
+                        format!(
+                            "  %cin = icmp ule i32 %csd, {max_id}\n  br i1 %cin, label %clo_lut, label %no\nclo_lut:\n  %cidx = zext i32 %csd to i64\n  %cbyte = lshr i64 %cidx, 3\n  %cbit64 = and i64 %cidx, 7\n  %cbit = trunc i64 %cbit64 to i8\n  %cp = getelementptr inbounds [{bytes} x i8], ptr @{sym}.clo.tbl, i64 0, i64 %cbyte\n  %cb = load i8, ptr %cp\n  %csh2 = lshr i8 %cb, %cbit\n  %cres = trunc i8 %csh2 to i1\n  ret i1 %cres\n"
+                        ),
+                        false,
+                    )
+                } else {
+                    let arms: Vec<String> =
+                        fn_hit_ids.iter().map(|&i| format!("i32 {i}, label %yes")).collect();
+                    (
+                        String::new(),
+                        format!("  switch i32 %csd, label %no [ {} ]\n", arms.join(" ")),
+                        true,
+                    )
+                };
+                let blk = format!(
+                    "check_clo:\n  %csp = getelementptr inbounds %TsClosure, ptr %at, i32 0, i32 6\n  %csd = load i32, ptr %csp\n{clo_body}"
+                );
+                clo_sig_check = Some((clid, clo_tbl_def, blk, clo_needs_yes));
+            }
+        }
         let (box_tbl_def, box_check, box_needs_yes) = if boxed_ids.len() >= 8
             && let Some(max_id) = boxed_ids.iter().copied().max()
             && (64..131072).contains(&max_id)
@@ -6137,6 +6239,7 @@ impl<'a> Emitter<'a> {
                 "{box_tbl_def}\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %at = inttoptr i64 %bare to ptr\n{box_check}{yes_blk}no:\n  ret i1 false\n}}\n"
             );
         }
+        let has_plain = !plain_lids.is_empty() || clo_sig_check.is_some();
         let (plain_tbl_def, plain_lut_check, plain_switch_check, plain_needs_yes) =
             if plain_lids.len() >= 8
                 && let Some(max_lid) = plain_lids.iter().copied().max()
@@ -6148,36 +6251,73 @@ impl<'a> Emitter<'a> {
                     let u = lid as usize;
                     tbl[u >> 3] |= 1u8 << (u & 7);
                 }
+                let mut tbl_def = format!(
+                    "\n@{sym}.plain.tbl = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
+                    escape(&tbl)
+                );
+                let (clo_branch, clo_tail, clo_yes) =
+                    if let Some((clid, clo_tbl, clo_blk, cy)) = clo_sig_check {
+                        tbl_def.push_str(&clo_tbl);
+                        (
+                            format!(
+                                "  %is_clo = icmp eq i32 %lid, {clid}\n  br i1 %is_clo, label %check_clo, label %plain_range\nplain_range:\n"
+                            ),
+                            clo_blk,
+                            cy,
+                        )
+                    } else {
+                        (String::new(), String::new(), false)
+                    };
                 (
-                    format!(
-                        "\n@{sym}.plain.tbl = internal unnamed_addr constant [{bytes} x i8] c\"{}\"\n",
-                        escape(&tbl)
-                    ),
+                    tbl_def,
                     Some(format!(
-                        "  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %pin = icmp ule i32 %lid, {max_lid}\n  br i1 %pin, label %plain_lut, label %no\nplain_lut:\n  %pidx = zext i32 %lid to i64\n  %pbyte = lshr i64 %pidx, 3\n  %pbit64 = and i64 %pidx, 7\n  %pbit = trunc i64 %pbit64 to i8\n  %pp = getelementptr inbounds [{bytes} x i8], ptr @{sym}.plain.tbl, i64 0, i64 %pbyte\n  %pb = load i8, ptr %pp\n  %psh = lshr i8 %pb, %pbit\n  %pres = trunc i8 %psh to i1\n  ret i1 %pres\n"
+                        "  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n{clo_branch}  %pin = icmp ule i32 %lid, {max_lid}\n  br i1 %pin, label %plain_lut, label %no\nplain_lut:\n  %pidx = zext i32 %lid to i64\n  %pbyte = lshr i64 %pidx, 3\n  %pbit64 = and i64 %pidx, 7\n  %pbit = trunc i64 %pbit64 to i8\n  %pp = getelementptr inbounds [{bytes} x i8], ptr @{sym}.plain.tbl, i64 0, i64 %pbyte\n  %pb = load i8, ptr %pp\n  %psh = lshr i8 %pb, %pbit\n  %pres = trunc i8 %psh to i1\n  ret i1 %pres\n{clo_tail}"
                     )),
                     String::new(),
-                    false,
+                    clo_yes,
                 )
+            } else if plain_lids.is_empty() {
+                if let Some((clid, clo_tbl, clo_blk, cy)) = clo_sig_check {
+                    (
+                        clo_tbl,
+                        Some(format!(
+                            "  %csh = lshr i32 %kind, 8\n  %clid = and i32 %csh, 524287\n  %is_clo = icmp eq i32 %clid, {clid}\n  br i1 %is_clo, label %check_clo, label %no\n{clo_blk}"
+                        )),
+                        String::new(),
+                        cy,
+                    )
+                } else {
+                    (String::new(), None, String::new(), false)
+                }
             } else {
-                let plain_arms: Vec<String> = plain_lids
+                let mut plain_arms: Vec<String> = plain_lids
                     .iter()
                     .map(|&lid| {
                         let kind_key = TS_OBJ_PLAIN | (lid << 8);
                         format!("i32 {kind_key}, label %yes")
                     })
                     .collect();
+                let mut tbl_def = String::new();
+                let mut clo_tail = String::new();
+                let mut needs_yes = !plain_lids.is_empty();
+                if let Some((clid, clo_tbl, clo_blk, cy)) = clo_sig_check {
+                    let clo_key = TS_OBJ_PLAIN | (clid << 8);
+                    plain_arms.push(format!("i32 {clo_key}, label %check_clo"));
+                    tbl_def.push_str(&clo_tbl);
+                    clo_tail = clo_blk;
+                    needs_yes |= cy;
+                }
                 (
-                    String::new(),
+                    tbl_def,
                     None,
                     format!(
-                        "  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\n",
+                        "  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\n{clo_tail}",
                         plain_arms.join(" ")
                     ),
-                    !plain_lids.is_empty(),
+                    needs_yes,
                 )
             };
-        match (plain_lids.is_empty(), boxed_ids.is_empty()) {
+        match (!has_plain, boxed_ids.is_empty()) {
             (false, true) => {
                 let yes_blk = if plain_needs_yes { "yes:\n  ret i1 true\n" } else { "" };
                 let body = if let Some(plain_check) = plain_lut_check {
@@ -6261,7 +6401,7 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
         self.line_fmt(format_args!("br i1 {null}, label %done, label %nonnull"));
         self.body.push_str("nonnull:\n");
-        if !self.inline_desc_ids.is_empty() {
+        if self.has_inline_desc() {
             let kpp = self.t();
             self.line_fmt(format_args!("{kpp} = getelementptr inbounds i8, ptr %p, i64 -4"));
             let kind0 = self.t();
@@ -6294,6 +6434,21 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
                 self.line_fmt(format_args!("br i1 {needs_cycle}, label %plain_buf, label %done"));
                 self.body.push_str("plain_buf:\n");
+                if let Some(clid) = self.closure_inline_lid {
+                    let sh = self.t();
+                    self.line_fmt(format_args!("{sh} = lshr i32 {kind0}, 8"));
+                    let lid = self.t();
+                    self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+                    let is_clo = self.t();
+                    self.line_fmt(format_args!("{is_clo} = icmp eq i32 {lid}, {clid}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {is_clo}, label %plain_buf_clo, label %plain_buf_obj"
+                    ));
+                    self.body.push_str("plain_buf_clo:\n");
+                    self.line("call void @tsi_closure_maybe_buffer(ptr %p)");
+                    self.line("br label %done");
+                    self.body.push_str("plain_buf_obj:\n");
+                }
                 self.rt_used("tsi_cycle_candidate");
                 self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {hp})"));
                 self.line("br label %done");
@@ -6303,7 +6458,7 @@ impl<'a> Emitter<'a> {
             self.line("br label %done");
             self.body.push_str("boxed:\n");
         }
-        let boxed_drop = if !self.inline_desc_ids.is_empty() && !self.rc_check {
+        let boxed_drop = if self.has_inline_desc() && !self.rc_check {
             self.line("call void @ts.desc.boxed_drop(ptr %p)");
             self.line("br label %done");
             self.body.push_str("done:\n");
@@ -6432,7 +6587,7 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
-        let plain_drop = if self.inline_desc_ids.is_empty() {
+        let plain_drop = if !self.has_inline_desc() {
             String::new()
         } else {
             self.desc_plain_drop_body()
@@ -6490,6 +6645,10 @@ impl<'a> Emitter<'a> {
         let mut entries: Vec<String> = layout_to_desc
             .iter()
             .map(|&did| {
+                if did == -2 {
+                    self.rt_used("ts_closure_drop");
+                    return "ptr @ts_closure_drop".to_string();
+                }
                 if did >= 0 && inline_desc_ids.contains(&did) {
                     let ty = &desc_types[did as usize];
                     if crate::mir::rc_managed(ty)
@@ -6558,7 +6717,7 @@ impl<'a> Emitter<'a> {
         while entries.last().is_some_and(|e| e == "ptr null") {
             entries.pop();
         }
-        let plain_branch = if !inline_desc_ids.is_empty() {
+        let plain_branch = if self.has_inline_desc() {
             format!(
                 "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
                  %kind = load i32, ptr %kp\n  \
@@ -8265,13 +8424,16 @@ impl<'a> Emitter<'a> {
     /// removed without the collector seeing it, as a closure the runtime
     /// builds already is.
     fn closure_kind_word(&self, func: &str) -> Option<u32> {
-        let id = self.cyclic.of(&FieldOwner::Closure)?;
-        if self.cyclic.closure_traced(func) {
-            Some(TS_OBJ_PLAIN | (id << 8) | TS_TRACED)
-        } else if self.cyclic.closure_lazy(func) {
-            Some(TS_OBJ_PLAIN | (id << 8))
+        if let Some(id) = self.cyclic.of(&FieldOwner::Closure) {
+            if self.cyclic.closure_traced(func) {
+                Some(TS_OBJ_PLAIN | (id << 8) | TS_TRACED)
+            } else if self.cyclic.closure_lazy(func) || self.closure_inline_lid.is_some() {
+                Some(TS_OBJ_PLAIN | (id << 8))
+            } else {
+                None
+            }
         } else {
-            None
+            self.closure_inline_lid.map(|clid| TS_OBJ_PLAIN | (clid << 8))
         }
     }
 
@@ -9272,7 +9434,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "{slow}:");
         } else if sym == "ts.drop.Unknown"
             && !self.rc_check
-            && !self.inline_desc_ids.is_empty()
+            && self.has_inline_desc()
             && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
         {
             let (chk, rcl, fast, slow) = (
@@ -11185,12 +11347,27 @@ impl<'a> Emitter<'a> {
                     crate::ty::FunctionKind::Generator => -2,
                     crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
                 };
+                let sig_desc = if self.closure_inline_lid.is_some() {
+                    want.as_ref().map_or(-1i32, |(ty, _)| {
+                        let inner = ty.inner();
+                        if matches!(inner, Ty::Fn(_)) {
+                            let id = self.desc_id(inner);
+                            if id >= 0 && self.desc_live(inner) { id as i32 } else { -1 }
+                        } else {
+                            -1
+                        }
+                    })
+                } else {
+                    -1
+                };
                 if *kind == ClosureKind::Static {
                     assert!(env.is_empty(), "a static closure has no captured environment");
                     let sym = func.trim_start_matches('@');
                     if self.static_closures.insert(sym.to_string()) {
+                        let header_kind =
+                            self.closure_inline_lid.map_or(0u32, |clid| TS_OBJ_PLAIN | (clid << 8));
                         let def = format!(
-                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 0, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i32 {prototype}, i32 -1 }} }}, align 8\n"
+                            "@{sym}.value = internal thread_local(localexec) global {{ i32, i32, %TsClosure }} {{ i32 0, i32 {header_kind}, %TsClosure {{ ptr @{sym}, ptr null, ptr null, ptr null, ptr null, i32 {prototype}, i32 {sig_desc} }} }}, align 8\n"
                         );
                         if self.parallel_worker {
                             self.deferred_globals.entry(format!("@{sym}.value")).or_insert(def);
@@ -11412,7 +11589,7 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("store i32 {prototype}, ptr {prototype_at}"));
                 let sig_at = self.t();
                 self.line_fmt(format_args!("{sig_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 6"));
-                self.line_fmt(format_args!("store i32 -1, ptr {sig_at}"));
+                self.line_fmt(format_args!("store i32 {sig_desc}, ptr {sig_at}"));
                 if *kind == ClosureKind::Class {
                     assert!(!env.is_empty(), "a class environment reserves its self slot");
                     self.line_fmt(format_args!("store ptr {clo}, ptr {envp}"));
@@ -11876,6 +12053,80 @@ impl<'a> Emitter<'a> {
                             let z = self.t();
                             self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                             z
+                        } else if self.closure_inline_lid.is_some()
+                            && let Some(ty @ Ty::Fn(_)) = desc.as_ref()
+                            && self.desc_live(ty)
+                            && self.desc_id(ty) >= 0
+                        {
+                            // Inline `TsClosureRef`: when `sig_desc` matches the
+                            // expected `DescId`, tag the closure pointer directly
+                            // without allocating a 16-byte `TS_OBJ_DESC` wrapper.
+                            let want_id = self.desc_id(ty);
+                            let lbl = self.label_id();
+                            let (chk, inl, fallback, done) = (
+                                format!("cschk{lbl}"),
+                                format!("csinl{lbl}"),
+                                format!("csbox{lbl}"),
+                                format!("csdone{lbl}"),
+                            );
+                            let nz = self.t();
+                            self.line_fmt(format_args!("{nz} = icmp ne ptr {v}, null"));
+                            self.line_fmt(format_args!(
+                                "br i1 {nz}, label %{chk}, label %{fallback}"
+                            ));
+                            let _ = writeln!(self.body, "{chk}:");
+                            let sp = self.t();
+                            self.line_fmt(format_args!(
+                                "{sp} = getelementptr inbounds %TsClosure, ptr {v}, i32 0, i32 6"
+                            ));
+                            let sd = self.t();
+                            self.line_fmt(format_args!("{sd} = load i32, ptr {sp}"));
+                            let matched = self.t();
+                            self.line_fmt(format_args!("{matched} = icmp eq i32 {sd}, {want_id}"));
+                            self.line_fmt(format_args!(
+                                "br i1 {matched}, label %{inl}, label %{fallback}, !prof !{MD_WARM}"
+                            ));
+                            let _ = writeln!(self.body, "{inl}:");
+                            let zi = self.t();
+                            self.line_fmt(format_args!("{zi} = ptrtoint ptr {v} to i64"));
+                            self.line_fmt(format_args!("br label %{done}"));
+                            let _ = writeln!(self.body, "{fallback}:");
+                            let p = self.t();
+                            if *on_stack {
+                                let raw = self.t();
+                                self.frame_allocas
+                                    .push(format!("{raw} = alloca [24 x i8], align 16"));
+                                self.frame_allocas.push(format!("store i32 0, ptr {raw}"));
+                                let kp = self.t();
+                                self.frame_allocas.push(format!(
+                                    "{kp} = getelementptr inbounds i8, ptr {raw}, i64 4"
+                                ));
+                                self.frame_allocas
+                                    .push(format!("store i32 {TS_OBJ_DESC}, ptr {kp}"));
+                                self.line_fmt(format_args!(
+                                    "{p} = getelementptr inbounds i8, ptr {raw}, i64 8"
+                                ));
+                            } else {
+                                self.rt_used("ts_alloc_raw");
+                                self.line_fmt(format_args!(
+                                    "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
+                                ));
+                            }
+                            self.line_fmt(format_args!("store i64 {want_id}, ptr {p}"));
+                            let slot = self.t();
+                            self.line_fmt(format_args!(
+                                "{slot} = getelementptr inbounds i8, ptr {p}, i64 8"
+                            ));
+                            self.line_fmt(format_args!("store ptr {v}, ptr {slot}"));
+                            let zb = self.t();
+                            self.line_fmt(format_args!("{zb} = ptrtoint ptr {p} to i64"));
+                            self.line_fmt(format_args!("br label %{done}"));
+                            let _ = writeln!(self.body, "{done}:");
+                            let z = self.t();
+                            self.line_fmt(format_args!(
+                                "{z} = phi i64 [ {zi}, %{inl} ], [ {zb}, %{fallback} ]"
+                            ));
+                            z
                         } else {
                         let id = desc.as_ref().map_or(-1, |t| self.desc_id(t));
                         let id = if matches!(desc, Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|c| c.polymorphic)) {
@@ -11969,6 +12220,7 @@ impl<'a> Emitter<'a> {
                                     | Ty::Union(_)
                                     | Ty::Tuple(_)
                                     | Ty::Iface(_)
+                                    | Ty::Fn(_)
                                     | Ty::Sum(_)
                                     | Ty::Described
                                     | Ty::Unknown
@@ -15183,7 +15435,36 @@ fn str_char_code_at_thunk() -> String {
     format!("{int_form}{double_form}")
 }
 
+fn promote_inline_block(trace_len: usize) -> String {
+    format!(
+        "promote:\n  \
+         %orcp = getelementptr inbounds i8, ptr %obj, i64 -8\n  \
+         %orc = load i32, ptr %orcp\n  \
+         %orc_pos = icmp sgt i32 %orc, 0\n  \
+         br i1 %orc_pos, label %prom_chk, label %done\n\
+         prom_chk:\n  \
+         %otag = and i32 %ok, 255\n  \
+         %o_plain = icmp eq i32 %otag, {TS_OBJ_PLAIN}\n  \
+         %oid0 = lshr i32 %ok, 8\n  \
+         %oid = and i32 %oid0, 524287\n  \
+         %oinb = icmp ult i32 %oid, {trace_len}\n  \
+         %o_ok = and i1 %o_plain, %oinb\n  \
+         br i1 %o_ok, label %prom_rel, label %done\n\
+         prom_rel:\n  \
+         %oid64 = zext i32 %oid to i64\n  \
+         %relp = getelementptr inbounds {{ ptr, ptr, i64, ptr, i32, i32 }}, ptr @tsi_trace_table, i64 %oid64, i32 1\n  \
+         %rel = load ptr, ptr %relp\n  \
+         %has_rel = icmp ne ptr %rel, null\n  \
+         br i1 %has_rel, label %prom_set, label %done\n\
+         prom_set:\n  \
+         %nk = or i32 %ok, {TS_TRACED}\n  \
+         store i32 %nk, ptr %okp\n  \
+         ret void\n"
+    )
+}
+
 fn promote_unk_thunk(trace_len: usize) -> String {
+    let promote = promote_inline_block(trace_len);
     format!(
         "\ndefine internal void @ts.promote.unk(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
          entry:\n  \
@@ -15210,11 +15491,19 @@ fn promote_unk_thunk(trace_len: usize) -> String {
          %bare = inttoptr i64 %barei to ptr\n  \
          %vkp = getelementptr inbounds i8, ptr %bare, i64 -4\n  \
          %vk = load i32, ptr %vkp\n  \
+         %vtag = and i32 %vk, 255\n  \
          %vtr = and i32 %vk, {TS_TRACED}\n  \
          %vtr_nz = icmp ne i32 %vtr, 0\n  \
-         br i1 %vtr_nz, label %slow, label %chk_plain\n\
+         br i1 %vtr_nz, label %chk_traced, label %chk_plain\n\
+         chk_traced:\n  \
+         %is_plain_tr = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
+         br i1 %is_plain_tr, label %chk_vrc, label %slow\n\
+         chk_vrc:\n  \
+         %vrcp = getelementptr inbounds i8, ptr %bare, i64 -8\n  \
+         %vrc = load i32, ptr %vrcp\n  \
+         %vrc_pos = icmp sgt i32 %vrc, 0\n  \
+         br i1 %vrc_pos, label %promote, label %done\n\
          chk_plain:\n  \
-         %vtag = and i32 %vk, 255\n  \
          %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
          br i1 %is_plain, label %chk_imm, label %chk_iface\n\
          chk_iface:\n  \
@@ -15232,6 +15521,7 @@ fn promote_unk_thunk(trace_len: usize) -> String {
          %imm = and i32 %flags, 1\n  \
          %is_imm = icmp ne i32 %imm, 0\n  \
          br i1 %is_imm, label %done, label %slow\n\
+         {promote}\
          slow:\n  \
          tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
          ret void\n\
@@ -15242,6 +15532,7 @@ fn promote_unk_thunk(trace_len: usize) -> String {
 }
 
 fn promote_obj_thunk(trace_len: usize) -> String {
+    let promote = promote_inline_block(trace_len);
     format!(
         "\ndefine internal void @ts.promote.obj(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
          entry:\n  \
@@ -15256,11 +15547,19 @@ fn promote_obj_thunk(trace_len: usize) -> String {
          chk_val:\n  \
          %vkp = getelementptr inbounds i8, ptr %val, i64 -4\n  \
          %vk = load i32, ptr %vkp\n  \
+         %vtag = and i32 %vk, 255\n  \
          %vtr = and i32 %vk, {TS_TRACED}\n  \
          %vtr_nz = icmp ne i32 %vtr, 0\n  \
-         br i1 %vtr_nz, label %slow, label %chk_plain\n\
+         br i1 %vtr_nz, label %chk_traced, label %chk_plain\n\
+         chk_traced:\n  \
+         %is_plain_tr = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
+         br i1 %is_plain_tr, label %chk_vrc, label %slow\n\
+         chk_vrc:\n  \
+         %vrcp = getelementptr inbounds i8, ptr %val, i64 -8\n  \
+         %vrc = load i32, ptr %vrcp\n  \
+         %vrc_pos = icmp sgt i32 %vrc, 0\n  \
+         br i1 %vrc_pos, label %promote, label %done\n\
          chk_plain:\n  \
-         %vtag = and i32 %vk, 255\n  \
          %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
          br i1 %is_plain, label %chk_imm, label %chk_iface\n\
          chk_iface:\n  \
@@ -15278,6 +15577,7 @@ fn promote_obj_thunk(trace_len: usize) -> String {
          %imm = and i32 %flags, 1\n  \
          %is_imm = icmp ne i32 %imm, 0\n  \
          br i1 %is_imm, label %done, label %slow\n\
+         {promote}\
          slow:\n  \
          tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
          ret void\n\
@@ -15287,7 +15587,8 @@ fn promote_obj_thunk(trace_len: usize) -> String {
     )
 }
 
-fn promote_head_thunk() -> String {
+fn promote_head_thunk(trace_len: usize) -> String {
+    let promote = promote_inline_block(trace_len);
     format!(
         "\ndefine internal void @ts.promote.head(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
          entry:\n  \
@@ -15298,7 +15599,18 @@ fn promote_head_thunk() -> String {
          %ok = load i32, ptr %okp\n  \
          %otr = and i32 %ok, {TS_TRACED}\n  \
          %already = icmp ne i32 %otr, 0\n  \
-         br i1 %already, label %done, label %slow\n\
+         br i1 %already, label %done, label %chk_val\n\
+         chk_val:\n  \
+         %vrc = load i32, ptr %val\n  \
+         %vrc_pos = icmp sgt i32 %vrc, 0\n  \
+         br i1 %vrc_pos, label %chk_vk, label %done\n\
+         chk_vk:\n  \
+         %vkp = getelementptr inbounds i8, ptr %val, i64 4\n  \
+         %vk = load i32, ptr %vkp\n  \
+         %vtr = and i32 %vk, {TS_TRACED}\n  \
+         %vtr_nz = icmp ne i32 %vtr, 0\n  \
+         br i1 %vtr_nz, label %promote, label %slow\n\
+         {promote}\
          slow:\n  \
          tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
          ret void\n\

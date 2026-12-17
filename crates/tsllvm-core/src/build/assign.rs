@@ -1428,6 +1428,38 @@ impl<'a> Builder<'a> {
             self.assign_pattern(&a.left, src.clone(), &ty, repr)?;
             return if discard { Ok(discarded()) } else { Ok((RValue::Use(src), ty, repr)) };
         }
+        if let Some(m) = computed_target(&a.left)
+            && let Some(slot) = self.global_const_slot_for(m).cloned()
+        {
+            if !matches!(
+                m.expression.without_parentheses(),
+                Expression::StringLiteral(_) | Expression::Identifier(_)
+            ) {
+                let (krv, kt, kr) = self.expr(&m.expression)?;
+                self.materialise(krv, kt, kr);
+            }
+            if a.operator == AssignmentOperator::Assign {
+                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                let val = self.materialise(vrv, vt, vr);
+                self.emit(StmtKind::Assign(Place::Global(slot), RValue::Use(val.clone())));
+                if discard {
+                    return Ok(discarded());
+                }
+                let ty = self.node_ty(a.node_id());
+                let repr = self.node_repr(a.node_id());
+                return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+            }
+            let slot_r = slot.clone();
+            return self.through_accessor(
+                a,
+                (Ty::Unknown, Repr::F64),
+                &mut |_b| Ok((RValue::Load(Place::Global(slot_r.clone())), Ty::Unknown, Repr::F64)),
+                &mut |b, v| {
+                    b.emit(StmtKind::Assign(Place::Global(slot.clone()), RValue::Use(v)));
+                    Ok(())
+                },
+            );
+        }
         if let Some(result) = self.detached_write(a)? { return Ok(result); }
         if let Some(result) = self.assign_string_property(a)? { return Ok(result); }
         if let Some(result) = self.assign_property_operation(a)? { return Ok(result); }
