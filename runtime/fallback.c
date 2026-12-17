@@ -69,3 +69,13 @@ __attribute__((weak, visibility("hidden"))) void *tsi_desc_identity(void *v, int
 __attribute__((weak, visibility("hidden"))) int32_t tsi_desc_assignable(int64_t got, int64_t want) {
   return got == want;
 }
+
+__attribute__((weak, visibility("hidden"))) void tsi_plain_drop(void *p) {
+  (void)p;
+}
+
+__attribute__((weak, visibility("hidden"))) void *tsi_plain_clone(void *p, void *memo) {
+  (void)p;
+  (void)memo;
+  return NULL;
+}

@@ -1444,6 +1444,8 @@ void *ts_iface_value(void *w);
 int32_t ts_iface_is_wrapped(void *w);
 int32_t ts_iface_unwrap(void *w, void **out);
 void ts_iface_drop(void *p);
+void tsi_plain_drop(void *p);
+void *tsi_plain_clone(void *p, void *memo);
 extern const TsElemOps ts_elem_iface;
 void ts_closure_drop(void *p);
 void ts_box_drop(void *p);

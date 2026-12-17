@@ -6800,7 +6800,8 @@ impl<'a> Builder<'a> {
                 return (RValue::Recast { value, from: *from, to: shape }, want.clone(), wr);
             }
         }
-        (RValue::IfaceNew { value, vtable, on_stack: false }, want.clone(), wr)
+        let unwrapped = crate::mir::is_unwrapped_iface_receiver(self.a, &ty);
+        (RValue::IfaceNew { value, vtable, on_stack: false, unwrapped }, want.clone(), wr)
     }
 
     pub(in crate::build) fn reference_identity(&mut self, value: Operand, ty: &Ty) -> Operand {
@@ -11444,7 +11445,7 @@ impl<'a> Builder<'a> {
             let (orv, ot, or_) = self.expr(&m.object)?;
             let recv = self.materialise(orv, ot, or_);
             let rv = self.closure_call(
-                Callee::Bound { witness: recv.clone(), slot: shape.witness_get_slot(index) },
+                Callee::Bound { witness: recv.clone(), view: *idx, slot: shape.witness_get_slot(index) },
                 Vec::new(),
                 0,
                 field.ty.clone(),
@@ -11456,7 +11457,7 @@ impl<'a> Builder<'a> {
             let (stored, st, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &field.ty, Repr::F64);
             let stored = self.materialise(stored, st, sr);
             let store = self.closure_call(
-                Callee::Bound { witness: recv, slot: shape.witness_set_slot(index) },
+                Callee::Bound { witness: recv, view: *idx, slot: shape.witness_set_slot(index) },
                 vec![stored],
                 1,
                 Ty::Void,
@@ -11869,7 +11870,7 @@ impl<'a> Builder<'a> {
                 self.pad_closure_args(&mut args, &sig.params);
                 let func = if matches!(recv_ty.inner(), Ty::Iface(_)) {
                     // A view's entry is bound to its value already.
-                    Callee::Bound { witness: recv, slot }
+                    Callee::Bound { witness: recv, view: i, slot }
                 } else {
                     let Some(base) = recv.local() else {
                         return err(self.file, span, "a method call needs its receiver in a local");

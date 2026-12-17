@@ -688,7 +688,7 @@ impl<'a> Builder<'a> {
             other => other,
         };
         let func = match func {
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { witness, view: orig_view, slot } => {
                 if let Some(local) = witness.local()
                     && let Ty::Iface(view) = self.body.ty_of(local).inner()
                 {
@@ -704,10 +704,10 @@ impl<'a> Builder<'a> {
                     } else {
                         witness
                     };
-                    Callee::Bound { witness, slot }
+                    Callee::Bound { witness, view, slot }
                 } else {
                     self.refuse("a bound call requires a structural view receiver");
-                    Callee::Bound { witness, slot }
+                    Callee::Bound { witness, view: orig_view, slot }
                 }
             }
             other => other,
@@ -10259,7 +10259,7 @@ impl<'a> Builder<'a> {
                     // generic member's call reads its own instance of that:
                     // `getRef(N)` is a `number` here where the slot hands
                     // back the `unknown` its bound says.
-                    let func = Callee::Bound { witness: recv, slot };
+                    let func = Callee::Bound { witness: recv, view: *i, slot };
                     let rv = self.closure_call_n(func, args, count, sig.ret.clone(), Repr::F64);
                     return Ok(self.convert(rv, sig.ret.clone(), Repr::F64, &ty, repr));
                 }

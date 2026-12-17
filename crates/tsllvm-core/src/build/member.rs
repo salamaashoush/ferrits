@@ -1215,7 +1215,7 @@ impl<'a> Builder<'a> {
         }
         let rv =
             self.closure_call_n(
-                Callee::Bound { witness: recv, slot },
+                Callee::Bound { witness: recv, view: shape, slot },
                 args,
                 count,
                 f.ret.clone(),
@@ -2856,7 +2856,7 @@ impl<'a> Builder<'a> {
             };
             let f = shape.fields[index].clone();
             let rv = self.closure_call(
-                Callee::Bound { witness: o, slot: shape.witness_get_slot(index) },
+                Callee::Bound { witness: o, view: *idx, slot: shape.witness_get_slot(index) },
                 Vec::new(),
                 0,
                 f.ty.clone(),

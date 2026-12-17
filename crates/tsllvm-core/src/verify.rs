@@ -167,9 +167,23 @@ pub fn verify(body: &Body) -> Result<(), Vec<Problem>> {
                     }
                 }
             }
-            Term::Call { args, dest, .. } => {
+            Term::Call { func, args, dest, .. } => {
                 for a in args {
                     check_operand(body, a, nlocals, at, &mut p);
+                }
+                if let Callee::Bound { witness, view, .. } = func {
+                    check_operand(body, witness, nlocals, at, &mut p);
+                    if let Some(l) = witness.local()
+                        && let Some(d) = body.locals.get(l as usize)
+                        && let crate::ty::Ty::Iface(v) = d.ty.inner()
+                        && *v != *view
+                    {
+                        p.push(problem_at(
+                            body,
+                            at,
+                            &format!("Callee::Bound view {view} does not match witness type Iface({v})"),
+                        ));
+                    }
                 }
                 if let Some(d) = dest {
                     check_place(body, d, nlocals, at, &mut p);
@@ -349,7 +363,6 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: At, p: &mut Vec<Proble
         | RValue::SumRetag { value: o, .. }
         | RValue::SumGet { value: o, .. }
         | RValue::SumNew { value: o, .. }
-        | RValue::IfaceNew { value: o, .. }
         | RValue::ViewOf { value: o, .. }
         | RValue::Recast { value: o, .. }
         | RValue::IfaceIdentity(o)
@@ -358,6 +371,12 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: At, p: &mut Vec<Proble
         | RValue::Unbox(o, _)
         | RValue::ToBits(o)
         | RValue::FromBits(o, _) => check_operand(body, o, n, at, p),
+        RValue::IfaceNew { value: o, on_stack, unwrapped, .. } => {
+            check_operand(body, o, n, at, p);
+            if *on_stack && *unwrapped {
+                p.push(problem_at(body, at, "IfaceNew cannot be both on_stack and unwrapped"));
+            }
+        }
         RValue::Cast { val, .. } => check_operand(body, val, n, at, p),
         RValue::Binary(_, a, b) => {
             check_operand(body, a, n, at, p);
@@ -392,8 +411,20 @@ fn check_rvalue(body: &Body, rv: &RValue, n: LocalId, at: At, p: &mut Vec<Proble
             | Callee::Closure(recv)
             | Callee::Bound { witness: recv, .. }
             | Callee::Lambda { closure: recv, .. } = func
-        {
+            {
                 check_operand(body, recv, n, at, p);
+            }
+            if let Callee::Bound { witness, view, .. } = func
+                && let Some(l) = witness.local()
+                && let Some(d) = body.locals.get(l as usize)
+                && let crate::ty::Ty::Iface(v) = d.ty.inner()
+                && *v != *view
+            {
+                p.push(problem_at(
+                    body,
+                    at,
+                    &format!("Callee::Bound view {view} does not match witness type Iface({v})"),
+                ));
             }
         }
         RValue::Load(place) => check_place(body, place, n, at, p),

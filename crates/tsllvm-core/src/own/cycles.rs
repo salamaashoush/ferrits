@@ -1219,15 +1219,11 @@ impl<'a> Funcs<'a> {
                     self.bind_slot(key, &nodes, dest, 0);
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { view, slot, .. } => {
                 if dest == NONE && nodes.iter().all(|&n| n == NONE) {
                     return;
                 }
-                let view = match self.operand_ty(b, witness).inner() {
-                    Ty::Iface(v) => Some(*v),
-                    _ => None,
-                };
-                let key = SlotKey::Bound(view, *slot);
+                let key = SlotKey::Bound(Some(*view), *slot);
                 let targets = self.slot_targets(&key);
                 if targets.len() == 1 {
                     let t = targets[0];
@@ -7221,6 +7217,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(ub_in)),
                     vtable: "vt.1.ExitOpen".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             span,
@@ -7303,6 +7300,7 @@ mod tests {
                 value: None,
                 entries: vec![Some("vt.set.0".into())],
                 properties: Vec::new(),
+                unwrapped: false,
             },
         );
         let receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
@@ -7476,6 +7474,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(ub_in)),
                     vtable: "vt.1.ExitOpen".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             span,
@@ -7538,6 +7537,7 @@ mod tests {
                 value: None,
                 entries: vec![Some("vt.set.0".into())],
                 properties: Vec::new(),
+                unwrapped: false,
             },
         );
         let described = vec![exit_ty];
@@ -7917,6 +7917,7 @@ mod tests {
                 value: Some("vt.value.0".into()),
                 entries: Vec::new(),
                 properties: Vec::new(),
+                unwrapped: false,
             },
         );
         let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();

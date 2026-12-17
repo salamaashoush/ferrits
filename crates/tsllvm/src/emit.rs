@@ -121,6 +121,58 @@ type DropDedupKey = (u64, bool, Vec<(u64, String)>);
 type FinDedupKey = (bool, u64, Vec<(u64, String)>);
 type CrelDedupKey = Vec<(u64, Option<u32>, String)>;
 
+/// Precomputed 4-tier dispatch plan for `Callee::Bound { witness, view, slot }`.
+type LidRange = (u32, u32);
+type BoundLidGroup = (Option<String>, Vec<LidRange>);
+
+#[derive(Clone, Debug)]
+enum BoundDispatchPlan {
+    /// Every surviving table for `(view, slot)` has `None` (or no tables exist).
+    AlwaysNull,
+    /// Only wrapped `TS_OBJ_IFACE` receivers exist for `view`.
+    WrappedOnly { nullable: bool },
+    /// Tier 1: single static target across all unwrapped plain receivers, no wrapped receivers.
+    Monomorphic(String),
+    /// Tier 2: oligomorphic inline chain of up to 4 target groups (with coalesced `[lo, hi]` `lid` ranges).
+    Oligomorphic {
+        groups: Vec<BoundLidGroup>,
+        has_wrapped: bool,
+        wrapped_nullable: bool,
+    },
+    /// Tier 3: dense flat rodata table (`max_lid - min_lid <= 256`).
+    DenseTable {
+        min_lid: u32,
+        entries: Vec<Option<String>>,
+        has_null: bool,
+        has_wrapped: bool,
+        wrapped_nullable: bool,
+    },
+    /// Tier 4: sparse (`max_lid - min_lid > 256`), dispatched via outlined `@ts.bound.lookup.{view}.{slot}`.
+    SparseSwitch {
+        entries: Vec<(u32, String)>,
+        has_wrapped: bool,
+        wrapped_nullable: bool,
+    },
+}
+
+/// Coalesce a sorted slice of layout IDs into contiguous inclusive `(lo, hi)` ranges.
+fn coalesce_lid_ranges(sorted_lids: &[u32]) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &lid in sorted_lids {
+        if let Some(last) = ranges.last_mut() {
+            if lid == last.1 {
+                continue;
+            }
+            if lid == last.1 + 1 {
+                last.1 = lid;
+                continue;
+            }
+        }
+        ranges.push((lid, lid));
+    }
+    ranges
+}
+
 /// Deterministic 128-bit FNV-1a digest as 32 lowercase hex digits, used for
 /// order-independent symbol naming across parallel body emitters.
 fn fnv128_hex(bytes: &[u8]) -> String {
@@ -198,12 +250,12 @@ pub struct Emitter<'a> {
     pub cyclic: Arc<crate::own::cycles::Cyclic>,
     /// The witness tables the program needs. See `Builder::witness`.
     pub witnesses: Arc<std::collections::BTreeMap<String, crate::mir::WitnessTable>>,
-    /// Witness `(view, slot)` pairs where at least one surviving table of `view`
-    /// has `None` at `slot`, requiring a null guard before indirect call.
-    nullable_bound_slots: Arc<rustc_hash::FxHashSet<(u32, u32)>>,
-    /// Witness `(view, slot)` pairs where every surviving table of `view` has
-    /// `None` at `slot`, folding directly to the default constant.
-    always_null_bound_slots: Arc<rustc_hash::FxHashSet<(u32, u32)>>,
+    /// Precomputed 4-tier dispatch plan per `(view, slot)` for `Callee::Bound`.
+    bound_plans: Arc<HashMap<(u32, u32), BoundDispatchPlan>>,
+    /// Tier 3 dense rodata dispatch tables `@vt.disp.{view}.{slot}.tbl` referenced by emitted bodies.
+    bound_disp_tables: BTreeSet<(u32, u32)>,
+    /// Tier 4 outlined sparse switch lookup functions `@ts.bound.lookup.{view}.{slot}` referenced by emitted bodies.
+    bound_lookup_fns: BTreeSet<(u32, u32)>,
     /// Per view, the tables a value may be read through it with, by the
     /// number in its header: a layout's, or a view's for a witness over a
     /// witness. `ts.view.<shape>` switches over them. See `Builder::ensure_views`.
@@ -551,8 +603,9 @@ impl<'a> Emitter<'a> {
             fn_meta: Vec::new(),
             cyclic: Arc::new(crate::own::cycles::Cyclic::default()),
             witnesses: Arc::new(std::collections::BTreeMap::new()),
-            nullable_bound_slots: Arc::new(rustc_hash::FxHashSet::default()),
-            always_null_bound_slots: Arc::new(rustc_hash::FxHashSet::default()),
+            bound_plans: Arc::new(HashMap::default()),
+            bound_disp_tables: BTreeSet::new(),
+            bound_lookup_fns: BTreeSet::new(),
             views: Arc::new(std::collections::BTreeMap::new()),
             recasts: Arc::new(std::collections::BTreeMap::new()),
             live_classes: Arc::new(rustc_hash::FxHashSet::default()),
@@ -1701,6 +1754,16 @@ impl<'a> Emitter<'a> {
             }
             let _ = writeln!(m, "@tsi_desc_clone = constant [{} x ptr] [{}]", entries.len(), entries.join(", "));
             let _ = writeln!(m, "@tsi_desc_clone_count = constant i32 {}", entries.len());
+            m.push_str(&self.plain_clone_body());
+        }
+
+        // Tier 3 dense rodata tables and Tier 4 outlined sparse switch lookups
+        // referenced by zero-wrapper `Callee::Bound` dispatch sites.
+        for (view, slot) in self.bound_disp_tables.clone() {
+            m.push_str(&self.emit_bound_disp_table(view, slot));
+        }
+        for (view, slot) in self.bound_lookup_fns.clone() {
+            m.push_str(&self.emit_bound_lookup_fn(view, slot));
         }
 
         // Which layouts need no memo entry, settled here because every root is
@@ -2504,8 +2567,9 @@ impl<'a> Emitter<'a> {
             fn_meta: Vec::new(),
             cyclic: Arc::clone(&self.cyclic),
             witnesses: Arc::clone(&self.witnesses),
-            nullable_bound_slots: Arc::clone(&self.nullable_bound_slots),
-            always_null_bound_slots: Arc::clone(&self.always_null_bound_slots),
+            bound_plans: Arc::clone(&self.bound_plans),
+            bound_disp_tables: BTreeSet::new(),
+            bound_lookup_fns: BTreeSet::new(),
             views: Arc::clone(&self.views),
             recasts: Arc::clone(&self.recasts),
             live_classes: Arc::clone(&self.live_classes),
@@ -2624,6 +2688,8 @@ impl<'a> Emitter<'a> {
         self.publish_refusals.extend(w.publish_refusals);
         self.retains.extend(w.retains);
         self.union_tables.extend(w.union_tables);
+        self.bound_disp_tables.extend(w.bound_disp_tables);
+        self.bound_lookup_fns.extend(w.bound_lookup_fns);
         self.order_maps.extend(w.order_maps);
         self.switch_tables.extend(w.switch_tables);
         self.rest_names.extend(w.rest_names);
@@ -3640,6 +3706,19 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("br i1 {is_null}, label %fid{n}, label %fir{n}"));
                 }
                 let _ = writeln!(self.body, "fir{n}:");
+                let fkp = self.t();
+                self.line_fmt(format_args!("{fkp} = getelementptr inbounds i8, ptr {v}, i64 -4"));
+                let fk = self.t();
+                self.line_fmt(format_args!("{fk} = load i32, ptr {fkp}"));
+                let ftag = self.t();
+                self.line_fmt(format_args!("{ftag} = and i32 {fk}, 255"));
+                let fplain = self.t();
+                self.line_fmt(format_args!("{fplain} = icmp eq i32 {ftag}, {TS_OBJ_PLAIN}"));
+                self.line_fmt(format_args!("br i1 {fplain}, label %fip{n}, label %fiw{n}"));
+                let _ = writeln!(self.body, "fip{n}:");
+                self.emit_iface_release(&v);
+                self.line_fmt(format_args!("br label %fid{n}"));
+                let _ = writeln!(self.body, "fiw{n}:");
                 let data = self.t();
                 self.line_fmt(format_args!("{data} = load ptr, ptr {v}"));
                 let tp = self.t();
@@ -3731,6 +3810,64 @@ impl<'a> Emitter<'a> {
         let unk_dup = if has_unk { self.tagged_retain(&Ty::Unknown) } else { None };
         let has_unk = has_unk && unk_dup.is_some();
         let want_key = TS_OBJ_IFACE | ((view & 524287) << 8);
+        let mut unwrapped_lids: Vec<u32> = arms
+            .iter()
+            .filter(|arm| {
+                !arm.is_view && self.witnesses.get(&arm.table).is_some_and(|t| t.unwrapped)
+            })
+            .map(|arm| arm.id)
+            .collect();
+        unwrapped_lids.sort_unstable();
+        unwrapped_lids.dedup();
+        let plain_ranges = coalesce_lid_ranges(&unwrapped_lids);
+        let chk_body = if !plain_ranges.is_empty()
+            && plain_ranges.len() <= 3
+            && plain_ranges.iter().all(|(lo, hi)| lo == hi)
+        {
+            let mut s = format!(
+                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+                 %k = load i32, ptr %kp\n  \
+                 %key = and i32 %k, 134217727\n  \
+                 %same0 = icmp eq i32 %key, {want_key}\n"
+            );
+            let mut acc = "%same0".to_string();
+            for (i, &(lid, _)) in plain_ranges.iter().enumerate() {
+                let pkey = TS_OBJ_PLAIN | ((lid & 524287) << 8);
+                let idx = i + 1;
+                let _ = writeln!(s, "  %psame{idx} = icmp eq i32 %key, {pkey}");
+                let _ = writeln!(s, "  %any{idx} = or i1 {acc}, %psame{idx}");
+                acc = format!("%any{idx}");
+            }
+            let _ = writeln!(s, "  br i1 {acc}, label %hit, label %slow");
+            s
+        } else if plain_ranges.len() == 1 {
+            let (lo, hi) = plain_ranges[0];
+            let span = hi - lo;
+            format!(
+                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+                 %k = load i32, ptr %kp\n  \
+                 %key = and i32 %k, 134217727\n  \
+                 %same = icmp eq i32 %key, {want_key}\n  \
+                 br i1 %same, label %hit, label %chk_plain\n\
+                 chk_plain:\n  \
+                 %ktag = and i32 %k, 255\n  \
+                 %is_plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  \
+                 %lid0 = lshr i32 %k, 8\n  \
+                 %lid = and i32 %lid0, 524287\n  \
+                 %off = sub i32 %lid, {lo}\n  \
+                 %in_rng = icmp ule i32 %off, {span}\n  \
+                 %plain_hit = and i1 %is_plain, %in_rng\n  \
+                 br i1 %plain_hit, label %hit, label %slow\n"
+            )
+        } else {
+            format!(
+                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+                 %k = load i32, ptr %kp\n  \
+                 %key = and i32 %k, 134217727\n  \
+                 %same = icmp eq i32 %key, {want_key}\n  \
+                 br i1 %same, label %hit, label %slow\n"
+            )
+        };
         let mut out = format!(
             "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
              entry:\n  \
@@ -3740,12 +3877,8 @@ impl<'a> Emitter<'a> {
              %aligned = icmp eq i64 %ptag, 0\n  \
              %ok = and i1 %nz, %aligned\n  \
              br i1 %ok, label %chk, label %slow\n\
-             chk:\n  \
-             %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
-             %k = load i32, ptr %kp\n  \
-             %key = and i32 %k, 134217727\n  \
-             %same = icmp eq i32 %key, {want_key}\n  \
-             br i1 %same, label %hit, label %slow\n\
+             chk:\n\
+             {chk_body}\
              hit:\n  \
              call void @ts_obj_dup(ptr %p)\n  \
              ret ptr %p\n\
@@ -3771,7 +3904,13 @@ impl<'a> Emitter<'a> {
         let mut kind_phis: Vec<String> = vec![format!("[{base_kind}, %none]")];
         let mut wit_arms: Vec<String> = Vec::new();
         let mut lay_arms: Vec<String> = Vec::new();
+        let mut has_unwrapped_lay = false;
         for (n, arm) in arms.iter().enumerate() {
+            if !arm.is_view && self.witnesses.get(&arm.table).is_some_and(|t| t.unwrapped) {
+                lay_arms.push(format!("i32 {}, label %lay.unwrapped", arm.id));
+                has_unwrapped_lay = true;
+                continue;
+            }
             let label = format!("arm{n}");
             if arm.is_view {
                 wit_arms.push(format!("i32 {}, label %{label}", arm.id));
@@ -3874,6 +4013,9 @@ impl<'a> Emitter<'a> {
             }
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n  ret ptr %w\n");
         }
+        if has_unwrapped_lay {
+            out.push_str("lay.unwrapped:\n  call void @ts_obj_dup(ptr %lay.obj)\n  ret ptr %lay.obj\n");
+        }
         out.push_str("self:\n  call void @ts_obj_dup(ptr %p)\n  ret ptr %p\n");
         out.push_str("missing:\n  call void @ts_view_missing(ptr %p)\n  unreachable\n}\n");
         out
@@ -3911,21 +4053,128 @@ impl<'a> Emitter<'a> {
     /// pair every witness releases its value through.
     fn recast_function(&mut self, from: u32, to: u32, arms: &[(String, String)], fallback: &str) -> String {
         self.rt_used("ts_alloc_raw");
+        self.rt_used("ts_obj_dup");
         let size = self.iface_size();
         let base_kind = TS_OBJ_IFACE | (to << 8);
         let traced_to = self.cyclic.is_traced_iface(to);
         let mut out = format!("\ndefine internal ptr @ts.recast.{from}.{to}(ptr %w) #0 {{\nentry:\n");
         out.push_str("  %isnull = icmp eq ptr %w, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
-        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n");
+        // Collect all `TS_OBJ_PLAIN` layout ids accepted directly by `to` via
+        // unwrapped recast arms, and check whether every unwrapped plain layout
+        // of `from` is covered. When every plain layout of `from` fits `to`
+        // directly (the common case), `plain:` returns `%w` unconditionally;
+        // otherwise `plain:` checks `lid` and falls back to `other.make`
+        // (wrapping `%w` with `fallback`) for layouts `recast_receiver_fits`
+        // declined (e.g. `PropertyAccess::Layout` targets or dead `as` casts).
+        let mut to_plain_lids: BTreeSet<u32> = BTreeSet::new();
+        for (_, target) in arms {
+            if let Some(t) = self.witnesses.get(target)
+                && t.unwrapped
+            {
+                match t.receiver.inner() {
+                    Ty::Class(c) => {
+                        if self.live(c)
+                            && self.is_non_native_class(c)
+                            && let Some(lid) = self.a.layout_id(&FieldOwner::Class(c.clone()))
+                        {
+                            to_plain_lids.insert(lid);
+                        }
+                        for sub in self.descendants(c) {
+                            if self.is_non_native_class(&sub)
+                                && let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub))
+                            {
+                                to_plain_lids.insert(lid);
+                            }
+                        }
+                    }
+                    Ty::Shape(s) => {
+                        for w in self.transitive_widened(*s) {
+                            if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
+                                to_plain_lids.insert(lid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut from_all_fit = true;
+        for table in self.witnesses.values() {
+            if table.view == Some(from) && table.unwrapped {
+                match table.receiver.inner() {
+                    Ty::Class(c) => {
+                        if self.live(c)
+                            && self.is_non_native_class(c)
+                            && self
+                                .a
+                                .layout_id(&FieldOwner::Class(c.clone()))
+                                .is_some_and(|lid| !to_plain_lids.contains(&lid))
+                        {
+                            from_all_fit = false;
+                            break;
+                        }
+                        for sub in self.descendants(c) {
+                            if self.is_non_native_class(&sub)
+                                && self
+                                    .a
+                                    .layout_id(&FieldOwner::Class(sub))
+                                    .is_some_and(|lid| !to_plain_lids.contains(&lid))
+                            {
+                                from_all_fit = false;
+                                break;
+                            }
+                        }
+                    }
+                    Ty::Shape(s) => {
+                        for w in self.transitive_widened(*s) {
+                            if self
+                                .a
+                                .layout_id(&FieldOwner::Shape(w))
+                                .is_some_and(|lid| !to_plain_lids.contains(&lid))
+                            {
+                                from_all_fit = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !from_all_fit {
+                    break;
+                }
+            }
+        }
+        let _ = write!(
+            out,
+            "  %wkp = getelementptr inbounds i8, ptr %w, i64 -4\n  %wk = load i32, ptr %wkp\n  %wtag = and i32 %wk, 255\n"
+        );
         if traced_to {
-            // An existing heap `TsIface` has `TS_TRACED == 0` only when its
-            // payload is provably permanently acyclic; keep `TS_TRACED` for
-            // stack witnesses (`rc == 0`) whose header omits it.
+            // Compute dynamic `TS_TRACED` kind word ahead of the `plain` /
+            // `wrapped` split so `other.make` is reachable from both paths.
             let _ = write!(
                 out,
-                "  %wrcp = getelementptr inbounds i8, ptr %w, i64 -{TS_HDR}\n  %wrc = load i32, ptr %wrcp\n  %wstk = icmp eq i32 %wrc, 0\n  %wkp = getelementptr inbounds i8, ptr %w, i64 -4\n  %wk = load i32, ptr %wkp\n  %wtr0 = and i32 %wk, {TS_TRACED}\n  %wtr = select i1 %wstk, i32 {TS_TRACED}, i32 %wtr0\n  %dyn_kind = or i32 {base_kind}, %wtr\n"
+                "  %wrcp = getelementptr inbounds i8, ptr %w, i64 -{TS_HDR}\n  %wrc = load i32, ptr %wrcp\n  %wstk = icmp eq i32 %wrc, 0\n  %wtr0 = and i32 %wk, {TS_TRACED}\n  %wtr = select i1 %wstk, i32 {TS_TRACED}, i32 %wtr0\n  %dyn_kind = or i32 {base_kind}, %wtr\n"
             );
         }
+        let _ = write!(
+            out,
+            "  %wplain = icmp eq i32 %wtag, {TS_OBJ_PLAIN}\n  br i1 %wplain, label %plain, label %wrapped\nplain:\n"
+        );
+        if from_all_fit {
+            out.push_str("  call void @ts_obj_dup(ptr %w)\n  ret ptr %w\n");
+        } else if to_plain_lids.is_empty() {
+            out.push_str("  br label %other.make\n");
+        } else {
+            out.push_str(
+                "  %wlid0 = lshr i32 %wk, 8\n  %wlid = and i32 %wlid0, 524287\n  switch i32 %wlid, label %other.make [\n",
+            );
+            for lid in &to_plain_lids {
+                let _ = writeln!(out, "    i32 {lid}, label %plain.ok");
+            }
+            out.push_str("  ]\nplain.ok:\n  call void @ts_obj_dup(ptr %w)\n  ret ptr %w\n");
+        }
+        out.push_str("wrapped:\n");
+        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n");
         out.push_str("  br label %test0\n");
         let make = |out: &mut String, label: &str, value: &str, table: &str, kind_val: &str| {
             let _ = write!(
@@ -3935,18 +4184,27 @@ impl<'a> Emitter<'a> {
         };
         let base_str = base_kind.to_string();
         for (n, (source, target)) in arms.iter().enumerate() {
-            let _ = write!(
-                out,
-                "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  br label %arm{n}.make\n",
-                n + 1
-            );
-            let arm_traced = traced_to
-                && self
-                    .witnesses
-                    .get(target)
-                    .is_none_or(|t| self.cyclic.traced_child(&t.receiver).is_some());
-            let kind_val = if arm_traced { "%dyn_kind" } else { base_str.as_str() };
-            make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target, kind_val);
+            let target_unwrapped = self.witnesses.get(target).is_some_and(|t| t.unwrapped);
+            if target_unwrapped {
+                let _ = write!(
+                    out,
+                    "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  call void @ts_obj_dup(ptr %inner{n})\n  ret ptr %inner{n}\n",
+                    n + 1
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  br label %arm{n}.make\n",
+                    n + 1
+                );
+                let arm_traced = traced_to
+                    && self
+                        .witnesses
+                        .get(target)
+                        .is_none_or(|t| self.cyclic.traced_child(&t.receiver).is_some());
+                let kind_val = if arm_traced { "%dyn_kind" } else { base_str.as_str() };
+                make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target, kind_val);
+            }
         }
         let _ = write!(out, "test{}:\n  br label %other.make\n", arms.len());
         let other_kind = if traced_to { "%dyn_kind" } else { base_str.as_str() };
@@ -4072,6 +4330,38 @@ impl<'a> Emitter<'a> {
         self.descendants_cache = std::sync::Arc::new(map);
     }
 
+    fn has_unwrapped_witnesses(&self) -> bool {
+        self.witnesses.values().any(|t| t.unwrapped)
+    }
+
+    fn is_non_native_class(&self, c: &str) -> bool {
+        self.a.classes.get(c).is_some_and(|ci| ci.native.is_none())
+            && crate::infer::Infer::native_of(self.a, c).is_none()
+    }
+
+    /// All live shape layouts reachable from `shape` via `Analysis::widened`
+    /// (including `shape` itself if live), sorted and deduplicated.
+    fn transitive_widened(&self, shape: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::default();
+        let mut stack = vec![shape];
+        seen.insert(shape);
+        while let Some(cur) = stack.pop() {
+            if self.shape_live(cur) {
+                out.push(cur);
+            }
+            if let Some(ws) = self.a.widened.get(&cur) {
+                for &w in ws.iter() {
+                    if seen.insert(w) {
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     fn precompute_bound_slots(&mut self) {
         if self.witnesses.is_empty() {
             return;
@@ -4082,69 +4372,282 @@ impl<'a> Emitter<'a> {
                 by_view.entry(view).or_default().push(table);
             }
         }
-        let mut nullable: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
-        let mut always_null: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
+        let mut view_plain_lids: HashMap<u32, HashSet<u32>> = HashMap::default();
+        let mut view_has_wrapped: HashMap<u32, bool> = HashMap::default();
+        for (&view, tables) in &by_view {
+            let mut has_wrapped = self.views.contains_key(&view);
+            let lids = view_plain_lids.entry(view).or_default();
+            for table in tables {
+                if !table.unwrapped {
+                    has_wrapped = true;
+                    continue;
+                }
+                match table.receiver.inner() {
+                    Ty::Class(base) => {
+                        let mut subs = self.descendants(base);
+                        if self.live(base) && !subs.iter().any(|s| s == base) {
+                            subs.push(base.clone());
+                        }
+                        for sub in subs {
+                            if !self.is_non_native_class(&sub) {
+                                has_wrapped = true;
+                            } else if let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub)) {
+                                lids.insert(lid);
+                            } else {
+                                has_wrapped = true;
+                            }
+                        }
+                    }
+                    Ty::Shape(s) => {
+                        for w in self.transitive_widened(*s) {
+                            if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
+                                lids.insert(lid);
+                            } else {
+                                has_wrapped = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        has_wrapped = true;
+                    }
+                }
+            }
+            view_has_wrapped.insert(view, has_wrapped);
+        }
+        // Propagate `has_wrapped` across recast edges to a fixed point.
+        loop {
+            let mut changed = false;
+            for &(from, to) in self.recasts.keys() {
+                let from_wrapped = view_has_wrapped.get(&from).copied().unwrap_or(false);
+                let missing_plain = view_plain_lids.get(&from).is_some_and(|from_lids| {
+                    let to_lids = view_plain_lids.get(&to);
+                    from_lids.iter().any(|l| !to_lids.is_some_and(|s| s.contains(l)))
+                });
+                if from_wrapped || missing_plain {
+                    let entry = view_has_wrapped.entry(to).or_insert(false);
+                    if !*entry {
+                        *entry = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut plans: HashMap<(u32, u32), BoundDispatchPlan> = HashMap::default();
         for (view, tables) in by_view {
+            let has_wrapped = view_has_wrapped.get(&view).copied().unwrap_or(true);
             let max_slots = tables
                 .iter()
                 .map(|t| t.entries.len() + t.properties.len())
                 .max()
                 .unwrap_or(0);
-            for slot in 0..max_slots {
-                let mut any_some = false;
-                let mut any_none = false;
-                for table in &tables {
-                    let entry = if slot < table.entries.len() {
-                        table.entries[slot].as_deref()
-                    } else {
-                        table.properties.get(slot - table.entries.len()).and_then(|e| e.as_deref())
-                    };
-                    if entry.is_some() {
-                        any_some = true;
-                    } else {
-                        any_none = true;
+            let mut candidate_classes: BTreeSet<String> = BTreeSet::new();
+            for table in &tables {
+                if table.unwrapped
+                    && let Ty::Class(base) = table.receiver.inner()
+                {
+                    if self.live(base) && self.is_non_native_class(base) {
+                        candidate_classes.insert(base.clone());
                     }
-                }
-                if any_none {
-                    nullable.insert((view, slot as u32));
-                }
-                if !any_some {
-                    always_null.insert((view, slot as u32));
+                    for sub in self.descendants(base) {
+                        if self.is_non_native_class(&sub) {
+                            candidate_classes.insert(sub);
+                        }
+                    }
                 }
             }
-        }
-        self.nullable_bound_slots = Arc::new(nullable);
-        self.always_null_bound_slots = Arc::new(always_null);
-    }
-
-    fn bound_view(&self, b: &Body, witness: &Operand) -> Option<u32> {
-        let ty = match witness {
-            Operand::Copy(p) | Operand::Move(p) => match p {
-                Place::Local(l) | Place::Cell(l) => b.locals.get(*l as usize).map(|d| &d.ty),
-                Place::Field { owner, index, .. } => {
-                    let i = *index as usize;
-                    match owner {
-                        FieldOwner::Class(c) => self.a.classes.get(c)?.fields.get(i).map(|f| &f.ty),
-                        FieldOwner::Shape(s) | FieldOwner::Tuple(s) => {
-                            self.a.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+            for slot in 0..max_slots {
+                let mut explicit_class: HashMap<&str, Option<String>> = HashMap::default();
+                let mut explicit_shape: std::collections::BTreeMap<u32, Option<String>> =
+                    std::collections::BTreeMap::new();
+                let mut wrapped_any_some = false;
+                let mut wrapped_any_none = false;
+                let mut wrapped_table_count = 0usize;
+                for table in &tables {
+                    let entry = if slot < table.entries.len() {
+                        table.entries[slot].clone()
+                    } else {
+                        table.properties.get(slot - table.entries.len()).and_then(|e| e.clone())
+                    };
+                    if !table.unwrapped {
+                        wrapped_table_count += 1;
+                        if entry.is_some() {
+                            wrapped_any_some = true;
+                        } else {
+                            wrapped_any_none = true;
                         }
-                        FieldOwner::Env(e) => self.envs.get(*e as usize)?.get(i).map(|s| &s.ty),
-                        FieldOwner::Frame(f) => self.frames.get(*f as usize)?.get(i).map(|s| &s.ty),
-                        _ => None,
+                        continue;
+                    }
+                    match table.receiver.inner() {
+                        Ty::Class(c) => {
+                            explicit_class.insert(c.as_str(), entry);
+                        }
+                        Ty::Shape(s) => {
+                            explicit_shape.insert(*s, entry);
+                        }
+                        _ => {
+                            wrapped_table_count += 1;
+                            if entry.is_some() {
+                                wrapped_any_some = true;
+                            } else {
+                                wrapped_any_none = true;
+                            }
+                        }
                     }
                 }
-                Place::Index { base, .. } => match b.locals.get(*base as usize).map(|d| d.ty.inner()) {
-                    Some(Ty::Array(e) | Ty::Dict(e)) => Some(e.as_ref()),
-                    _ => None,
-                },
-                Place::Global(_) => None,
-            },
-            _ => None,
-        }?;
-        match ty.inner() {
-            Ty::Iface(v) => Some(*v),
-            _ => None,
+                let mut plain_entries: std::collections::BTreeMap<u32, Option<String>> =
+                    std::collections::BTreeMap::new();
+                for sub in &candidate_classes {
+                    let mut cur = Some(sub.as_str());
+                    while let Some(k) = cur {
+                        if let Some(entry) = explicit_class.get(k) {
+                            if let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub.clone())) {
+                                plain_entries.insert(lid, entry.clone());
+                            }
+                            break;
+                        }
+                        cur = self.a.classes.get(k).and_then(|ci| ci.base.as_deref());
+                    }
+                }
+                for (&s, entry) in &explicit_shape {
+                    if self.shape_live(s)
+                        && let Some(lid) = self.a.layout_id(&FieldOwner::Shape(s))
+                    {
+                        plain_entries.insert(lid, entry.clone());
+                    }
+                }
+                for (&s, entry) in &explicit_shape {
+                    for w in self.transitive_widened(s) {
+                        if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
+                            plain_entries.entry(lid).or_insert_with(|| entry.clone());
+                        }
+                    }
+                }
+                let wrapped_nullable =
+                    wrapped_any_none || (has_wrapped && wrapped_table_count == 0);
+                let plain_any_some = plain_entries.values().any(|e| e.is_some());
+                let plan = if !plain_any_some
+                    && (!has_wrapped || (wrapped_table_count > 0 && !wrapped_any_some))
+                {
+                    BoundDispatchPlan::AlwaysNull
+                } else if plain_entries.is_empty() {
+                    BoundDispatchPlan::WrappedOnly { nullable: wrapped_nullable }
+                } else {
+                    let mut by_fn: std::collections::BTreeMap<Option<String>, Vec<u32>> =
+                        std::collections::BTreeMap::new();
+                    for (&lid, sym) in &plain_entries {
+                        by_fn.entry(sym.clone()).or_default().push(lid);
+                    }
+                    let mut groups: Vec<(Option<String>, Vec<LidRange>, usize)> = by_fn
+                        .into_iter()
+                        .map(|(sym, lids)| {
+                            let count = lids.len();
+                            let ranges = coalesce_lid_ranges(&lids);
+                            (sym, ranges, count)
+                        })
+                        .collect();
+                    groups.sort_by(|a, b| {
+                        b.0.is_some()
+                            .cmp(&a.0.is_some())
+                            .then_with(|| b.2.cmp(&a.2))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    let groups: Vec<BoundLidGroup> =
+                        groups.into_iter().map(|(s, r, _)| (s, r)).collect();
+                    let total_ranges: usize = groups.iter().map(|(_, rs)| rs.len()).sum();
+                    if !has_wrapped
+                        && groups.len() == 1
+                        && let Some(sym) = &groups[0].0
+                    {
+                        BoundDispatchPlan::Monomorphic(sym.clone())
+                    } else if groups.len() <= 4 && total_ranges <= 8 {
+                        BoundDispatchPlan::Oligomorphic {
+                            groups,
+                            has_wrapped,
+                            wrapped_nullable,
+                        }
+                    } else {
+                        let min_lid = *plain_entries.keys().next().unwrap();
+                        let max_lid = *plain_entries.keys().next_back().unwrap();
+                        if max_lid - min_lid <= 256 {
+                            let len = (max_lid - min_lid + 1) as usize;
+                            let mut entries: Vec<Option<String>> = vec![None; len];
+                            for (&lid, sym) in &plain_entries {
+                                entries[(lid - min_lid) as usize] = sym.clone();
+                            }
+                            let has_null = entries.iter().any(|e| e.is_none());
+                            BoundDispatchPlan::DenseTable {
+                                min_lid,
+                                entries,
+                                has_null,
+                                has_wrapped,
+                                wrapped_nullable,
+                            }
+                        } else {
+                            let entries: Vec<(u32, String)> = plain_entries
+                                .into_iter()
+                                .filter_map(|(lid, sym)| sym.map(|s| (lid, s)))
+                                .collect();
+                            BoundDispatchPlan::SparseSwitch {
+                                entries,
+                                has_wrapped,
+                                wrapped_nullable,
+                            }
+                        }
+                    }
+                };
+                plans.insert((view, slot as u32), plan);
+            }
         }
+        self.bound_plans = Arc::new(plans);
+    }
+
+    fn emit_bound_disp_table(&self, view: u32, slot: u32) -> String {
+        let Some(BoundDispatchPlan::DenseTable { entries, .. }) =
+            self.bound_plans.get(&(view, slot))
+        else {
+            return String::new();
+        };
+        let n = entries.len();
+        let elems: Vec<String> = entries
+            .iter()
+            .map(|e| match e {
+                Some(sym) => format!("ptr @{}", sym.trim_start_matches('@')),
+                None => "ptr null".to_string(),
+            })
+            .collect();
+        format!(
+            "\n@vt.disp.{view}.{slot}.tbl = private unnamed_addr constant [{n} x ptr] [{}]\n",
+            elems.join(", ")
+        )
+    }
+
+    fn emit_bound_lookup_fn(&self, view: u32, slot: u32) -> String {
+        let Some(BoundDispatchPlan::SparseSwitch { entries, .. }) =
+            self.bound_plans.get(&(view, slot))
+        else {
+            return String::new();
+        };
+        let mut by_sym: std::collections::BTreeMap<&str, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for (lid, sym) in entries {
+            by_sym.entry(sym.trim_start_matches('@')).or_default().push(*lid);
+        }
+        let mut cases = Vec::new();
+        let mut blocks = String::new();
+        for (idx, (sym, lids)) in by_sym.into_iter().enumerate() {
+            for lid in lids {
+                cases.push(format!("i32 {lid}, label %r{idx}"));
+            }
+            let _ = writeln!(blocks, "r{idx}:\n  ret ptr @{sym}");
+        }
+        format!(
+            "\ndefine internal ptr @ts.bound.lookup.{view}.{slot}(i32 %lid) #0 {{\nentry:\n  switch i32 %lid, label %none [ {} ]\n{blocks}none:\n  ret ptr null\n}}\n",
+            cases.join(" ")
+        )
     }
 
     fn descendants(&self, class: &str) -> Vec<String> {
@@ -5928,7 +6431,68 @@ impl<'a> Emitter<'a> {
     /// A switch rather than a word stored beside the value: which types the
     /// program can box is known here, so the arms are constants and a program
     /// that boxes one type folds to that one.
+    /// Register every live unwrapped `Iface` implementor (non-native classes +
+    /// their concrete live subclasses, and shapes + their live widened shapes)
+    /// into `desc_types` and `live_descs` so `tsi_layout_to_desc[lid]` is
+    /// always `>= 0` when `ts_iface_value` wraps an unwrapped `TS_OBJ_PLAIN`
+    /// pointer directly under `TSI_UNK_DESC`.
+    fn ensure_unwrapped_iface_descs(&mut self) -> HashSet<u32> {
+        let mut needed: BTreeSet<Ty> = BTreeSet::new();
+        let mut unwrapped_shapes: HashSet<u32> = HashSet::default();
+        for table in self.witnesses.values() {
+            if !table.unwrapped {
+                continue;
+            }
+            match table.receiver.inner() {
+                Ty::Class(base) => {
+                    if self.live(base) && self.is_non_native_class(base) {
+                        needed.insert(Ty::Class(base.clone()));
+                    }
+                    for sub in self.descendants(base) {
+                        if self.is_non_native_class(&sub) {
+                            needed.insert(Ty::Class(sub));
+                        }
+                    }
+                }
+                Ty::Shape(s) => {
+                    for w in self.transitive_widened(*s) {
+                        unwrapped_shapes.insert(w);
+                        needed.insert(Ty::Shape(w));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if needed.is_empty() {
+            return unwrapped_shapes;
+        }
+        let mut desc_vec: Vec<Ty> = self.desc_types.to_vec();
+        let mut existing: HashSet<Ty> = desc_vec.iter().cloned().collect();
+        let mut appended = false;
+        for ty in &needed {
+            if existing.insert(ty.clone()) {
+                desc_vec.push(ty.clone());
+                appended = true;
+            }
+        }
+        if appended {
+            self.desc_types = Arc::from(desc_vec);
+        }
+        if let Some(live) = &self.live_descs {
+            let mut live_set = (**live).clone();
+            let mut changed = false;
+            for ty in needed {
+                changed |= live_set.insert(ty);
+            }
+            if changed {
+                self.live_descs = Some(Arc::new(live_set));
+            }
+        }
+        unwrapped_shapes
+    }
+
     fn init_inline_desc_tables(&mut self) {
+        let unwrapped_shapes = self.ensure_unwrapped_iface_descs();
         let mut shape_lid_counts: HashMap<u32, usize> = HashMap::default();
         for ty in self.desc_types.iter() {
             if !self.desc_live(ty) { continue; }
@@ -5942,6 +6506,7 @@ impl<'a> Emitter<'a> {
         let mut inline_ids: rustc_hash::FxHashSet<i64> = rustc_hash::FxHashSet::default();
         let mut class_desc_map: HashMap<String, i64> = HashMap::default();
         let mut pairs: Vec<(u32, i64)> = Vec::new();
+        let mut mapped_lids: HashSet<u32> = HashSet::default();
         let mut max_lid: usize = 0;
         let mut has_live_fn = false;
 
@@ -5959,6 +6524,7 @@ impl<'a> Emitter<'a> {
                             inline_ids.insert(did);
                             class_desc_map.insert(c.clone(), did);
                             pairs.push((lid, did));
+                            mapped_lids.insert(lid);
                             max_lid = max_lid.max(lid as usize + 1);
                         } else if self.a.unbuilt_classes.contains(c) {
                             inline_ids.insert(did);
@@ -5974,6 +6540,18 @@ impl<'a> Emitter<'a> {
                         && shape_lid_counts.get(&lid).copied() == Some(1)
                     {
                         inline_ids.insert(did);
+                        pairs.push((lid, did));
+                        mapped_lids.insert(lid);
+                        max_lid = max_lid.max(lid as usize + 1);
+                    }
+                }
+                Ty::Shape(s) if unwrapped_shapes.contains(s) => {
+                    // Widened shapes stay boxed on `SumNew`, but still need a
+                    // `tsi_layout_to_desc[lid]` entry for `ts_iface_value`.
+                    let rep = self.representative(&FieldOwner::Shape(*s));
+                    if let Some(lid) = self.a.layout_id(&rep)
+                        && mapped_lids.insert(lid)
+                    {
                         pairs.push((lid, did));
                         max_lid = max_lid.max(lid as usize + 1);
                     }
@@ -6039,7 +6617,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn has_inline_desc(&self) -> bool {
-        !self.inline_desc_ids.is_empty() || self.closure_inline_lid.is_some()
+        !self.inline_desc_ids.is_empty()
+            || self.closure_inline_lid.is_some()
+            || !self.layout_to_desc.is_empty()
     }
 
     fn is_inline_desc(&self, ty: &Ty) -> bool {
@@ -6454,7 +7034,7 @@ impl<'a> Emitter<'a> {
                 self.line("br label %done");
                 self.body.push_str("plain_slow:\n");
             }
-            self.line("call void @ts.desc.plain_drop(ptr %p)");
+            self.line("call void @tsi_plain_drop(ptr %p)");
             self.line("br label %done");
             self.body.push_str("boxed:\n");
         }
@@ -6587,10 +7167,10 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
-        let plain_drop = if !self.has_inline_desc() {
+        let plain_drop = if !self.has_inline_desc() && !self.has_unwrapped_witnesses() {
             String::new()
         } else {
-            self.desc_plain_drop_body()
+            self.plain_drop_body()
         };
         drop + &boxed_drop + &plain_drop + &self.desc_let_go_body()
     }
@@ -6633,45 +7213,76 @@ impl<'a> Emitter<'a> {
         Some(format!("@{sym}"))
     }
 
-    /// Outlined slow-path destructor dispatch for inline `TS_OBJ_PLAIN`
-    /// objects dropped through `unknown` (only reached on `rc == 1` freeing or
-    /// atomic counts, keeping `@ts.desc.drop` small enough to inline).
-    /// Indexes directly by `TS_OBJ_PLAIN` layout id through a flat rodata
-    /// table to avoid `@tsi_layout_to_desc` indirection and switch trees.
-    fn desc_plain_drop_body(&mut self) -> String {
+    /// Outlined destructor dispatch for `TS_OBJ_PLAIN` objects dropped through
+    /// either `unknown` (`@ts.desc.drop`) or unwrapped `Ty::Iface` (`@ts_iface_drop`).
+    ///
+    /// Entry contract: `%p` still holds its positive/atomic refcount (NOT yet
+    /// decremented); each entry in `@ts.plain.drop.tbl` is a full release
+    /// function (`@ts.drop.*`, `@ts.vdrop.*`, or `@ts_closure_drop`) that
+    /// performs the decrement, cycle-candidate check, field release, and free.
+    fn plain_drop_body(&mut self) -> String {
         let layout_to_desc = Arc::clone(&self.layout_to_desc);
         let desc_types = Arc::clone(&self.desc_types);
-        let inline_desc_ids = Arc::clone(&self.inline_desc_ids);
-        let mut entries: Vec<String> = layout_to_desc
-            .iter()
-            .map(|&did| {
-                if did == -2 {
-                    self.rt_used("ts_closure_drop");
-                    return "ptr @ts_closure_drop".to_string();
+        let witnesses = Arc::clone(&self.witnesses);
+        let mut by_lid: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+        for (lid, &did) in layout_to_desc.iter().enumerate() {
+            if did == -2 {
+                self.rt_used("ts_closure_drop");
+                by_lid.insert(lid as u32, "@ts_closure_drop".to_string());
+            } else if did >= 0 {
+                let ty = &desc_types[did as usize];
+                if self.desc_live(ty)
+                    && crate::mir::rc_managed(ty)
+                    && let Some(sym) = self.release_fn_symbol(ty)
+                {
+                    by_lid.insert(lid as u32, sym);
                 }
-                if did >= 0 && inline_desc_ids.contains(&did) {
-                    let ty = &desc_types[did as usize];
-                    if crate::mir::rc_managed(ty)
-                        && let Some(sym) = self.release_fn_symbol(ty)
-                    {
-                        return format!("ptr {sym}");
+            }
+        }
+        for table in witnesses.values() {
+            if !table.unwrapped {
+                continue;
+            }
+            match table.receiver.inner() {
+                Ty::Class(base) => {
+                    let mut subs = self.descendants(base);
+                    if self.live(base) && !subs.iter().any(|s| s == base) {
+                        subs.push(base.clone());
+                    }
+                    for sub in subs {
+                        if self.is_non_native_class(&sub)
+                            && let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub.clone()))
+                        {
+                            let sym = self.layout_drop(&FieldOwner::Class(sub));
+                            by_lid.insert(lid, format!("@{sym}"));
+                        }
                     }
                 }
-                "ptr null".to_string()
-            })
-            .collect();
-        while entries.last().is_some_and(|e| e == "ptr null") {
-            entries.pop();
+                Ty::Shape(s) => {
+                    for w in self.transitive_widened(*s) {
+                        if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
+                            let sym = self.layout_drop(&FieldOwner::Shape(w));
+                            by_lid.insert(lid, format!("@{sym}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
-        if entries.is_empty() {
-            return "\ndefine internal void @ts.desc.plain_drop(ptr %p) noinline #0 {\nentry:\n  ret void\n}\n"
+        if by_lid.is_empty() {
+            return "\ndefine hidden void @tsi_plain_drop(ptr %p) noinline #0 {\nentry:\n  ret void\n}\n"
                 .to_string();
         }
-        let n = entries.len();
+        let max_lid = *by_lid.keys().next_back().unwrap() as usize;
+        let n = max_lid + 1;
+        let mut entries = vec!["ptr null".to_string(); n];
+        for (lid, sym) in by_lid {
+            entries[lid as usize] = format!("ptr {sym}");
+        }
         let elems = entries.join(", ");
         format!(
-            "\n@ts.desc.plain_drop.tbl = internal unnamed_addr constant [{n} x ptr] [{elems}]\n\
-             define internal void @ts.desc.plain_drop(ptr %p) noinline #0 {{\n\
+            "\n@ts.plain.drop.tbl = internal unnamed_addr constant [{n} x ptr] [{elems}]\n\
+             define hidden void @tsi_plain_drop(ptr %p) noinline #0 {{\n\
              entry:\n  \
              %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
              %kind = load i32, ptr %kp\n  \
@@ -6681,7 +7292,7 @@ impl<'a> Emitter<'a> {
              br i1 %ok, label %lookup, label %done\n\
              lookup:\n  \
              %idx = zext i32 %lid to i64\n  \
-             %slot = getelementptr inbounds [{n} x ptr], ptr @ts.desc.plain_drop.tbl, i64 0, i64 %idx\n  \
+             %slot = getelementptr inbounds [{n} x ptr], ptr @ts.plain.drop.tbl, i64 0, i64 %idx\n  \
              %fn = load ptr, ptr %slot\n  \
              %has = icmp ne ptr %fn, null\n  \
              br i1 %has, label %call, label %done\n\
@@ -6690,6 +7301,85 @@ impl<'a> Emitter<'a> {
              ret void\n\
              done:\n  \
              ret void\n\
+             }}\n"
+        )
+    }
+
+    /// Structured-clone dispatch for unwrapped `TS_OBJ_PLAIN` interface values
+    /// reached via `ts_clone_iface`.
+    fn plain_clone_body(&mut self) -> String {
+        let witnesses = Arc::clone(&self.witnesses);
+        let mut by_lid: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+        for table in witnesses.values() {
+            if !table.unwrapped {
+                continue;
+            }
+            match table.receiver.inner() {
+                Ty::Class(base) => {
+                    let mut subs = self.descendants(base);
+                    if self.live(base) && !subs.iter().any(|s| s == base) {
+                        subs.push(base.clone());
+                    }
+                    for sub in subs {
+                        let ty = Ty::Class(sub.clone());
+                        if self.is_non_native_class(&sub)
+                            && crate::infer::crossable(self.a, &ty).is_ok()
+                            && let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub))
+                        {
+                            let sym = self.clone_symbol(&ty);
+                            self.clone_roots.push(ty.clone());
+                            self.unknown_roots.push(ty);
+                            by_lid.insert(lid, sym);
+                        }
+                    }
+                }
+                Ty::Shape(s) => {
+                    for w in self.transitive_widened(*s) {
+                        let ty = Ty::Shape(w);
+                        if crate::infer::crossable(self.a, &ty).is_ok()
+                            && let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w))
+                        {
+                            let sym = self.clone_symbol(&ty);
+                            self.clone_roots.push(ty.clone());
+                            self.unknown_roots.push(ty);
+                            by_lid.insert(lid, sym);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if by_lid.is_empty() {
+            return String::new();
+        }
+        let max_lid = *by_lid.keys().next_back().unwrap() as usize;
+        let n = max_lid + 1;
+        let mut entries = vec!["ptr null".to_string(); n];
+        for (lid, sym) in by_lid {
+            entries[lid as usize] = format!("ptr {sym}");
+        }
+        let elems = entries.join(", ");
+        format!(
+            "\n@ts.plain.clone.tbl = internal unnamed_addr constant [{n} x ptr] [{elems}]\n\
+             define hidden ptr @tsi_plain_clone(ptr %p, ptr %memo) #0 {{\n\
+             entry:\n  \
+             %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+             %kind = load i32, ptr %kp\n  \
+             %sh = lshr i32 %kind, 8\n  \
+             %lid = and i32 %sh, 524287\n  \
+             %ok = icmp ult i32 %lid, {n}\n  \
+             br i1 %ok, label %lookup, label %miss\n\
+             lookup:\n  \
+             %idx = zext i32 %lid to i64\n  \
+             %slot = getelementptr inbounds [{n} x ptr], ptr @ts.plain.clone.tbl, i64 0, i64 %idx\n  \
+             %fn = load ptr, ptr %slot\n  \
+             %has = icmp ne ptr %fn, null\n  \
+             br i1 %has, label %call, label %miss\n\
+             call:\n  \
+             %r = tail call ptr %fn(ptr %p, ptr %memo)\n  \
+             ret ptr %r\n\
+             miss:\n  \
+             ret ptr null\n\
              }}\n"
         )
     }
@@ -11647,8 +12337,11 @@ impl<'a> Emitter<'a> {
             // The witness: the value and the table of its methods bound to
             // it, behind a pointer so a slot of an interface type is the eight
             // bytes every other slot is.
-            RValue::IfaceNew { value, vtable, on_stack } => {
+            RValue::IfaceNew { value, vtable, on_stack, unwrapped } => {
                 let (v, _) = self.operand(b, value);
+                if *unwrapped {
+                    return (v, "ptr".into());
+                }
                 let w = self.t();
                 let (base_kind, traced, dynamic_traced) = if !*on_stack
                     && let Some(table) = self.witnesses.get(vtable)
@@ -13155,6 +13848,751 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn emit_bound_invoke_arm(
+        &mut self,
+        callee: &str,
+        arg_str: &str,
+        ret_ll: &str,
+        inv: &Option<(String, String)>,
+        cur_lbl: &str,
+        ok_lbl: String,
+        join_lbl: &str,
+        phi_in: &mut Vec<(String, String)>,
+    ) {
+        let void = ret_ll == "void";
+        match inv {
+            None => {
+                if void {
+                    self.line_fmt(format_args!("call void {callee}({arg_str})"));
+                } else {
+                    let r = self.t();
+                    self.line_fmt(format_args!("{r} = call {ret_ll} {callee}({arg_str})"));
+                    phi_in.push((r, cur_lbl.to_string()));
+                }
+                self.line_fmt(format_args!("br label %{join_lbl}"));
+            }
+            Some((_, pad)) => {
+                if void {
+                    self.line_fmt(format_args!(
+                        "invoke void {callee}({arg_str}) to label %{join_lbl} unwind label %{pad}"
+                    ));
+                } else {
+                    let r = self.t();
+                    self.line_fmt(format_args!(
+                        "{r} = invoke {ret_ll} {callee}({arg_str}) to label %{ok_lbl} unwind label %{pad}"
+                    ));
+                    let _ = writeln!(self.body, "{ok_lbl}:");
+                    self.line_fmt(format_args!("br label %{join_lbl}"));
+                    phi_in.push((r, ok_lbl));
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn emit_bound_wrapped_block(
+        &mut self,
+        bid: u32,
+        w: &str,
+        slot: u32,
+        tail_args: &[String],
+        ret_ll: &str,
+        default_val: &str,
+        wrapped_nullable: bool,
+        inv: &Option<(String, String)>,
+        wrapped_lbl: &str,
+        join_lbl: &str,
+        phi_in: &mut Vec<(String, String)>,
+    ) {
+        let void = ret_ll == "void";
+        let _ = writeln!(self.body, "{wrapped_lbl}:");
+        let dp = self.t();
+        self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
+        let data = self.t();
+        self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
+        let tp = self.t();
+        self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+        let vt = self.t();
+        self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
+        let ep = self.t();
+        self.line_fmt(format_args!(
+            "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
+            slot + WitnessTable::HEADER_SLOTS
+        ));
+        let wf = self.t();
+        self.line_fmt(format_args!("{wf} = load ptr, ptr {ep}"));
+        let arg_str = if tail_args.is_empty() {
+            format!("ptr {data}")
+        } else {
+            format!("ptr {data}, {}", tail_args.join(", "))
+        };
+        let wok_lbl = format!("bd{bid}_wok");
+        if !wrapped_nullable {
+            self.emit_bound_invoke_arm(
+                &wf,
+                &arg_str,
+                ret_ll,
+                inv,
+                wrapped_lbl,
+                wok_lbl,
+                join_lbl,
+                phi_in,
+            );
+            return;
+        }
+        let wcall_lbl = format!("bd{bid}_wcall");
+        let wnull_lbl = format!("bd{bid}_wnull");
+        let wnn = self.t();
+        self.line_fmt(format_args!("{wnn} = icmp ne ptr {wf}, null"));
+        if void {
+            self.line_fmt(format_args!("br i1 {wnn}, label %{wcall_lbl}, label %{join_lbl}"));
+            let _ = writeln!(self.body, "{wcall_lbl}:");
+            self.emit_bound_invoke_arm(
+                &wf,
+                &arg_str,
+                ret_ll,
+                inv,
+                &wcall_lbl,
+                wok_lbl,
+                join_lbl,
+                phi_in,
+            );
+        } else {
+            self.line_fmt(format_args!("br i1 {wnn}, label %{wcall_lbl}, label %{wnull_lbl}"));
+            let _ = writeln!(self.body, "{wcall_lbl}:");
+            self.emit_bound_invoke_arm(
+                &wf,
+                &arg_str,
+                ret_ll,
+                inv,
+                &wcall_lbl,
+                wok_lbl,
+                join_lbl,
+                phi_in,
+            );
+            let _ = writeln!(self.body, "{wnull_lbl}:");
+            self.line_fmt(format_args!("br label %{join_lbl}"));
+            phi_in.push((default_val.to_string(), wnull_lbl));
+        }
+    }
+
+    fn emit_bound_call(
+        &mut self,
+        b: &Body,
+        witness: &Operand,
+        view: u32,
+        slot: u32,
+        args: &[Operand],
+        want: &Option<(Ty, Repr)>,
+    ) -> (String, String) {
+        let ret_ll = self.result_ll(want);
+        let ret_ll = ret_ll.as_str();
+        let void = ret_ll == "void";
+        let default_val = match ret_ll {
+            "void" => String::new(),
+            "ptr" => "null".to_string(),
+            "i1" => "false".to_string(),
+            "i64" | "i32" => "0".to_string(),
+            "double" => {
+                if want
+                    .as_ref()
+                    .is_some_and(|(t, _)| matches!(t, Ty::Opt(inner, _) if inner.is_num()))
+                {
+                    format!("0x{:016X}", crate::ty::OPT_NUM_UNDEF)
+                } else {
+                    "0.0".to_string()
+                }
+            }
+            _ => "zeroinitializer".to_string(),
+        };
+        if slot == WitnessTable::ALWAYS_NULL_SLOT {
+            let _ = self.invoke.take();
+            if void {
+                return (String::new(), "void".into());
+            }
+            return (default_val, ret_ll.into());
+        }
+        let plan = self
+            .bound_plans
+            .get(&(view, slot))
+            .cloned()
+            .unwrap_or(BoundDispatchPlan::AlwaysNull);
+        if matches!(plan, BoundDispatchPlan::AlwaysNull) {
+            let _ = self.invoke.take();
+            if void {
+                return (String::new(), "void".into());
+            }
+            return (default_val, ret_ll.into());
+        }
+
+        let (w, _) = self.operand(b, witness);
+        let mut tail_args: Vec<String> = Vec::with_capacity(args.len());
+        let last = args.len().saturating_sub(1);
+        for (i, a) in args.iter().enumerate() {
+            let (v, ll) = self.operand(b, a);
+            // A bound method's table entry takes every number as a double,
+            // matching the closure ABI, and the count the caller wrote last
+            // as an `i64`.
+            let want_ll = if i == last {
+                "i64"
+            } else if ll == "i64" {
+                "double"
+            } else {
+                &ll
+            };
+            let v = self.coerce(&v, &ll, want_ll);
+            tail_args.push(format!("{want_ll} {v}"));
+        }
+        let plain_args = if tail_args.is_empty() {
+            format!("ptr {w}")
+        } else {
+            format!("ptr {w}, {}", tail_args.join(", "))
+        };
+
+        match plan {
+            BoundDispatchPlan::AlwaysNull => unreachable!(),
+            BoundDispatchPlan::Monomorphic(sym) => {
+                let sym = sym.trim_start_matches('@');
+                if void {
+                    self.call_line("", &format!("void @{sym}({plain_args})"));
+                    return (String::new(), "void".into());
+                }
+                let r = self.t();
+                self.call_line(&format!("{r} = "), &format!("{ret_ll} @{sym}({plain_args})"));
+                (r, ret_ll.into())
+            }
+            BoundDispatchPlan::WrappedOnly { nullable } => {
+                let dp = self.t();
+                self.line_fmt(format_args!(
+                    "{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"
+                ));
+                let data = self.t();
+                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
+                let tp = self.t();
+                self.line_fmt(format_args!(
+                    "{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"
+                ));
+                let vt = self.t();
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
+                let ep = self.t();
+                self.line_fmt(format_args!(
+                    "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
+                    slot + WitnessTable::HEADER_SLOTS
+                ));
+                let f = self.t();
+                self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
+                let arg_str = if tail_args.is_empty() {
+                    format!("ptr {data}")
+                } else {
+                    format!("ptr {data}, {}", tail_args.join(", "))
+                };
+                if !nullable {
+                    if void {
+                        self.call_line("", &format!("void {f}({arg_str})"));
+                        return (String::new(), "void".into());
+                    }
+                    let t = self.t();
+                    self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({arg_str})"));
+                    return (t, ret_ll.into());
+                }
+                let inv = self.invoke.take();
+                self.tmp += 1;
+                let n = self.tmp;
+                let call_lbl = format!("bc_call_{n}");
+                let null_lbl = format!("bc_null_{n}");
+                let join_lbl = format!("bc_join_{n}");
+                let nonnull = self.t();
+                self.line_fmt(format_args!("{nonnull} = icmp ne ptr {f}, null"));
+                if void {
+                    self.line_fmt(format_args!(
+                        "br i1 {nonnull}, label %{call_lbl}, label %{join_lbl}"
+                    ));
+                    let _ = writeln!(self.body, "{call_lbl}:");
+                    match &inv {
+                        None => {
+                            self.line_fmt(format_args!("call void {f}({arg_str})"));
+                            self.line_fmt(format_args!("br label %{join_lbl}"));
+                        }
+                        Some((_, pad)) => {
+                            self.line_fmt(format_args!(
+                                "invoke void {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
+                            ));
+                        }
+                    }
+                    let _ = writeln!(self.body, "{join_lbl}:");
+                    return (String::new(), "void".into());
+                }
+                self.line_fmt(format_args!(
+                    "br i1 {nonnull}, label %{call_lbl}, label %{null_lbl}"
+                ));
+                let _ = writeln!(self.body, "{call_lbl}:");
+                let r = self.t();
+                match &inv {
+                    None => {
+                        self.line_fmt(format_args!("{r} = call {ret_ll} {f}({arg_str})"));
+                        self.line_fmt(format_args!("br label %{join_lbl}"));
+                    }
+                    Some((_, pad)) => {
+                        self.line_fmt(format_args!(
+                            "{r} = invoke {ret_ll} {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
+                        ));
+                    }
+                }
+                let _ = writeln!(self.body, "{null_lbl}:");
+                self.line_fmt(format_args!("br label %{join_lbl}"));
+                let _ = writeln!(self.body, "{join_lbl}:");
+                let res = self.t();
+                self.line_fmt(format_args!(
+                    "{res} = phi {ret_ll} [ {default_val}, %{null_lbl} ], [ {r}, %{call_lbl} ]"
+                ));
+                (res, ret_ll.into())
+            }
+            BoundDispatchPlan::Oligomorphic {
+                groups,
+                has_wrapped,
+                wrapped_nullable,
+            } => {
+                let inv = self.invoke.take();
+                self.tmp += 1;
+                let bid = self.tmp;
+                let join_lbl = format!("bd{bid}_join");
+                let wrapped_lbl = format!("bd{bid}_wrap");
+                let mut phi_in: Vec<(String, String)> = Vec::new();
+
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                let k = self.t();
+                self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
+
+                let all_singletons =
+                    groups.iter().all(|(_, rs)| rs.iter().all(|(lo, hi)| lo == hi));
+                if all_singletons {
+                    let key = self.t();
+                    self.line_fmt(format_args!("{key} = and i32 {k}, 134217727"));
+                    for (i, (target, ranges)) in groups.iter().enumerate() {
+                        let is_last = i + 1 == groups.len();
+                        if !has_wrapped && is_last {
+                            let cur_lbl = format!("bd{bid}_next_{}", i - 1);
+                            match target {
+                                Some(sym) => {
+                                    let callee = format!("@{}", sym.trim_start_matches('@'));
+                                    self.emit_bound_invoke_arm(
+                                        &callee,
+                                        &plain_args,
+                                        ret_ll,
+                                        &inv,
+                                        &cur_lbl,
+                                        format!("bd{bid}_ok_{i}"),
+                                        &join_lbl,
+                                        &mut phi_in,
+                                    );
+                                }
+                                None => {
+                                    self.line_fmt(format_args!("br label %{join_lbl}"));
+                                    if !void {
+                                        phi_in.push((default_val.clone(), cur_lbl));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let mut acc = String::new();
+                        for (ri, &(lid, _)) in ranges.iter().enumerate() {
+                            let want_key = TS_OBJ_PLAIN | ((lid & 524287) << 8);
+                            let eq = self.t();
+                            self.line_fmt(format_args!("{eq} = icmp eq i32 {key}, {want_key}"));
+                            if ri == 0 {
+                                acc = eq;
+                            } else {
+                                let comb = self.t();
+                                self.line_fmt(format_args!("{comb} = or i1 {acc}, {eq}"));
+                                acc = comb;
+                            }
+                        }
+                        let hit_lbl = format!("bd{bid}_hit_{i}");
+                        let miss_lbl = if is_last {
+                            wrapped_lbl.clone()
+                        } else {
+                            format!("bd{bid}_next_{i}")
+                        };
+                        self.line_fmt(format_args!(
+                            "br i1 {acc}, label %{hit_lbl}, label %{miss_lbl}"
+                        ));
+                        let _ = writeln!(self.body, "{hit_lbl}:");
+                        match target {
+                            Some(sym) => {
+                                let callee = format!("@{}", sym.trim_start_matches('@'));
+                                self.emit_bound_invoke_arm(
+                                    &callee,
+                                    &plain_args,
+                                    ret_ll,
+                                    &inv,
+                                    &hit_lbl,
+                                    format!("bd{bid}_ok_{i}"),
+                                    &join_lbl,
+                                    &mut phi_in,
+                                );
+                            }
+                            None => {
+                                self.line_fmt(format_args!("br label %{join_lbl}"));
+                                if !void {
+                                    phi_in.push((default_val.clone(), hit_lbl));
+                                }
+                            }
+                        }
+                        if !is_last {
+                            let _ = writeln!(self.body, "{miss_lbl}:");
+                        }
+                    }
+                } else {
+                    let plain_lbl = format!("bd{bid}_plain");
+                    if has_wrapped {
+                        let ktag = self.t();
+                        self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
+                        let isp = self.t();
+                        self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+                        self.line_fmt(format_args!(
+                            "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                        ));
+                        let _ = writeln!(self.body, "{plain_lbl}:");
+                    }
+                    let lid = if groups.len() > 1 {
+                        let sh = self.t();
+                        self.line_fmt(format_args!("{sh} = lshr i32 {k}, 8"));
+                        let lid = self.t();
+                        self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+                        lid
+                    } else {
+                        String::new()
+                    };
+                    for (i, (target, ranges)) in groups.iter().enumerate() {
+                        let is_last = i + 1 == groups.len();
+                        if is_last {
+                            let cur_lbl = if i == 0 {
+                                plain_lbl.clone()
+                            } else {
+                                format!("bd{bid}_next_{}", i - 1)
+                            };
+                            match target {
+                                Some(sym) => {
+                                    let callee = format!("@{}", sym.trim_start_matches('@'));
+                                    self.emit_bound_invoke_arm(
+                                        &callee,
+                                        &plain_args,
+                                        ret_ll,
+                                        &inv,
+                                        &cur_lbl,
+                                        format!("bd{bid}_ok_{i}"),
+                                        &join_lbl,
+                                        &mut phi_in,
+                                    );
+                                }
+                                None => {
+                                    self.line_fmt(format_args!("br label %{join_lbl}"));
+                                    if !void {
+                                        phi_in.push((default_val.clone(), cur_lbl));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let mut acc = String::new();
+                        for (ri, &(lo, hi)) in ranges.iter().enumerate() {
+                            let c = if lo == hi {
+                                let eq = self.t();
+                                self.line_fmt(format_args!("{eq} = icmp eq i32 {lid}, {lo}"));
+                                eq
+                            } else {
+                                let off = if lo == 0 {
+                                    lid.clone()
+                                } else {
+                                    let d = self.t();
+                                    self.line_fmt(format_args!("{d} = sub i32 {lid}, {lo}"));
+                                    d
+                                };
+                                let le = self.t();
+                                self.line_fmt(format_args!(
+                                    "{le} = icmp ule i32 {off}, {}",
+                                    hi - lo
+                                ));
+                                le
+                            };
+                            if ri == 0 {
+                                acc = c;
+                            } else {
+                                let comb = self.t();
+                                self.line_fmt(format_args!("{comb} = or i1 {acc}, {c}"));
+                                acc = comb;
+                            }
+                        }
+                        let hit_lbl = format!("bd{bid}_hit_{i}");
+                        let next_lbl = format!("bd{bid}_next_{i}");
+                        self.line_fmt(format_args!(
+                            "br i1 {acc}, label %{hit_lbl}, label %{next_lbl}"
+                        ));
+                        let _ = writeln!(self.body, "{hit_lbl}:");
+                        match target {
+                            Some(sym) => {
+                                let callee = format!("@{}", sym.trim_start_matches('@'));
+                                self.emit_bound_invoke_arm(
+                                    &callee,
+                                    &plain_args,
+                                    ret_ll,
+                                    &inv,
+                                    &hit_lbl,
+                                    format!("bd{bid}_ok_{i}"),
+                                    &join_lbl,
+                                    &mut phi_in,
+                                );
+                            }
+                            None => {
+                                self.line_fmt(format_args!("br label %{join_lbl}"));
+                                if !void {
+                                    phi_in.push((default_val.clone(), hit_lbl));
+                                }
+                            }
+                        }
+                        let _ = writeln!(self.body, "{next_lbl}:");
+                    }
+                }
+                if has_wrapped {
+                    self.emit_bound_wrapped_block(
+                        bid,
+                        &w,
+                        slot,
+                        &tail_args,
+                        ret_ll,
+                        &default_val,
+                        wrapped_nullable,
+                        &inv,
+                        &wrapped_lbl,
+                        &join_lbl,
+                        &mut phi_in,
+                    );
+                }
+                let _ = writeln!(self.body, "{join_lbl}:");
+                if void {
+                    return (String::new(), "void".into());
+                }
+                let res = self.t();
+                let incoming: Vec<String> = phi_in
+                    .iter()
+                    .map(|(val, lbl)| format!("[ {val}, %{lbl} ]"))
+                    .collect();
+                self.line_fmt(format_args!("{res} = phi {ret_ll} {}", incoming.join(", ")));
+                (res, ret_ll.into())
+            }
+            BoundDispatchPlan::DenseTable {
+                min_lid,
+                entries,
+                has_null,
+                has_wrapped,
+                wrapped_nullable,
+            } => {
+                self.bound_disp_tables.insert((view, slot));
+                let n = entries.len();
+                let inv = self.invoke.take();
+                self.tmp += 1;
+                let bid = self.tmp;
+                let join_lbl = format!("bd{bid}_join");
+                let wrapped_lbl = format!("bd{bid}_wrap");
+                let plain_lbl = format!("bd{bid}_plain");
+                let load_lbl = format!("bd{bid}_load");
+                let pcall_lbl = format!("bd{bid}_pcall");
+                let null_lbl = format!("bd{bid}_null");
+                let mut phi_in: Vec<(String, String)> = Vec::new();
+
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                let k = self.t();
+                self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
+                if has_wrapped {
+                    let ktag = self.t();
+                    self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
+                    let isp = self.t();
+                    self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{plain_lbl}:");
+                }
+                let sh = self.t();
+                self.line_fmt(format_args!("{sh} = lshr i32 {k}, 8"));
+                let lid = self.t();
+                self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+                let off = if min_lid == 0 {
+                    lid
+                } else {
+                    let d = self.t();
+                    self.line_fmt(format_args!("{d} = sub i32 {lid}, {min_lid}"));
+                    d
+                };
+                let inb = self.t();
+                self.line_fmt(format_args!("{inb} = icmp ult i32 {off}, {n}"));
+                let miss_target = if void { &join_lbl } else { &null_lbl };
+                self.line_fmt(format_args!(
+                    "br i1 {inb}, label %{load_lbl}, label %{miss_target}, !prof !{MD_WARM}"
+                ));
+                let _ = writeln!(self.body, "{load_lbl}:");
+                let idx = self.t();
+                self.line_fmt(format_args!("{idx} = zext i32 {off} to i64"));
+                let slotp = self.t();
+                self.line_fmt(format_args!(
+                    "{slotp} = getelementptr inbounds [{n} x ptr], ptr @vt.disp.{view}.{slot}.tbl, i64 0, i64 {idx}"
+                ));
+                let pfn = self.t();
+                self.line_fmt(format_args!("{pfn} = load ptr, ptr {slotp}"));
+                if has_null {
+                    let pnn = self.t();
+                    self.line_fmt(format_args!("{pnn} = icmp ne ptr {pfn}, null"));
+                    self.line_fmt(format_args!(
+                        "br i1 {pnn}, label %{pcall_lbl}, label %{miss_target}"
+                    ));
+                    let _ = writeln!(self.body, "{pcall_lbl}:");
+                    self.emit_bound_invoke_arm(
+                        &pfn,
+                        &plain_args,
+                        ret_ll,
+                        &inv,
+                        &pcall_lbl,
+                        format!("bd{bid}_pok"),
+                        &join_lbl,
+                        &mut phi_in,
+                    );
+                } else {
+                    self.emit_bound_invoke_arm(
+                        &pfn,
+                        &plain_args,
+                        ret_ll,
+                        &inv,
+                        &load_lbl,
+                        format!("bd{bid}_pok"),
+                        &join_lbl,
+                        &mut phi_in,
+                    );
+                }
+                if !void {
+                    let _ = writeln!(self.body, "{null_lbl}:");
+                    self.line_fmt(format_args!("br label %{join_lbl}"));
+                    phi_in.push((default_val.clone(), null_lbl));
+                }
+                if has_wrapped {
+                    self.emit_bound_wrapped_block(
+                        bid,
+                        &w,
+                        slot,
+                        &tail_args,
+                        ret_ll,
+                        &default_val,
+                        wrapped_nullable,
+                        &inv,
+                        &wrapped_lbl,
+                        &join_lbl,
+                        &mut phi_in,
+                    );
+                }
+                let _ = writeln!(self.body, "{join_lbl}:");
+                if void {
+                    return (String::new(), "void".into());
+                }
+                let res = self.t();
+                let incoming: Vec<String> = phi_in
+                    .iter()
+                    .map(|(val, lbl)| format!("[ {val}, %{lbl} ]"))
+                    .collect();
+                self.line_fmt(format_args!("{res} = phi {ret_ll} {}", incoming.join(", ")));
+                (res, ret_ll.into())
+            }
+            BoundDispatchPlan::SparseSwitch {
+                has_wrapped,
+                wrapped_nullable,
+                ..
+            } => {
+                self.bound_lookup_fns.insert((view, slot));
+                let inv = self.invoke.take();
+                self.tmp += 1;
+                let bid = self.tmp;
+                let join_lbl = format!("bd{bid}_join");
+                let wrapped_lbl = format!("bd{bid}_wrap");
+                let plain_lbl = format!("bd{bid}_plain");
+                let pcall_lbl = format!("bd{bid}_pcall");
+                let null_lbl = format!("bd{bid}_null");
+                let mut phi_in: Vec<(String, String)> = Vec::new();
+
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                let k = self.t();
+                self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
+                if has_wrapped {
+                    let ktag = self.t();
+                    self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
+                    let isp = self.t();
+                    self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{plain_lbl}:");
+                }
+                let sh = self.t();
+                self.line_fmt(format_args!("{sh} = lshr i32 {k}, 8"));
+                let lid = self.t();
+                self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+                let pfn = self.t();
+                self.line_fmt(format_args!(
+                    "{pfn} = call ptr @ts.bound.lookup.{view}.{slot}(i32 {lid})"
+                ));
+                let pnn = self.t();
+                self.line_fmt(format_args!("{pnn} = icmp ne ptr {pfn}, null"));
+                let miss_target = if void { &join_lbl } else { &null_lbl };
+                self.line_fmt(format_args!(
+                    "br i1 {pnn}, label %{pcall_lbl}, label %{miss_target}, !prof !{MD_WARM}"
+                ));
+                let _ = writeln!(self.body, "{pcall_lbl}:");
+                self.emit_bound_invoke_arm(
+                    &pfn,
+                    &plain_args,
+                    ret_ll,
+                    &inv,
+                    &pcall_lbl,
+                    format!("bd{bid}_pok"),
+                    &join_lbl,
+                    &mut phi_in,
+                );
+                if !void {
+                    let _ = writeln!(self.body, "{null_lbl}:");
+                    self.line_fmt(format_args!("br label %{join_lbl}"));
+                    phi_in.push((default_val.clone(), null_lbl));
+                }
+                if has_wrapped {
+                    self.emit_bound_wrapped_block(
+                        bid,
+                        &w,
+                        slot,
+                        &tail_args,
+                        ret_ll,
+                        &default_val,
+                        wrapped_nullable,
+                        &inv,
+                        &wrapped_lbl,
+                        &join_lbl,
+                        &mut phi_in,
+                    );
+                }
+                let _ = writeln!(self.body, "{join_lbl}:");
+                if void {
+                    return (String::new(), "void".into());
+                }
+                let res = self.t();
+                let incoming: Vec<String> = phi_in
+                    .iter()
+                    .map(|(val, lbl)| format!("[ {val}, %{lbl} ]"))
+                    .collect();
+                self.line_fmt(format_args!("{res} = phi {ret_ll} {}", incoming.join(", ")));
+                (res, ret_ll.into())
+            }
+        }
+    }
+
     fn call(
         &mut self,
         b: &Body,
@@ -13547,132 +14985,11 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
                 (t, ret_ll.into())
             }
-            // A method reached through a witness. Entries follow the shared
-            // header. Each entry takes the receiver first.
-            Callee::Bound { witness, slot } => {
-                let ret_ll = self.result_ll(&want);
-                let ret_ll = ret_ll.as_str();
-                let default_val = || -> String {
-                    match ret_ll {
-                        "void" => String::new(),
-                        "ptr" => "null".to_string(),
-                        "i1" => "false".to_string(),
-                        "i64" | "i32" => "0".to_string(),
-                        "double" => {
-                            if want
-                                .as_ref()
-                                .is_some_and(|(t, _)| matches!(t, Ty::Opt(inner, _) if inner.is_num()))
-                            {
-                                format!("0x{:016X}", crate::ty::OPT_NUM_UNDEF)
-                            } else {
-                                "0.0".to_string()
-                            }
-                        }
-                        _ => "zeroinitializer".to_string(),
-                    }
-                };
-                let view = self.bound_view(b, witness);
-                if *slot == WitnessTable::ALWAYS_NULL_SLOT
-                    || view.is_some_and(|v| self.always_null_bound_slots.contains(&(v, *slot)))
-                {
-                    let _ = self.invoke.take();
-                    if ret_ll == "void" {
-                        return (String::new(), "void".into());
-                    }
-                    return (default_val(), ret_ll.into());
-                }
-                let nullable = view.is_none_or(|v| self.nullable_bound_slots.contains(&(v, *slot)));
-                let (w, _) = self.operand(b, witness);
-                let dp = self.t();
-                self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
-                let data = self.t();
-                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
-                let tp = self.t();
-                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
-                let vt = self.t();
-                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
-                let ep = self.t();
-                self.line_fmt(format_args!(
-                    "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
-                    *slot + WitnessTable::HEADER_SLOTS
-                ));
-                let f = self.t();
-                self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
-                let mut parts = vec![format!("ptr {data}")];
-                let last = args.len().saturating_sub(1);
-                for (i, a) in args.iter().enumerate() {
-                    let (v, ll) = self.operand(b, a);
-                    // A bound method's table entry takes every number as a
-                    // double, which is the convention a closure already has,
-                    // and the count the caller wrote last as an `i64`.
-                    let want_ll = if i == last {
-                        "i64"
-                    } else if ll == "i64" {
-                        "double"
-                    } else {
-                        &ll
-                    };
-                    let v = self.coerce(&v, &ll, want_ll);
-                    parts.push(format!("{want_ll} {v}"));
-                }
-                let arg_str = parts.join(", ");
-                if !nullable {
-                    if ret_ll == "void" {
-                        self.call_line("", &format!("void {f}({arg_str})"));
-                        return (String::new(), "void".into());
-                    }
-                    let t = self.t();
-                    self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({arg_str})"));
-                    return (t, ret_ll.into());
-                }
-                let inv = self.invoke.take();
-                self.tmp += 1;
-                let n = self.tmp;
-                let call_lbl = format!("bc_call_{n}");
-                let null_lbl = format!("bc_null_{n}");
-                let join_lbl = format!("bc_join_{n}");
-                let nonnull = self.t();
-                self.line_fmt(format_args!("{nonnull} = icmp ne ptr {f}, null"));
-                if ret_ll == "void" {
-                    self.line_fmt(format_args!("br i1 {nonnull}, label %{call_lbl}, label %{join_lbl}"));
-                    let _ = writeln!(self.body, "{call_lbl}:");
-                    match &inv {
-                        None => {
-                            self.line_fmt(format_args!("call void {f}({arg_str})"));
-                            self.line_fmt(format_args!("br label %{join_lbl}"));
-                        }
-                        Some((_, pad)) => {
-                            self.line_fmt(format_args!(
-                                "invoke void {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
-                            ));
-                        }
-                    }
-                    let _ = writeln!(self.body, "{join_lbl}:");
-                    return (String::new(), "void".into());
-                }
-                self.line_fmt(format_args!("br i1 {nonnull}, label %{call_lbl}, label %{null_lbl}"));
-                let _ = writeln!(self.body, "{call_lbl}:");
-                let r = self.t();
-                match &inv {
-                    None => {
-                        self.line_fmt(format_args!("{r} = call {ret_ll} {f}({arg_str})"));
-                        self.line_fmt(format_args!("br label %{join_lbl}"));
-                    }
-                    Some((_, pad)) => {
-                        self.line_fmt(format_args!(
-                            "{r} = invoke {ret_ll} {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
-                        ));
-                    }
-                }
-                let _ = writeln!(self.body, "{null_lbl}:");
-                self.line_fmt(format_args!("br label %{join_lbl}"));
-                let _ = writeln!(self.body, "{join_lbl}:");
-                let res = self.t();
-                let def = default_val();
-                self.line_fmt(format_args!(
-                    "{res} = phi {ret_ll} [ {def}, %{null_lbl} ], [ {r}, %{call_lbl} ]"
-                ));
-                (res, ret_ll.into())
+            // A method reached through a witness. Zero-wrapper plain receivers
+            // dispatch directly via 4-tier `BoundDispatchPlan`; wrapped
+            // `TS_OBJ_IFACE` receivers read through the witness vtable.
+            Callee::Bound { witness, view, slot } => {
+                self.emit_bound_call(b, witness, *view, *slot, args, &want)
             }
             // A C function through the address `dlsym` answered.
             //

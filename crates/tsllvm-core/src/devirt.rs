@@ -1699,7 +1699,7 @@ impl<'a> PointsTo<'a> {
                     self.bind_slot(key, &nodes, dest, 0);
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { view, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     return;
                 }
@@ -1707,11 +1707,7 @@ impl<'a> PointsTo<'a> {
                 if dest == NONE && user_nodes.iter().all(|&n| n == NONE) {
                     return;
                 }
-                let view = match self.operand_ty(b, witness).inner() {
-                    Ty::Iface(v) => Some(*v),
-                    _ => None,
-                };
-                let key = SlotKey::Bound(view, *slot);
+                let key = SlotKey::Bound(Some(*view), *slot);
                 let (targets, has_ext) = self.slot_targets(&key);
                 if targets.is_empty() {
                     for &n in user_nodes {
@@ -2925,6 +2921,13 @@ fn build_mono_bound_slots(
     }
     let mut mono = HashMap::default();
     for (view, tables) in by_view {
+        // Path B emits `LoadIfaceData` (loading field 0 of a `TsIface` wrapper),
+        // which is only valid when every table of `view` is wrapped (`!t.unwrapped`).
+        // Views with unwrapped `TS_OBJ_PLAIN` receivers are devirtualised locally
+        // by Path A and globally by `emit.rs`'s direct Tier 1 static dispatch.
+        if tables.iter().any(|t| t.unwrapped) {
+            continue;
+        }
         let same_receiver = tables[1..]
             .iter()
             .all(|t| t.receiver == tables[0].receiver)
@@ -3235,9 +3238,9 @@ pub fn devirt_bound_bodies(
                 let call = match &st.kind {
                     StmtKind::Assign(
                         dest,
-                        RValue::Call { func: Callee::Bound { witness, slot }, args },
+                        RValue::Call { func: Callee::Bound { witness, slot, .. }, args },
                     ) => Some((witness, *slot, args.as_slice(), Some(dest))),
-                    StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot }, args }) => {
+                    StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot, .. }, args }) => {
                         Some((witness, *slot, args.as_slice(), None))
                     }
                     _ => None,
@@ -3261,7 +3264,7 @@ pub fn devirt_bound_bodies(
                     edits.push(edit);
                 }
             }
-            if let Term::Call { func: Callee::Bound { witness, slot }, args, dest, .. } = &blk.term
+            if let Term::Call { func: Callee::Bound { witness, slot, .. }, args, dest, .. } = &blk.term
                 && let Some(edit) = plan_bound_call(
                     body,
                     &defs,

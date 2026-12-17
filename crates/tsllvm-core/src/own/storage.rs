@@ -731,10 +731,18 @@ impl<'x, 'a> Walk<'x, 'a> {
             // frame can hold where nothing keeps it. What it wraps it owns, and
             // is released as itself, which a frame object cannot be.
             RValue::SumNew { value: o, slot: crate::ty::SumSlot::Desc, .. }
-            | RValue::IfaceNew { value: o, .. } => {
+            | RValue::IfaceNew { value: o, unwrapped: false, .. } => {
                 let v = self.of(o);
                 self.leave(&v);
                 vec![at]
+            }
+            // An unwrapped witness returns `o` directly (no `TsIface` wrapper
+            // allocation), so it aliases `o` rather than creating a new site
+            // and leaves `o` on the heap just like a wrapped witness.
+            RValue::IfaceNew { value: o, unwrapped: true, .. } => {
+                let v = self.of(o);
+                self.leave(&v);
+                v
             }
             // A box or a sum owns the value it wraps, which a frame object
             // cannot survive.
@@ -857,15 +865,15 @@ impl<'x, 'a> Walk<'x, 'a> {
                 }
                 vec![Node::Out]
             }
-            Callee::Bound { witness: recv, slot } => {
+            Callee::Bound { witness: recv, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     return Vec::new();
                 }
                 let r = self.of(recv);
                 // `Callee::Bound` only loads `witness->data` and `witness->vt[3 + slot]`
                 // in the caller and never passes the `TsIface*` wrapper itself to the
-                // callee. Partition out local `IfaceNew` sites so they do not escape
-                // merely from being dispatched through; their wrapped `data` was
+                // callee. Partition out local wrapped `IfaceNew` sites so they do not
+                // escape merely from being dispatched through; their wrapped `data` was
                 // already left in `Walk::rvalue`.
                 let is_iface_new = |n: &Node| {
                     matches!(
@@ -876,7 +884,7 @@ impl<'x, 'a> Walk<'x, 'a> {
                                 .blocks
                                 .get(*b as usize)
                                 .and_then(|blk| blk.stmts.get(*i))
-                                .is_some_and(|st| matches!(st.kind, StmtKind::Assign(_, RValue::IfaceNew { .. })))
+                                .is_some_and(|st| matches!(st.kind, StmtKind::Assign(_, RValue::IfaceNew { unwrapped: false, .. })))
                     )
                 };
                 let mut other = Vec::new();
@@ -1976,9 +1984,9 @@ fn unknown_with_readonly_params(body: &Body, sums: &Summaries, a: &LayoutView<'_
                         }),
                         StmtKind::Assign(
                             Place::Local(_),
-                            RValue::Call { func: Callee::Bound { witness, slot }, args },
+                            RValue::Call { func: Callee::Bound { witness, slot, .. }, args },
                         )
-                        | StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot }, args }) => {
+                        | StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot, .. }, args }) => {
                             bound_recv_readonly(witness, *slot, args, p)
                         }
                         StmtKind::Assign(
@@ -2030,7 +2038,7 @@ fn unknown_with_readonly_params(body: &Body, sums: &Summaries, a: &LayoutView<'_
                 }
                 (
                     ReadonlyKind::Iface,
-                    Term::Call { func: Callee::Bound { witness, slot }, args, dest, .. },
+                    Term::Call { func: Callee::Bound { witness, slot, .. }, args, dest, .. },
                 ) => {
                     dest.as_ref().is_none_or(|d| !place_mentions_local(d, p))
                         && bound_recv_readonly(witness, *slot, args, p)
@@ -2204,7 +2212,7 @@ fn grown(body: &Body, w: &Walk<'_, '_>, sums: &Summaries, a: &LayoutView<'_>) ->
                     handed(&|_| true, out);
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { witness, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     return;
                 }
@@ -2405,7 +2413,7 @@ fn dirtied(body: &Body, w: &Walk<'_, '_>, sums: &Summaries, a: &LayoutView<'_>) 
                     handed(out, &mut |_| true);
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { witness, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     return;
                 }
@@ -2533,7 +2541,7 @@ fn place(body: &Body, sums: &Summaries, outs: &HashMap<String, Out>, a: &LayoutV
                 | RValue::New { on_stack: false, .. }
                 | RValue::Object { on_stack: false, .. }
                 | RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. }
-                | RValue::IfaceNew { on_stack: false, .. },
+                | RValue::IfaceNew { on_stack: false, unwrapped: false, .. },
             ) => true,
             StmtKind::Assign(Place::Local(_), RValue::Call { func: Callee::Static(n), .. }) => {
                 outs.contains_key(n.trim_start_matches('@'))
@@ -2622,7 +2630,7 @@ fn place(body: &Body, sums: &Summaries, outs: &HashMap<String, Out>, a: &LayoutV
             if let StmtKind::Assign(
                 Place::Local(_),
                 RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. }
-                | RValue::IfaceNew { on_stack: false, .. },
+                | RValue::IfaceNew { on_stack: false, unwrapped: false, .. },
             ) = &st.kind
                 && alone(Node::Site(b as BlockId, i))
             {
@@ -2695,7 +2703,7 @@ fn frame(k: &mut StmtKind) {
         | RValue::Array { on_stack, .. }
         | RValue::Tuple { on_stack, .. }
         | RValue::SumNew { on_stack, .. }
-        | RValue::IfaceNew { on_stack, .. },
+        | RValue::IfaceNew { on_stack, unwrapped: false, .. },
     ) = k
     {
         *on_stack = true;
@@ -4962,6 +4970,7 @@ fn apply_unbox_slot(
                 Stmt::new(StmtKind::Assign(Place::Local(tmp_w), orig_rv), span);
             let func = Callee::Bound {
                 witness: Operand::Copy(Place::Local(tmp_w)),
+                view: skeleton.view,
                 slot: spec.slot,
             };
             let args = call_extra_args.clone();
@@ -5001,6 +5010,7 @@ fn apply_unbox_slot(
                 let w = shift_id(*iface_l);
                 let func = Callee::Bound {
                     witness: Operand::Copy(Place::Local(w)),
+                    view: skeleton.view,
                     slot: spec.slot,
                 };
                 let args = call_extra_args.clone();
@@ -5118,7 +5128,11 @@ fn apply_unbox_slot(
         let target_bb = tail_bb[bb as usize];
         direct_ret_bbs.insert(target_bb);
         let w = shift_id(got_l);
-        let func = Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: spec.slot };
+        let func = Callee::Bound {
+            witness: Operand::Copy(Place::Local(w)),
+            view: skeleton.view,
+            slot: spec.slot,
+        };
         let args = call_extra_args.clone();
         if body.fallback_pad.is_some() {
             let unwind = body.fallback_pad;
@@ -5791,7 +5805,7 @@ fn match_fast_forward_bound(body: &Body) -> Option<u32> {
             }
             StmtKind::Assign(
                 Place::Local(d),
-                RValue::Call { func: Callee::Bound { witness, slot }, args },
+                RValue::Call { func: Callee::Bound { witness, slot, .. }, args },
             ) if !is_void
                 && found_call.is_none()
                 && !body.params.contains(d)
@@ -5807,7 +5821,7 @@ fn match_fast_forward_bound(body: &Body) -> Option<u32> {
                 }
                 found_call = Some((*slot, Some(*d)));
             }
-            StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot }, args })
+            StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot, .. }, args })
                 if is_void
                     && found_call.is_none()
                     && check_bound_call(witness, *slot, args, &alias_of) =>
@@ -5828,7 +5842,7 @@ fn match_fast_forward_bound(body: &Body) -> Option<u32> {
         };
     }
 
-    let Term::Call { func: Callee::Bound { witness, slot }, args, dest, ret, unwind } = &bb0.term
+    let Term::Call { func: Callee::Bound { witness, slot, .. }, args, dest, ret, unwind } = &bb0.term
     else {
         return None;
     };
@@ -6026,12 +6040,12 @@ fn synthesize_bound_substitution(
                 }
                 StmtKind::Assign(
                     dest,
-                    RValue::Call { func: Callee::Bound { witness, slot }, args },
+                    RValue::Call { func: Callee::Bound { witness, slot, .. }, args },
                 ) if is_p0_op(witness) => {
                     let callee = validate_bound_call(*slot, args, Some(dest))?;
                     edits.push(DirectBodyEdit::StmtBoundToStatic { bb: bb_idx, si, callee });
                 }
-                StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot }, args })
+                StmtKind::Eval(RValue::Call { func: Callee::Bound { witness, slot, .. }, args })
                     if is_p0_op(witness) =>
                 {
                     let callee = validate_bound_call(*slot, args, None)?;
@@ -6077,7 +6091,7 @@ fn synthesize_bound_substitution(
             {
                 edits.push(DirectBodyEdit::TermDropReqRecv { bb: bb_idx, ret: *ret });
             }
-            Term::Call { func: Callee::Bound { witness, slot }, args, dest, .. }
+            Term::Call { func: Callee::Bound { witness, slot, .. }, args, dest, .. }
                 if is_p0_op(witness) =>
             {
                 let callee = validate_bound_call(*slot, args, dest.as_ref())?;
@@ -6351,6 +6365,7 @@ fn synthesize_direct_witness_pair(
             entries: new_entries,
             properties: new_properties,
             view: Some(view_outer),
+            unwrapped: t_mid.unwrapped,
         },
     );
     state.direct_witness_index.insert((view_outer, t_mid.receiver), direct_sym);
@@ -6944,11 +6959,16 @@ fn collapse_nested_iface_new(
             NestedCollapse::DirectVtable(inner_l, direct_vt) => {
                 if let StmtKind::Assign(
                     Place::Local(_),
-                    RValue::IfaceNew { value, vtable, .. },
+                    RValue::IfaceNew { value, vtable, on_stack, unwrapped },
                 ) = &mut body.blocks[bb_idx].stmts[si].kind
                 {
+                    let is_unwrapped = witnesses.get(&direct_vt).is_some_and(|t| t.unwrapped);
                     *value = Operand::Copy(Place::Local(inner_l));
                     *vtable = direct_vt.clone();
+                    *unwrapped = is_unwrapped;
+                    if is_unwrapped {
+                        *on_stack = false;
+                    }
                     any = true;
                     if let Some(entry) = iface_defs.get_mut(&w_outer) {
                         entry.1 = Operand::Copy(Place::Local(inner_l));
@@ -8071,6 +8091,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                                                     value: Operand::Copy(Place::Local(inner_l)),
                                                     vtable: direct_vt.clone(),
                                                     on_stack: false,
+                                                    unwrapped: td.unwrapped,
                                                 },
                                                 involved.clone(),
                                             ));
@@ -8158,6 +8179,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                                         value: Operand::Copy(Place::Local(cur)),
                                         vtable: direct_vt.clone(),
                                         on_stack: false,
+                                        unwrapped: td.unwrapped,
                                     },
                                     inv,
                                 ))
@@ -8248,6 +8270,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                                         value: Operand::Copy(Place::Local(inner_l)),
                                         vtable: direct_vt.clone(),
                                         on_stack: false,
+                                        unwrapped: td.unwrapped,
                                     },
                                     inv,
                                 ))
@@ -8764,7 +8787,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                 let found = match &st.kind {
                     StmtKind::Assign(
                         dest,
-                        RValue::Call { func: Callee::Bound { witness, slot }, args },
+                        RValue::Call { func: Callee::Bound { witness, slot, .. }, args },
                     ) => resolve_unbox_bound(
                         witness,
                         *slot,
@@ -8775,7 +8798,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                         &claimed_unbox,
                     ),
                     StmtKind::Eval(RValue::Call {
-                        func: Callee::Bound { witness, slot },
+                        func: Callee::Bound { witness, slot, .. },
                         args,
                     }) => resolve_unbox_bound(
                         witness,
@@ -8793,7 +8816,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                     pending_slot_elisions.push(pending);
                 }
             }
-            if let Term::Call { func: Callee::Bound { witness, slot }, args, dest, .. } = &blk.term
+            if let Term::Call { func: Callee::Bound { witness, slot, .. }, args, dest, .. } = &blk.term
                 && let Some((w_l, pending)) = resolve_unbox_bound(
                     witness,
                     *slot,
@@ -9126,10 +9149,12 @@ fn resolve_reverse_unbox_arg(
             if !exact_concrete {
                 return None;
             }
+            let unwrapped = ctx.witnesses.get(vt).is_some_and(|t| t.unwrapped);
             RValue::IfaceNew {
                 value: Operand::Copy(Place::Local(raw_l)),
                 vtable: vt.clone(),
                 on_stack: false,
+                unwrapped,
             }
         };
 
@@ -10713,7 +10738,7 @@ pub fn run(
                             }
                         }
                     }
-                    RValue::Call { func: Callee::Bound { witness, slot }, .. }
+                    RValue::Call { func: Callee::Bound { witness, slot, .. }, .. }
                         if *slot != WitnessTable::ALWAYS_NULL_SLOT =>
                     {
                         if let Some(v) = bound_view(body, witness, &view)
@@ -10738,7 +10763,7 @@ pub fn run(
                         }
                     }
                 }
-                Term::Call { func: Callee::Bound { witness, slot }, .. }
+                Term::Call { func: Callee::Bound { witness, slot, .. }, .. }
                     if *slot != WitnessTable::ALWAYS_NULL_SLOT =>
                 {
                     if let Some(v) = bound_view(body, witness, &view)
@@ -12849,7 +12874,7 @@ fn stores_into(
                     touches(recv) || args.iter().any(touches)
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { witness, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     false
                 } else if let Some(view) = bound_view(body, witness, a)
@@ -12946,6 +12971,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -12956,6 +12982,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(2),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -12966,6 +12993,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(2),
+                unwrapped: false,
             },
         );
 
@@ -12984,6 +13012,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(x)),
                         vtable: "vt.1.Boxed".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13002,6 +13031,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(c1)),
                         vtable: "vt.2.interface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13024,6 +13054,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(src)),
                     vtable,
                     on_stack: false,
+                    ..
                 }
             ) if *dst == w2 && *src == x && vtable == "vt.2.Boxed"
         ));
@@ -13070,6 +13101,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -13080,6 +13112,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(2),
+                unwrapped: false,
             },
         );
 
@@ -13138,6 +13171,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(src)),
                     vtable,
                     on_stack: false,
+                    ..
                 }
             ) if *dst == w2 && *src == x && vtable == "vt.2.shape_0"
         ));
@@ -13155,6 +13189,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -13190,6 +13225,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(x)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13245,6 +13281,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -13255,6 +13292,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -13359,6 +13397,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(got_cls)),
                         vtable: "vt.1.ExitSuccess".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13395,6 +13434,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(cell)),
                         vtable: "vt.1.unknown".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13540,6 +13580,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -13591,6 +13632,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(got_sh)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13702,6 +13744,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(src)),
                     vtable,
                     on_stack: false,
+                    ..
                 }
             ) if *dst == w_b && *src == raw && vtable == "vt.1.shape_0"
         ));
@@ -13734,6 +13777,7 @@ mod tests {
                 entries: vec![Some("vt.get.0".into())],
                 properties: vec![None],
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -13744,6 +13788,7 @@ mod tests {
                 entries: vec![Some("vt.get.unk".into())],
                 properties: vec![None],
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -13852,6 +13897,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(got_sh)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -13880,6 +13926,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(p0)),
                     vtable: "vt.1.unknown".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             Span::default(),
@@ -13927,6 +13974,7 @@ mod tests {
                     RValue::Call {
                         func: Callee::Bound {
                             witness: Operand::Copy(Place::Local(w_a)),
+                            view: 1,
                             slot: 0,
                         },
                         args: vec![Operand::Const(Const::Int(0))],
@@ -13969,7 +14017,7 @@ mod tests {
             unwind: Some(cb_pad),
         };
         caller_b.blocks[cb2 as usize].term = Term::Call {
-            func: Callee::Bound { witness: Operand::Copy(Place::Local(c_b)), slot: 1 },
+            func: Callee::Bound { witness: Operand::Copy(Place::Local(c_b)), view: 1, slot: 1 },
             args: vec![Operand::Const(Const::Int(0))],
             dest: Some(Place::Local(res_b)),
             ret: cb3,
@@ -14091,6 +14139,7 @@ mod tests {
                 entries: vec![Some("vt.get.0".into())],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -14154,6 +14203,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(got_sh)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14201,7 +14251,7 @@ mod tests {
                 StmtKind::Assign(
                     Place::Local(res),
                     RValue::Call {
-                        func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: 0 },
+                        func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 1, slot: 0 },
                         args: vec![Operand::Copy(Place::Local(g_val)), Operand::Const(Const::Int(1))],
                     },
                 ),
@@ -14265,6 +14315,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -14275,6 +14326,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(2),
+                unwrapped: false,
             },
         );
 
@@ -14295,6 +14347,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(s)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14306,6 +14359,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(w1)),
                         vtable: "vt.2.iface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14339,6 +14393,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(inner)),
                         vtable: "vt.2.iface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14404,6 +14459,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -14420,6 +14476,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(p0)),
                     vtable: "vt.1.unknown".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             Span::default(),
@@ -14714,6 +14771,7 @@ mod tests {
                 entries: vec![Some("vt.get.0".into())],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -14724,6 +14782,7 @@ mod tests {
                 entries: vec![Some("vt.get.unk".into())],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -14795,6 +14854,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(got_sh)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14838,6 +14898,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(p0)),
                     vtable: "vt.1.unknown".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             Span::default(),
@@ -14911,6 +14972,7 @@ mod tests {
                 entries: vec![Some("vt.m.2".into())],
                 properties: Vec::new(),
                 view: Some(2),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -14921,6 +14983,7 @@ mod tests {
                 entries: vec![Some("vt.m.1".into())],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -14938,6 +15001,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(orig)),
                         vtable: "vt.2.iface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14949,6 +15013,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(mid)),
                         vtable: "vt.1.iface_2".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -14986,6 +15051,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -15016,6 +15082,7 @@ mod tests {
                     value: Operand::Copy(Place::Local(obj)),
                     vtable: "vt.1.shape_0".into(),
                     on_stack: false,
+                    unwrapped: false,
                 },
             ),
             Span::default(),
@@ -15099,6 +15166,7 @@ mod tests {
                 entries: vec![None],
                 properties: Vec::new(),
                 view: Some(1),
+                unwrapped: false,
             },
         );
 
@@ -15194,6 +15262,7 @@ mod tests {
                 entries: vec![Some("vt.m0.shape0".into()), Some("vt.m1.shape0".into())],
                 properties: vec![Some("vt.p0.shape0".into())],
                 view: Some(1),
+                unwrapped: false,
             },
         );
         witnesses.insert(
@@ -15208,6 +15277,7 @@ mod tests {
                 ],
                 properties: vec![Some("vt.outer.p0".into())],
                 view: Some(2),
+                unwrapped: false,
             },
         );
 
@@ -15239,7 +15309,7 @@ mod tests {
             StmtKind::Assign(
                 Place::Local(m0_res),
                 RValue::Call {
-                    func: Callee::Bound { witness: Operand::Copy(Place::Local(m0_w)), slot: 0 },
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(m0_w)), view: 1, slot: 0 },
                     args: vec![Operand::Copy(Place::Local(m0_argc))],
                 },
             ),
@@ -15281,6 +15351,7 @@ mod tests {
                     RValue::Call {
                         func: Callee::Bound {
                             witness: Operand::Copy(Place::Local(ob_w)),
+                            view: 1,
                             slot: 1,
                         },
                         args: vec![Operand::Copy(Place::Local(ob_argc))],
@@ -15313,6 +15384,7 @@ mod tests {
                     RValue::Call {
                         func: Callee::Bound {
                             witness: Operand::Copy(Place::Local(op_w)),
+                            view: 1,
                             slot: 2,
                         },
                         args: vec![Operand::Copy(Place::Local(op_argc))],
@@ -15338,6 +15410,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(c_x)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -15349,6 +15422,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(c_w1)),
                         vtable: "vt.2.iface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -15486,6 +15560,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(obj)),
                         vtable: "vt.1.Exit".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),

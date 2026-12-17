@@ -55,10 +55,11 @@ impl<'a> Builder<'a> {
         if self.witnesses.contains_key(symbol) { return; }
         // Register before adapting recursive signatures. Stable declared slots
         // remain null until a call, read, or write actually requests them.
+        let unwrapped = crate::mir::is_unwrapped_iface_receiver(self.a, receiver);
         self.witnesses.insert(symbol.to_string(), WitnessTable {
             receiver: receiver.clone(), value: None,
             entries: vec![None; 3 * self.a.shapes[shape as usize].fields.len()],
-            properties: Vec::new(), view: Some(shape),
+            properties: Vec::new(), view: Some(shape), unwrapped,
         });
         self.view_tables.entry(shape).or_default().insert(symbol.to_string());
         if self.defer_witnesses {
@@ -1185,34 +1186,34 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_member_present(&mut self, recv: Operand, view: u32, name: &str) -> Operand {
         let slot = self.view_property_slot(view, name, PropertyAccess::Present);
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
         self.into_temp(rv, Ty::Bool, Repr::Int)
     }
 
     pub(in crate::build) fn view_property_get(&mut self, recv: Operand, view: u32, name: &str) -> (RValue, Ty, Repr) {
         let slot = self.view_property_slot(view, name, PropertyAccess::Read);
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Unknown, Repr::F64);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Unknown, Repr::F64);
         (rv, Ty::Unknown, Repr::F64)
     }
 
     pub(in crate::build) fn view_index_get(&mut self, recv: Operand, view: u32, key: Operand) -> RValue {
         let slot = self.view_property_slot(view, "", PropertyAccess::Index);
         self.require_property_receiver(recv.clone());
-        self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Unknown, Repr::F64)
+        self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![key], 1, Ty::Unknown, Repr::F64)
     }
 
     pub(in crate::build) fn view_index_set(&mut self, recv: Operand, view: u32, key: Operand, value: Operand) {
         let slot = self.view_property_slot(view, "", PropertyAccess::IndexWrite);
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![key, value], 2, Ty::Void, Repr::F64);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![key, value], 2, Ty::Void, Repr::F64);
         self.emit(StmtKind::Eval(rv));
     }
 
     pub(in crate::build) fn view_index_delete(&mut self, recv: Operand, view: u32, key: Operand) -> RValue {
         let slot = self.view_property_slot(view, "", PropertyAccess::IndexDelete);
         self.require_property_receiver(recv.clone());
-        self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Bool, Repr::Int)
+        self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![key], 1, Ty::Bool, Repr::Int)
     }
 
     pub(in crate::build) fn view_index_has(&mut self, recv: Operand, view: u32, key: Operand, inherited: bool) -> RValue {
@@ -1220,11 +1221,11 @@ impl<'a> Builder<'a> {
             let name = self.strings[name as usize].clone();
             let slot = self.view_property_slot(view, &name, PropertyAccess::HasNamed(inherited));
             self.require_property_receiver(recv.clone());
-            return self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
+            return self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
         }
         let slot = self.view_property_slot(view, "", PropertyAccess::Has(inherited));
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![key], 1, Ty::Num, Repr::Int);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![key], 1, Ty::Num, Repr::Int);
         let present = self.into_temp(rv, Ty::Num, Repr::Int);
         RValue::Binary(BinOp::Ne, present, Operand::Const(Const::Int(0)))
     }
@@ -1232,7 +1233,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_property_set(&mut self, recv: Operand, view: u32, name: &str, value: Operand) {
         let slot = self.view_property_slot(view, name, PropertyAccess::Write);
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, vec![value], 1, Ty::Void, Repr::F64);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![value], 1, Ty::Void, Repr::F64);
         self.emit(StmtKind::Eval(rv));
     }
 
@@ -1308,7 +1309,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_keys(&mut self, recv: Operand, view: u32) -> RValue {
         let slot = self.view_property_slot(view, "", PropertyAccess::Keys);
         self.require_property_receiver(recv.clone());
-        self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Array(Arc::new(Ty::Str)), Repr::F64)
+        self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Array(Arc::new(Ty::Str)), Repr::F64)
     }
 
     /// Writes or prints a view as the value it holds, through the entry each
@@ -1316,7 +1317,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_walk(&mut self, recv: Operand, view: u32, access: PropertyAccess) {
         let slot = self.view_property_slot(view, "", access);
         self.require_property_receiver(recv.clone());
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
     }
 
@@ -1477,7 +1478,7 @@ impl<'a> Builder<'a> {
             Ty::Iface(view) => {
                 let slot = self.view_property_slot(*view, member, PropertyAccess::Delete);
                 self.require_property_receiver(recv.clone());
-                let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
+                let rv = self.closure_call(Callee::Bound { witness: recv, view: *view, slot }, Vec::new(), 0, Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));
             }
             Ty::Shape(_) | Ty::Class(_) if self.a.data_member(receiver, member).is_some() => {
@@ -1521,7 +1522,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn view_layout(&mut self, recv: Operand, view: u32, target: u32) -> (RValue, Ty, Repr) {
         let slot = self.view_property_slot(view, "", PropertyAccess::Layout(target));
         let want = self.a.shape_ty(target);
-        let rv = self.closure_call(Callee::Bound { witness: recv, slot }, Vec::new(), 0, want.clone(), Repr::F64);
+        let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, want.clone(), Repr::F64);
         (rv, want, Repr::F64)
     }
 
@@ -2580,7 +2581,7 @@ impl<'a> Builder<'a> {
             };
             let slot = shape.witness_get_slot(slot);
             let rv = self.closure_call(
-                Callee::Bound { witness: recv, slot },
+                Callee::Bound { witness: recv, view: *s, slot },
                 Vec::new(),
                 0,
                 held.clone(),
@@ -2717,7 +2718,7 @@ impl<'a> Builder<'a> {
                 return Ok(());
             };
             let rv = self.closure_call(
-                Callee::Bound { witness: recv, slot: shape.witness_set_slot(slot) },
+                Callee::Bound { witness: recv, view: *s, slot: shape.witness_set_slot(slot) },
                 vec![value],
                 1,
                 Ty::Void,
@@ -3423,7 +3424,7 @@ impl<'a> Builder<'a> {
                 return err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver)));
             };
             let args = self.adapter_arguments(&input, source, &[]);
-            (self.closure_call_n(Callee::Bound { witness: recv, slot: slot as u32 }, args,
+            (self.closure_call_n(Callee::Bound { witness: recv, view: *s, slot: slot as u32 }, args,
                 Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                 source.ret.clone(), Repr::F64)
         } else if bound_source.is_none()

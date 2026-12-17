@@ -709,6 +709,13 @@ static void *clone_contained(void *p, void *memo, int32_t any) {
 // copy by name.
 void *ts_clone_iface(void *p, void *memo) {
   if (!p || p == tsi_null) return p;
+  if ((ts_header(p)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+    void *copy = tsi_plain_clone(p, memo);
+    if (!copy && !((TsCloneMemo *)memo)->refused) {
+      ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
+    }
+    return copy;
+  }
   void *hit = ts_clone_find(memo, p);
   if (hit) {
     ts_obj_dup(hit);

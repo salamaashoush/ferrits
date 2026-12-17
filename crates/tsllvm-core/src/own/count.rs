@@ -1858,7 +1858,7 @@ fn settle(cx: &Ctx<'_>) -> Plan {
 /// construction and `drop(w)` at death are symmetrically skipped.
 fn is_borrowed_stack_iface(body: &Body, dest: Option<LocalId>, rv: &RValue) -> bool {
     let Some(w) = dest else { return false };
-    let RValue::IfaceNew { on_stack: true, .. } = rv else { return false };
+    let RValue::IfaceNew { on_stack: true, unwrapped: false, .. } = rv else { return false };
     let d = &body.locals[w as usize];
     d.on_stack && d.borrowed && d.closed && d.borrows.is_some()
 }
@@ -1916,6 +1916,7 @@ fn mark_borrowed_stack_ifaces(body: &mut Body) {
                 RValue::IfaceNew {
                     value: Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)),
                     on_stack: true,
+                    unwrapped: false,
                     ..
                 },
             ) = &st.kind
@@ -3440,13 +3441,14 @@ mod tests {
                         value: Operand::Copy(Place::Local(x)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: true,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
             ),
             Stmt::new(
                 StmtKind::Eval(RValue::Call {
-                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: 0 },
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 1, slot: 0 },
                     args: vec![Operand::Const(Const::Int(0))],
                 }),
                 Span::default(),
@@ -3482,6 +3484,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(x)),
                         vtable: "vt.1.shape_0".into(),
                         on_stack: true,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),
@@ -3493,7 +3496,7 @@ mod tests {
             ),
             Stmt::new(
                 StmtKind::Eval(RValue::Call {
-                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: 0 },
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 1, slot: 0 },
                     args: vec![Operand::Const(Const::Int(0))],
                 }),
                 Span::default(),
@@ -3542,6 +3545,7 @@ mod tests {
                         value: Operand::Copy(Place::Local(x)),
                         vtable: "vt.2.iface_1".into(),
                         on_stack: false,
+                        unwrapped: false,
                     },
                 ),
                 Span::default(),

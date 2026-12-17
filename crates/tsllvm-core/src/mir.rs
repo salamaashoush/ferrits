@@ -51,6 +51,29 @@ pub struct WitnessTable {
     /// The layout this is a view of, written into the witness's header so
     /// a method reading `this` through another view can find its table.
     pub view: Option<u32>,
+    /// Whether `receiver` is stored directly as an unwrapped `TS_OBJ_PLAIN`
+    /// pointer behind `Ty::Iface` (no `TsIface` heap wrapper).
+    pub unwrapped: bool,
+}
+
+/// Whether `ty` stands directly behind `Ty::Iface` without a `TsIface` wrapper.
+///
+/// True when its runtime pointer is always `null` or a `TS_OBJ_PLAIN` object
+/// carrying its layout id in the 4-byte header word. Strips at most one
+/// `Ty::Opt`; never unwraps `Ty::Sum` (whose low 3 bits carry sum tags).
+pub fn is_unwrapped_iface_receiver(a: &crate::infer::Analysis, ty: &crate::ty::Ty) -> bool {
+    let inner = match ty {
+        crate::ty::Ty::Opt(inner, _) => inner.as_ref(),
+        other => other,
+    };
+    match inner {
+        crate::ty::Ty::Shape(_) => true,
+        crate::ty::Ty::Class(c) => {
+            a.classes.get(c.as_str()).is_some_and(|ci| ci.native.is_none())
+                && crate::infer::Infer::native_of(a, c.as_str()).is_none()
+        }
+        _ => false,
+    }
 }
 
 /// One arm of `ts.view.<shape>`: an object whose header carries this
@@ -2768,23 +2791,15 @@ pub fn reachable_bodies_cached(
                     }
                 }
             }
-            Callee::Bound { witness, slot } => {
+            Callee::Bound { view, slot, .. } => {
                 if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                     return;
                 }
-                let view = operand_ty_of(body, witness, input.global_tys, input.field_ty)
-                    .and_then(|t| match t.inner() { Ty::Iface(v) => Some(*v), _ => None });
-                if live_bound_slots.insert((view, *slot)) {
-                    if let Some(v) = view {
-                        if let Some(syms) = live_witnesses_by_view.get(&v) {
-                            for sym in syms {
-                                wake_witness_slot(sym, *slot, live, queue);
-                            }
-                        }
-                    } else {
-                        for sym in live_witness_syms {
-                            wake_witness_slot(sym, *slot, live, queue);
-                        }
+                if live_bound_slots.insert((Some(*view), *slot))
+                    && let Some(syms) = live_witnesses_by_view.get(view)
+                {
+                    for sym in syms {
+                        wake_witness_slot(sym, *slot, live, queue);
                     }
                 }
             }
@@ -3955,17 +3970,16 @@ pub fn compact_witness_slots<'a>(
         table.entries = new_entries;
         table.properties.clear();
     }
+    let _ = (global_tys, field_ty);
     for body in bodies.iter_mut() {
-        let locals = &body.locals;
         let remap_callee = |func: &mut Callee| {
-            let Callee::Bound { witness, slot } = func else { return };
+            let Callee::Bound { view, slot, .. } = func else { return };
             if *slot == WitnessTable::ALWAYS_NULL_SLOT {
                 return;
             }
-            let view = operand_ty_in_locals(locals, witness, global_tys, field_ty)
-                .and_then(|t| match t.inner() { Ty::Iface(v) => Some(*v), _ => None });
-            *slot = view
-                .and_then(|v| remap.get(&(v, *slot)).copied())
+            *slot = remap
+                .get(&(*view, *slot))
+                .copied()
                 .unwrap_or(WitnessTable::ALWAYS_NULL_SLOT);
         };
         for blk in &mut body.blocks {
@@ -4953,9 +4967,10 @@ pub enum RValue {
     /// out. Only valid where the tag has already said it is one.
     DescId(Operand),
     /// A witness over a value, as the pair `{ value, table }` behind a
-    /// pointer. The table is a module constant naming that value's type's
-    /// methods bound to it, and the release for what it carries.
-    IfaceNew { value: Operand, vtable: String, on_stack: bool },
+    /// pointer (or the bare `TS_OBJ_PLAIN` pointer directly when `unwrapped`).
+    /// The table is a module constant naming that value's type's methods bound
+    /// to it, and the release for what it carries.
+    IfaceNew { value: Operand, vtable: String, on_stack: bool, unwrapped: bool },
     /// The witness of a value through a view, chosen by the layout number
     /// in the value's header: what a method's `this` is, the object it was
     /// called on being any layout that has the members. `ts.view.<shape>`
@@ -5053,7 +5068,7 @@ pub enum Callee {
     /// structural type is. The value the witness carries goes in as the first
     /// argument, so the code behind the slot is the method already bound to
     /// it. See `Ty::Iface`.
-    Bound { witness: Operand, slot: u32 },
+    Bound { witness: Operand, view: u32, slot: u32 },
     /// A call through a closure whose function turned out to be known. The
     /// environment still comes out of the object, because the closure may have
     /// travelled through a local since it was built, but the call is direct and
@@ -5489,8 +5504,14 @@ impl std::fmt::Display for RValue {
             RValue::DescWord(value) => write!(f, "typeof {value}"),
             RValue::DescId(value) => write!(f, "descid {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
-            RValue::IfaceNew { value, vtable, on_stack } => {
-                let frame = if *on_stack { "frame " } else { "" };
+            RValue::IfaceNew { value, vtable, on_stack, unwrapped } => {
+                let frame = if *on_stack {
+                    "frame "
+                } else if *unwrapped {
+                    "unwrapped "
+                } else {
+                    ""
+                };
                 write!(f, "{frame}witness {value} : {vtable}")
             }
             RValue::ViewOf { value, view } => write!(f, "view {value} as object#{view}"),
