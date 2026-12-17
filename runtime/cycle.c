@@ -522,7 +522,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 4
+#define TS_RECLAIM_WINDOW 16
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
 __attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k) {
@@ -575,7 +575,8 @@ void tsi_cycle_free(TsCounted *h) {
     }
   }
   k->dead_roots++;
-  if (__builtin_expect(k->dead_roots >= 1024 && k->dead_roots * 2 >= n, 0)) {
+  if (__builtin_expect((n <= 2048 && k->dead_roots >= 128 && k->dead_roots * 2 >= n)
+                       || (k->dead_roots >= 1024 && k->dead_roots * 2 >= n), 0)) {
     sweep_dead_roots(k);
   }
 }

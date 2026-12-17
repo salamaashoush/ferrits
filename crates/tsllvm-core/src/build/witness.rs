@@ -1187,7 +1187,7 @@ impl<'a> Builder<'a> {
                 return;
             }
             let can_convert = match receiver.inner() {
-                Ty::Iface(_) | Ty::Unknown | Ty::Any => true,
+                Ty::Iface(_) | Ty::Unknown | Ty::Any | Ty::Fn(_) => true,
                 Ty::Shape(own) => self.reads_into(receiver.inner(), target) || self.may_hold_rest(*own),
                 Ty::Class(_) => self.reads_into(receiver.inner(), target),
                 Ty::Dict(_) => true,
@@ -1761,6 +1761,15 @@ impl<'a> Builder<'a> {
             Ty::Unknown | Ty::Any => {
                 self.unknown_member_write(&recv, key, value, self.span)?;
             }
+            Ty::Fn(_) => {
+                let call = self.rt_call(
+                    "ts_function_property_set",
+                    vec![recv, key, value, Operand::Const(Const::ElemOps(Ty::Unknown))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+            }
             _ => {}
         }
         self.terminate(Term::Return(None));
@@ -1926,6 +1935,14 @@ impl<'a> Builder<'a> {
                 let held = (*v).clone().opt();
                 let rv = b.dict_get(recv.clone(), key, &v, held.clone(), Repr::F64);
                 let (rv, ty, repr) = b.adapt_one(rv, held, &field.ty, field.repr);
+                Ok((b.materialise(rv, ty.clone(), repr), ty, repr))
+            })?;
+            return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
+        }
+        if matches!(receiver.inner(), Ty::Fn(_)) {
+            let built = self.shape_from(target, None, |b, field| {
+                let (rv, ty, _repr) = b.member_value(recv.clone(), receiver, &field.name, &field.ty)?;
+                let (rv, ty, repr) = b.adapt_one(rv, ty, &field.ty, field.repr);
                 Ok((b.materialise(rv, ty.clone(), repr), ty, repr))
             })?;
             return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
@@ -3593,15 +3610,7 @@ impl<'a> Builder<'a> {
 
         for sym in live_syms {
             let Some(view) = self.witnesses.get(&sym).and_then(|t| t.view) else { continue };
-            // Also materialize `vt.value` for live unwrapped `TS_OBJ_PLAIN` witness
-            // tables whenever the program has view unboxers so their concrete
-            // receivers (and descendants) enter `fresh_descs` before `ViewUnbox`
-            // builds its O(1) `DescId` LUT instead of being appended later by
-            // `emit.rs::ensure_iface_descs()` past `total_desc_len`.
-            let unwrapped_for_unbox =
-                self.witnesses[&sym].unwrapped && !self.view_unboxers.is_empty();
-            if (unwrapped_for_unbox
-                || live.erased_views_wildcard
+            if (live.erased_views_wildcard
                 || live.erased_views.contains(&view)
                 || self.erased_views.contains(&view))
                 && self.witnesses[&sym].value.is_none()

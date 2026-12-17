@@ -549,8 +549,12 @@ impl<'a> Builder<'a> {
         let mut dirty_bodies: Vec<usize> = Vec::new();
         type HelperStamp = (usize, usize, usize, usize, usize, usize);
         let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
-        let mut view_unbox_fresh_rebuilds: HashMap<usize, u8> = HashMap::default();
         let mut pure_cache = crate::mir::PureInitCache::default();
+        let mut seen_iface_desc_syms: HashSet<String> = HashSet::default();
+        let mut fn_prop_rt_bodies: HashSet<String> = HashSet::default();
+        let mut ordinary_fn_tys_by_body: HashMap<String, Vec<Ty>> = HashMap::default();
+        let mut synced_fn_prop_bodies: HashSet<String> = HashSet::default();
+        let mut live_has_fn_props_rt = false;
         let mut live_desc_order: Vec<i64> = Vec::new();
         let mut live_desc_seen: HashSet<i64> = HashSet::default();
         let mut live_shape_order: Vec<u32> = Vec::new();
@@ -567,26 +571,65 @@ impl<'a> Builder<'a> {
             if scanned_bodies < bodies.len() || !dirty_bodies.is_empty() {
                 let mut fresh_descs: std::collections::BTreeSet<Ty> =
                     std::collections::BTreeSet::new();
-                let mut scan_body = |b: &Body| {
+                let mut scan_body = |b: &Body, is_dirty: bool| {
+                    let bname = b.name.trim_start_matches('@').to_string();
+                    if is_dirty {
+                        ordinary_fn_tys_by_body.remove(&bname);
+                        synced_fn_prop_bodies.remove(&bname);
+                    }
+                    let mut body_fn_tys: Vec<Ty> = Vec::new();
+                    let mut body_has_fn_prop_rt = false;
                     for blk in &b.blocks {
                         for st in &blk.stmts {
-                            if let StmtKind::Assign(_, RValue::SumNew { desc: Some(t), .. })
-                            | StmtKind::Eval(RValue::SumNew { desc: Some(t), .. }) = &st.kind
+                            let rv = match &st.kind {
+                                StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                                _ => continue,
+                            };
+                            if let RValue::SumNew { desc: Some(t), .. } = rv
                                 && !desc_seen.contains(t)
                             {
                                 fresh_descs.insert(t.clone());
                             }
+                            if let RValue::Call { func: Callee::Runtime(rt), .. } = rv
+                                && rt.starts_with("ts_function_property_")
+                            {
+                                body_has_fn_prop_rt = true;
+                            }
+                            if matches!(
+                                rv,
+                                RValue::Closure {
+                                    function_kind: crate::ty::FunctionKind::Ordinary,
+                                    ..
+                                }
+                            ) && let StmtKind::Assign(Place::Local(local), _) = &st.kind
+                            {
+                                let fty = b.ty_of(*local);
+                                if !body_fn_tys.contains(fty) {
+                                    body_fn_tys.push(fty.clone());
+                                }
+                            }
                         }
+                        if let Term::Call { func: Callee::Runtime(rt), .. } = &blk.term
+                            && rt.starts_with("ts_function_property_")
+                        {
+                            body_has_fn_prop_rt = true;
+                        }
+                    }
+                    if body_has_fn_prop_rt {
+                        fn_prop_rt_bodies.insert(bname.clone());
+                    }
+                    if !body_fn_tys.is_empty() {
+                        ordinary_fn_tys_by_body.insert(bname, body_fn_tys);
                     }
                 };
                 for b in &bodies[scanned_bodies..] {
-                    scan_body(b);
+                    scan_body(b, false);
                 }
                 for idx in dirty_bodies.drain(..) {
                     if idx < scanned_bodies
                         && let Some(b) = bodies.get(idx)
                     {
-                        scan_body(b);
+                        scan_body(b, true);
                     }
                 }
                 scanned_bodies = bodies.len();
@@ -735,6 +778,114 @@ impl<'a> Builder<'a> {
                         );
                     }
                     continue;
+                }
+            }
+
+            // Register every descriptor that `emit.rs::ensure_iface_descs()` and
+            // `emit.rs::described_types()` (`ts_function_property_*` closures) will
+            // need for currently live witness tables and bodies directly into
+            // `self.fresh_descs` BEFORE `ViewUnbox` freezes `total_desc_len`, so
+            // live classes (like `ExitPrimitive$0`), widened shapes, and closures
+            // land inside the O(1) `DescId` switch instead of past `total_desc_len`.
+            {
+                let mut iface_fresh: std::collections::BTreeSet<Ty> =
+                    std::collections::BTreeSet::new();
+                if !self.views.is_empty() && !desc_seen.contains(&Ty::Undef) {
+                    iface_fresh.insert(Ty::Undef);
+                }
+                for (sym, table) in &self.witnesses {
+                    let bare = sym.trim_start_matches('@');
+                    if !live.bodies.contains(bare) || !seen_iface_desc_syms.insert(bare.to_string()) {
+                        continue;
+                    }
+                    if !table.unwrapped {
+                        let recv = match table.receiver.inner() {
+                            Ty::Any => Ty::Unknown,
+                            other => other.clone(),
+                        };
+                        if !matches!(recv, Ty::Iface(_)) && !desc_seen.contains(&recv) {
+                            iface_fresh.insert(recv);
+                        }
+                        continue;
+                    }
+                    match table.receiver.inner() {
+                        Ty::Class(base) => {
+                            let non_native = self
+                                .a
+                                .classes
+                                .get(base.as_str())
+                                .is_some_and(|ci| ci.native.is_none())
+                                && crate::infer::Infer::native_of(self.a, base.as_str()).is_none();
+                            if non_native {
+                                let cty = Ty::Class(base.clone());
+                                if !desc_seen.contains(&cty) {
+                                    iface_fresh.insert(cty);
+                                }
+                            }
+                        }
+                        Ty::Shape(s) => {
+                            let mut stack = vec![*s];
+                            let mut seen_s: HashSet<u32> = HashSet::default();
+                            while let Some(cur) = stack.pop() {
+                                if !seen_s.insert(cur) {
+                                    continue;
+                                }
+                                let sty = Ty::Shape(cur);
+                                if !desc_seen.contains(&sty) {
+                                    iface_fresh.insert(sty);
+                                }
+                                if let Some(ws) = self.a.widened.get(&cur) {
+                                    stack.extend(ws.iter().copied());
+                                }
+                            }
+                        }
+                        Ty::Fn(_) => {
+                            let fty = table.receiver.inner().clone();
+                            if !desc_seen.contains(&fty) {
+                                iface_fresh.insert(fty);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !live_has_fn_props_rt
+                    && fn_prop_rt_bodies.iter().any(|n| live.bodies.contains(n))
+                {
+                    live_has_fn_props_rt = true;
+                }
+                if live_has_fn_props_rt {
+                    for bname in &live.bodies {
+                        if let Some(tys) = ordinary_fn_tys_by_body.get(bname)
+                            && synced_fn_prop_bodies.insert(bname.clone())
+                        {
+                            for ty in tys {
+                                if !desc_seen.contains(ty) {
+                                    iface_fresh.insert(ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !iface_fresh.is_empty() {
+                    for ty in
+                        crate::infer::with_descendants(self.a, iface_fresh.into_iter().collect())
+                    {
+                        if desc_seen.insert(ty.clone()) {
+                            let id = desc_list.len() as i64;
+                            desc_ids.insert(ty.clone(), id);
+                            if let Ty::Class(c) = &ty {
+                                desc_classes.insert(id, c.clone());
+                                if class_roots.contains(c) {
+                                    desc_roots.insert(id);
+                                }
+                            } else if root_tys.contains(&ty) {
+                                desc_roots.insert(id);
+                            }
+                            desc_list.push(ty.clone());
+                            self.fresh_desc_index.insert(ty.clone(), id);
+                            self.fresh_descs.push(ty);
+                        }
+                    }
                 }
             }
 
@@ -1009,21 +1160,20 @@ impl<'a> Builder<'a> {
                 for (h, idx, prev_lens) in &mut materialized_helpers {
                     let mut next_stamp = filter_lens;
                     let needs_rebuild = if !has_filter {
-                        if let DeferredHelper::ViewUnbox { of, .. } = &*h {
+                        if let DeferredHelper::ViewUnbox { of, shape, .. } = &*h {
                             let has_desc = matches!(of.inner(), Ty::Unknown | Ty::Any)
                                 || self
                                     .a
                                     .tagged_members(of.inner())
                                     .is_some_and(|ms| ms.contains(&Ty::Described));
-                            if has_desc
+                            let by_name = self.a.shapes[*shape as usize].index_value.is_none();
+                            has_desc
                                 && prev_lens.5 < filter_lens.5
-                                && *view_unbox_fresh_rebuilds.get(idx).unwrap_or(&0) < 2
-                            {
-                                *view_unbox_fresh_rebuilds.entry(*idx).or_insert(0) += 1;
-                                true
-                            } else {
-                                false
-                            }
+                                && self.fresh_descs[prev_lens.5..filter_lens.5].iter().any(|t| {
+                                    self.view_unbox_delta_may_admit(t, *shape)
+                                        || (by_name
+                                            && matches!(t, Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_)))
+                                })
                         } else {
                             false
                         }
@@ -1064,14 +1214,25 @@ impl<'a> Builder<'a> {
                                                 .get(id as usize)
                                                 .is_some_and(|t| self.view_unbox_delta_may_admit(t, *shape))
                                         })));
+                            let by_name = self.a.shapes[*shape as usize].index_value.is_none();
                             let fresh_delta = !live_delta
                                 && has_desc
                                 && prev_lens.5 < filter_lens.5
-                                && *view_unbox_fresh_rebuilds.get(idx).unwrap_or(&0) < 2;
-                            if fresh_delta {
-                                *view_unbox_fresh_rebuilds.entry(*idx).or_insert(0) += 1;
-                            }
-                            live_delta || fresh_delta
+                                && self.fresh_descs[prev_lens.5..filter_lens.5].iter().any(|t| {
+                                    self.view_unbox_delta_may_admit(t, *shape)
+                                        || (by_name
+                                            && matches!(t, Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_)))
+                                });
+                            let class_delta = !live_delta
+                                && !fresh_delta
+                                && has_desc
+                                && prev_lens.2 < filter_lens.2
+                                && live_class_order[prev_lens.2..].iter().any(|c| {
+                                    let cty = Ty::Class(c.clone());
+                                    self.known_desc_id(&cty).is_some()
+                                        && self.view_unbox_delta_may_admit(&cty, *shape)
+                                });
+                            live_delta || fresh_delta || class_delta
                         }
                         DeferredHelper::UnknownAsSum { sum, .. } => {
                             let members = &self.a.sums[*sum as usize].members;

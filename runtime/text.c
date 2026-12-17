@@ -1034,8 +1034,12 @@ __attribute__((noinline)) static int32_t str_eq_bytes(TsString *a, TsString *b) 
   // spells. Asked only once the lengths agree, so a comparison that already
   // differs pays nothing for it.
   if ((a->pad_ | b->pad_) & TS_STR_OBJECT) return 0;
-  const char *x = ts_str_flatten(a);
-  return tsi_bytes_eq(x, ts_str_flatten(b), (size_t)a->len);
+  const size_t n = (size_t)a->len;
+  if (n == 0) return 1;
+  const char *x = tsi_bytes(a);
+  const char *y = tsi_bytes(b);
+  if (x[0] != y[0]) return 0;
+  return tsi_bytes_eq(x, y, n);
 }
 
 // Against a literal, which is most comparisons, the length is a constant once
@@ -1048,7 +1052,12 @@ int32_t ts_str_eq(TsString *a, TsString *b) {
   // not written: reading its length instead was a read through null.
   if (a == b) return 1;
   if (!a || !b) return 0;
-  if (a->len != b->len) return 0;
+  const int64_t len = a->len;
+  if (len != b->len) return 0;
+  if (len == 0) return ((a->pad_ | b->pad_) & TS_STR_OBJECT) == 0;
+  const char *x = a->data;
+  const char *y = b->data;
+  if (x && y && x[0] != y[0]) return 0;
   return str_eq_bytes(a, b);
 }
 

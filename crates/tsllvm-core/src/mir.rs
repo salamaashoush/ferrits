@@ -59,15 +59,16 @@ pub struct WitnessTable {
 /// Whether `ty` stands directly behind `Ty::Iface` without a `TsIface` wrapper.
 ///
 /// True when its runtime pointer is always `null` or a `TS_OBJ_PLAIN` object
-/// carrying its layout id in the 4-byte header word. Strips at most one
-/// `Ty::Opt`; never unwraps `Ty::Sum` (whose low 3 bits carry sum tags).
+/// carrying its layout id in the 4-byte header word (including `Ty::Fn(_)`
+/// closures carrying `closure_inline_lid` and `sig_desc >= 0`). Strips at most
+/// one `Ty::Opt`; never unwraps `Ty::Sum` (whose low 3 bits carry sum tags).
 pub fn is_unwrapped_iface_receiver(a: &crate::infer::Analysis, ty: &crate::ty::Ty) -> bool {
     let inner = match ty {
         crate::ty::Ty::Opt(inner, _) => inner.as_ref(),
         other => other,
     };
     match inner {
-        crate::ty::Ty::Shape(_) => true,
+        crate::ty::Ty::Shape(_) | crate::ty::Ty::Fn(_) => true,
         crate::ty::Ty::Class(c) => {
             a.classes.get(c.as_str()).is_some_and(|ci| ci.native.is_none())
                 && crate::infer::Infer::native_of(a, c.as_str()).is_none()
@@ -3442,6 +3443,12 @@ pub fn reachable_bodies_cached(
             if let Some(table) = input.witnesses.get(name.as_str()) {
                 live_witness_syms.push(name.clone());
                 if let Some(v) = table.view {
+                    if matches!(table.receiver.inner(), Ty::Fn(sig) if sig.any) {
+                        let unk = format!("vt.{v}.unknown");
+                        if input.witnesses.contains_key(&unk) {
+                            push_sym(unk, &mut live, &mut queue);
+                        }
+                    }
                     let first = !live_witnesses_by_view.contains_key(&v);
                     live_witnesses_by_view.entry(v).or_default().push(name.clone());
                     if first {

@@ -3872,6 +3872,8 @@ impl<'a> Builder<'a> {
         // its surface, and an index signature has no name to read under.
         let boxed = self.fresh();
         let mut any_boxed = false;
+        let fn_ok = self.fresh();
+        let mut any_fn_ok = false;
         let by_name = self.a.shapes[shape as usize].index_value.is_none();
         let mut non_desc_sources = Vec::new();
         let mut desc_sources = Vec::new();
@@ -3909,6 +3911,14 @@ impl<'a> Builder<'a> {
                         && sig.properties.is_none()
                         && crate::infer::class_constructed(sig).is_none()
             )
+        };
+        let fn_has_non_value_statics = |sig: &crate::ty::FnTy| -> bool {
+            crate::infer::class_constructed(sig).is_some_and(|c| {
+                self.a
+                    .classes
+                    .get(&c)
+                    .is_some_and(|ci| !ci.statics.is_empty() && !self.a.statics_on_value(&c))
+            })
         };
         let has_required = self.a.shapes[shape as usize]
             .fields
@@ -4098,15 +4108,36 @@ impl<'a> Builder<'a> {
                         switch_matches.push((id_val, sidx));
                     }
                 }
+                if let Some(live_classes) = &self.live_classes_filter {
+                    for c in live_classes {
+                        let cty = Ty::Class(c.clone());
+                        let Some(id_val) = self.known_desc_id(&cty) else {
+                            continue;
+                        };
+                        if matched_ids.contains(&id_val) {
+                            continue;
+                        }
+                        if let Some(sidx) = match_desc_source(&cty) {
+                            matched_ids.insert(id_val);
+                            switch_matches.push((id_val, sidx));
+                        }
+                    }
+                }
                 switch_matches.sort_unstable_by_key(|(id_val, _)| *id_val);
             }
             for (id_val, sidx) in switch_matches {
                 seen_ids.insert(id_val);
                 let source = &desc_sources[sidx];
                 if route_to_boxed(source) {
-                    any_boxed = true;
-                    source_blocks[sidx] = Some(boxed);
-                    arms.push((Const::Int(id_val), boxed));
+                    if is_plain_fn(source) {
+                        any_fn_ok = true;
+                        source_blocks[sidx] = Some(fn_ok);
+                        arms.push((Const::Int(id_val), fn_ok));
+                    } else {
+                        any_boxed = true;
+                        source_blocks[sidx] = Some(boxed);
+                        arms.push((Const::Int(id_val), boxed));
+                    }
                 } else {
                     let arm_bb = *source_blocks[sidx].get_or_insert_with(|| {
                         let b = self.fresh();
@@ -4117,15 +4148,19 @@ impl<'a> Builder<'a> {
                 }
             }
             // A function carrying dynamic properties or a custom prototype (e.g.
-            // `Object.setPrototypeOf(KeyClass, ServiceProto)` in Effect's
+            // `Scale`, `Object.setPrototypeOf(KeyClass, ServiceProto)` in Effect's
             // `Context.Service` / `Context.Reference`) stands behind any by-name
-            // view through the shared `boxed` (`vt.<shape>.unknown`) table, while
-            // plain functions with no property bag continue to trap below.
-            // Dispatch all known `Ty::Fn` descriptors directly in the O(1)
-            // `DescId` switch to one shared `fn_props_bb`.
+            // view as an unwrapped `TsClosureRef *` (`fn_ok`, 0 heap allocs),
+            // while class constructors with non-value static globals still route
+            // through `boxed` (`vt.<shape>.unknown`) so `.slot.*` reads static
+            // globals accurately. Plain functions with no property bag continue
+            // to trap below. Dispatch all known `Ty::Fn` descriptors directly in
+            // the O(1) `DescId` switch.
+            let mut fn_ctor_props_bb: Option<BlockId> = None;
             let fn_props_bb = if allow_fn_props {
                 let bb = self.fresh();
-                any_boxed = true;
+                any_fn_ok = true;
+                let mut ctor_ids: Vec<i64> = Vec::new();
                 for (i, dty) in self
                     .described_ids_slice()
                     .iter()
@@ -4133,8 +4168,22 @@ impl<'a> Builder<'a> {
                     .enumerate()
                 {
                     let id_val = i as i64;
-                    if matches!(dty, Ty::Fn(_)) && seen_ids.insert(id_val) {
-                        arms.push((Const::Int(id_val), bb));
+                    if let Ty::Fn(sig) = dty
+                        && seen_ids.insert(id_val)
+                    {
+                        if fn_has_non_value_statics(sig) {
+                            ctor_ids.push(id_val);
+                        } else {
+                            arms.push((Const::Int(id_val), bb));
+                        }
+                    }
+                }
+                if !ctor_ids.is_empty() {
+                    any_boxed = true;
+                    let ctor_bb = self.fresh();
+                    fn_ctor_props_bb = Some(ctor_bb);
+                    for id_val in ctor_ids {
+                        arms.push((Const::Int(id_val), ctor_bb));
                     }
                 }
                 Some(bb)
@@ -4164,7 +4213,15 @@ impl<'a> Builder<'a> {
                 .enumerate()
                 .filter_map(|(sidx, source)| {
                     if matches!(source, Ty::Class(_)) {
-                        Some(source)
+                        // Once `source` itself has a `known_desc_id`, `with_descendants`
+                        // guarantees `source` and every subclass of `source` already
+                        // occupy ids `< total_desc_len`, so `id >= total_desc_len` in
+                        // `fresh_bb` can never match `DescAsk::Class(source)`.
+                        if self.known_desc_id(&source).is_some() {
+                            None
+                        } else {
+                            Some(source)
+                        }
                     } else if source_blocks[sidx].is_some() || self.known_desc_id(&source).is_some() {
                         None
                     } else {
@@ -4208,6 +4265,22 @@ impl<'a> Builder<'a> {
                 };
                 let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
                 let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: has_props, then: fn_ok, else_: fail_bb });
+            }
+            if let Some(ctor_bb) = fn_ctor_props_bb {
+                self.start(ctor_bb);
+                let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+                let raw_rv = RValue::SumGet {
+                    value: value.clone(),
+                    ty: fn_ty.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                };
+                let raw_fn = match value.local() {
+                    Some(vl) => self.borrow_temp(raw_rv, fn_ty, Repr::F64, vl),
+                    None => self.into_temp(raw_rv, fn_ty, Repr::F64),
+                };
+                let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
+                let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
                 self.terminate(Term::If { cond: has_props, then: boxed, else_: fail_bb });
             }
             if needs_fresh {
@@ -4228,8 +4301,13 @@ impl<'a> Builder<'a> {
                     let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
                     let next = self.fresh();
                     if route_to_boxed(&source) {
-                        any_boxed = true;
-                        self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                        if is_plain_fn(&source) {
+                            any_fn_ok = true;
+                            self.terminate(Term::If { cond: is, then: fn_ok, else_: next });
+                        } else {
+                            any_boxed = true;
+                            self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                        }
                         self.start(next);
                         continue;
                     }
@@ -4282,8 +4360,13 @@ impl<'a> Builder<'a> {
                 let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int);
                 let next = self.fresh();
                 if route_to_boxed(&source) {
-                    any_boxed = true;
-                    self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                    if is_plain_fn(&source) {
+                        any_fn_ok = true;
+                        self.terminate(Term::If { cond: is, then: fn_ok, else_: next });
+                    } else {
+                        any_boxed = true;
+                        self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                    }
                     self.start(next);
                     continue;
                 }
@@ -4373,6 +4456,30 @@ impl<'a> Builder<'a> {
             let (rv, t, r) = self.convert(RValue::Use(value.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
             let cell = self.materialise(rv, t, r);
             let (rv, _, _) = self.witness(RValue::Use(cell), Ty::Unknown, Repr::F64, shape, &want, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        } else {
+            self.terminate(Term::Unreachable);
+        }
+        self.start(fn_ok);
+        if any_fn_ok {
+            // Keep `vt.<shape>.unknown` registered (and live via `mir.rs`) so
+            // `Callee::Bound`'s `closure_inline_lid` default arm can forward any
+            // runtime `sig_desc` (such as `Scale`) to `vt.<shape>.unknown` while
+            // returning the unwrapped `TsClosureRef *` with zero heap allocation.
+            let unk_vt = format!("vt.{shape}.unknown");
+            self.ensure_witness_table(&unk_vt, &Ty::Unknown, shape);
+            let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+            let owned_fn = self.into_temp(
+                RValue::SumGet {
+                    value: value.clone(),
+                    ty: fn_ty.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                },
+                fn_ty.clone(),
+                Repr::F64,
+            );
+            let (rv, _, _) = self.witness(RValue::Use(owned_fn), fn_ty, Repr::F64, shape, &want, repr);
             self.emit(StmtKind::Assign(Place::Local(out), rv));
             self.terminate(Term::Goto(join));
         } else {
