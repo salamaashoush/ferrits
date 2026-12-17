@@ -3872,6 +3872,17 @@ uint64_t ts_gen_value(TsGen *g) {
   return g->value;
 }
 
+// Transfer ownership of the last yielded or returned value directly out of
+// `g`, avoiding a dup/drop pair across consecutive generator turns. Zeroing
+// `g->value` makes the subsequent `gen_release_value` in `ts_gen_next` or
+// `ts_gen_drop` skip calling `g->value_ops->drop` (`gen_release_bits` is a
+// no-op when `*bits == 0`).
+uint64_t ts_gen_take_value(TsGen *g) {
+  uint64_t v = g->value;
+  g->value = 0;
+  return v;
+}
+
 const TsElemOps *ts_gen_value_ops(const TsGen *g) {
   return g->value_ops;
 }

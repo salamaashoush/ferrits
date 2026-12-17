@@ -504,67 +504,474 @@ fn is_non_invoking_rt(name: &str, contents: Contents) -> bool {
         && !name.contains("spawn")
 }
 
-/// If every reachable return of `body` produces a closure with the exact same
-/// bare code function symbol (`Static | Fresh | Adapter` or `Member`), returns
-/// that symbol.
-fn unique_returned_closure(body: &Body) -> Option<String> {
-    if body.blocks.is_empty()
-        || body.is_async
-        || body.is_generator
-        || body.returns_bits
+fn body_closure_abi(body: &Body) -> Option<ClosureAbi> {
+    if body.env_shape.is_none()
         || body.coroutine.is_some()
+        || body.is_entry
+        || body.is_worker
+        || body.is_teardown
+        || body.returns_bits
     {
         return None;
     }
-    let defs = BodyDefInfo::compute(body);
-    let rpo = body.rpo();
-    let mut found: Option<&str> = None;
-    for &bb in &rpo {
-        match &body.blocks[bb as usize].term {
-            Term::Return(None) => return None,
-            Term::Return(Some(op)) => {
-                let resolved = defs.resolve_copy(body, op.clone());
-                let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = resolved
-                else {
-                    return None;
-                };
-                if defs.def_count[l as usize] != 1 {
-                    return None;
-                }
-                let (dbb, dsi) = defs.def_stmt[l as usize]?;
-                let func = match &body.blocks[dbb as usize].stmts[dsi].kind {
-                    StmtKind::Assign(
-                        Place::Local(_),
-                        RValue::Closure {
-                            func,
-                            kind: ClosureKind::Static | ClosureKind::Fresh | ClosureKind::Adapter,
-                            ..
+    let mut params: Vec<&'static str> = body
+        .params
+        .iter()
+        .map(|&p| {
+            let d = &body.locals[p as usize];
+            if p == 0 {
+                "ptr"
+            } else if body.argc == Some(p) {
+                "i64"
+            } else if d.ty.is_num() {
+                "double"
+            } else if d.boxed || d.cell || d.ty == Ty::Void {
+                "ptr"
+            } else {
+                d.ty.ll_repr(body.repr_of(p))
+            }
+        })
+        .collect();
+    if body.argc.is_none() {
+        params.push("i64");
+    }
+    let ret = if body.ret.0.is_num() {
+        "double"
+    } else {
+        body.ret.0.ll_ret_repr(body.ret.1)
+    };
+    Some(ClosureAbi { params, ret })
+}
+
+struct InitDefs<'a> {
+    stmt_defs: Vec<u32>,
+    stmt_loc: Vec<Option<(BlockId, usize)>>,
+    term_defs: Vec<u32>,
+    term_callee: Vec<Option<&'a Callee>>,
+}
+
+impl<'a> InitDefs<'a> {
+    fn compute(body: &'a Body) -> Self {
+        let n = body.locals.len();
+        let mut is_param = vec![false; n];
+        let mut stmt_defs = vec![0u32; n];
+        let mut stmt_loc: Vec<Option<(BlockId, usize)>> = vec![None; n];
+        let mut term_defs = vec![0u32; n];
+        let mut term_callee: Vec<Option<&'a Callee>> = vec![None; n];
+        let mut term_bb: Vec<Option<BlockId>> = vec![None; n];
+        let mut entry_undef = vec![false; n];
+        let mut real_stmt_defs = vec![0u32; n];
+        let mut real_stmt_loc: Vec<Option<(BlockId, usize)>> = vec![None; n];
+
+        for &p in &body.params {
+            if (p as usize) < n {
+                is_param[p as usize] = true;
+                stmt_defs[p as usize] = 1;
+                real_stmt_defs[p as usize] = 1;
+            }
+        }
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let bb = bi as BlockId;
+            for (si, st) in blk.stmts.iter().enumerate() {
+                if let Some(w) = crate::mir::statement_effects(&st.kind).1 {
+                    let wi = w as usize;
+                    if wi < n {
+                        stmt_defs[wi] = stmt_defs[wi].saturating_add(1);
+                        if stmt_defs[wi] == 1 {
+                            stmt_loc[wi] = Some((bb, si));
+                        } else {
+                            stmt_loc[wi] = None;
                         }
-                        | RValue::Member { func, .. },
-                    ) => func.trim_start_matches('@'),
-                    _ => return None,
-                };
-                match found {
-                    None => found = Some(func),
-                    Some(prev) if prev != func => return None,
-                    Some(_) => {}
+                        let is_entry_undef = bb == 0
+                            && matches!(
+                                &st.kind,
+                                StmtKind::Assign(
+                                    Place::Local(_),
+                                    RValue::Use(Operand::Const(Const::Undef))
+                                )
+                            );
+                        if is_entry_undef {
+                            entry_undef[wi] = true;
+                        } else {
+                            real_stmt_defs[wi] = real_stmt_defs[wi].saturating_add(1);
+                            if real_stmt_defs[wi] == 1 {
+                                real_stmt_loc[wi] = Some((bb, si));
+                            } else {
+                                real_stmt_loc[wi] = None;
+                            }
+                        }
+                    }
                 }
             }
-            _ => {}
+            if let Some(w) = crate::mir::terminator_writes(&blk.term) {
+                let wi = w as usize;
+                if wi < n {
+                    term_defs[wi] = term_defs[wi].saturating_add(1);
+                    if term_defs[wi] == 1
+                        && let Term::Call { func, .. } = &blk.term
+                    {
+                        term_callee[wi] = Some(func);
+                        term_bb[wi] = Some(bb);
+                    } else {
+                        term_callee[wi] = None;
+                        term_bb[wi] = None;
+                    }
+                }
+            }
+        }
+
+        // Ignore `bb0: _l = undefined` entry initialisers whenever `_l` has a
+        // single real definition (stmt or term) that strictly dominates every
+        // reachable read.
+        let mut need_dom = false;
+        for l in 0..n {
+            if !is_param[l]
+                && entry_undef[l]
+                && ((real_stmt_defs[l] == 1 && term_defs[l] == 0 && real_stmt_loc[l].is_some())
+                    || (real_stmt_defs[l] == 0 && term_defs[l] == 1 && term_bb[l].is_some()))
+            {
+                need_dom = true;
+                break;
+            }
+        }
+        if need_dom {
+            let idom = crate::mir::immediate_dominators(body);
+            let mut dom_ok = vec![true; n];
+            for (bi, blk) in body.blocks.iter().enumerate() {
+                let bb = bi as BlockId;
+                if bb != 0 && idom.get(bi).copied().flatten().is_none() {
+                    continue;
+                }
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    for r in crate::mir::statement_effects(&st.kind).0 {
+                        let ri = r as usize;
+                        if ri >= n || !entry_undef[ri] || !dom_ok[ri] {
+                            continue;
+                        }
+                        if real_stmt_defs[ri] == 1
+                            && term_defs[ri] == 0
+                            && let Some((dbb, dsi)) = real_stmt_loc[ri]
+                        {
+                            let ok = if dbb == bb {
+                                dsi < si
+                            } else {
+                                crate::mir::dominates(&idom, dbb, bb)
+                            };
+                            if !ok {
+                                dom_ok[ri] = false;
+                            }
+                        } else if real_stmt_defs[ri] == 0
+                            && term_defs[ri] == 1
+                            && let Some(dbb) = term_bb[ri]
+                            && (dbb == bb || !crate::mir::dominates(&idom, dbb, bb))
+                        {
+                            dom_ok[ri] = false;
+                        }
+                    }
+                }
+                for r in crate::mir::terminator_reads(&blk.term) {
+                    let ri = r as usize;
+                    if ri >= n || !entry_undef[ri] || !dom_ok[ri] {
+                        continue;
+                    }
+                    if real_stmt_defs[ri] == 1
+                        && term_defs[ri] == 0
+                        && let Some((dbb, _)) = real_stmt_loc[ri]
+                    {
+                        if dbb != bb && !crate::mir::dominates(&idom, dbb, bb) {
+                            dom_ok[ri] = false;
+                        }
+                    } else if real_stmt_defs[ri] == 0
+                        && term_defs[ri] == 1
+                        && let Some(dbb) = term_bb[ri]
+                        && (dbb == bb || !crate::mir::dominates(&idom, dbb, bb))
+                    {
+                        dom_ok[ri] = false;
+                    }
+                }
+            }
+            for l in 0..n {
+                if !is_param[l] && entry_undef[l] && dom_ok[l] {
+                    if real_stmt_defs[l] == 1 && term_defs[l] == 0 && real_stmt_loc[l].is_some() {
+                        stmt_defs[l] = 1;
+                        stmt_loc[l] = real_stmt_loc[l];
+                    } else if real_stmt_defs[l] == 0 && term_defs[l] == 1 {
+                        stmt_defs[l] = 0;
+                        stmt_loc[l] = None;
+                    }
+                }
+            }
+        }
+
+        Self { stmt_defs, stmt_loc, term_defs, term_callee }
+    }
+
+    fn resolve_copy(&self, body: &Body, mut op: Operand) -> Operand {
+        for _ in 0..16 {
+            let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = op else {
+                break;
+            };
+            let li = l as usize;
+            if li >= self.stmt_defs.len() || self.stmt_defs[li] != 1 || self.term_defs[li] != 0 {
+                break;
+            }
+            let Some((b, i)) = self.stmt_loc[li] else { break };
+            match &body.blocks[b as usize].stmts[i].kind {
+                StmtKind::Assign(Place::Local(_), RValue::Use(inner)) => op = inner.clone(),
+                StmtKind::Assign(Place::Local(_), RValue::Load(Place::Local(src))) => {
+                    op = Operand::Copy(Place::Local(*src));
+                }
+                _ => break,
+            }
+        }
+        op
+    }
+}
+
+fn body_uses_env_param(body: &Body) -> bool {
+    body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::Assign(
+                    _,
+                    RValue::Load(Place::Field { base: 0, owner: FieldOwner::Env(_), .. })
+                )
+            )
+        })
+    })
+}
+
+/// Returns `true` if `body` is a pass-through `ts.bind.*` thunk with no bound
+/// `this` and no partial arguments (`env.len() == 1`, `partial == 0`), which
+/// simply loads `env[0]` and forwards all parameters and `argc` unchanged.
+fn is_passthrough_bind_body(body: &Body, envs: &[Vec<EnvSlot>]) -> bool {
+    let bare = body.name.trim_start_matches('@');
+    if !bare.starts_with("ts.bind.") || body.blocks.len() != 1 || body.is_async || body.is_generator
+    {
+        return false;
+    }
+    let Some(env_shape) = body.env_shape else {
+        return false;
+    };
+    if envs.get(env_shape as usize).is_none_or(|s| s.len() != 1 || s[0].cell) {
+        return false;
+    }
+    if body.params.len() < 2
+        || body.params[0] != 0
+        || body.argc != body.params.last().copied()
+    {
+        return false;
+    }
+    let argc_p = body.params[body.params.len() - 1];
+    let user_params = &body.params[1..body.params.len() - 1];
+    let defs = InitDefs::compute(body);
+    let blk = &body.blocks[0];
+
+    let mut env0_local: Option<LocalId> = None;
+    let mut call_found: Option<(&Operand, &[Operand], Option<LocalId>)> = None;
+    for st in &blk.stmts {
+        match &st.kind {
+            StmtKind::Assign(
+                Place::Local(l),
+                RValue::Load(Place::Field { base: 0, index: 0, owner: FieldOwner::Env(es) }),
+            ) if *es == env_shape => {
+                env0_local = Some(*l);
+            }
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Binary(BinOp::Add, lhs, Operand::Const(Const::Int(0))),
+            ) if defs.resolve_copy(body, lhs.clone()).local() == Some(argc_p) => {}
+            StmtKind::Assign(Place::Local(_), RValue::Use(_))
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_) => {}
+            StmtKind::Assign(Place::Local(dst), RValue::Call { func: Callee::Closure(op), args }) => {
+                if call_found.is_some() {
+                    return false;
+                }
+                call_found = Some((op, args.as_slice(), Some(*dst)));
+            }
+            StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
+                if call_found.is_some() {
+                    return false;
+                }
+                call_found = Some((op, args.as_slice(), None));
+            }
+            _ => return false,
         }
     }
-    found.map(str::to_string)
+    let Some(env0_l) = env0_local else {
+        return false;
+    };
+    let Some((callee_op, call_args, call_dest)) = call_found else {
+        return false;
+    };
+    if defs.resolve_copy(body, callee_op.clone()).local() != Some(env0_l) {
+        return false;
+    }
+    if call_args.len() != user_params.len() + 1 {
+        return false;
+    }
+    for (arg, &up) in call_args[..user_params.len()].iter().zip(user_params) {
+        if defs.resolve_copy(body, arg.clone()).local() != Some(up) {
+            return false;
+        }
+    }
+    let last_arg = defs.resolve_copy(body, call_args[user_params.len()].clone());
+    let argc_ok = match last_arg {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) if l == argc_p => true,
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            let li = l as usize;
+            li < defs.stmt_defs.len()
+                && defs.stmt_defs[li] == 1
+                && defs.term_defs[li] == 0
+                && defs.stmt_loc[li].is_some_and(|(b, i)| {
+                    matches!(
+                        &body.blocks[b as usize].stmts[i].kind,
+                        StmtKind::Assign(
+                            Place::Local(_),
+                            RValue::Binary(BinOp::Add, lhs, Operand::Const(Const::Int(0)))
+                        ) if defs.resolve_copy(body, lhs.clone()).local() == Some(argc_p)
+                    )
+                })
+        }
+        _ => false,
+    };
+    if !argc_ok {
+        return false;
+    }
+    match (&blk.term, call_dest) {
+        (Term::Return(None), None) => true,
+        (Term::Return(Some(ret_op)), Some(dest_l)) => {
+            defs.resolve_copy(body, ret_op.clone()).local() == Some(dest_l)
+        }
+        _ => false,
+    }
+}
+
+/// If every reachable return of `body` produces a closure with the exact same
+/// bare code function symbol (`Static | Fresh | Adapter` or `Member`), or calls
+/// a single-closure factory returning that symbol, returns that symbol.
+fn unique_returned_closure_rec(
+    bodies: &[Body],
+    by_name: &HashMap<&str, u32>,
+    bid: u32,
+    depth: u8,
+    cache: &mut HashMap<u32, Option<String>>,
+    visiting: &mut HashSet<u32>,
+) -> Option<String> {
+    if let Some(cached) = cache.get(&bid) {
+        return cached.clone();
+    }
+    if depth >= 4 || !visiting.insert(bid) {
+        return None;
+    }
+    let body = &bodies[bid as usize];
+    let res = (|| {
+        if body.blocks.is_empty()
+            || body.is_async
+            || body.is_generator
+            || body.returns_bits
+            || body.coroutine.is_some()
+        {
+            return None;
+        }
+        let defs = InitDefs::compute(body);
+        let rpo = body.rpo();
+        let mut found: Option<String> = None;
+        for &bb in &rpo {
+            match &body.blocks[bb as usize].term {
+                Term::Return(None) => return None,
+                Term::Return(Some(op)) => {
+                    let resolved = defs.resolve_copy(body, op.clone());
+                    let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) =
+                        resolved
+                    else {
+                        return None;
+                    };
+                    let li = l as usize;
+                    let func = if li < defs.stmt_defs.len()
+                        && defs.stmt_defs[li] == 1
+                        && defs.term_defs[li] == 0
+                        && let Some((dbb, dsi)) = defs.stmt_loc[li]
+                    {
+                        match &body.blocks[dbb as usize].stmts[dsi].kind {
+                            StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Closure {
+                                    func,
+                                    kind:
+                                        ClosureKind::Static
+                                        | ClosureKind::Fresh
+                                        | ClosureKind::Adapter,
+                                    ..
+                                }
+                                | RValue::Member { func, .. },
+                            ) => func.trim_start_matches('@').to_string(),
+                            StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Call {
+                                    func: Callee::Static(c) | Callee::Lambda { func: c, .. },
+                                    ..
+                                },
+                            ) => {
+                                let &cid = by_name.get(c.trim_start_matches('@'))?;
+                                unique_returned_closure_rec(
+                                    bodies,
+                                    by_name,
+                                    cid,
+                                    depth + 1,
+                                    cache,
+                                    visiting,
+                                )?
+                            }
+                            _ => return None,
+                        }
+                    } else if li < defs.stmt_defs.len()
+                        && defs.stmt_defs[li] == 0
+                        && defs.term_defs[li] == 1
+                        && let Some(Callee::Static(c) | Callee::Lambda { func: c, .. }) =
+                            defs.term_callee[li]
+                    {
+                        let &cid = by_name.get(c.trim_start_matches('@'))?;
+                        unique_returned_closure_rec(
+                            bodies,
+                            by_name,
+                            cid,
+                            depth + 1,
+                            cache,
+                            visiting,
+                        )?
+                    } else {
+                        return None;
+                    };
+                    match &found {
+                        None => found = Some(func),
+                        Some(prev) if prev != &func => return None,
+                        Some(_) => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    })();
+    visiting.remove(&bid);
+    cache.insert(bid, res.clone());
+    res
 }
 
 /// Maps every single-write module global initialized during module/entry init
 /// to a known closure (`Static`, `Fresh`, `Adapter`, `Member`, or single-closure
 /// factory return) — following transitive single-write `Place::Global` aliases
-/// (e.g. `export const get = getUnsafe`) — to that closure's bare target symbol.
-fn collect_const_global_fns(
-    bodies: &[Body],
+/// (e.g. `export const get = getUnsafe`) and zero-env pass-through `ts.bind.*`
+/// wrappers — to that closure's bare target symbol.
+fn collect_const_global_fns<'a>(
+    bodies: &'a [Body],
     by_name: &HashMap<&str, u32>,
+    envs: &[Vec<EnvSlot>],
 ) -> HashMap<String, String> {
-    let mut write_count: HashMap<&str, u32> = HashMap::default();
+    let mut write_count: HashMap<&'a str, u32> = HashMap::default();
     for body in bodies {
         if body.is_teardown {
             continue;
@@ -583,64 +990,93 @@ fn collect_const_global_fns(
         }
     }
 
+    let passthrough_binds: HashSet<&'a str> = bodies
+        .iter()
+        .filter(|b| is_passthrough_bind_body(b, envs))
+        .map(|b| b.name.trim_start_matches('@'))
+        .collect();
+    let can_bypass_bind = |bind_bare: &str, target_bare: &str| -> bool {
+        let Some(&b_bid) = by_name.get(bind_bare) else { return false };
+        let Some(&t_bid) = by_name.get(target_bare) else { return false };
+        let t_body = &bodies[t_bid as usize];
+        !body_uses_env_param(t_body)
+            && body_closure_abi(&bodies[b_bid as usize]) == body_closure_abi(t_body)
+    };
+
     let mut ret_cache: HashMap<u32, Option<String>> = HashMap::default();
+    let mut visiting: HashSet<u32> = HashSet::default();
     let mut callee_unique_closure = |callee_name: &str| -> Option<String> {
         let bare = callee_name.trim_start_matches('@');
         let &bid = by_name.get(bare)?;
-        if let Some(cached) = ret_cache.get(&bid) {
-            return cached.clone();
-        }
-        let res = unique_returned_closure(&bodies[bid as usize]);
-        ret_cache.insert(bid, res.clone());
-        res
+        unique_returned_closure_rec(bodies, by_name, bid, 0, &mut ret_cache, &mut visiting)
     };
 
-    let mut direct: HashMap<&str, String> = HashMap::default();
-    let mut aliases: HashMap<&str, &str> = HashMap::default();
+    let mut direct: HashMap<&'a str, String> = HashMap::default();
+    let mut aliases: HashMap<&'a str, &'a str> = HashMap::default();
+    let mut bind_aliases: Vec<(&'a str, &'a str, String)> = Vec::new();
 
     for body in bodies {
         if body.is_teardown || !(body.is_entry || body.is_module_init || body.lazy_init) {
             continue;
         }
+        let defs = InitDefs::compute(body);
         let n = body.locals.len();
-        let mut stmt_defs = vec![0u32; n];
-        let mut stmt_loc: Vec<Option<(BlockId, usize)>> = vec![None; n];
-        let mut term_defs = vec![0u32; n];
-        let mut term_callee: Vec<Option<&Callee>> = vec![None; n];
-        for &p in &body.params {
-            if (p as usize) < n {
-                stmt_defs[p as usize] = 1;
-            }
-        }
-        for (bi, blk) in body.blocks.iter().enumerate() {
-            let bb = bi as BlockId;
-            for (si, st) in blk.stmts.iter().enumerate() {
-                if let Some(w) = crate::mir::statement_effects(&st.kind).1 {
-                    let wi = w as usize;
-                    if wi < n {
-                        stmt_defs[wi] = stmt_defs[wi].saturating_add(1);
-                        if stmt_defs[wi] == 1 {
-                            stmt_loc[wi] = Some((bb, si));
+
+        let resolve_operand_to_source =
+            |op: &Operand, callee_fn: &mut dyn FnMut(&str) -> Option<String>| -> Option<(Option<String>, Option<&'a str>)> {
+                let r = defs.resolve_copy(body, op.clone());
+                match r {
+                    Operand::Copy(Place::Global(src)) | Operand::Move(Place::Global(src)) => {
+                        let s = write_count.get_key_value(src.as_str()).and_then(|(k, &c)| (c == 1).then_some(*k));
+                        s.map(|k| (None, Some(k)))
+                    }
+                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                        let li = l as usize;
+                        if li < n && defs.stmt_defs[li] == 1 && defs.term_defs[li] == 0 {
+                            let (db, di) = defs.stmt_loc[li]?;
+                            let StmtKind::Assign(Place::Local(_), rv) =
+                                &body.blocks[db as usize].stmts[di].kind
+                            else {
+                                return None;
+                            };
+                            match rv {
+                                RValue::Closure {
+                                    func,
+                                    kind:
+                                        ClosureKind::Static
+                                        | ClosureKind::Fresh
+                                        | ClosureKind::Adapter,
+                                    ..
+                                }
+                                | RValue::Member { func, .. } => {
+                                    Some((Some(func.trim_start_matches('@').to_string()), None))
+                                }
+                                RValue::Call {
+                                    func: Callee::Static(c) | Callee::Lambda { func: c, .. },
+                                    ..
+                                } => callee_fn(c).map(|f| (Some(f), None)),
+                                RValue::Load(Place::Global(src)) => {
+                                    let s = write_count
+                                        .get_key_value(src.as_str())
+                                        .and_then(|(k, &c)| (c == 1).then_some(*k));
+                                    s.map(|k| (None, Some(k)))
+                                }
+                                _ => None,
+                            }
+                        } else if li < n
+                            && defs.stmt_defs[li] == 0
+                            && defs.term_defs[li] == 1
+                            && let Some(Callee::Static(c) | Callee::Lambda { func: c, .. }) =
+                                defs.term_callee[li]
+                        {
+                            callee_fn(c).map(|f| (Some(f), None))
                         } else {
-                            stmt_loc[wi] = None;
+                            None
                         }
                     }
+                    _ => None,
                 }
-            }
-            if let Some(w) = crate::mir::terminator_writes(&blk.term) {
-                let wi = w as usize;
-                if wi < n {
-                    term_defs[wi] = term_defs[wi].saturating_add(1);
-                    if term_defs[wi] == 1
-                        && let Term::Call { func, .. } = &blk.term
-                    {
-                        term_callee[wi] = Some(func);
-                    } else {
-                        term_callee[wi] = None;
-                    }
-                }
-            }
-        }
+            };
 
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -654,10 +1090,34 @@ fn collect_const_global_fns(
                     match cur_rv {
                         RValue::Closure {
                             func,
+                            env,
                             kind: ClosureKind::Static | ClosureKind::Fresh | ClosureKind::Adapter,
                             ..
+                        } => {
+                            let bare = func.trim_start_matches('@');
+                            if passthrough_binds.contains(bare)
+                                && env.len() == 1
+                                && let Some((direct_tgt, alias_src)) =
+                                    resolve_operand_to_source(&env[0], &mut callee_unique_closure)
+                            {
+                                if let Some(tgt) = direct_tgt {
+                                    if can_bypass_bind(bare, &tgt) {
+                                        direct.insert(g.as_str(), tgt);
+                                    } else {
+                                        direct.insert(g.as_str(), bare.to_string());
+                                    }
+                                    break;
+                                }
+                                if let Some(src_g) = alias_src {
+                                    bind_aliases.push((g.as_str(), src_g, bare.to_string()));
+                                    direct.insert(g.as_str(), bare.to_string());
+                                    break;
+                                }
+                            }
+                            direct.insert(g.as_str(), bare.to_string());
+                            break;
                         }
-                        | RValue::Member { func, .. } => {
+                        RValue::Member { func, .. } => {
                             direct.insert(g.as_str(), func.trim_start_matches('@').to_string());
                             break;
                         }
@@ -687,8 +1147,8 @@ fn collect_const_global_fns(
                                 break;
                             }
                             let li = *l as usize;
-                            if li < n && stmt_defs[li] == 1 && term_defs[li] == 0 {
-                                let Some((db, di)) = stmt_loc[li] else { break };
+                            if li < n && defs.stmt_defs[li] == 1 && defs.term_defs[li] == 0 {
+                                let Some((db, di)) = defs.stmt_loc[li] else { break };
                                 let StmtKind::Assign(Place::Local(_), next_rv) =
                                     &body.blocks[db as usize].stmts[di].kind
                                 else {
@@ -698,11 +1158,11 @@ fn collect_const_global_fns(
                                 continue;
                             }
                             if li < n
-                                && stmt_defs[li] == 0
-                                && term_defs[li] == 1
+                                && defs.stmt_defs[li] == 0
+                                && defs.term_defs[li] == 1
                                 && let Some(
                                     Callee::Static(c) | Callee::Lambda { func: c, .. },
-                                ) = term_callee[li]
+                                ) = defs.term_callee[li]
                                 && let Some(func) = callee_unique_closure(c)
                             {
                                 direct.insert(g.as_str(), func);
@@ -726,20 +1186,28 @@ fn collect_const_global_fns(
         }
     }
 
-    let alias_keys: Vec<&str> = aliases.keys().copied().collect();
-    for start in alias_keys {
-        if direct.contains_key(start) {
-            continue;
-        }
-        let mut cur = start;
-        let mut seen: HashSet<&str> = HashSet::default();
-        while seen.insert(cur) {
-            if let Some(func) = direct.get(cur).cloned() {
-                direct.insert(start, func);
-                break;
+    let alias_pairs: Vec<(&'a str, &'a str)> = aliases.iter().map(|(&k, &v)| (k, v)).collect();
+    for _ in 0..8 {
+        let mut grew = false;
+        for &(dst_g, src_g) in &alias_pairs {
+            if let Some(func) = direct.get(src_g).cloned()
+                && direct.get(dst_g).map(String::as_str) != Some(func.as_str())
+            {
+                direct.insert(dst_g, func);
+                grew = true;
             }
-            let Some(&next) = aliases.get(cur) else { break };
-            cur = next;
+        }
+        for (dst_g, src_g, bind_bare) in &bind_aliases {
+            if let Some(tgt) = direct.get(src_g).cloned()
+                && can_bypass_bind(bind_bare, &tgt)
+                && direct.get(dst_g).map(String::as_str) != Some(tgt.as_str())
+            {
+                direct.insert(*dst_g, tgt);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
         }
     }
 
@@ -796,7 +1264,7 @@ impl<'a> PointsTo<'a> {
             local_base.push(total);
             total += b.locals.len() as u32;
         }
-        let const_global_fns = collect_const_global_fns(bodies, &by_name);
+        let const_global_fns = collect_const_global_fns(bodies, &by_name, ctx.envs);
         let mut pt = PointsTo {
             ctx,
             bodies,
@@ -2086,43 +2554,7 @@ impl<'a> PointsTo<'a> {
     /// if the symbol is not a callable closure entry in the emitted module.
     fn target_abi(&self, bare: &str) -> Option<ClosureAbi> {
         if let Some(&bid) = self.by_name.get(bare) {
-            let body = &self.bodies[bid as usize];
-            if body.env_shape.is_none()
-                || body.coroutine.is_some()
-                || body.is_entry
-                || body.is_worker
-                || body.is_teardown
-                || body.returns_bits
-            {
-                return None;
-            }
-            let mut params: Vec<&'static str> = body
-                .params
-                .iter()
-                .map(|&p| {
-                    let d = &body.locals[p as usize];
-                    if p == 0 {
-                        "ptr"
-                    } else if body.argc == Some(p) {
-                        "i64"
-                    } else if d.ty.is_num() {
-                        "double"
-                    } else if d.boxed || d.cell || d.ty == Ty::Void {
-                        "ptr"
-                    } else {
-                        d.ty.ll_repr(body.repr_of(p))
-                    }
-                })
-                .collect();
-            if body.argc.is_none() {
-                params.push("i64");
-            }
-            let ret = if body.ret.0.is_num() {
-                "double"
-            } else {
-                body.ret.0.ll_ret_repr(body.ret.1)
-            };
-            return Some(ClosureAbi { params, ret });
+            return body_closure_abi(&self.bodies[bid as usize]);
         }
         if let Some(key) = bare.strip_prefix("ts.").and_then(|s| s.strip_suffix(".thunk"))
             && self.ctx.fn_thunks.contains(key)
@@ -4221,6 +4653,225 @@ mod tests {
         assert!(matches!(
             &bodies[1].blocks[1].term,
             Term::Call { func: Callee::Closure(_), .. }
+        ));
+    }
+
+    #[test]
+    fn const_global_fns_resolves_factory_with_entry_undef_and_passthrough_bind() {
+        let fty = num_fn_ty();
+        let lam_zero = make_lambda("ts.fnadapt.261.spec.1", 0);
+
+        // Factory `dual.spec.0` uses a `bb0: out = undef` entry initialiser before
+        // returning `Adapter(ts.fnadapt.261.spec.1)`.
+        let mut factory = Body::new("ts.dual.spec.0".into(), (fty.clone(), Repr::F64));
+        let f_out = factory.new_local(fty.clone(), Repr::F64, None);
+        let fb0 = factory.new_block();
+        let fb1 = factory.new_block();
+        factory.blocks[fb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(f_out), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        factory.blocks[fb0 as usize].term = Term::Goto(fb1);
+        factory.blocks[fb1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(f_out),
+                RValue::Closure {
+                    func: "ts.fnadapt.261.spec.1".into(),
+                    env: Vec::new(),
+                    env_shape: 0,
+                    kind: ClosureKind::Adapter,
+                    function_kind: FunctionKind::Ordinary,
+                },
+            ),
+            Span::default(),
+        ));
+        factory.blocks[fb1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(f_out))));
+
+        // Pass-through `ts.bind.1.0.1` thunk with 1 env slot (no `this`, partial = 0).
+        let mut bind_body = Body::new("ts.bind.1.0.1".into(), (Ty::Num, Repr::F64));
+        bind_body.env_shape = Some(1);
+        let b_env = bind_body.new_local(Ty::Unknown, Repr::Int, Some("env".into()));
+        let b_x = bind_body.new_local(Ty::Num, Repr::F64, Some("x".into()));
+        let b_argc = bind_body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+        bind_body.params = vec![b_env, b_x, b_argc];
+        bind_body.argc = Some(b_argc);
+        let b_callee = bind_body.new_temp(fty.clone(), Repr::F64);
+        let b_passed = bind_body.new_temp(Ty::Num, Repr::Int);
+        let b_res = bind_body.new_temp(Ty::Num, Repr::F64);
+        bind_body.new_block();
+        bind_body.blocks[0].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(b_callee),
+                    RValue::Load(Place::Field {
+                        base: b_env,
+                        index: 0,
+                        owner: FieldOwner::Env(1),
+                    }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(b_passed),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(b_argc)),
+                        Operand::Const(Const::Int(0)),
+                    ),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(b_res),
+                    RValue::Call {
+                        func: Callee::Closure(Operand::Copy(Place::Local(b_callee))),
+                        args: vec![
+                            Operand::Copy(Place::Local(b_x)),
+                            Operand::Copy(Place::Local(b_passed)),
+                        ],
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        bind_body.blocks[0].term = Term::Return(Some(Operand::Copy(Place::Local(b_res))));
+
+        // Module init with `bb0: tmp = undef` -> `Term::Call(ts.dual.spec.0)` ->
+        // `@g.getUnsafe` -> `@g.get` -> `@g.bound = ts.bind.1.0.1 [@g.get]`.
+        let mut init = Body::new("ts.init.file.1".into(), (Ty::Void, Repr::Int));
+        init.is_module_init = true;
+        let tmp_res = init.new_local(fty.clone(), Repr::F64, None);
+        let tmp_g = init.new_local(fty.clone(), Repr::F64, None);
+        let tmp_bind = init.new_local(fty.clone(), Repr::F64, None);
+        let ib0 = init.new_block();
+        let ib1 = init.new_block();
+        let ib2 = init.new_block();
+        init.blocks[ib0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(tmp_res), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        init.blocks[ib0 as usize].term = Term::Goto(ib1);
+        init.blocks[ib1 as usize].term = Term::Call {
+            func: Callee::Static("ts.dual.spec.0".into()),
+            args: Vec::new(),
+            dest: Some(Place::Local(tmp_res)),
+            ret: ib2,
+            unwind: None,
+        };
+        init.blocks[ib2 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.getUnsafe".into()),
+                    RValue::Use(Operand::Copy(Place::Local(tmp_res))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.get".into()),
+                    RValue::Load(Place::Global("@g.getUnsafe".into())),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(tmp_g),
+                    RValue::Load(Place::Global("@g.get".into())),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(tmp_bind),
+                    RValue::Closure {
+                        func: "ts.bind.1.0.1".into(),
+                        env: vec![Operand::Copy(Place::Local(tmp_g))],
+                        env_shape: 1,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.bound".into()),
+                    RValue::Use(Operand::Copy(Place::Local(tmp_bind))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init.blocks[ib2 as usize].term = Term::Return(None);
+
+        let mut caller = Body::new("caller_bound".into(), (Ty::Num, Repr::F64));
+        let x = caller.new_local(Ty::Num, Repr::F64, None);
+        let f_get = caller.new_local(fty.clone(), Repr::F64, None);
+        let f_bound = caller.new_local(fty.clone(), Repr::F64, None);
+        let r1 = caller.new_local(Ty::Num, Repr::F64, None);
+        let r2 = caller.new_local(Ty::Num, Repr::F64, None);
+        caller.params.push(x);
+        let c0 = caller.new_block();
+        let c1 = caller.new_block();
+        let c2 = caller.new_block();
+        caller.blocks[c0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(f_get), RValue::Load(Place::Global("@g.get".into()))),
+            Span::default(),
+        ));
+        caller.blocks[c0 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(f_get))),
+            args: vec![Operand::Copy(Place::Local(x)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(r1)),
+            ret: c1,
+            unwind: None,
+        };
+        caller.blocks[c1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(f_bound),
+                RValue::Load(Place::Global("@g.bound".into())),
+            ),
+            Span::default(),
+        ));
+        caller.blocks[c1 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(f_bound))),
+            args: vec![Operand::Copy(Place::Local(r1)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(r2)),
+            ret: c2,
+            unwind: None,
+        };
+        caller.blocks[c2 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(r2))));
+
+        let mut bodies = vec![init, factory, bind_body, caller, lam_zero];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![
+            Vec::new(),
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+        ];
+        let fn_thunks = BTreeSet::new();
+        let mut global_types = HashMap::default();
+        global_types.insert("@g.getUnsafe".into(), fty.clone());
+        global_types.insert("@g.get".into(), fty.clone());
+        global_types.insert("@g.bound".into(), fty);
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+
+        let hits = run_whole_program(&mut bodies, &ctx, false);
+        // Both `@g.get` and `@g.bound` devirtualize directly to `ts.fnadapt.261.spec.1`.
+        assert_eq!(hits[3], 2);
+        assert!(matches!(
+            &bodies[3].blocks[0].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.261.spec.1"
+        ));
+        assert!(matches!(
+            &bodies[3].blocks[1].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.261.spec.1"
         ));
     }
 }

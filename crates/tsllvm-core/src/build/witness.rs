@@ -3593,7 +3593,15 @@ impl<'a> Builder<'a> {
 
         for sym in live_syms {
             let Some(view) = self.witnesses.get(&sym).and_then(|t| t.view) else { continue };
-            if (live.erased_views_wildcard
+            // Also materialize `vt.value` for live unwrapped `TS_OBJ_PLAIN` witness
+            // tables whenever the program has view unboxers so their concrete
+            // receivers (and descendants) enter `fresh_descs` before `ViewUnbox`
+            // builds its O(1) `DescId` LUT instead of being appended later by
+            // `emit.rs::ensure_iface_descs()` past `total_desc_len`.
+            let unwrapped_for_unbox =
+                self.witnesses[&sym].unwrapped && !self.view_unboxers.is_empty();
+            if (unwrapped_for_unbox
+                || live.erased_views_wildcard
                 || live.erased_views.contains(&view)
                 || self.erased_views.contains(&view))
                 && self.witnesses[&sym].value.is_none()

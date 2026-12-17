@@ -66,7 +66,6 @@ extern const int32_t tsi_trace_count;
 // five of them and paid five calls, where one structure is one call a function.
 static const size_t roots_floor = 8192;
 static const size_t roots_idle_max = 65536;
-#define TS_ROOT_HINT_INIT 16384u
 
 struct Collector {
   // The candidate roots, and how many may gather before a collection runs.
@@ -142,51 +141,7 @@ struct Collector {
   TsTrace open;
 
   int finish_registered;
-  // Dynamically sized 2-way probed power-of-2 hint table mapping
-  // `tsi_root_hash(h, root_hint_mask)` (and `(b + 1) & mask`) -> recent index
-  // in `roots`, verified by `idx < roots_len && roots[idx] == h` for O(1)
-  // reclaim. Allocated lazily on first push and grown when load > 50%.
-  uint32_t *root_hint;
-  uint32_t root_hint_mask;
 };
-
-static inline uint32_t tsi_root_hash(const void *p, uint32_t mask) {
-  uintptr_t x = (uintptr_t)p >> 4;
-  x ^= x >> 16;
-  return (uint32_t)x & mask;
-}
-
-static inline void root_hint_set(struct Collector *k, const TsCounted *h,
-                                 uint32_t idx, size_t valid_len) {
-  if (!k->root_hint) return;
-  const uint32_t mask = k->root_hint_mask;
-  const uint32_t b = tsi_root_hash(h, mask);
-  const uint32_t cur = k->root_hint[b];
-  if (cur < valid_len && k->roots[cur] != h && tsi_root_hash(k->roots[cur], mask) == b) {
-    k->root_hint[(b + 1u) & mask] = idx;
-  } else {
-    k->root_hint[b] = idx;
-  }
-}
-
-__attribute__((noinline, cold)) static void root_hint_grow(struct Collector *k) {
-  size_t need = (k->roots_len + 1) * 2;
-  size_t target = k->roots_cap * 2;
-  if (target < need) target = need;
-  if (target < TS_ROOT_HINT_INIT) target = TS_ROOT_HINT_INIT;
-  size_t cap = TS_ROOT_HINT_INIT;
-  const size_t max_cap = (size_t)1u << 28;
-  while (cap < target && cap < max_cap) cap <<= 1;
-  if (k->root_hint && cap <= (size_t)k->root_hint_mask + 1u) return;
-  uint32_t *grown = calloc(cap, sizeof *grown);
-  if (!grown) return;
-  free(k->root_hint);
-  k->root_hint = grown;
-  k->root_hint_mask = (uint32_t)(cap - 1u);
-  for (size_t i = 0; i < k->roots_len; i++) {
-    root_hint_set(k, k->roots[i], (uint32_t)i, i);
-  }
-}
 
 TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192, .idle_floor = 8192});
 #define cc (*TSI_HERE(cc_of))
@@ -459,25 +414,30 @@ static inline TsCounted *trace_pop(TsTrace *t) { return t->data[--t->len]; }
 
 // ------------------------------------------------------------ the buffer
 
-static void roots_push(struct Collector *k, TsCounted *h) {
-  if (k->roots_len == k->roots_cap) {
-    size_t want = k->roots_cap ? k->roots_cap * 2 : 1024;
-    TsCounted **grown = realloc(k->roots, want * sizeof *grown);
-    // No room for one more root is a cycle that stays. It is not a reason to
-    // stop the program.
-    if (!grown) return;
-    k->roots = grown;
-    k->roots_cap = want;
-  }
-  if (__builtin_expect(!k->root_hint || k->roots_len * 2 > (size_t)k->root_hint_mask, 0)) {
-    root_hint_grow(k);
-  }
-  const size_t idx = k->roots_len++;
-  k->roots[idx] = h;
-  root_hint_set(k, h, (uint32_t)idx, idx);
+__attribute__((noinline, cold)) static int roots_grow(struct Collector *k) {
+  size_t want = k->roots_cap ? k->roots_cap * 2 : 1024;
+  TsCounted **grown = realloc(k->roots, want * sizeof *grown);
+  // No room for one more root is a cycle that stays. It is not a reason to
+  // stop the program.
+  if (!grown) return 0;
+  k->roots = grown;
+  k->roots_cap = want;
+  return 1;
 }
 
-static void sweep_dead_roots(struct Collector *k);
+static inline void roots_push(struct Collector *k, TsCounted *h) {
+  if (__builtin_expect(k->roots_len == k->roots_cap, 0)) {
+    if (!roots_grow(k)) return;
+  }
+  k->roots[k->roots_len++] = h;
+}
+
+__attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k);
+
+__attribute__((noinline, cold)) static void cycle_check_limit(struct Collector *k) {
+  if (k->dead_roots > 0 && !k->collecting) sweep_dead_roots(k);
+  if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
+}
 
 // A release that did not reach zero, on a value whose layout can reach itself.
 // This is the whole of what the hot path pays, and only the layouts
@@ -492,26 +452,24 @@ static void register_finish(void) { atexit(tsi_cycle_finish); }
 
 // The collector is found once per call: each `cc` is a load of whether
 // threads have started, and the compiler may not fold atomic loads together.
-__attribute__((cold, noinline)) void tsi_cycle_candidate(TsCounted *h) {
+__attribute__((noinline)) void tsi_cycle_candidate(TsCounted *h) {
   // Most releases of a value that may be in a cycle are of one already
   // buffered, a listener or a stream's callback handed round once per
   // chunk, and that answer is in the header: asked before the collector,
   // which on Darwin is a call to reach.
   if (!h || h->rc <= 0 || buffered(h)) return;
   struct Collector *const k = &cc;
-  if (k->collecting == 1) return;
+  if (__builtin_expect(k->collecting == 1, 0)) return;
   check_traceable(h);
-  if (!k->finish_registered) {
+  if (__builtin_expect(!k->finish_registered, 0)) {
     k->finish_registered = 1;
     pthread_once(&finish_once, register_finish);
   }
-  set_colour(h, TS_PURPLE);
-  set_buffered(h, 1);
+  h->kind = (int32_t)((uint32_t)h->kind | TS_PURPLE | TS_BUFFERED);
   roots_push(k, h);
   tsi_stat_cycle(TS_CYS_BUFFERED, 1);
-  if (k->roots_len >= k->roots_limit) {
-    if (k->dead_roots > 0 && !k->collecting) sweep_dead_roots(k);
-    if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
+  if (__builtin_expect(k->roots_len >= k->roots_limit, 0)) {
+    cycle_check_limit(k);
   }
 }
 
@@ -567,19 +525,20 @@ static void free_block(TsCounted *h) {
 #define TS_RECLAIM_WINDOW 4
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
-static void sweep_dead_roots(struct Collector *k) {
+__attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k) {
   size_t kept = 0;
-  for (size_t i = 0; i < k->roots_len; i++) {
-    TsCounted *h = k->roots[i];
+  const size_t n = k->roots_len;
+  TsCounted **const roots = k->roots;
+  for (size_t i = 0; i < n; i++) {
+    if (i + 8 < n) __builtin_prefetch(roots[i + 8], 0, 0);
+    TsCounted *h = roots[i];
     const uint32_t kind = (uint32_t)h->kind;
     if ((kind & TS_COLOUR_MASK) == TS_BLACK && h->rc == 0) {
       const uint32_t cleared = kind & ~TS_BUFFERED;
       h->kind = (int32_t)cleared;
       free_block_kind(h, cleared);
     } else {
-      k->roots[kept] = h;
-      root_hint_set(k, h, (uint32_t)kept, kept);
-      kept++;
+      roots[kept++] = h;
     }
   }
   k->roots_len = kept;
@@ -590,7 +549,6 @@ static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx
   TsCounted *tail = k->roots[--k->roots_len];
   if (idx < k->roots_len) {
     k->roots[idx] = tail;
-    if (tail) root_hint_set(k, tail, (uint32_t)idx, k->roots_len);
   }
   const uint32_t cleared = kind & ~TS_BUFFERED;
   h->kind = (int32_t)cleared;
@@ -609,38 +567,15 @@ void tsi_cycle_free(TsCounted *h) {
   struct Collector *const k = &cc;
   if (k->collecting) return;
   const size_t n = k->roots_len;
-  if (n >= 1) {
-    if (k->roots[n - 1] == h) {
-      reclaim_root_at(k, h, n - 1, kind);
-      return;
-    }
-    if (n >= 2 && k->roots[n - 2] == h) {
-      reclaim_root_at(k, h, n - 2, kind);
-      return;
-    }
-  }
-  if (k->root_hint) {
-    const uint32_t mask = k->root_hint_mask;
-    const uint32_t b0 = tsi_root_hash(h, mask);
-    const uint32_t h0 = k->root_hint[b0];
-    if (h0 < n && k->roots[h0] == h) {
-      reclaim_root_at(k, h, h0, kind);
-      return;
-    }
-    const uint32_t h1 = k->root_hint[(b0 + 1u) & mask];
-    if (h1 < n && k->roots[h1] == h) {
-      reclaim_root_at(k, h, h1, kind);
-      return;
-    }
-  }
   const size_t low = n > TS_RECLAIM_WINDOW ? n - TS_RECLAIM_WINDOW : 0;
-  for (size_t i = n > 2 ? n - 2 : 0; i-- > low;) {
-    if (k->roots[i] != h) continue;
-    reclaim_root_at(k, h, i, kind);
-    return;
+  for (size_t i = n; i-- > low;) {
+    if (k->roots[i] == h) {
+      reclaim_root_at(k, h, i, kind);
+      return;
+    }
   }
   k->dead_roots++;
-  if (k->dead_roots >= 1024 && k->dead_roots * 2 >= k->roots_len) {
+  if (__builtin_expect(k->dead_roots >= 1024 && k->dead_roots * 2 >= n, 0)) {
     sweep_dead_roots(k);
   }
 }
@@ -931,9 +866,6 @@ static void collect(int full) {
   // before, so it has the room.
   if (old_kept) {
     memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
-    for (size_t i = 0; i < old_kept; i++) {
-      root_hint_set(k, k->roots[i], (uint32_t)i, i);
-    }
   }
   k->roots_len = old_kept;
   const size_t found = k->doomed_len;
@@ -1022,9 +954,6 @@ void tsi_cycle_finish(void) {
   cc.roots = NULL;
   cc.roots_len = cc.roots_cap = 0;
   cc.dead_roots = 0;
-  free(cc.root_hint);
-  cc.root_hint = NULL;
-  cc.root_hint_mask = 0;
   free(cc.doomed);
   cc.doomed = NULL;
   cc.doomed_len = cc.doomed_cap = 0;

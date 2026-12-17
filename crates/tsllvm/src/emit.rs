@@ -178,6 +178,14 @@ enum BoundDispatchPlan {
     },
 }
 
+/// Strategy for mapping a union member's layout ID to its discriminant string literal.
+enum UnionTagLookup {
+    Empty,
+    Single(usize),
+    DenseTable { sym: String, min_lid: u32, span: u32 },
+    SwitchFn(String),
+}
+
 /// Coalesce a sorted slice of layout IDs into contiguous inclusive `(lo, hi)` ranges.
 fn coalesce_lid_ranges(sorted_lids: &[u32]) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -2045,8 +2053,9 @@ impl<'a> Emitter<'a> {
         }
         // Runtime containers and described boxes can form cycles even when
         // no compiler-owned layout needs a trace table.
-        m.push_str("\ndeclare void @tsi_cycle_candidate(ptr) cold nounwind\n");
+        m.push_str("\ndeclare void @tsi_cycle_candidate(ptr) nounwind\n");
         m.push_str("declare void @tsi_closure_maybe_buffer(ptr) cold nounwind\n");
+        m.push_str("declare void @tsi_desc_maybe_buffer(ptr) nounwind\n");
         m.push_str("declare void @tsi_cycle_finish() cold nounwind\n");
         m.push_str("declare void @tsi_cycle_free(ptr) cold nounwind\n");
         m.push_str("declare i32 @tsi_traceable(ptr)\n");
@@ -7010,6 +7019,31 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether a described type's wrapped value is traced AND can lie on a cycle.
+    fn desc_ty_can_cycle(&self, ty: &Ty) -> bool {
+        if self.cyclic.traced_child(ty).is_none() {
+            return false;
+        }
+        match ty.inner() {
+            Ty::Class(c) if crate::own::table::native_base(c).is_none() => {
+                self.cyclic.is_candidate(&FieldOwner::Class(c.clone()))
+                    || self.a.deferred_targets.contains(c)
+            }
+            Ty::Shape(i) => {
+                self.cyclic.is_candidate(&FieldOwner::Shape(*i))
+                    || self.a.widened.get(i).is_some_and(|ws| {
+                        ws.iter().any(|w| self.cyclic.is_candidate(&FieldOwner::Shape(*w)))
+                    })
+            }
+            Ty::Tuple(items) => self
+                .a
+                .tuple_shape
+                .get(items.as_slice())
+                .is_some_and(|i| self.cyclic.is_candidate(&FieldOwner::Tuple(*i))),
+            _ => true,
+        }
+    }
+
     /// Releasing a described box: the value it holds goes first, through that
     /// type's own release, and then the sixteen bytes.
     ///
@@ -7020,41 +7054,14 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         // Only described types whose wrapped value is traced AND can actually
-        // lie on a cycle need buffering into `tsi_cycle_candidate`. Non-cyclic
+        // lie on a cycle need buffering into `tsi_desc_maybe_buffer`. Non-cyclic
         // classes, shapes, and tuples (even if traced as non-cyclic members of
         // a union) can never close a cycle through a described box.
-        let cyclic_desc_ids: Vec<usize> = self
-            .desc_types
-            .iter()
-            .enumerate()
-            .filter(|(i, ty)| {
-                if self.inline_desc_ids.contains(&(*i as i64)) {
-                    return false;
-                }
-                if !self.desc_live(ty) || self.cyclic.traced_child(ty).is_none() {
-                    return false;
-                }
-                match ty.inner() {
-                    Ty::Class(c) if crate::own::table::native_base(c).is_none() => {
-                        self.cyclic.is_candidate(&FieldOwner::Class(c.clone()))
-                            || self.a.deferred_targets.contains(c)
-                    }
-                    Ty::Shape(i) => {
-                        self.cyclic.is_candidate(&FieldOwner::Shape(*i))
-                            || self.a.widened.get(i).is_some_and(|ws| {
-                                ws.iter().any(|w| self.cyclic.is_candidate(&FieldOwner::Shape(*w)))
-                            })
-                    }
-                    Ty::Tuple(items) => self
-                        .a
-                        .tuple_shape
-                        .get(items.as_slice())
-                        .is_some_and(|i| self.cyclic.is_candidate(&FieldOwner::Tuple(*i))),
-                    _ => true,
-                }
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let has_cyclic_desc = self.desc_types.iter().enumerate().any(|(i, ty)| {
+            !self.inline_desc_ids.contains(&(i as i64))
+                && self.desc_live(ty)
+                && self.desc_ty_can_cycle(ty)
+        });
         let has_plain = self.has_inline_desc() || self.has_unwrapped_witnesses();
         self.rt_used("ts_free");
         let null = self.t();
@@ -7118,136 +7125,78 @@ impl<'a> Emitter<'a> {
             self.line("br label %done");
             self.body.push_str("boxed:\n");
         }
-        let boxed_drop = if has_plain && !self.rc_check {
-            self.line("call void @ts.desc.boxed_drop(ptr %p)");
+        self.line("tail call void @tsi_desc_boxed_drop(ptr %p)");
+        self.line("ret void");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+        let drop_body = std::mem::take(&mut self.body);
+        self.tmp = 0;
+
+        let last = self.emit_obj_release("%p", true);
+        if has_cyclic_desc {
+            self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
+            self.rt_used("tsi_cycle_free");
+            self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
+            self.body.push_str("alive:\n");
+            let kp = self.t();
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
+            let kind = self.t();
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+            let watched = self.t();
+            self.line_fmt(format_args!(
+                "{watched} = and i32 {kind}, {}",
+                (TS_TRACED | TS_BUFFERED) as i32
+            ));
+            let needs_buf = self.t();
+            self.line_fmt(format_args!(
+                "{needs_buf} = icmp eq i32 {watched}, {}",
+                TS_TRACED as i32
+            ));
+            self.line_fmt(format_args!(
+                "br i1 {needs_buf}, label %check_rc, label %done, !prof !{MD_COLD}"
+            ));
+            self.body.push_str("check_rc:\n");
+            let rc = self.t();
+            self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
+            let counted = self.t();
+            self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {counted}, label %maybe_buf, label %done, !prof !{MD_WARM}"
+            ));
+            self.body.push_str("maybe_buf:\n");
+            self.line("call void @tsi_desc_maybe_buffer(ptr %p)");
             self.line("br label %done");
-            self.body.push_str("done:\n");
-            self.line("ret void");
-            let drop_body = std::mem::take(&mut self.body);
-            let saved_inner_tmp = std::mem::replace(&mut self.tmp, 0);
-            let last = self.emit_obj_release("%p", true);
-            if !cyclic_desc_ids.is_empty() {
-                self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
-                self.rt_used("tsi_cycle_candidate");
-                self.rt_used("tsi_cycle_free");
-                self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
-                self.body.push_str("alive:\n");
-                let kp = self.t();
-                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
-                let kind = self.t();
-                self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-                let buffered = self.t();
-                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
-                let rc = self.t();
-                self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
-                let counted = self.t();
-                self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
-                let not_buffered = self.t();
-                self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
-                let offer = self.t();
-                self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
-                self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
-                self.body.push_str("check_traced:\n");
-                let id = self.t();
-                self.line_fmt(format_args!("{id} = load i64, ptr %p"));
-                let arms: Vec<String> = cyclic_desc_ids
-                    .iter()
-                    .map(|i| format!("i64 {i}, label %buffer"))
-                    .collect();
-                self.line_fmt(format_args!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
-                self.body.push_str("buffer:\n");
-                self.line("call void @tsi_cycle_candidate(ptr %header)");
-                self.line("br label %done");
-            } else {
-                self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
-            }
-            self.body.push_str("free:\n");
-            self.line("call void @ts.desc.let_go(ptr %p)");
-            if !cyclic_desc_ids.is_empty() {
-                let kpf = self.t();
-                self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
-                let kindf = self.t();
-                self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
-                let held = self.t();
-                self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
-                self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
-                self.body.push_str("buffered:\n");
-                self.line("call void @tsi_cycle_free(ptr %header)");
-                self.line("br label %done");
-                self.body.push_str("unbuffered:\n");
-            }
-            self.line("call void @ts_free(ptr %p, i64 16)");
-            self.line("br label %done");
-            self.body.push_str("done:\n");
-            self.line("ret void");
-            let boxed_body = std::mem::replace(&mut self.body, drop_body);
-            self.tmp = saved_inner_tmp;
-            format!("\ndefine internal void @ts.desc.boxed_drop(ptr %p) noinline #0 {{\nentry:\n{boxed_body}}}\n")
         } else {
-            let last = self.emit_obj_release("%p", true);
-            if !cyclic_desc_ids.is_empty() {
-                self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
-                self.rt_used("tsi_cycle_candidate");
-                self.rt_used("tsi_cycle_free");
-                self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
-                self.body.push_str("alive:\n");
-                // Only offer to the collector when still positively counted and not
-                // already waiting in its buffer (sign bit of `kind`), and only for
-                // the compile-time set of cyclic described type IDs.
-                let kp = self.t();
-                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
-                let kind = self.t();
-                self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-                let buffered = self.t();
-                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
-                let rc = self.t();
-                self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
-                let counted = self.t();
-                self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
-                let not_buffered = self.t();
-                self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
-                let offer = self.t();
-                self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
-                self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
-                self.body.push_str("check_traced:\n");
-                let id = self.t();
-                self.line_fmt(format_args!("{id} = load i64, ptr %p"));
-                let arms: Vec<String> = cyclic_desc_ids
-                    .iter()
-                    .map(|i| format!("i64 {i}, label %buffer"))
-                    .collect();
-                self.line_fmt(format_args!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
-                self.body.push_str("buffer:\n");
-                self.line("call void @tsi_cycle_candidate(ptr %header)");
-                self.line("br label %done");
-            } else {
-                self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
-            }
-            self.body.push_str("free:\n");
-            self.line("call void @ts.desc.let_go(ptr %p)");
-            if !cyclic_desc_ids.is_empty() {
-                let kpf = self.t();
-                self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
-                let kindf = self.t();
-                self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
-                let held = self.t();
-                self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
-                self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
-                self.body.push_str("buffered:\n");
-                self.line("call void @tsi_cycle_free(ptr %header)");
-                self.line("br label %done");
-                self.body.push_str("unbuffered:\n");
-            }
-            self.line("call void @ts_free(ptr %p, i64 16)");
+            self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
+        }
+        self.body.push_str("free:\n");
+        self.line("call void @ts.desc.let_go(ptr %p)");
+        if has_cyclic_desc {
+            let kpf = self.t();
+            self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kindf = self.t();
+            self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
+            let held = self.t();
+            self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {held}, label %buffered, label %unbuffered, !prof !{MD_COLD}"
+            ));
+            self.body.push_str("buffered:\n");
+            self.line("call void @tsi_cycle_free(ptr %header)");
             self.line("br label %done");
-            self.body.push_str("done:\n");
-            self.line("ret void");
-            String::new()
-        };
-        let body = std::mem::replace(&mut self.body, saved);
+            self.body.push_str("unbuffered:\n");
+        }
+        self.line("call void @ts_free(ptr %p, i64 16)");
+        self.line("br label %done");
+        self.body.push_str("done:\n");
+        self.line("ret void");
+        let boxed_body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
+        let boxed_drop = format!(
+            "\ndefine hidden void @tsi_desc_boxed_drop(ptr %p) noinline #0 {{\nentry:\n{boxed_body}}}\n"
+        );
         let drop = format!(
-            "\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n\
+            "\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{drop_body}}}\n\
              \ndefine hidden void @tsi_desc_drop(ptr %p) #0 {{\nentry:\n  tail call void @ts.desc.drop(ptr %p)\n  ret void\n}}\n"
         );
         let plain_drop = if !has_plain {
@@ -10566,55 +10515,110 @@ impl<'a> Emitter<'a> {
                 "br i1 {shared}, label %{slow}, label %{done}, !prof !{MD_COLD}"
             ));
             let _ = writeln!(self.body, "{slow}:");
-        } else if sym == "ts.drop.Unknown"
-            && !self.rc_check
-            && self.has_inline_desc()
-            && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
-        {
-            let (chk, rcl, fast, slow) = (
-                format!("{prefix}k{n}"),
-                format!("{prefix}r{n}"),
-                format!("{prefix}f{n}"),
-                format!("{prefix}s{n}"),
-            );
-            let is_desc = self.t();
-            self.line_fmt(format_args!("{is_desc} = icmp eq i64 {tag}, {desc_tag}"));
-            let bare_i = self.t();
-            self.line_fmt(format_args!("{bare_i} = and i64 {z}, -8"));
-            let bare_nz = self.t();
-            self.line_fmt(format_args!("{bare_nz} = icmp ne i64 {bare_i}, 0"));
-            let try_desc = self.t();
-            self.line_fmt(format_args!("{try_desc} = and i1 {is_desc}, {bare_nz}"));
-            self.line_fmt(format_args!("br i1 {try_desc}, label %{chk}, label %{slow}"));
-            let _ = writeln!(self.body, "{chk}:");
-            let bare = self.t();
-            self.line_fmt(format_args!("{bare} = inttoptr i64 {bare_i} to ptr"));
-            let kp = self.t();
-            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
-            let kind = self.t();
-            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-            let kmask = self.t();
-            let plain_untraced_mask = (0xFF | TS_TRACED) as i32;
-            self.line_fmt(format_args!("{kmask} = and i32 {kind}, {plain_untraced_mask}"));
-            let is_plain = self.t();
-            self.line_fmt(format_args!("{is_plain} = icmp eq i32 {kmask}, {TS_OBJ_PLAIN}"));
-            self.line_fmt(format_args!("br i1 {is_plain}, label %{rcl}, label %{slow}"));
-            let _ = writeln!(self.body, "{rcl}:");
-            let hp = self.t();
-            self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr {bare}, i64 -{TS_HDR}"));
-            let rc = self.t();
-            self.line_fmt(format_args!("{rc} = load i32, ptr {hp}"));
-            let many = self.t();
-            self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
-            self.line_fmt(format_args!(
-                "br i1 {many}, label %{fast}, label %{slow}, !prof !{MD_WARM}"
-            ));
-            let _ = writeln!(self.body, "{fast}:");
-            let less = self.t();
-            self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
-            self.line_fmt(format_args!("store i32 {less}, ptr {hp}"));
-            self.line_fmt(format_args!("br label %{done}"));
-            let _ = writeln!(self.body, "{slow}:");
+        } else if sym == "ts.drop.Unknown" && !self.rc_check {
+            let desc_tag = self
+                .has_inline_desc()
+                .then(|| self.unknown_slot_tag(crate::ty::SumSlot::Desc))
+                .flatten();
+            let str_tag = slots
+                .iter()
+                .find_map(|(m, s, tag)| (*s == crate::ty::SumSlot::Ptr && *m == Ty::Str).then_some(*tag));
+            if desc_tag.is_some() || str_tag.is_some() {
+                let (chk_tag, str_chk, slow) = (
+                    format!("{prefix}g{n}"),
+                    format!("{prefix}q{n}"),
+                    format!("{prefix}s{n}"),
+                );
+                let bare_i = self.t();
+                self.line_fmt(format_args!("{bare_i} = and i64 {z}, -8"));
+                let bare_nz = self.t();
+                self.line_fmt(format_args!("{bare_nz} = icmp ne i64 {bare_i}, 0"));
+                self.line_fmt(format_args!(
+                    "br i1 {bare_nz}, label %{chk_tag}, label %{done}, !prof !{MD_WARM}"
+                ));
+                let _ = writeln!(self.body, "{chk_tag}:");
+                if let Some(dtag) = desc_tag {
+                    let (chk, rcl, fast, dslow) = (
+                        format!("{prefix}k{n}"),
+                        format!("{prefix}r{n}"),
+                        format!("{prefix}f{n}"),
+                        format!("{prefix}p{n}"),
+                    );
+                    let not_desc = if str_tag.is_some() { &str_chk } else { &slow };
+                    let is_desc = self.t();
+                    self.line_fmt(format_args!("{is_desc} = icmp eq i64 {tag}, {dtag}"));
+                    self.line_fmt(format_args!("br i1 {is_desc}, label %{chk}, label %{not_desc}"));
+                    let _ = writeln!(self.body, "{chk}:");
+                    let bare = self.t();
+                    self.line_fmt(format_args!("{bare} = inttoptr i64 {bare_i} to ptr"));
+                    let kp = self.t();
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
+                    let kind = self.t();
+                    self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+                    let kmask = self.t();
+                    let plain_untraced_mask = (0xFF | TS_TRACED) as i32;
+                    self.line_fmt(format_args!("{kmask} = and i32 {kind}, {plain_untraced_mask}"));
+                    let is_plain = self.t();
+                    self.line_fmt(format_args!("{is_plain} = icmp eq i32 {kmask}, {TS_OBJ_PLAIN}"));
+                    self.line_fmt(format_args!("br i1 {is_plain}, label %{rcl}, label %{slow}"));
+                    let _ = writeln!(self.body, "{rcl}:");
+                    let hp = self.t();
+                    self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr {bare}, i64 -{TS_HDR}"));
+                    let rc = self.t();
+                    self.line_fmt(format_args!("{rc} = load i32, ptr {hp}"));
+                    let many = self.t();
+                    self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+                    self.line_fmt(format_args!(
+                        "br i1 {many}, label %{fast}, label %{dslow}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{fast}:");
+                    let less = self.t();
+                    self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+                    self.line_fmt(format_args!("store i32 {less}, ptr {hp}"));
+                    self.line_fmt(format_args!("br label %{done}"));
+                    let _ = writeln!(self.body, "{dslow}:");
+                    let pers = self.t();
+                    self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
+                    self.line_fmt(format_args!(
+                        "br i1 {pers}, label %{done}, label %{slow}, !prof !{MD_COLD}"
+                    ));
+                }
+                if let Some(stag) = str_tag {
+                    let (srcl, slive, sfast) = (
+                        format!("{prefix}sr{n}"),
+                        format!("{prefix}sl{n}"),
+                        format!("{prefix}sf{n}"),
+                    );
+                    if desc_tag.is_some() {
+                        let _ = writeln!(self.body, "{str_chk}:");
+                    }
+                    let is_str = self.t();
+                    self.line_fmt(format_args!("{is_str} = icmp eq i64 {tag}, {stag}"));
+                    self.line_fmt(format_args!("br i1 {is_str}, label %{srcl}, label %{slow}"));
+                    let _ = writeln!(self.body, "{srcl}:");
+                    let sbare = self.t();
+                    self.line_fmt(format_args!("{sbare} = inttoptr i64 {bare_i} to ptr"));
+                    let src = self.t();
+                    self.line_fmt(format_args!("{src} = load i32, ptr {sbare}"));
+                    let spers = self.t();
+                    self.line_fmt(format_args!("{spers} = icmp eq i32 {src}, 0"));
+                    self.line_fmt(format_args!(
+                        "br i1 {spers}, label %{done}, label %{slive}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{slive}:");
+                    let smany = self.t();
+                    self.line_fmt(format_args!("{smany} = icmp sgt i32 {src}, 1"));
+                    self.line_fmt(format_args!(
+                        "br i1 {smany}, label %{sfast}, label %{slow}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{sfast}:");
+                    let sless = self.t();
+                    self.line_fmt(format_args!("{sless} = sub i32 {src}, 1"));
+                    self.line_fmt(format_args!("store i32 {sless}, ptr {sbare}"));
+                    self.line_fmt(format_args!("br label %{done}"));
+                }
+                let _ = writeln!(self.body, "{slow}:");
+            }
         }
         self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
         self.line_fmt(format_args!("br label %{done}"));
@@ -10678,15 +10682,30 @@ impl<'a> Emitter<'a> {
             };
             let need = self.t();
             self.line_fmt(format_args!("{need} = and i1 {ptr_like}, {tag_ok}"));
-            self.line_fmt(format_args!("br i1 {need}, label %{call}, label %{done}"));
-            let _ = writeln!(self.body, "{call}:");
             if !self.rc_check && !self.cyclic.is_empty() {
+                let chk = format!("lpk{n}");
+                self.line_fmt(format_args!("br i1 {need}, label %{chk}, label %{done}"));
+                let _ = writeln!(self.body, "{chk}:");
+                let okp = self.t();
+                let ok = self.t();
+                let otr = self.t();
+                let untraced = self.t();
+                self.line_fmt(format_args!("{okp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line_fmt(format_args!("{ok} = load i32, ptr {okp}"));
+                self.line_fmt(format_args!("{otr} = and i32 {ok}, {}", TS_TRACED as i32));
+                self.line_fmt(format_args!("{untraced} = icmp eq i32 {otr}, 0"));
+                self.line_fmt(format_args!(
+                    "br i1 {untraced}, label %{call}, label %{done}, !prof !{MD_COLD}"
+                ));
+                let _ = writeln!(self.body, "{call}:");
                 self.used_promote_unk = true;
                 self.line_fmt(format_args!(
                     "call void @ts.promote.unk(ptr {obj}, ptr {val}, i32 {})",
                     child as i32
                 ));
             } else {
+                self.line_fmt(format_args!("br i1 {need}, label %{call}, label %{done}"));
+                let _ = writeln!(self.body, "{call}:");
                 self.line_fmt(format_args!(
                     "call void @ts_obj_promote_if_cyclic(ptr {obj}, ptr {val}, i32 {})",
                     child as i32
@@ -10698,6 +10717,24 @@ impl<'a> Emitter<'a> {
         }
         self.rt_used("ts_obj_promote_if_cyclic");
         if !self.rc_check && !self.cyclic.is_empty() {
+            let n = self.tmp;
+            let (chk, call, done) = (format!("lpk{n}"), format!("lpc{n}"), format!("lpd{n}"));
+            let nz = self.t();
+            self.line_fmt(format_args!("{nz} = icmp ne ptr {val}, null"));
+            self.line_fmt(format_args!("br i1 {nz}, label %{chk}, label %{done}"));
+            let _ = writeln!(self.body, "{chk}:");
+            let okp = self.t();
+            let ok = self.t();
+            let otr = self.t();
+            let untraced = self.t();
+            self.line_fmt(format_args!("{okp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+            self.line_fmt(format_args!("{ok} = load i32, ptr {okp}"));
+            self.line_fmt(format_args!("{otr} = and i32 {ok}, {}", TS_TRACED as i32));
+            self.line_fmt(format_args!("{untraced} = icmp eq i32 {otr}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {untraced}, label %{call}, label %{done}, !prof !{MD_COLD}"
+            ));
+            let _ = writeln!(self.body, "{call}:");
             if (child & 3) == crate::own::cycles::CHILD_OBJECT {
                 self.used_promote_obj = true;
                 self.line_fmt(format_args!(
@@ -10711,6 +10748,8 @@ impl<'a> Emitter<'a> {
                     child as i32
                 ));
             }
+            self.line_fmt(format_args!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
             return;
         }
         let n = self.tmp;
@@ -11580,51 +11619,79 @@ impl<'a> Emitter<'a> {
         p
     }
 
-    /// The constant naming each member's discriminant, indexed by the layout
-    /// index the object carries in its `kind` word. Sparse, because a layout
-    /// index is global and only some of them are members here; the holes are
-    /// unreachable, since only a member of this union is ever read through it.
-    ///
-    /// Indexed by the layout rather than by position in the union, because one
-    /// layout can be a member of several unions and the tag it carries has to
-    /// mean the same thing in all of them.
-    fn union_tag_table(&mut self, union: u32) -> String {
-        let sym = format!("@ts.union.{union}.tags");
-        if self.union_tables.insert(union) {
-            let ids: Vec<(String, u32)> = self.a.union_arms(union)
-                .iter()
-                .filter_map(|(l, layout, _)| self.a.layout_id(layout).map(|id| (l.clone(), id)))
-                .collect();
-            let n = ids.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
-            let strings = self.strings;
-            let used = &mut self.used_strings;
-            let entries: Vec<String> = (0..n)
-                .map(|shape| match ids.iter().find(|(_, id)| *id == shape) {
-                    // The builder interns every member's literal before asking
-                    // for this, so a miss is a bug there rather than a program
-                    // this cannot compile.
-                    Some((lit, _)) => match strings.iter().position(|s| s == lit) {
-                        Some(i) => {
-                            used.insert(i);
-                            format!("ptr @.str.{i}")
-                        }
-                        None => unreachable!("union literal {lit} was never interned"),
-                    },
-                    None => "ptr null".to_string(),
-                })
-                .collect();
-            let def = format!(
-                "{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
-                entries.len(),
-                entries.join(", ")
-            );
-            if self.parallel_worker {
-                self.deferred_globals.entry(sym.clone()).or_insert(def);
-            } else {
-                self.pending_globals.push(def);
+    /// Lookup strategy for a union's layout-ID-to-discriminant-literal mapping.
+    /// Avoids emitting huge sparse rodata tables when layout IDs span > 1024.
+    fn union_tag_lookup(&mut self, union: u32) -> UnionTagLookup {
+        let mut seen_ids: HashSet<u32> = HashSet::default();
+        let mut entries: Vec<(u32, usize)> = Vec::new();
+        for (lit, layout, _) in self.a.union_arms(union) {
+            let Some(id) = self.a.layout_id(&layout) else { continue };
+            if !seen_ids.insert(id) {
+                continue;
             }
+            // The builder interns every member's literal before asking
+            // for this, so a miss is a bug there rather than a program
+            // this cannot compile.
+            let si = self
+                .strings
+                .iter()
+                .position(|s| s == &lit)
+                .unwrap_or_else(|| unreachable!("union literal {lit} was never interned"));
+            self.used_strings.insert(si);
+            entries.push((id, si));
         }
-        sym
+        if entries.is_empty() {
+            return UnionTagLookup::Empty;
+        }
+        if entries.iter().all(|&(_, si)| si == entries[0].1) {
+            return UnionTagLookup::Single(entries[0].1);
+        }
+        let min_lid = entries.iter().map(|&(id, _)| id).min().unwrap();
+        let max_lid = entries.iter().map(|&(id, _)| id).max().unwrap();
+        let span = max_lid - min_lid;
+        if span <= 1024 {
+            let sym = format!("@ts.union.{union}.tags");
+            if self.union_tables.insert(union) {
+                let len = (span as usize) + 1;
+                let mut slots = vec!["ptr null".to_string(); len];
+                for &(id, si) in &entries {
+                    slots[(id - min_lid) as usize] = format!("ptr @.str.{si}");
+                }
+                let def = format!(
+                    "{sym} = internal unnamed_addr constant [{len} x ptr] [{}]\n",
+                    slots.join(", ")
+                );
+                self.emit_deferred_or_pending(sym.clone(), def);
+            }
+            UnionTagLookup::DenseTable { sym, min_lid, span }
+        } else {
+            let sym = format!("@ts.union.{union}.tag");
+            if self.union_tables.insert(union) {
+                let mut str_blocks: Vec<usize> = Vec::new();
+                let mut arms: Vec<String> = Vec::with_capacity(entries.len());
+                for &(id, si) in &entries {
+                    let blk = match str_blocks.iter().position(|&x| x == si) {
+                        Some(i) => i,
+                        None => {
+                            let i = str_blocks.len();
+                            str_blocks.push(si);
+                            i
+                        }
+                    };
+                    arms.push(format!("i32 {id}, label %s{blk}"));
+                }
+                let mut def = format!(
+                    "\ndefine internal ptr {sym}(i32 %lid) #0 {{\nentry:\n  switch i32 %lid, label %def [ {} ]\n",
+                    arms.join(" ")
+                );
+                for (blk, si) in str_blocks.iter().enumerate() {
+                    let _ = writeln!(def, "s{blk}:\n  ret ptr @.str.{si}");
+                }
+                def.push_str("def:\n  ret ptr null\n}\n");
+                self.emit_deferred_or_pending(sym.clone(), def);
+            }
+            UnionTagLookup::SwitchFn(sym)
+        }
     }
 
     /// A class in a hierarchy keeps its vtable pointer in field zero, so every
@@ -12286,27 +12353,75 @@ impl<'a> Emitter<'a> {
                 (wide, "i64".into())
             }
             RValue::UnionTag { value, union } => {
-                let (obj, _) = self.operand(b, value);
-                let sym = self.union_tag_table(*union);
-                let hdr = self.t();
-                self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                let kind = self.t();
-                self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
-                let shifted = self.t();
-                self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
-                // The top four bits of the word are the collector's, so the
-                // layout number is masked out of it rather than shifted out.
-                let idx = self.t();
-                self.line_fmt(format_args!("{idx} = and i32 {shifted}, 524287"));
-                let wide = self.t();
-                self.line_fmt(format_args!("{wide} = zext i32 {idx} to i64"));
-                let slot = self.t();
-                self.line_fmt(format_args!(
-                    "{slot} = getelementptr inbounds ptr, ptr {sym}, i64 {wide}"
-                ));
-                let out = self.t();
-                self.line_fmt(format_args!("{out} = load ptr, ptr {slot}"));
-                (out, "ptr".into())
+                match self.union_tag_lookup(*union) {
+                    UnionTagLookup::Empty => ("null".into(), "ptr".into()),
+                    UnionTagLookup::Single(si) => (format!("@.str.{si}"), "ptr".into()),
+                    UnionTagLookup::DenseTable { sym, min_lid, span } => {
+                        let (obj, _) = self.operand(b, value);
+                        let hdr = self.t();
+                        self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                        let kind = self.t();
+                        self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
+                        let shifted = self.t();
+                        self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
+                        // The top four bits of the word are the collector's, so the
+                        // layout number is masked out of it rather than shifted out.
+                        let idx = self.t();
+                        self.line_fmt(format_args!("{idx} = and i32 {shifted}, 524287"));
+                        let off = if min_lid == 0 {
+                            idx
+                        } else {
+                            let o = self.t();
+                            self.line_fmt(format_args!("{o} = sub i32 {idx}, {min_lid}"));
+                            o
+                        };
+                        let id = self.label_id();
+                        let (ok_lbl, no_lbl, dn_lbl) = (
+                            format!("ut{id}.ok"),
+                            format!("ut{id}.no"),
+                            format!("ut{id}.dn"),
+                        );
+                        let inb = self.t();
+                        self.line_fmt(format_args!("{inb} = icmp ule i32 {off}, {span}"));
+                        self.line_fmt(format_args!(
+                            "br i1 {inb}, label %{ok_lbl}, label %{no_lbl}, !prof !{MD_WARM}"
+                        ));
+                        let _ = writeln!(self.body, "{ok_lbl}:");
+                        let wide = self.t();
+                        self.line_fmt(format_args!("{wide} = zext i32 {off} to i64"));
+                        let slot = self.t();
+                        self.line_fmt(format_args!(
+                            "{slot} = getelementptr inbounds ptr, ptr {sym}, i64 {wide}"
+                        ));
+                        let loaded = self.t();
+                        self.line_fmt(format_args!("{loaded} = load ptr, ptr {slot}"));
+                        self.line_fmt(format_args!("br label %{dn_lbl}"));
+                        let _ = writeln!(self.body, "{no_lbl}:");
+                        self.line_fmt(format_args!("br label %{dn_lbl}"));
+                        let _ = writeln!(self.body, "{dn_lbl}:");
+                        let out = self.t();
+                        self.line_fmt(format_args!(
+                            "{out} = phi ptr [ {loaded}, %{ok_lbl} ], [ null, %{no_lbl} ]"
+                        ));
+                        (out, "ptr".into())
+                    }
+                    UnionTagLookup::SwitchFn(sym) => {
+                        let (obj, _) = self.operand(b, value);
+                        let hdr = self.t();
+                        self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                        let kind = self.t();
+                        self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
+                        let shifted = self.t();
+                        self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
+                        // The top four bits of the word are the collector's, so the
+                        // layout number is masked out of it rather than shifted out.
+                        let idx = self.t();
+                        self.line_fmt(format_args!("{idx} = and i32 {shifted}, 524287"));
+                        let out = self.t();
+                        self.line_fmt(format_args!("{out} = call ptr {sym}(i32 {idx})"));
+                        (out, "ptr".into())
+                    }
+                }
             }
             RValue::IsExactClass { value, base, class } => {
                 if !self.live_classes.is_empty() && !self.live_classes.contains(class) {
@@ -12628,10 +12743,7 @@ impl<'a> Emitter<'a> {
                     if (k & TS_TRACED) != 0 && skip_env {
                         let base_k = k & !TS_TRACED;
                         self.line_fmt(format_args!("store i32 {base_k}, ptr {kp}"));
-                    } else if (k & TS_TRACED) != 0
-                        && *kind != ClosureKind::Class
-                        && (!direct_closure || !self.function_properties)
-                    {
+                    } else if (k & TS_TRACED) != 0 && *kind != ClosureKind::Class {
                         let base_k = k & !TS_TRACED;
                         if direct_closure {
                             let id = self.label_id();
@@ -13237,9 +13349,11 @@ impl<'a> Emitter<'a> {
                                     "{p} = getelementptr inbounds i8, ptr {raw}, i64 8"
                                 ));
                             } else {
+                                let init_kind = TS_OBJ_DESC
+                                    | if self.desc_ty_can_cycle(ty) { TS_TRACED } else { 0 };
                                 self.rt_used("ts_alloc_raw");
                                 self.line_fmt(format_args!(
-                                    "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
+                                    "{p} = call ptr @ts_alloc_raw(i64 16, i32 {init_kind})"
                                 ));
                             }
                             self.line_fmt(format_args!("store i64 {want_id}, ptr {p}"));
@@ -13279,9 +13393,11 @@ impl<'a> Emitter<'a> {
                             self.frame_allocas.push(format!("store i32 {TS_OBJ_DESC}, ptr {kp}"));
                             self.line_fmt(format_args!("{p} = getelementptr inbounds i8, ptr {raw}, i64 8"));
                         } else {
+                            let traced = desc.as_ref().is_some_and(|t| self.desc_ty_can_cycle(t));
+                            let init_kind = TS_OBJ_DESC | if traced { TS_TRACED } else { 0 };
                             self.rt_used("ts_alloc_raw");
                             self.line_fmt(format_args!(
-                                "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
+                                "{p} = call ptr @ts_alloc_raw(i64 16, i32 {init_kind})"
                             ));
                         }
                         self.line_fmt(format_args!("store i64 {id}, ptr {p}"));
@@ -15002,19 +15118,10 @@ impl<'a> Emitter<'a> {
                         && !self.rc_check
                         && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
                     {
+                        let _ = (is_opt, has_null);
                         let (w, w_ll) = self.operand(b, &args[0]);
                         let w = self.coerce(&w, &w_ll, "ptr");
                         self.rt_used("ts_obj_dup");
-                        if !is_opt {
-                            self.line_fmt(format_args!("call void @ts_obj_dup(ptr {w})"));
-                            let u = self.t();
-                            let t = self.t();
-                            let r = self.t();
-                            self.line_fmt(format_args!("{u} = ptrtoint ptr {w} to i64"));
-                            self.line_fmt(format_args!("{t} = or i64 {u}, {desc_tag}"));
-                            self.line_fmt(format_args!("{r} = inttoptr i64 {t} to ptr"));
-                            return (r, "ptr".into());
-                        }
                         let id = self.label_id();
                         let (ent_lbl, tag_lbl, done_lbl) = (
                             format!("ifv{id}.ent"),
@@ -15024,18 +15131,11 @@ impl<'a> Emitter<'a> {
                         self.line_fmt(format_args!("br label %{ent_lbl}"));
                         let _ = writeln!(self.body, "{ent_lbl}:");
                         let is_null = self.t();
+                        let is_js_null = self.t();
+                        let skip = self.t();
                         self.line_fmt(format_args!("{is_null} = icmp eq ptr {w}, null"));
-                        let skip = if has_null {
-                            let is_js_null = self.t();
-                            let comb = self.t();
-                            self.line_fmt(format_args!(
-                                "{is_js_null} = icmp eq ptr {w}, {NULL_VALUE}"
-                            ));
-                            self.line_fmt(format_args!("{comb} = or i1 {is_null}, {is_js_null}"));
-                            comb
-                        } else {
-                            is_null
-                        };
+                        self.line_fmt(format_args!("{is_js_null} = icmp eq ptr {w}, {NULL_VALUE}"));
+                        self.line_fmt(format_args!("{skip} = or i1 {is_null}, {is_js_null}"));
                         self.line_fmt(format_args!(
                             "br i1 {skip}, label %{done_lbl}, label %{tag_lbl}, !prof !{MD_COLD}"
                         ));
@@ -15055,6 +15155,81 @@ impl<'a> Emitter<'a> {
                         ));
                         return (out, "ptr".into());
                     }
+                }
+                if *name == "ts_iface_value"
+                    && args.len() == 1
+                    && !self.rc_check
+                    && !self.compact_rc
+                    && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
+                {
+                    let (w, w_ll) = self.operand(b, &args[0]);
+                    let w = self.coerce(&w, &w_ll, "ptr");
+                    let inv = self.invoke.take();
+                    self.rt_used("ts_obj_dup");
+                    self.rt_used("ts_iface_value");
+                    let id = self.label_id();
+                    let (ent_lbl, chk_lbl, plain_lbl, slow_lbl, done_lbl) = (
+                        format!("ifv{id}.ent"),
+                        format!("ifv{id}.chk"),
+                        format!("ifv{id}.pln"),
+                        format!("ifv{id}.slw"),
+                        format!("ifv{id}.dn"),
+                    );
+                    self.line_fmt(format_args!("br label %{ent_lbl}"));
+                    let _ = writeln!(self.body, "{ent_lbl}:");
+                    let is_null = self.t();
+                    let is_js_null = self.t();
+                    let skip = self.t();
+                    self.line_fmt(format_args!("{is_null} = icmp eq ptr {w}, null"));
+                    self.line_fmt(format_args!("{is_js_null} = icmp eq ptr {w}, {NULL_VALUE}"));
+                    self.line_fmt(format_args!("{skip} = or i1 {is_null}, {is_js_null}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {skip}, label %{done_lbl}, label %{chk_lbl}, !prof !{MD_COLD}"
+                    ));
+                    let _ = writeln!(self.body, "{chk_lbl}:");
+                    let kp = self.t();
+                    let k = self.t();
+                    let ktag = self.t();
+                    let is_plain = self.t();
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                    self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
+                    self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
+                    self.line_fmt(format_args!("{is_plain} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {is_plain}, label %{plain_lbl}, label %{slow_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{plain_lbl}:");
+                    self.line_fmt(format_args!("call void @ts_obj_dup(ptr {w})"));
+                    let u = self.t();
+                    let t = self.t();
+                    let r = self.t();
+                    self.line_fmt(format_args!("{u} = ptrtoint ptr {w} to i64"));
+                    self.line_fmt(format_args!("{t} = or i64 {u}, {desc_tag}"));
+                    self.line_fmt(format_args!("{r} = inttoptr i64 {t} to ptr"));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{slow_lbl}:");
+                    let sr = self.t();
+                    let slow_pred = match inv {
+                        None => {
+                            self.line_fmt(format_args!("{sr} = call ptr @ts_iface_value(ptr {w})"));
+                            self.line_fmt(format_args!("br label %{done_lbl}"));
+                            slow_lbl
+                        }
+                        Some((cont, pad)) => {
+                            self.line_fmt(format_args!(
+                                "{sr} = invoke ptr @ts_iface_value(ptr {w}) to label %{cont} unwind label %{pad}"
+                            ));
+                            let _ = writeln!(self.body, "{cont}:");
+                            self.line_fmt(format_args!("br label %{done_lbl}"));
+                            cont
+                        }
+                    };
+                    let _ = writeln!(self.body, "{done_lbl}:");
+                    let out = self.t();
+                    self.line_fmt(format_args!(
+                        "{out} = phi ptr [ {w}, %{ent_lbl} ], [ {r}, %{plain_lbl} ], [ {sr}, %{slow_pred} ]"
+                    ));
+                    return (out, "ptr".into());
                 }
                 if *name == "ts_fn_has_properties" && args.len() == 1 && self.invoke.is_none() {
                     let (fn_ptr, fn_ll) = self.operand(b, &args[0]);
@@ -17209,7 +17384,7 @@ fn promote_inline_block(trace_len: usize) -> String {
 fn promote_unk_thunk(trace_len: usize) -> String {
     let promote = promote_inline_block(trace_len);
     format!(
-        "\ndefine internal void @ts.promote.unk(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+        "\ndefine internal void @ts.promote.unk(ptr noundef %obj, ptr %val, i32 %child) noinline #0 {{\n\
          entry:\n  \
          %okp = getelementptr inbounds i8, ptr %obj, i64 -4\n  \
          %ok = load i32, ptr %okp\n  \
@@ -17274,7 +17449,7 @@ fn promote_unk_thunk(trace_len: usize) -> String {
 fn promote_obj_thunk(trace_len: usize) -> String {
     let promote = promote_inline_block(trace_len);
     format!(
-        "\ndefine internal void @ts.promote.obj(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+        "\ndefine internal void @ts.promote.obj(ptr noundef %obj, ptr %val, i32 %child) noinline #0 {{\n\
          entry:\n  \
          %isnull = icmp eq ptr %val, null\n  \
          br i1 %isnull, label %done, label %chk_obj\n\
@@ -17327,7 +17502,7 @@ fn promote_obj_thunk(trace_len: usize) -> String {
 fn promote_head_thunk(trace_len: usize) -> String {
     let promote = promote_inline_block(trace_len);
     format!(
-        "\ndefine internal void @ts.promote.head(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+        "\ndefine internal void @ts.promote.head(ptr noundef %obj, ptr %val, i32 %child) noinline #0 {{\n\
          entry:\n  \
          %isnull = icmp eq ptr %val, null\n  \
          br i1 %isnull, label %done, label %chk_obj\n\

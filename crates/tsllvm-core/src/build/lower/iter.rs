@@ -551,11 +551,11 @@ impl<'a> Builder<'a> {
 
         self.start(some);
         let bits = self.into_temp(
-            self.rt_call_args("ts_gen_value", vec![recv.clone()]),
+            self.rt_call_args("ts_gen_take_value", vec![recv.clone()]),
             Ty::Num,
             Repr::Int,
         );
-        self.used_rt.insert("ts_gen_value");
+        self.used_rt.insert("ts_gen_take_value");
         let raw = self.unpack_generator_value(recv.clone(), bits, &elem, Repr::F64)?;
         let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &vty, Repr::F64);
         self.emit(StmtKind::Assign(Place::Local(value), conv));
@@ -606,7 +606,7 @@ impl<'a> Builder<'a> {
         let (read, absent, join) = (self.fresh(), self.fresh(), self.fresh());
         self.terminate(Term::If { cond: has, then: read, else_: absent });
         self.start(read);
-        let call = self.rt_call("ts_gen_value", vec![generator.clone()], Ty::Num, Repr::Int);
+        let call = self.rt_call("ts_gen_take_value", vec![generator.clone()], Ty::Num, Repr::Int);
         let bits = self.into_temp(call, Ty::Num, Repr::Int);
         let value = self.unpack_generator_value(generator, bits, returned, Repr::F64)?;
         let (rv, _, _) = self.convert(RValue::Use(value), returned.clone(), Repr::F64, ty, repr);
@@ -1019,7 +1019,7 @@ impl<'a> Builder<'a> {
         if is_non_boxable_step_ty(elem) {
             self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
         } else {
-            let call = self.rt_call("ts_gen_value", vec![recv.clone()], Ty::Num, Repr::Int);
+            let call = self.rt_call("ts_gen_take_value", vec![recv.clone()], Ty::Num, Repr::Int);
             let bits = self.into_temp(call, Ty::Num, Repr::Int);
             let raw = self.unpack_generator_value(recv.clone(), bits, elem, Repr::F64)?;
             let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &Ty::Unknown, Repr::F64);

@@ -3683,6 +3683,12 @@ impl<'a> Builder<'a> {
             let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
             let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
             let js_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: has_js };
+            let existing_witness_receivers: HashSet<Ty> = self
+                .witnesses
+                .values()
+                .filter(|t| t.view == Some(shape))
+                .map(|t| t.receiver.clone())
+                .collect();
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) {
                 let cached_len = self.cached_described_ids.len() as i64;
@@ -3697,6 +3703,42 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if self.live_desc_entries.is_some() {
+                    for s in &self.fresh_descs {
+                        let live_ok = match s {
+                            Ty::Class(c) => self
+                                .live_classes_filter
+                                .as_ref()
+                                .is_none_or(|live| live.contains(c)),
+                            Ty::Shape(sh) => self
+                                .live_shapes_filter
+                                .as_ref()
+                                .is_none_or(|live| live.contains(sh)),
+                            Ty::Iface(_) => true,
+                            _ => false,
+                        };
+                        if live_ok {
+                            sources.push(s.clone());
+                        }
+                    }
+                    for recv in &existing_witness_receivers {
+                        if self.known_desc_id(recv).is_some() {
+                            let live_ok = match recv {
+                                Ty::Class(c) => self
+                                    .live_classes_filter
+                                    .as_ref()
+                                    .is_none_or(|live| live.contains(c)),
+                                Ty::Shape(sh) => self
+                                    .live_shapes_filter
+                                    .as_ref()
+                                    .is_none_or(|live| live.contains(sh)),
+                                Ty::Iface(_) => true,
+                                _ => false,
+                            };
+                            if live_ok {
+                                sources.push(recv.clone());
+                            }
+                        }
+                    }
                     for base in &self.live_desc_class_ancestors {
                         let cty = Ty::Class(base.clone());
                         if self.a.described.contains(&cty) || self.fresh_desc_index.contains_key(&cty) {
@@ -3762,12 +3804,6 @@ impl<'a> Builder<'a> {
                 })
             };
             let view = Ty::Iface(shape);
-            let existing_witness_receivers: HashSet<Ty> = self
-                .witnesses
-                .values()
-                .filter(|t| t.view == Some(shape))
-                .map(|t| t.receiver.clone())
-                .collect();
             let mut direct_ok_shapes: HashSet<u32> = HashSet::default();
             let mut direct_ok_classes: HashSet<String> = HashSet::default();
             sources.retain(|source| {
@@ -3997,19 +4033,73 @@ impl<'a> Builder<'a> {
             let mut seen_ids: HashSet<i64> = HashSet::default();
             let mut source_blocks: Vec<Option<BlockId>> = vec![None; desc_sources.len()];
             let mut plan: Vec<(BlockId, Ty)> = Vec::new();
-            let switch_matches: Vec<(i64, usize)> = self
-                .live_described_ids()
-                .filter_map(|(id_val, dty)| {
-                    let sidx = desc_sources.iter().position(|source| match source {
-                        Ty::Class(c) => matches!(
-                            dty,
-                            Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
-                        ),
-                        other => other == dty,
-                    })?;
-                    Some((id_val, sidx))
+            let cached_len = self.cached_described_ids.len() as i64;
+            let match_desc_source = |dty: &Ty| -> Option<usize> {
+                desc_sources.iter().position(|source| match source {
+                    Ty::Class(c) => matches!(
+                        dty,
+                        Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
+                    ),
+                    other => other == dty,
                 })
+            };
+            let mut switch_matches: Vec<(i64, usize)> = self
+                .live_described_ids()
+                .filter_map(|(id_val, dty)| Some((id_val, match_desc_source(dty)?)))
                 .collect();
+            if self.live_desc_entries.is_some() {
+                let mut matched_ids: HashSet<i64> =
+                    switch_matches.iter().map(|(id_val, _)| *id_val).collect();
+                for (k, dty) in self.fresh_descs.iter().enumerate() {
+                    let id_val = cached_len + k as i64;
+                    if matched_ids.contains(&id_val) {
+                        continue;
+                    }
+                    let live_ok = match dty {
+                        Ty::Class(c) => self
+                            .live_classes_filter
+                            .as_ref()
+                            .is_none_or(|live| live.contains(c)),
+                        Ty::Shape(sh) => self
+                            .live_shapes_filter
+                            .as_ref()
+                            .is_none_or(|live| live.contains(sh)),
+                        _ => true,
+                    };
+                    if live_ok
+                        && let Some(sidx) = match_desc_source(dty)
+                    {
+                        matched_ids.insert(id_val);
+                        switch_matches.push((id_val, sidx));
+                    }
+                }
+                for recv in &existing_witness_receivers {
+                    let Some(id_val) = self.known_desc_id(recv) else {
+                        continue;
+                    };
+                    if matched_ids.contains(&id_val) {
+                        continue;
+                    }
+                    let live_ok = match recv {
+                        Ty::Class(c) => self
+                            .live_classes_filter
+                            .as_ref()
+                            .is_none_or(|live| live.contains(c)),
+                        Ty::Shape(sh) => self
+                            .live_shapes_filter
+                            .as_ref()
+                            .is_none_or(|live| live.contains(sh)),
+                        _ => true,
+                    };
+                    if live_ok
+                        && let Some(sidx) = match_desc_source(recv)
+                    {
+                        matched_ids.insert(id_val);
+                        switch_matches.push((id_val, sidx));
+                    }
+                }
+                switch_matches.sort_unstable_by_key(|(id_val, _)| *id_val);
+            }
             for (id_val, sidx) in switch_matches {
                 seen_ids.insert(id_val);
                 let source = &desc_sources[sidx];

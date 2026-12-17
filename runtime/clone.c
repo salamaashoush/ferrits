@@ -731,7 +731,9 @@ void *ts_clone_iface(void *p, void *memo) {
     if (!f) {
       const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
       if (ops == &ts_elem_nothing) {
-        void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+        const TsElemOps *cops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+    int32_t ckind = TS_OBJ_DESC | ((cops && cops->child != TS_CHILD_NONE) ? TS_TRACED : 0);
+    void *copy = ts_alloc_raw(16, ckind);
         memcpy(copy, &id, sizeof id);
         memcpy((char *)copy + 8, &inner, sizeof inner);
         ts_clone_add(memo, p, copy);
@@ -749,7 +751,9 @@ void *ts_clone_iface(void *p, void *memo) {
           case TSI_ANY_INT:
           case TSI_ANY_BOOL:
           case TSI_ANY_OPT_NUM: {
-            void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+            const TsElemOps *cops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+    int32_t ckind = TS_OBJ_DESC | ((cops && cops->child != TS_CHILD_NONE) ? TS_TRACED : 0);
+    void *copy = ts_alloc_raw(16, ckind);
             memcpy(copy, &id, sizeof id);
             memcpy((char *)copy + 8, &inner, sizeof inner);
             ts_clone_add(memo, p, copy);
@@ -761,7 +765,9 @@ void *ts_clone_iface(void *p, void *memo) {
         }
       }
     }
-    void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+    const TsElemOps *cops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+    int32_t ckind = TS_OBJ_DESC | ((cops && cops->child != TS_CHILD_NONE) ? TS_TRACED : 0);
+    void *copy = ts_alloc_raw(16, ckind);
     void *zero = NULL;
     memcpy(copy, &id, sizeof id);
     memcpy((char *)copy + 8, &zero, sizeof zero);

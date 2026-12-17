@@ -203,6 +203,134 @@ fn spill_set(
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YieldOwnership {
+    /// May trace to a borrowed load, parameter, stack/cell local, or unknown source.
+    NotOwned,
+    /// Only persistent constants or already-visited copy-cycle edges seen so far.
+    Persistent,
+    /// Traces solely to owned producers (with optional persistent constants).
+    Owned,
+}
+
+/// Whether `target` is a non-borrowed, non-stack local whose definitions all
+/// come from owned producers (possibly through zero-alloc copies/retags), with
+/// at least one non-persistent owned source.
+///
+/// Marking `RValue::ToBits(Operand::Move(Place::Local(target)))` when `target`
+/// is dead after `yield` tells `own/count.rs` (`moved_locals` + `copies_into`)
+/// to move ownership along the copy chain into `target`, so `Dup(target);
+/// ToBits(Move(target)); Drop(target)` lands on the same local in one block
+/// and `coalesce` cancels the dead `rc = 2; rc = 1` pair completely.
+fn yield_traces_to_owned(body: &Body, target: LocalId) -> bool {
+    fn walk(body: &Body, target: LocalId, visited: &mut HashSet<LocalId>) -> YieldOwnership {
+        if !visited.insert(target) {
+            return YieldOwnership::Persistent;
+        }
+        let Some(d) = body.locals.get(target as usize) else {
+            return YieldOwnership::NotOwned;
+        };
+        if body.params.contains(&target)
+            || d.borrowed
+            || d.on_stack
+            || d.cell
+            || d.boxed
+            || d.region.is_some()
+            || d.borrows.is_some()
+            || d.drop_flag.is_some()
+        {
+            return YieldOwnership::NotOwned;
+        }
+        let mut saw_owned = false;
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Local(w), rv) = &st.kind else {
+                    continue;
+                };
+                if *w != target {
+                    continue;
+                }
+                match rv {
+                    RValue::Use(Operand::Const(Const::Null | Const::Undef | Const::Str(_)))
+                    | RValue::UnionTag { .. } => {}
+                    RValue::Use(
+                        Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)),
+                    ) => {
+                        if *m != target {
+                            match walk(body, *m, visited) {
+                                YieldOwnership::NotOwned => return YieldOwnership::NotOwned,
+                                YieldOwnership::Owned => saw_owned = true,
+                                YieldOwnership::Persistent => {}
+                            }
+                        }
+                    }
+                    RValue::SumNew {
+                        slot: crate::ty::SumSlot::Ptr,
+                        value: Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)),
+                        ..
+                    } if !matches!(
+                        body.locals.get(*m as usize).map(|md| md.ty.inner()),
+                        Some(Ty::BigInt)
+                    ) =>
+                    {
+                        if *m != target {
+                            match walk(body, *m, visited) {
+                                YieldOwnership::NotOwned => return YieldOwnership::NotOwned,
+                                YieldOwnership::Owned => saw_owned = true,
+                                YieldOwnership::Persistent => {}
+                            }
+                        }
+                    }
+                    RValue::SumRetag {
+                        value: Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)),
+                        ..
+                    } => {
+                        if *m != target {
+                            match walk(body, *m, visited) {
+                                YieldOwnership::NotOwned => return YieldOwnership::NotOwned,
+                                YieldOwnership::Owned => saw_owned = true,
+                                YieldOwnership::Persistent => {}
+                            }
+                        }
+                    }
+                    RValue::Call { .. }
+                    | RValue::New { .. }
+                    | RValue::NativeNew { .. }
+                    | RValue::Array { .. }
+                    | RValue::Object { .. }
+                    | RValue::Tuple { .. }
+                    | RValue::Closure { .. }
+                    | RValue::NewCell(_)
+                    | RValue::Box(..)
+                    | RValue::SumNew { .. }
+                    | RValue::IfaceNew { .. }
+                    | RValue::ViewOf { .. }
+                    | RValue::Recast { .. }
+                    | RValue::Member { .. }
+                    | RValue::ConcatN(_)
+                    | RValue::AppendN(_)
+                    | RValue::FromBits(..)
+                    | RValue::NapiFrom(_)
+                    | RValue::Binary(BinOp::Concat, ..) => {
+                        saw_owned = true;
+                    }
+                    _ => return YieldOwnership::NotOwned,
+                }
+            }
+            if terminator_writes(&blk.term) == Some(target) {
+                saw_owned = true;
+            }
+        }
+        if saw_owned {
+            YieldOwnership::Owned
+        } else {
+            YieldOwnership::Persistent
+        }
+    }
+    let mut visited = HashSet::default();
+    walk(body, target, &mut visited) == YieldOwnership::Owned
+}
+
 /// Rewrite one `await`, and answer with the block the dispatch switch sends
 /// this resume index to.
 fn rewrite_await(
@@ -268,6 +396,16 @@ fn rewrite_await(
             let counted = value
                 .local()
                 .is_some_and(|l| crate::own::table::runtime_counts(&body.locals[l as usize].ty));
+            let to_bits_val = match value {
+                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))
+                    if counted
+                        && !spill.contains(l)
+                        && yield_traces_to_owned(body, *l) =>
+                {
+                    Operand::Move(Place::Local(*l))
+                }
+                _ => value.clone(),
+            };
             // An async generator hands its value to a task rather than to a
             // caller on the stack, because the step it settles may be several
             // turns away. Which of the two this is decides nothing else: the
@@ -279,7 +417,7 @@ fn rewrite_await(
                 blk.stmts.push(Stmt::new(StmtKind::Dup(value.clone()), span));
             }
             blk.stmts.push(Stmt::new(
-                StmtKind::Assign(Place::Local(bits), RValue::ToBits(value.clone())),
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(to_bits_val)),
                 span,
             ));
             blk.stmts.push(Stmt::new(

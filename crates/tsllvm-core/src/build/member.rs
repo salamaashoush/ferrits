@@ -66,6 +66,64 @@ fn class_rest_byte_offset(a: &Analysis, c: &str) -> Option<u64> {
     Some((prefix + ptr_bytes - 1) & !(ptr_bytes - 1))
 }
 
+/// Root class of `c`'s inheritance hierarchy, matching `emit.rs::field_tbaa_name`
+/// so two subclasses with identical layout prefix and root share both offset and
+/// TBAA set.
+fn class_root(a: &Analysis, c: &str) -> String {
+    let mut root = c.to_string();
+    while let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) {
+        root = b;
+    }
+    root
+}
+
+/// Exact LLVM field-type prefix up through `index` for a class field, rejecting
+/// any narrowable `Repr::Int` numeric field whose physical width (`i32` vs `i64`)
+/// is decided per-class in `emit.rs`.
+fn class_field_prefix_lls(a: &Analysis, c: &str, index: usize) -> Option<Vec<&'static str>> {
+    let ci = a.classes.get(c)?;
+    let slice = ci.fields.get(..=index)?;
+    let mut out = Vec::with_capacity(slice.len());
+    for f in slice {
+        if f.ty.is_num() && f.repr == Repr::Int {
+            return None;
+        }
+        out.push(f.ty.ll_held(f.repr));
+    }
+    Some(out)
+}
+
+/// Equivalence key for deduplicating identical arms in `build_desc_member_getter_body`
+/// into one shared target MIR block without changing TBAA sets or runtime semantics.
+#[derive(PartialEq, Eq, Hash)]
+enum DescGetArmKey {
+    ConstStr(u32),
+    ConstBool(bool),
+    ConstInt(i64),
+    ConstF64(u64),
+    ConstNull,
+    ConstUndef,
+    ProtoGlobal {
+        owner: String,
+        ty: Ty,
+        repr: Repr,
+    },
+    FnProp {
+        declared: bool,
+    },
+    StrLen,
+    ClassField {
+        root: String,
+        index: u32,
+        polymorphic: bool,
+        presence_words: u32,
+        open: bool,
+        prefix_lls: Vec<&'static str>,
+        ty: Ty,
+        repr: Repr,
+    },
+}
+
 impl<'a> Builder<'a> {
     /// Program-wide shared overflow-dict fallback helper for described member reads.
     ///
@@ -523,6 +581,94 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Classify a described holder whose `prop` read in `build_desc_member_getter_body`
+    /// lowers to an identical, TBAA-compatible MIR sequence so matching `DescId`s can
+    /// jump to one shared target block.
+    fn desc_get_arm_key(&mut self, holder: &Ty, prop: &str, mode: u8) -> Option<DescGetArmKey> {
+        if prop == "constructor" {
+            return None;
+        }
+        let widened = holder.inner().widen_lits();
+        let base = crate::infer::Infer::member_receiver(self.a, widened, prop);
+        if prop == "length"
+            && base == Ty::Str
+            && matches!(holder, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            && self.string_props_with(prop).is_none()
+        {
+            return Some(DescGetArmKey::StrLen);
+        }
+        if base != *holder {
+            return None;
+        }
+        if let Ty::Fn(signature) = &base {
+            if crate::infer::class_constructed(signature)
+                .is_some_and(|class| self.a.static_member(&class, prop).is_some())
+            {
+                return None;
+            }
+            let declared = signature
+                .properties
+                .is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some());
+            if prop == "prototype" || declared {
+                return Some(DescGetArmKey::FnProp { declared });
+            }
+            return None;
+        }
+        if self.a.ext_property(&base, prop, false).is_some()
+            || crate::api::property_on(&base, prop).is_some()
+        {
+            return None;
+        }
+        let Ty::Class(cls) = &base else {
+            return None;
+        };
+        let info = self.a.classes.get(cls)?;
+        if info.getters.contains_key(prop) {
+            return None;
+        }
+        if let Some(index) = info.fields.iter().position(|f| f.name == prop) {
+            if self.a.receiver_field(cls, prop).is_some() {
+                return None;
+            }
+            let prefix_lls = class_field_prefix_lls(self.a, cls, index)?;
+            let f = &info.fields[index];
+            return Some(DescGetArmKey::ClassField {
+                root: class_root(self.a, cls),
+                index: index as u32,
+                polymorphic: info.polymorphic,
+                presence_words: info.presence_words,
+                open: info.open,
+                prefix_lls,
+                ty: f.ty.clone(),
+                repr: f.repr,
+            });
+        }
+        if let Some((owner, f)) = self.a.proto_slot(cls, prop) {
+            if let Some(rv) = self.proto_slot_const(&owner, &f) {
+                return match rv {
+                    RValue::Use(Operand::Const(Const::Str(sid))) => Some(DescGetArmKey::ConstStr(sid)),
+                    RValue::Use(Operand::Const(Const::Bool(b))) => Some(DescGetArmKey::ConstBool(b)),
+                    RValue::Use(Operand::Const(Const::Int(n))) => Some(DescGetArmKey::ConstInt(n)),
+                    RValue::Use(Operand::Const(Const::F64(bits))) => Some(DescGetArmKey::ConstF64(bits)),
+                    RValue::Use(Operand::Const(Const::Null)) => Some(DescGetArmKey::ConstNull),
+                    RValue::Use(Operand::Const(Const::Undef)) => Some(DescGetArmKey::ConstUndef),
+                    _ => None,
+                };
+            }
+            return Some(DescGetArmKey::ProtoGlobal { owner, ty: f.ty, repr: f.repr });
+        }
+        let _ = mode;
+        if info.own_slot(prop).is_none()
+            && !info.methods.contains_key(prop)
+            && crate::infer::class_rest_slot(self.a, cls).is_none()
+            && info.instance_proto.is_none()
+            && self.a.member_under(cls, prop).is_none()
+        {
+            return Some(DescGetArmKey::ConstUndef);
+        }
+        None
+    }
+
     pub(in crate::build) fn build_desc_member_getter_body(
         &mut self,
         name: &str,
@@ -585,14 +731,24 @@ impl<'a> Builder<'a> {
                 .filter(|(_, ty)| self.described_holds(ty, prop))
                 .map(|(i, ty)| (i, ty.clone()))
                 .collect();
-            let arm_count = matched.len();
-            let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(arm_count);
-            let mut plan: Vec<(BlockId, Ty)> = Vec::with_capacity(arm_count);
+            let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(matched.len());
+            let mut plan: Vec<(BlockId, Ty)> = Vec::with_capacity(matched.len());
+            let mut shared: HashMap<DescGetArmKey, BlockId> = HashMap::default();
             for (id_val, ty) in matched {
-                let b = self.fresh();
-                arms.push((Const::Int(id_val), b));
-                plan.push((b, ty));
+                if let Some(key) = self.desc_get_arm_key(&ty, prop, mode) {
+                    let b = *shared.entry(key).or_insert_with(|| {
+                        let b = self.fresh();
+                        plan.push((b, ty.clone()));
+                        b
+                    });
+                    arms.push((Const::Int(id_val), b));
+                } else {
+                    let b = self.fresh();
+                    arms.push((Const::Int(id_val), b));
+                    plan.push((b, ty));
+                }
             }
+            let distinct_arms = plan.len();
             self.terminate(Term::Switch { scrutinee: id, arms, default });
             for (arm_bb, holder) in plan {
                 self.start(arm_bb);
@@ -655,10 +811,11 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
-            // Allow small live getters (`<= 16` arms and compact block count) to
-            // emit normal inlineable IR without `optsize minsize` / `compact_rc`,
-            // while keeping high-cardinality dispatchers compact.
-            self.body.small = !(arm_count <= 16 && self.body.blocks.len() <= 64);
+            // Allow small live getters (`<= 16` distinct target blocks and
+            // compact block count) to emit normal inlineable IR without
+            // `optsize minsize` / `compact_rc`, while keeping high-cardinality
+            // dispatchers compact.
+            self.body.small = !(distinct_arms <= 16 && self.body.blocks.len() <= 64);
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));

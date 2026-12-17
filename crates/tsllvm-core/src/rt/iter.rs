@@ -8,6 +8,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_gen_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_gen_next", "i32", &["ptr"], Flag::LOOP),
     rt("ts_gen_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_gen_take_value", "i64", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_gen_value_ops", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_gen_yield", "void", &["i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_gen_done", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

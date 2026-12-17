@@ -84,6 +84,10 @@ __attribute__((weak, visibility("hidden"))) void tsi_desc_drop(void *p) {
   (void)p;
 }
 
+__attribute__((weak, visibility("hidden"))) void tsi_desc_boxed_drop(void *p) {
+  (void)p;
+}
+
 __attribute__((weak, visibility("hidden"))) void *tsi_iface_desc_to_unknown(void *p) {
   (void)p;
   return NULL;

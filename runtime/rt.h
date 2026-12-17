@@ -852,6 +852,7 @@ void *ts_map_inline_get(struct TsMap *m, int64_t slot);
 struct TsGen;
 void *ts_gen_step_try_reuse(struct TsGen *g);
 void ts_gen_step_cache_set(struct TsGen *g, void *step, const TsElemOps *ops);
+uint64_t ts_gen_take_value(struct TsGen *g);
 
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
 //
@@ -1466,6 +1467,8 @@ void ts_iface_drop(void *p);
 void tsi_plain_drop(void *p);
 void *tsi_plain_clone(void *p, void *memo);
 void tsi_desc_drop(void *p);
+void tsi_desc_boxed_drop(void *p);
+void tsi_desc_maybe_buffer(void *p);
 void *tsi_iface_desc_to_unknown(void *p);
 int32_t tsi_iface_desc_is_wrapped(void *p);
 int32_t tsi_iface_desc_unwrap(void *p, void **out);
