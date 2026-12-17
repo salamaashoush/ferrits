@@ -1738,11 +1738,66 @@ static inline int val_may_cycle_child(void *val, int32_t child) {
   return 1;
 }
 
+// Whether a `TS_OBJ_PLAIN` object currently participates in a traceable graph.
+// Unlike `tsi_plain_may_cycle` (which answers whether a store of this object
+// into a lazy parent must promote the parent), a drop-time buffering check on
+// an existing `TsIface` wrapper only needs to know whether the wrapped plain
+// object has `TS_TRACED` set *now*: if a lazy layout is later mutated to close
+// a cycle, its store barrier sets `TS_TRACED` before the last external root
+// can be dropped, and the `TsIface` keeps its own `TS_TRACED` bit intact.
+static inline int plain_currently_traced(uint32_t kind) {
+  if (kind & TS_TRACED) return 1;
+  if (__builtin_expect(__atomic_load_n(&tsi_dyn_fn_mutated, __ATOMIC_RELAXED) != 0, 0)) {
+    return tsi_plain_may_cycle(kind);
+  }
+  return 0;
+}
+
+// Like `val_may_cycle_child`, for drop-time `TsIface` candidate buffering:
+// unwraps `TsIface` / `TsDesc` wrappers up to depth 4 and returns 0 when the
+// wrapped `TS_OBJ_PLAIN` does not currently have `TS_TRACED` set.
+static inline int val_currently_may_cycle_child(void *val, int32_t child) {
+  for (int depth = 0; depth < 4; depth++) {
+    if (!val || val == tsi_null || child == TS_CHILD_NONE) return 0;
+    if ((child & 3) == TS_CHILD_TAGGED && !tsi_num_is_cell(val)) return 0;
+    TsCounted *c = tsi_child_of(val, child);
+    if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+    const uint32_t kind = (uint32_t)c->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_IFACE) {
+      if (!(kind & TS_TRACED)) return 0;
+      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
+      const TsElemOps *ops = (const TsElemOps *)w->vt[0];
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = w->data;
+      child = ops->child;
+      continue;
+    }
+    if (tag == TS_OBJ_DESC) {
+      const char *box = (const char *)c + TS_HDR;
+      int64_t id;
+      void *held;
+      memcpy(&id, box, sizeof id);
+      memcpy(&held, box + 8, sizeof held);
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = held;
+      child = ops->child;
+      continue;
+    }
+    if (kind & TS_TRACED) return 1;
+    if (tag == TS_OBJ_MAP) return 1;
+    if (tag == TS_OBJ_PLAIN) return plain_currently_traced(kind);
+    return tsi_traceable(c);
+  }
+  return 1;
+}
+
 // Called only when a thread-local `TsIface` with `rc > 0`, `TS_TRACED`, and
 // `!TS_BUFFERED` has its count decremented. Clears `TS_TRACED` when `w->data`
 // is an immutable scalar/no-child payload so subsequent drops exit immediately,
 // and inlines the common `TS_CHILD_OBJECT` / `TS_CHILD_TAGGED` checks before
-// falling back to `val_may_cycle_child`.
+// falling back to `val_currently_may_cycle_child`.
 static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
   const TsElemOps *ops = w->vt[0];
   if (!ops || ops->child == TS_CHILD_NONE) {
@@ -1761,13 +1816,15 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
     const uint32_t ck = (uint32_t)dh->kind;
     const uint32_t ctag = ck & TS_KIND_MASK;
     if (__builtin_expect(ctag == TS_OBJ_PLAIN, 1)) {
-      if ((ck & TS_TRACED) || tsi_plain_may_cycle(ck)) {
+      if (plain_currently_traced(ck)) {
         tsi_cycle_candidate(h);
+      } else if (!tsi_plain_may_cycle(ck)) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
       }
       return;
     }
     if (ctag == TS_OBJ_IFACE && !(ck & TS_TRACED)) return;
-    if (val_may_cycle_child(data, child)) {
+    if (val_currently_may_cycle_child(data, child)) {
       tsi_cycle_candidate(h);
     }
     return;
@@ -1795,8 +1852,10 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
     const uint32_t ck = (uint32_t)c->kind;
     const uint32_t ctag = ck & TS_KIND_MASK;
     if (ctag == TS_OBJ_PLAIN) {
-      if ((ck & TS_TRACED) || tsi_plain_may_cycle(ck)) {
+      if (plain_currently_traced(ck)) {
         tsi_cycle_candidate(h);
+      } else if (!tsi_plain_may_cycle(ck)) {
+        h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
       }
       return;
     }
@@ -1805,7 +1864,7 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
       return;
     }
     if (ctag == TS_OBJ_IFACE && !(ck & TS_TRACED)) return;
-    if (val_may_cycle_child(data, child)) {
+    if (val_currently_may_cycle_child(data, child)) {
       tsi_cycle_candidate(h);
     }
     return;
@@ -1819,7 +1878,7 @@ static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
       return;
     }
   }
-  if (val_may_cycle_child(data, child)) {
+  if (val_currently_may_cycle_child(data, child)) {
     tsi_cycle_candidate(h);
   }
 }

@@ -487,31 +487,40 @@ void tsi_cycle_candidate(TsCounted *h) {
   }
 }
 
-// The block of a value whose children have already been released.
-static void free_block(TsCounted *h) {
-  const TsTraceEntry *layout = layout_of(h);
-  if (layout) {
-    ts_free((char *)h + TS_HDR, layout->size);
+// The block of a value whose children have already been released, using the
+// caller's already-loaded `kind` word to avoid a store-to-load reload right
+// after clearing `TS_BUFFERED`.
+static inline void free_block_kind(TsCounted *h, uint32_t kind) {
+  const uint32_t tag = kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_IFACE) {
+    ts_free((char *)h + TS_HDR, (int64_t)sizeof(TsIface));
     return;
   }
-  if (is_array(h)) {
+  if (tag == TS_OBJ_DESC) {
+    ts_free((char *)h + TS_HDR, 16);
+    return;
+  }
+  if ((kind & (TS_TRACED | TS_KIND_MASK)) == (TS_TRACED | TS_OBJ_PLAIN)) {
+    const int32_t id = TS_KIND_TAG(kind);
+    if (id >= 0 && id < tsi_trace_count) {
+      ts_free((char *)h + TS_HDR, tsi_trace_table[id].size);
+      return;
+    }
+  }
+  if (tag == TS_OBJ_ARRAY) {
     tsi_array_free_blocks(as_array(h));
     return;
   }
-  if (is_value_wrapper(h)) {
-    // A described box is an id and the value, sixteen bytes on every
-    // target; a witness is two pointers, which is what the emitter
-    // allocated it as and is not sixteen where a pointer is four.
-    int64_t size = (h->kind & TS_KIND_MASK) == TS_OBJ_IFACE ? (int64_t)sizeof(TsIface) : 16;
-    ts_free((char *)h + TS_HDR, size);
-    return;
-  }
-  if (is_map(h)) {
+  if (tag == TS_OBJ_MAP) {
     tsi_map_free_blocks((TsMap *)h);
     return;
   }
   const TsTraceEntry *e = entry_of(h);
   if (e) ts_free((char *)h + TS_HDR, e->size);
+}
+
+static void free_block(TsCounted *h) {
+  free_block_kind(h, (uint32_t)h->kind);
 }
 
 // A release that reached zero, on a value the collector may be holding.
@@ -534,9 +543,11 @@ static void sweep_dead_roots(struct Collector *k) {
   size_t kept = 0;
   for (size_t i = 0; i < k->roots_len; i++) {
     TsCounted *h = k->roots[i];
-    if (colour_of(h) == TS_BLACK && h->rc == 0) {
-      set_buffered(h, 0);
-      free_block(h);
+    const uint32_t kind = (uint32_t)h->kind;
+    if ((kind & TS_COLOUR_MASK) == TS_BLACK && h->rc == 0) {
+      const uint32_t cleared = kind & ~TS_BUFFERED;
+      h->kind = (int32_t)cleared;
+      free_block_kind(h, cleared);
     } else {
       k->roots[kept] = h;
       root_hint_set(k, h, (uint32_t)kept, kept);
@@ -547,22 +558,24 @@ static void sweep_dead_roots(struct Collector *k) {
   k->dead_roots = 0;
 }
 
-static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx) {
+static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx, uint32_t kind) {
   TsCounted *tail = k->roots[--k->roots_len];
   if (idx < k->roots_len) {
     k->roots[idx] = tail;
     if (tail) root_hint_set(k, tail, (uint32_t)idx, k->roots_len);
   }
-  set_buffered(h, 0);
-  free_block(h);
+  const uint32_t cleared = kind & ~TS_BUFFERED;
+  h->kind = (int32_t)cleared;
+  free_block_kind(h, cleared);
 }
 
 // Reached only for a block the collector is holding, which a drop tests for
 // in line first, so it stays out of the drop's own code.
 void tsi_cycle_free(TsCounted *h) {
-  set_colour(h, TS_BLACK);
-  if (!buffered(h)) {
-    free_block(h);
+  const uint32_t kind = ((uint32_t)h->kind & ~TS_COLOUR_MASK) | TS_BLACK;
+  h->kind = (int32_t)kind;
+  if ((kind & TS_BUFFERED) == 0) {
+    free_block_kind(h, kind);
     return;
   }
   struct Collector *const k = &cc;
@@ -570,18 +583,18 @@ void tsi_cycle_free(TsCounted *h) {
   const uint32_t b0 = tsi_root_hash(h);
   const uint32_t h0 = k->root_hint[b0];
   if (h0 < k->roots_len && k->roots[h0] == h) {
-    reclaim_root_at(k, h, h0);
+    reclaim_root_at(k, h, h0, kind);
     return;
   }
   const uint32_t h1 = k->root_hint[(b0 + 1u) & (TS_ROOT_HINT_SIZE - 1u)];
   if (h1 < k->roots_len && k->roots[h1] == h) {
-    reclaim_root_at(k, h, h1);
+    reclaim_root_at(k, h, h1, kind);
     return;
   }
   const size_t low = k->roots_len > TS_RECLAIM_WINDOW ? k->roots_len - TS_RECLAIM_WINDOW : 0;
   for (size_t i = k->roots_len; i-- > low;) {
     if (k->roots[i] != h) continue;
-    reclaim_root_at(k, h, i);
+    reclaim_root_at(k, h, i, kind);
     return;
   }
   k->dead_roots++;

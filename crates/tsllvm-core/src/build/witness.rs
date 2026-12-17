@@ -940,7 +940,7 @@ impl<'a> Builder<'a> {
                 return;
             }
             let can_convert = match receiver.inner() {
-                Ty::Iface(_) => true,
+                Ty::Iface(_) | Ty::Unknown | Ty::Any => true,
                 Ty::Shape(own) => self.reads_into(receiver.inner(), target) || self.may_hold_rest(*own),
                 Ty::Class(_) => self.reads_into(receiver.inner(), target),
                 Ty::Dict(_) => true,
@@ -1047,7 +1047,10 @@ impl<'a> Builder<'a> {
             return;
         }
         let held = self.a.data_member(&receiver, &member)
-            .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_)).then_some(Ty::Unknown));
+            .or_else(|| {
+                matches!(receiver.inner(), Ty::Fn(_) | Ty::Iface(_) | Ty::Unknown | Ty::Any)
+                    .then_some(Ty::Unknown)
+            });
         // A method the value's class has and the view does not declare is
         // still a property of the value, the function its prototype holds.
         if held.is_none() && access == PropertyAccess::Read && self.a.bound_method(&receiver, &member).is_some() {
@@ -1542,7 +1545,7 @@ impl<'a> Builder<'a> {
             Ty::Shape(own) if self.a.same_shape_layout(*own, target) => {
                 return Ok(self.finish_adapter_body(RValue::Use(recv), want.clone(), Repr::F64, &want));
             }
-            Ty::Iface(_) => {
+            Ty::Iface(_) | Ty::Unknown | Ty::Any => {
                 let (rv, ty, repr) = self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &want, Repr::F64);
                 return Ok(self.finish_adapter_body(rv, ty, repr, &want));
             }
