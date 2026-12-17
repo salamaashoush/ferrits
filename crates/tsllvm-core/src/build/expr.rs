@@ -5563,7 +5563,21 @@ impl<'a> Builder<'a> {
 
     fn unbox_function_tests(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr, bool) {
         let want = Ty::Fn(Arc::new(target.clone()));
-        let (sources, abi_same, has_foreign) = self.unbox_function_candidates(of, target);
+        let (raw_sources, mut abi_same, has_foreign) = self.unbox_function_candidates(of, target);
+        // Sources whose adapter can be elided completely share `direct_hit`
+        // (zero closure allocation) whenever `want` lives in `SumSlot::Desc`.
+        let direct_desc_only = self.a.slot_of(of, &want).is_none();
+        let mut sources = Vec::with_capacity(raw_sources.len());
+        for source in raw_sources {
+            if direct_desc_only
+                && let Ty::Fn(sig) = &source
+                && self.try_elide_fn_adapter(sig, target)
+            {
+                abi_same.push(source);
+            } else {
+                sources.push(source);
+            }
+        }
         if sources.is_empty() && !has_foreign {
             let got = self.tagged_member_read(of, &want, value, repr);
             return (RValue::Use(got), want, repr, has_foreign);
@@ -5575,14 +5589,48 @@ impl<'a> Builder<'a> {
         let direct_hit = self.fresh();
         let mut switch_arms: Vec<(Const, BlockId)> = Vec::new();
         let mut adapt_plan: Vec<(BlockId, Ty, crate::ty::FnTy)> = Vec::new();
-        let mut fresh_adapt: Vec<(Ty, crate::ty::FnTy)> = Vec::new();
+        let mut fresh_adapt: Vec<(Ty, BlockId)> = Vec::new();
         let mut fresh_erased: Vec<Ty> = Vec::new();
         let mut fresh_erased_fixed: Vec<Ty> = Vec::new();
         let mut fresh_direct: Vec<Ty> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::default();
+        // Deduplicate adapted arms by canonical `AdapterKey` (mirroring
+        // `fn_adapter` and `build_fn_to_erased_body`) so all descriptors that
+        // map to the same canonical adapter share one direct block, and only
+        // fall back to `ts.fn.to_erased*` when >16 distinct adapter keys exist.
+        type AdapterKey = (
+            crate::ty::FnTy,
+            crate::ty::FnTy,
+            usize,
+            usize,
+            Option<Ty>,
+            Option<Ty>,
+        );
+        let adapter_key_for = |sig: &crate::ty::FnTy| -> AdapterKey {
+            let (src_key, dst_key) = if sig.construct || target.construct {
+                (sig.clone(), target.clone())
+            } else {
+                (Self::canonical_fn_key(sig, true), Self::canonical_fn_key(target, true))
+            };
+            let min_src = src_key.min_args;
+            let min_dst = dst_key.min_args;
+            let this_src = src_key.this_param.as_deref().cloned();
+            let this_dst = dst_key.this_param.as_deref().cloned();
+            (src_key, dst_key, min_src, min_dst, this_src, this_dst)
+        };
+        let distinct_adapter_keys: usize = {
+            let mut keys: HashSet<AdapterKey> = HashSet::default();
+            for source in &sources {
+                if let Ty::Fn(sig) = source {
+                    keys.insert(adapter_key_for(sig));
+                }
+            }
+            keys.len()
+        };
+        const MAX_DIRECT_ADAPTER_KEYS: usize = 16;
         let erased_sig = crate::ty::FnTy::any_fn_with_this();
         let use_erased = !target.construct
-            && sources.len() > 4
+            && distinct_adapter_keys > MAX_DIRECT_ADAPTER_KEYS
             && self.can_target_from_erased(target);
         let fixed_erased_spec: Option<(usize, bool)> = if use_erased
             && !target.rest
@@ -5592,6 +5640,7 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
+        let mut adapter_blocks: HashMap<AdapterKey, BlockId> = HashMap::default();
         let mut adapt_erased: Option<BlockId> = None;
         let mut adapt_erased_fixed: Option<BlockId> = None;
         let mut erased_routed: Vec<Ty> = Vec::new();
@@ -5613,9 +5662,13 @@ impl<'a> Builder<'a> {
                         switch_arms.push((Const::Int(id_val), b));
                         erased_routed.push(source);
                     } else {
-                        let b = self.fresh();
+                        let key = adapter_key_for(signature);
+                        let b = *adapter_blocks.entry(key).or_insert_with(|| {
+                            let bb = self.fresh();
+                            adapt_plan.push((bb, source.clone(), (**signature).clone()));
+                            bb
+                        });
                         switch_arms.push((Const::Int(id_val), b));
-                        adapt_plan.push((b, source.clone(), (**signature).clone()));
                     }
                 }
             } else if erasable_fixed {
@@ -5627,7 +5680,13 @@ impl<'a> Builder<'a> {
                 erased_routed.push(source.clone());
                 fresh_erased.push(source);
             } else {
-                fresh_adapt.push((source.clone(), (**signature).clone()));
+                let key = adapter_key_for(signature);
+                let b = *adapter_blocks.entry(key).or_insert_with(|| {
+                    let bb = self.fresh();
+                    adapt_plan.push((bb, source.clone(), (**signature).clone()));
+                    bb
+                });
+                fresh_adapt.push((source, b));
             }
         }
         if has_foreign {
@@ -5675,13 +5734,6 @@ impl<'a> Builder<'a> {
                 self.fresh()
             };
             self.terminate(Term::Switch { scrutinee: id.clone(), arms: switch_arms, default: default_bb });
-            for (b, source, sig) in adapt_plan {
-                self.start(b);
-                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
-                let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-            }
             if default_bb != fallback_bb {
                 self.start(default_bb);
                 let is_fresh = self.into_temp(
@@ -5692,20 +5744,14 @@ impl<'a> Builder<'a> {
                 let fresh_bb = self.fresh();
                 self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: fallback_bb });
                 self.start(fresh_bb);
-                for (source, sig) in fresh_adapt {
+                for (source, adapt_bb) in fresh_adapt {
                     let matches = self.into_temp(
-                        RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag },
+                        RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag },
                         Ty::Bool,
                         Repr::Int,
                     );
-                    let adapt = self.fresh();
                     let next = self.fresh();
-                    self.terminate(Term::If { cond: matches, then: adapt, else_: next });
-                    self.start(adapt);
-                    let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
-                    let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(join));
+                    self.terminate(Term::If { cond: matches, then: adapt_bb, else_: next });
                     self.start(next);
                 }
                 if let Some(erased_bb) = adapt_erased {
@@ -5745,20 +5791,14 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(fallback_bb));
             }
         } else {
-            for (source, sig) in fresh_adapt {
+            for (source, adapt_bb) in fresh_adapt {
                 let matches = self.into_temp(
-                    RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag },
+                    RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag },
                     Ty::Bool,
                     Repr::Int,
                 );
-                let adapt = self.fresh();
                 let next = self.fresh();
-                self.terminate(Term::If { cond: matches, then: adapt, else_: next });
-                self.start(adapt);
-                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
-                let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
+                self.terminate(Term::If { cond: matches, then: adapt_bb, else_: next });
                 self.start(next);
             }
             if let Some(erased_bb) = adapt_erased {
@@ -5797,6 +5837,21 @@ impl<'a> Builder<'a> {
             }
             self.terminate(Term::Goto(fallback_bb));
         }
+        for (b, source, sig) in adapt_plan {
+            self.start(b);
+            let got = self.into_temp(
+                RValue::SumGet {
+                    value: value.clone(),
+                    ty: source.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                },
+                source,
+                Repr::F64,
+            );
+            let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        }
         if let Some(erased_bb) = adapt_erased {
             self.start(erased_bb);
             let erased_ty = Ty::Fn(Arc::new(erased_sig.clone()));
@@ -5815,6 +5870,7 @@ impl<'a> Builder<'a> {
                     let call = self.user_call(helper, vec![unk], erased_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, erased_ty, Repr::F64);
                     let erased_abi_same = crate::ty::fn_abi_same(&erased_sig, target, self.a.target)
+                        || self.try_elide_fn_adapter(&erased_sig, target)
                         || (!target.construct
                             && !target.abstract_construct
                             && target.rest
@@ -5862,6 +5918,7 @@ impl<'a> Builder<'a> {
                     let call = self.user_call(helper, vec![unk], fixed_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, fixed_ty, Repr::F64);
                     let fixed_abi_same = crate::ty::fn_abi_same(&fixed_sig, target, self.a.target)
+                        || self.try_elide_fn_adapter(&fixed_sig, target)
                         || (!target.construct
                             && !target.abstract_construct
                             && !target.rest

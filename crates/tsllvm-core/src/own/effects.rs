@@ -20,7 +20,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::infer::Analysis;
-use crate::mir::{Body, Callee, Const, FieldOwner, LocalId, Operand, Place, RValue, StmtKind, Term};
+use crate::mir::{Body, Callee, Const, FieldOwner, LocalId, Operand, Place, RValue, StmtKind, Term, WitnessTable};
 use crate::rt::Contents;
 use crate::ty::Ty;
 
@@ -105,6 +105,13 @@ pub struct Effects {
     by_name: HashMap<String, Summary>,
     /// The bodies behind each virtual slot, every class's that has the slot.
     slots: HashMap<(String, u32), Vec<String>>,
+    /// The surviving witness targets behind each resolved `(view, slot)`.
+    bound_slots: HashMap<(u32, u32), Vec<String>>,
+    /// Precomputed union of target summaries for each resolved `(view, slot)`.
+    bound_summaries: HashMap<(u32, u32), Summary>,
+    /// Bodies proven to perform no writes (fields, arrays, maps, view headers,
+    /// globals, cells), no throws, and no non-pure/non-readonly calls.
+    pure_readonly: HashSet<String>,
     /// Each class's hierarchy root, which is what a key names it by.
     roots: HashMap<String, String>,
     // The class that declares each field a class holds, by its index there.
@@ -122,7 +129,11 @@ pub struct Effects {
 /// being built, a regular expression's matcher and the string index helper,
 /// which read a string. A thunk is the function it wraps, found by name.
 fn emitted_alone(name: &str) -> bool {
-    name.ends_with(".ctor") || name.starts_with("ts.re.") || name.starts_with("ts.str.index.")
+    name.ends_with(".ctor") || emitted_pure(name)
+}
+
+fn emitted_pure(name: &str) -> bool {
+    name.starts_with("ts.re.") || name.starts_with("ts.str.index.")
 }
 
 /// Strict allowlist of runtime helpers proven never to mutate any `TypedArray`
@@ -274,6 +285,9 @@ struct Direct {
     /// Calls through a function value or suspends, either of which runs
     /// whatever code the program has.
     reaches_any: bool,
+    /// Directly writes a global/cell, throws, calls a non-PURE/READONLY runtime
+    /// or native helper, touches NAPI/FFI/unknown, or suspends.
+    impure: bool,
 }
 
 impl Effects {
@@ -306,7 +320,11 @@ impl Effects {
         self.roots.get(class).cloned().unwrap_or_else(|| class.to_string())
     }
 
-    pub fn compute(a: &Analysis, bodies: &[Body]) -> Effects {
+    pub fn compute(
+        a: &Analysis,
+        bodies: &[Body],
+        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    ) -> Effects {
         let mut fx = Effects::default();
         for name in a.classes.keys() {
             let mut root = name.clone();
@@ -356,13 +374,75 @@ impl Effects {
                 fx.slots.insert((class.clone(), slot as u32 + 2), impls);
             }
         }
+        let names: HashSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+        if !witnesses.is_empty() {
+            let mut by_view: HashMap<u32, Vec<&WitnessTable>> = HashMap::default();
+            let mut opaque_all_views: HashSet<u32> = HashSet::default();
+            for table in witnesses.values() {
+                match table.view {
+                    Some(view) => by_view.entry(view).or_default().push(table),
+                    None => {
+                        for (slot, entry) in table.entries.iter().chain(&table.properties).enumerate() {
+                            if entry.is_some() {
+                                opaque_all_views.insert(slot as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            for (view, tables) in by_view {
+                if tables.iter().any(|t| matches!(t.receiver.inner(), Ty::Unknown | Ty::Any)) {
+                    continue;
+                }
+                let max_slots = tables
+                    .iter()
+                    .map(|t| t.entries.len() + t.properties.len())
+                    .max()
+                    .unwrap_or(0);
+                for slot in 0..max_slots {
+                    let slot_u32 = slot as u32;
+                    if opaque_all_views.contains(&slot_u32) {
+                        continue;
+                    }
+                    let mut list: Vec<String> = Vec::new();
+                    let mut opaque = false;
+                    for table in &tables {
+                        let total_len = table.entries.len() + table.properties.len();
+                        if slot >= total_len {
+                            opaque = true;
+                            break;
+                        }
+                        let entry = if slot < table.entries.len() {
+                            table.entries[slot].as_deref()
+                        } else {
+                            table.properties[slot - table.entries.len()].as_deref()
+                        };
+                        if let Some(fn_name) = entry {
+                            let bare = fn_name.trim_start_matches('@');
+                            if !names.contains(bare)
+                                && !bare.strip_suffix(".thunk").is_some_and(|f| names.contains(f))
+                                && !emitted_alone(bare)
+                            {
+                                opaque = true;
+                                break;
+                            }
+                            list.push(bare.to_string());
+                        }
+                    }
+                    if !opaque && !list.is_empty() {
+                        list.sort_unstable();
+                        list.dedup();
+                        fx.bound_slots.insert((view, slot_u32), list);
+                    }
+                }
+            }
+        }
         fx.fresh = fresh_makers(bodies);
         let direct: Vec<Direct> = bodies.iter().map(|body| fx.direct(body)).collect();
         // Everything every body does itself; what each calls is one of them.
         // A runtime helper that runs program code has its program code in
         // here already, and its own work on what it was handed in the body
         // that called it.
-        let names: HashSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
         let mut universe = Summary::default();
         for d in &direct {
             universe.join(&d.own);
@@ -413,10 +493,75 @@ impl Effects {
                 }
             }
         }
-        for (i, body) in bodies.iter().enumerate() {
-            fx.by_name.insert(body.name.clone(), std::mem::take(&mut sums[i]));
+        let mut impure: Vec<bool> = direct
+            .iter()
+            .enumerate()
+            .map(|(i, d)| d.impure || sums[i].all || !sums[i].effects.is_empty())
+            .collect();
+        for (i, d) in direct.iter().enumerate() {
+            if impure[i] {
+                continue;
+            }
+            for callee in &d.calls {
+                let found = index
+                    .get(callee.as_str())
+                    .or_else(|| callee.strip_suffix(".thunk").and_then(|f| index.get(f)));
+                if found.is_none() && !emitted_pure(callee) {
+                    impure[i] = true;
+                    break;
+                }
+            }
         }
+        let mut impure_work: Vec<usize> = (0..bodies.len()).filter(|&i| impure[i]).collect();
+        while let Some(j) = impure_work.pop() {
+            for &i in &callers[j] {
+                if !impure[i] {
+                    impure[i] = true;
+                    impure_work.push(i);
+                }
+            }
+        }
+        for (i, body) in bodies.iter().enumerate() {
+            let s = std::mem::take(&mut sums[i]);
+            if !impure[i] && !s.all && s.effects.is_empty() {
+                fx.pure_readonly.insert(body.name.clone());
+            }
+            fx.by_name.insert(body.name.clone(), s);
+        }
+        let mut bound_summaries: HashMap<(u32, u32), Summary> = HashMap::default();
+        for (&(view, slot), impls) in &fx.bound_slots {
+            let mut s = Summary::default();
+            for f in impls {
+                s.join(&fx.of_name(f));
+            }
+            bound_summaries.insert((view, slot), s);
+        }
+        fx.bound_summaries = bound_summaries;
         fx
+    }
+
+    /// Whether calling `name` is provably read-only with no writes to fields,
+    /// arrays, maps, view headers, globals, or cells, no throws, and no
+    /// non-pure/non-readonly runtime or external side effects.
+    pub fn is_pure_readonly(&self, name: &str) -> bool {
+        let name = name.trim_start_matches('@');
+        if self.pure_readonly.contains(name)
+            || name.strip_suffix(".thunk").is_some_and(|f| self.pure_readonly.contains(f))
+        {
+            return true;
+        }
+        emitted_pure(name)
+    }
+
+    /// Whether every surviving witness target for `Callee::Bound { view, slot }`
+    /// is provably pure/read-only.
+    pub fn bound_is_pure_readonly(&self, view: u32, slot: u32) -> bool {
+        if slot == WitnessTable::ALWAYS_NULL_SLOT {
+            return true;
+        }
+        self.bound_slots
+            .get(&(view, slot))
+            .is_some_and(|impls| impls.iter().all(|f| self.is_pure_readonly(f)))
     }
 
     /// What a call does, as far as a borrow across it is concerned.
@@ -459,7 +604,16 @@ impl Effects {
                 }
             }
             Callee::Intrinsic(..) => Cow::Owned(Summary::default()),
-            Callee::Closure(_) | Callee::Bound { .. } => Cow::Borrowed(&self.universe),
+            Callee::Bound { view, slot, .. } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    Cow::Owned(Summary::default())
+                } else if let Some(s) = self.bound_summaries.get(&(*view, *slot)) {
+                    Cow::Borrowed(s)
+                } else {
+                    Cow::Borrowed(&self.universe)
+                }
+            }
+            Callee::Closure(_) => Cow::Borrowed(&self.universe),
             Callee::Foreign { .. } => Cow::Owned(Summary::everything()),
         }
     }
@@ -483,17 +637,38 @@ impl Effects {
         let mut calls = Vec::new();
         let mut reaches_any = false;
         let mut suspends = false;
-        let mut call = |own: &mut Summary, callee: &Callee, args: &[Operand]| match callee {
+        let mut impure = false;
+        let mut call = |own: &mut Summary, impure: &mut bool, callee: &Callee, args: &[Operand]| match callee {
             Callee::Static(name) => calls.push(name.trim_start_matches('@').to_string()),
             Callee::Lambda { func, .. } => calls.push(func.trim_start_matches('@').to_string()),
             Callee::Virtual { class, slot, .. } => match self.slots.get(&(class.clone(), *slot)) {
                 Some(impls) => calls.extend(impls.iter().cloned()),
-                None => *own = Summary::everything(),
+                None => {
+                    *own = Summary::everything();
+                    *impure = true;
+                }
             },
+            Callee::Bound { view, slot, .. } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    return;
+                }
+                match self.bound_slots.get(&(*view, *slot)) {
+                    Some(impls) => calls.extend(impls.iter().cloned()),
+                    None => {
+                        reaches_any = true;
+                        *impure = true;
+                    }
+                }
+            }
             Callee::Runtime(name) => {
                 let (r, runs) = self.runtime(body, name, args);
                 own.join(&r);
                 reaches_any |= runs;
+                if !crate::rt::find(name)
+                    .is_some_and(|rt| rt.flags.has(crate::rt::Flag::PURE) || rt.flags.has(crate::rt::Flag::READONLY))
+                {
+                    *impure = true;
+                }
             }
             Callee::Native(sig) => {
                 if sig.flags.has(crate::ty::NativeFlags::PURE)
@@ -501,16 +676,24 @@ impl Effects {
                 {
                 } else if sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
                     own.join(&self.runtime_args(body, Contents::ByType, args));
+                    *impure = true;
                 } else {
                     reaches_any = true;
+                    *impure = true;
                     if !own.all {
                         own.effects.insert(Effect::ViewHeaders);
                     }
                 }
             }
             Callee::Intrinsic(..) => {}
-            Callee::Closure(_) | Callee::Bound { .. } => reaches_any = true,
-            Callee::Foreign { .. } => *own = Summary::everything(),
+            Callee::Closure(_) => {
+                reaches_any = true;
+                *impure = true;
+            }
+            Callee::Foreign { .. } => {
+                *own = Summary::everything();
+                *impure = true;
+            }
         };
         for blk in &body.blocks {
             for st in &blk.stmts {
@@ -518,6 +701,7 @@ impl Effects {
                     StmtKind::Assign(place, rv) => {
                         match place {
                             Place::Index { base, .. } => {
+                                impure = true;
                                 if let Ty::Array(e) = body.ty_of(*base).inner() {
                                     own.effects.insert(Effect::Elements(self.elem_key(e)));
                                 }
@@ -533,36 +717,48 @@ impl Effects {
                             // A store through the slot a `Map` lookup handed back
                             // replaces the value in it.
                             Place::Cell(slot) => {
+                                impure = true;
                                 if let Some(map) = body.locals[*slot as usize].borrows
                                     && let Ty::Map(_, v) = body.ty_of(map).inner()
                                 {
                                     own.effects.insert(Effect::MapValues(self.elem_key(v)));
                                 }
                             }
-                            _ => {}
+                            Place::Global(_) => {
+                                impure = true;
+                            }
+                            Place::Local(_) => {}
                         }
                         match rv {
-                            RValue::Call { func, args } => call(&mut own, func, args),
+                            RValue::Call { func, args } => call(&mut own, &mut impure, func, args),
                             RValue::NapiCall(_)
                             | RValue::NapiNew(_)
                             | RValue::NapiFrom(_)
-                            | RValue::NapiInto(_)
-                                if !own.all =>
-                            {
-                                own.effects.insert(Effect::ViewHeaders);
+                            | RValue::NapiInto(_) => {
+                                impure = true;
+                                if !own.all {
+                                    own.effects.insert(Effect::ViewHeaders);
+                                }
+                            }
+                            RValue::NapiExports(_) | RValue::NativeNew { .. } | RValue::FfiPool(_) => {
+                                impure = true;
                             }
                             _ => {}
                         }
                     }
                     StmtKind::Eval(rv) => match rv {
-                        RValue::Call { func, args } => call(&mut own, func, args),
+                        RValue::Call { func, args } => call(&mut own, &mut impure, func, args),
                         RValue::NapiCall(_)
                         | RValue::NapiNew(_)
                         | RValue::NapiFrom(_)
-                        | RValue::NapiInto(_)
-                            if !own.all =>
-                        {
-                            own.effects.insert(Effect::ViewHeaders);
+                        | RValue::NapiInto(_) => {
+                            impure = true;
+                            if !own.all {
+                                own.effects.insert(Effect::ViewHeaders);
+                            }
+                        }
+                        RValue::NapiExports(_) | RValue::NativeNew { .. } | RValue::FfiPool(_) => {
+                            impure = true;
                         }
                         _ => {}
                     },
@@ -571,13 +767,26 @@ impl Effects {
                 }
             }
             match &blk.term {
-                Term::Call { func, args, .. } => call(&mut own, func, args),
+                Term::Call { dest, func, args, .. } => {
+                    if dest.as_ref().is_some_and(|p| !matches!(p, Place::Local(_))) {
+                        impure = true;
+                    }
+                    call(&mut own, &mut impure, func, args);
+                }
                 // Other code runs while this one waits.
-                Term::Await { .. } | Term::Yield { .. } | Term::Park => suspends = true,
+                Term::Await { .. } | Term::Yield { .. } | Term::Park => {
+                    suspends = true;
+                    impure = true;
+                }
+                Term::Throw { .. } => {
+                    impure = true;
+                }
                 _ => {}
             }
         }
-        Direct { own, calls, reaches_any: reaches_any || suspends }
+        let reaches_any = reaches_any || suspends;
+        let impure = impure || own.all || !own.effects.is_empty() || reaches_any;
+        Direct { own, calls, reaches_any, impure }
     }
 
     /// A runtime helper: nothing for a lookup or a pure one, and otherwise

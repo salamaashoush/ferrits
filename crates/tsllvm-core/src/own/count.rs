@@ -375,6 +375,7 @@ impl Program {
         frames: &[Vec<FrameSlot>],
         globals: &[(String, Ty)],
         bodies: &[Body],
+        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
         mutable_fields: HashSet<(String, u32)>,
     ) -> Program {
         let (facts, effects) = if bodies.len() >= 128 {
@@ -385,12 +386,12 @@ impl Program {
                         crate::facts::Facts::new(bodies, mutable_fields)
                     })
                 });
-                let effects = Effects::compute(a, bodies);
+                let effects = Effects::compute(a, bodies, witnesses);
                 let facts = hf.join().expect("Facts::new worker panicked");
                 (facts, effects)
             })
         } else {
-            (crate::facts::Facts::new(bodies, mutable_fields), Effects::compute(a, bodies))
+            (crate::facts::Facts::new(bodies, mutable_fields), Effects::compute(a, bodies, witnesses))
         };
         Program {
             facts,
@@ -1336,9 +1337,106 @@ fn written_locals(body: &Body) -> HashSet<LocalId> {
     out
 }
 
-/// Each local's kind, what each one's reads keep alive, and what each one's
-/// validity watches.
-type Classified = (Vec<Kind>, Vec<Vec<LocalId>>, Vec<Vec<(Option<LocalId>, Loc)>>);
+/// Specification of a self-chasing read-only cursor local (`node = root; node = node.next`).
+struct CursorSpec {
+    /// Single root local (`Some(r)` with `r != l`) or `None` for global-rooted cursors.
+    root: Option<LocalId>,
+    /// Root watch locations (`(root, loc_r)` for every root definition).
+    root_locs: Vec<Loc>,
+    /// Step watch locations (`(None, loc_step)` for every self-step definition).
+    step_locs: Vec<Loc>,
+    /// Single-def borrowed temps looked through for temp-mediated self-steps (`t = l.next; l = t`).
+    step_temps: Vec<LocalId>,
+}
+
+/// Checks whether a multi-def local `l` is a read-only self-chasing cursor:
+/// assigned only from `Def::Persistent`, one or more root definitions sharing
+/// a single root (`root != l` or global), and one or more self-steps
+/// (`Def::Read(Some(l), loc_step)` directly or through a single-def borrowed temp).
+fn detect_cursor(
+    l: LocalId,
+    defs: &[Vec<Def>],
+    kind: &[Kind],
+    trusted: &[bool],
+    single: &[bool],
+    moved: &HashSet<LocalId>,
+    params: &[LocalId],
+) -> Option<CursorSpec> {
+    let mut root: Option<Option<LocalId>> = None;
+    let mut root_locs: Vec<Loc> = Vec::new();
+    let mut step_locs: Vec<Loc> = Vec::new();
+    let mut step_temps: Vec<LocalId> = Vec::new();
+
+    for d in &defs[l as usize] {
+        match d {
+            Def::Persistent => {}
+            Def::Read(Some(b), loc) if *b == l => {
+                if !step_locs.contains(loc) {
+                    step_locs.push(loc.clone());
+                }
+            }
+            Def::Copy(m) if *m == l => {}
+            Def::Copy(m)
+                if !trusted[*m as usize]
+                    && !params.contains(m)
+                    && single[*m as usize]
+                    && !moved.contains(m)
+                    && kind[*m as usize] == Kind::Borrowed
+                    && defs[*m as usize].len() == 1
+                    && matches!(&defs[*m as usize][0], Def::Read(Some(b), _) if *b == l) =>
+            {
+                if let Def::Read(_, loc) = &defs[*m as usize][0] {
+                    if !step_locs.contains(loc) {
+                        step_locs.push(loc.clone());
+                    }
+                    if !step_temps.contains(m) {
+                        step_temps.push(*m);
+                    }
+                }
+            }
+            Def::Copy(r) => {
+                match root {
+                    None => root = Some(Some(*r)),
+                    Some(existing) if existing == Some(*r) => {}
+                    Some(_) => return None,
+                }
+                if !root_locs.contains(&Loc::Identity) {
+                    root_locs.push(Loc::Identity);
+                }
+            }
+            Def::Read(base, loc) => {
+                match root {
+                    None => root = Some(*base),
+                    Some(existing) if existing == *base => {}
+                    Some(_) => return None,
+                }
+                if !root_locs.contains(loc) {
+                    root_locs.push(loc.clone());
+                }
+            }
+            Def::Owned | Def::Other => return None,
+        }
+    }
+    let root = root?;
+    if step_locs.is_empty() {
+        return None;
+    }
+    if let Some(r) = root
+        && step_temps.contains(&r)
+    {
+        return None;
+    }
+    Some(CursorSpec { root, root_locs, step_locs, step_temps })
+}
+
+/// Each local's kind, what each one's reads keep alive, what each one's
+/// validity watches, and any step temps each cursor local depends on.
+struct Classified {
+    kind: Vec<Kind>,
+    keeps: Vec<Vec<LocalId>>,
+    watch: Vec<Vec<(Option<LocalId>, Loc)>>,
+    cursor_temps: HashMap<LocalId, Vec<LocalId>>,
+}
 
 /// The first answer: every counted local the rule could make a borrow, with
 /// what each one's reads keep alive and what each one's validity watches.
@@ -1388,6 +1486,7 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
     // read the source would see it reassigned under a value that never came
     // from it. Constants alone need no source at all.
     let single = single_dominating_defs(body);
+    let mut cursors: Vec<Option<CursorSpec>> = std::iter::repeat_with(|| None).take(n).collect();
     for l in 0..n {
         if kind[l] != Kind::Borrowed || trusted[l] || body.params.contains(&(l as LocalId)) {
             continue;
@@ -1405,7 +1504,11 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
             _ => false,
         });
         if !single[l] && !one_source {
-            kind[l] = Kind::Owned;
+            if let Some(spec) = detect_cursor(l as LocalId, defs, &kind, &trusted, &single, &moved, &body.params) {
+                cursors[l] = Some(spec);
+            } else {
+                kind[l] = Kind::Owned;
+            }
         }
     }
     // A local some consuming use hands on, defined as a copy of a local that
@@ -1440,6 +1543,14 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
             if kind[l] != Kind::Borrowed || trusted[l] {
                 continue;
             }
+            if cursors[l].is_some() {
+                if consumed.contains(&(l as LocalId)) {
+                    cursors[l] = None;
+                    kind[l] = Kind::Owned;
+                    changed = true;
+                }
+                continue;
+            }
             // A borrowed copy handed on hands on what it copies: the chain
             // `b = a; c = b; f(c)` moves along its length rather than paying
             // an increment at the end and a release at the start.
@@ -1465,6 +1576,7 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
     }
     let mut keeps: Vec<Vec<LocalId>> = vec![Vec::new(); n];
     let mut watch: Vec<Vec<(Option<LocalId>, Loc)>> = vec![Vec::new(); n];
+    let mut cursor_temps: HashMap<LocalId, Vec<LocalId>> = HashMap::default();
     for l in 0..n {
         if let Some(b) = body.locals[l].borrows {
             keeps[l].push(b);
@@ -1473,6 +1585,21 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
             }
         }
         if kind[l] != Kind::Borrowed || trusted[l] || body.params.contains(&(l as LocalId)) {
+            continue;
+        }
+        if let Some(spec) = &cursors[l] {
+            if let Some(r) = spec.root
+                && !keeps[l].contains(&r)
+            {
+                keeps[l].push(r);
+            }
+            for loc_r in &spec.root_locs {
+                watch[l].push((spec.root, loc_r.clone()));
+            }
+            for loc_step in &spec.step_locs {
+                watch[l].push((None, loc_step.clone()));
+            }
+            cursor_temps.insert(l as LocalId, spec.step_temps.clone());
             continue;
         }
         for d in &defs[l] {
@@ -1496,7 +1623,31 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
             }
         }
     }
-    (kind, keeps, watch)
+    // Reject any cursor whose `keeps` chain cycles back to itself so the
+    // root-keeps-chain-alive induction is strictly well-founded.
+    let mut cursor_ids: Vec<LocalId> = cursor_temps.keys().copied().collect();
+    cursor_ids.sort_unstable();
+    for l in cursor_ids {
+        let mut seen: HashSet<LocalId> = HashSet::default();
+        let mut work: Vec<LocalId> = keeps[l as usize].clone();
+        let mut cyclic = false;
+        while let Some(m) = work.pop() {
+            if m == l {
+                cyclic = true;
+                break;
+            }
+            if seen.insert(m) {
+                work.extend(keeps[m as usize].iter().copied());
+            }
+        }
+        if cyclic {
+            kind[l as usize] = Kind::Owned;
+            keeps[l as usize].clear();
+            watch[l as usize].clear();
+            cursor_temps.remove(&l);
+        }
+    }
+    Classified { kind, keeps, watch, cursor_temps }
 }
 
 /// Each local's transitive closure of `keeps`.
@@ -1582,7 +1733,10 @@ enum Hazard<'a> {
 
 impl<'a> Ctx<'a> {
     fn call(&self, func: &Callee, args: &[Operand]) -> Hazard<'a> {
-        Hazard::Call(self.program.effects.of_call(self.body, func, args), quiet(func))
+        Hazard::Call(
+            self.program.effects.of_call(self.body, func, args),
+            quiet(func, &self.program.effects),
+        )
     }
 
     fn conflicts(&self, h: &Hazard<'_>, loc: &Loc) -> bool {
@@ -1623,9 +1777,11 @@ impl<'a> Ctx<'a> {
 }
 
 /// A call that cannot run the program's code or write anything it can see.
-fn quiet(c: &Callee) -> bool {
+fn quiet(c: &Callee, effects: &Effects) -> bool {
     match c {
         Callee::Intrinsic(..) => true,
+        Callee::Static(name) | Callee::Lambda { func: name, .. } => effects.is_pure_readonly(name),
+        Callee::Bound { view, slot, .. } => effects.bound_is_pure_readonly(*view, *slot),
         Callee::Runtime(name) => crate::rt::find(name).is_some_and(|r| {
             r.flags.has(crate::rt::Flag::PURE)
                 || r.flags.has(crate::rt::Flag::READONLY)
@@ -1732,7 +1888,7 @@ fn hold_through(cx: &Ctx<'_>, k: &StmtKind, h: &mut Bits, watched: &Bits) {
 fn settle(cx: &Ctx<'_>) -> Plan {
     let body = cx.body;
     let defs = defs(cx);
-    let (mut kind, keeps, watch) = classify(cx, &defs);
+    let Classified { mut kind, keeps, watch, cursor_temps } = classify(cx, &defs);
     let n = body.locals.len();
     // On gigantic dispatch bodies (`blocks * words > MAX_DENSE_BODY_WORDS`),
     // promote watch-checked borrowed locals directly to `Kind::Owned` so
@@ -1832,6 +1988,17 @@ fn settle(cx: &Ctx<'_>) -> Plan {
                     if let Some(m) = moved_base {
                         test(&held[k], &live, &after, &[], Some(m), &mut failed);
                     }
+                }
+            }
+            for &l in &checked {
+                if failed.contains(&l) {
+                    continue;
+                }
+                if let Some(deps) = cursor_temps.get(&l)
+                    && (live_in.get(ENTRY as usize).is_some_and(|b| b.get(l))
+                        || deps.iter().any(|&t| kind[t as usize] != Kind::Borrowed || failed.contains(&t)))
+                {
+                    failed.insert(l);
                 }
             }
         }
@@ -2935,7 +3102,7 @@ fn drop_flag_must_true_in(body: &Body) -> (HashMap<LocalId, usize>, Vec<Vec<bool
 /// `Dup(x)` and releases conditionally on `Drop(x)` (`if (flag) drop(x)`)
 /// without modifying `flag`; when `flag` is provably `true` from `Dup(x)`
 /// through `Drop(x)`, the pair cancels cleanly as well.
-fn coalesce(body: &mut Body, report: &mut Report) {
+fn coalesce(body: &mut Body, program: &Program, report: &mut Report) {
     let (flag_index, known_true_in) = drop_flag_must_true_in(body);
     let has_drop_flag = !flag_index.is_empty();
     let locals = &body.locals;
@@ -3048,7 +3215,7 @@ fn coalesce(body: &mut Body, report: &mut Report) {
                                 }
                             }
                             StmtKind::Assign(place, rv)
-                                if !seen_other_drop && count_neutral(place, rv, &aliases) => {}
+                                if !seen_other_drop && count_neutral(place, rv, &aliases, program) => {}
                             // After releasing an unrelated local (e.g. overwriting a loop
                             // local's previous value before storing the freshly constructed
                             // temporary), only pure register moves that neither read nor
@@ -3094,7 +3261,7 @@ fn coalesce(body: &mut Body, report: &mut Report) {
 /// its own and the owner dropped its own after it. The store comes first in
 /// the window, so the slot holds the value before anything between can let
 /// another reference go, and nothing between calls or reads either local.
-fn hand_over(body: &mut Body, report: &mut Report) {
+fn hand_over(body: &mut Body, program: &Program, report: &mut Report) {
     let mut source: HashMap<LocalId, Vec<LocalId>> = HashMap::default();
     for blk in &body.blocks {
         for st in &blk.stmts {
@@ -3147,7 +3314,7 @@ fn hand_over(body: &mut Body, report: &mut Report) {
                         break;
                     }
                     StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
-                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner]) => {}
+                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner], program) => {}
                     _ => break,
                 }
             }
@@ -3168,7 +3335,7 @@ fn hand_over(body: &mut Body, report: &mut Report) {
                         break;
                     }
                     StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) if !touches(st, x) && !touches(st, owner) => {}
-                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner]) && !touches(st, x) && !touches(st, owner) => {}
+                    StmtKind::Assign(place, rv) if count_neutral(place, rv, &[x, owner], program) && !touches(st, x) && !touches(st, owner) => {}
                     _ => break,
                 }
             }
@@ -3199,11 +3366,22 @@ fn hand_over(body: &mut Body, report: &mut Report) {
 /// A statement between an increment and its release that neither moves a
 /// count nor hands the value on: a lookup or pure helper writes nothing a
 /// program can reach, and a field read leaves the value where it is.
-fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
+fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId], program: &Program) -> bool {
     if matches!(place, Place::Local(l) if aliases.contains(l)) {
         return false;
     }
     match rv {
+        RValue::Call { func: Callee::Static(name), args }
+            if matches!(place, Place::Local(_)) && program.effects.is_pure_readonly(name) =>
+        {
+            let consumes_alias = args.iter().enumerate().any(|(i, arg)| {
+                arg.local().is_some_and(|l| {
+                    aliases.contains(&l)
+                        && (arg.is_move() || program.param_owned(name, i))
+                })
+            });
+            return !consumes_alias;
+        }
         RValue::Call { func: Callee::Runtime(name), .. } => {
             if !crate::rt::find(name)
                 .is_some_and(|r| r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY))
@@ -3598,8 +3776,8 @@ pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
         }
     }
     regions_last(body);
-    coalesce(body, &mut report);
-    hand_over(body, &mut report);
+    coalesce(body, program, &mut report);
+    hand_over(body, program, &mut report);
     eliminate_empty_drops(body, &mut report);
     report
 }
@@ -3641,7 +3819,8 @@ mod tests {
         body.blocks[bb as usize].term = Term::Return(None);
 
         let analysis = Analysis::default();
-        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), &witnesses, HashSet::default());
         let report = count(&mut body, &program);
 
         assert!(body.locals[w as usize].on_stack);
@@ -3689,7 +3868,8 @@ mod tests {
         body.blocks[bb as usize].term = Term::Return(None);
 
         let analysis = Analysis::default();
-        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), &witnesses, HashSet::default());
         let _report = count(&mut body, &program);
 
         assert!(body.locals[w as usize].on_stack);
@@ -3738,8 +3918,11 @@ mod tests {
         ]);
         body.blocks[bb as usize].term = Term::Return(Some(Operand::Move(Place::Local(w))));
 
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], &[], &witnesses, HashSet::default());
         let mut report = Report { dups: 2, drops: 2, cancelled: 0, broke_trust: false };
-        coalesce(&mut body, &mut report);
+        coalesce(&mut body, &program, &mut report);
 
         assert_eq!(report.dups, 0);
         assert_eq!(report.drops, 0);
@@ -3780,8 +3963,11 @@ mod tests {
         ]);
         body.blocks[bb as usize].term = Term::Return(None);
 
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], &[], &witnesses, HashSet::default());
         let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
-        coalesce(&mut body, &mut report);
+        coalesce(&mut body, &program, &mut report);
 
         assert_eq!(report.dups, 0);
         assert_eq!(report.drops, 0);
@@ -3813,7 +3999,8 @@ mod tests {
         body.blocks[bb as usize].term = Term::Return(None);
 
         let analysis = Analysis::default();
-        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), &witnesses, HashSet::default());
         let report = count(&mut body, &program);
 
         let has_load_old = body.blocks[0].stmts.iter().any(|s| {
@@ -3853,8 +4040,11 @@ mod tests {
         ]);
         body.blocks[bb1 as usize].term = Term::Return(None);
 
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], &[], &witnesses, HashSet::default());
         let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
-        coalesce(&mut body, &mut report);
+        coalesce(&mut body, &program, &mut report);
 
         assert_eq!(report.dups, 0);
         assert_eq!(report.drops, 0);
@@ -3904,8 +4094,11 @@ mod tests {
         ]);
         body.blocks[bb_join as usize].term = Term::Return(None);
 
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(&analysis, &[], &[], &[], &[], &witnesses, HashSet::default());
         let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
-        coalesce(&mut body, &mut report);
+        coalesce(&mut body, &program, &mut report);
 
         assert_eq!(report.dups, 1);
         assert_eq!(report.drops, 1);
@@ -3973,8 +4166,16 @@ mod tests {
             Term::Return(Some(Operand::Const(Const::F64(0.0_f64.to_bits()))));
 
         let analysis = Analysis::default();
-        let program =
-            Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&body),
+            &witnesses,
+            HashSet::default(),
+        );
         let _report = count(&mut body, &program);
 
         assert!(crate::verify::verify(&body).is_ok());
@@ -3989,5 +4190,415 @@ mod tests {
         };
         assert!(!drops_x(arm2), "untaken switch arm must not drop provably-Undef local");
         assert!(drops_x(arm1_use), "live path must still drop x");
+    }
+
+    #[test]
+    fn cursor_borrow_stays_borrowed_for_direct_and_temp_self_step() {
+        // Direct and temp-mediated `node = root.head; while (cond) { sum += node.val; node = node.next; }`
+        for via_temp in [false, true] {
+            let mut body = Body::new("walk_list".into(), (Ty::Num, Repr::F64));
+            let root = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let cond = body.new_local(Ty::Bool, Repr::Int, None);
+            let node = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let next_tmp = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let val = body.new_local(Ty::Num, Repr::F64, None);
+            let sum = body.new_local(Ty::Num, Repr::F64, None);
+            body.params.extend([root, cond]);
+
+            let b_entry = body.new_block();
+            let b_head = body.new_block();
+            let b_body = body.new_block();
+            let b_exit = body.new_block();
+
+            body.blocks[b_entry as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(sum), RValue::Use(Operand::Const(Const::F64(0.0_f64.to_bits())))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(node),
+                        RValue::Load(Place::Field { base: root, index: 0, owner: FieldOwner::Shape(0) }),
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[b_entry as usize].term = Term::Goto(b_head);
+            body.blocks[b_head as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_body,
+                else_: b_exit,
+            };
+            body.blocks[b_body as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(val),
+                        RValue::Load(Place::Field { base: node, index: 1, owner: FieldOwner::Shape(0) }),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(sum),
+                        RValue::Binary(
+                            BinOp::Add,
+                            Operand::Copy(Place::Local(sum)),
+                            Operand::Copy(Place::Local(val)),
+                        ),
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            if via_temp {
+                body.blocks[b_body as usize].stmts.extend([
+                    Stmt::new(
+                        StmtKind::Assign(
+                            Place::Local(next_tmp),
+                            RValue::Load(Place::Field { base: node, index: 0, owner: FieldOwner::Shape(0) }),
+                        ),
+                        Span::default(),
+                    ),
+                    Stmt::new(
+                        StmtKind::Assign(Place::Local(node), RValue::Use(Operand::Copy(Place::Local(next_tmp)))),
+                        Span::default(),
+                    ),
+                ]);
+            } else {
+                body.blocks[b_body as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(node),
+                        RValue::Load(Place::Field { base: node, index: 0, owner: FieldOwner::Shape(0) }),
+                    ),
+                    Span::default(),
+                ));
+            }
+            body.blocks[b_body as usize].term = Term::Goto(b_head);
+            body.blocks[b_exit as usize].term = Term::Return(Some(Operand::Copy(Place::Local(sum))));
+
+            let analysis = Analysis::default();
+            let witnesses = std::collections::BTreeMap::new();
+            let program = Program::new(
+                &analysis,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&body),
+                &witnesses,
+                HashSet::default(),
+            );
+            let report = count(&mut body, &program);
+
+            assert!(body.locals[node as usize].borrowed, "cursor should be borrowed (via_temp={via_temp})");
+            assert_eq!(report.dups, 0, "cursor loop should emit 0 dups (via_temp={via_temp})");
+            assert_eq!(report.drops, 0, "cursor loop should emit 0 drops (via_temp={via_temp})");
+        }
+    }
+
+    #[test]
+    fn cursor_borrow_falls_back_to_owned_on_step_mutation_or_consume() {
+        // Case 1: mutating the stepped field inside the loop must promote `node` to Owned.
+        {
+            let mut body = Body::new("mutate_next".into(), (Ty::Void, Repr::Int));
+            let root = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let other = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let cond = body.new_local(Ty::Bool, Repr::Int, None);
+            let node = body.new_local(Ty::Shape(0), Repr::F64, None);
+            body.params.extend([root, other, cond]);
+
+            let b_entry = body.new_block();
+            let b_head = body.new_block();
+            let b_body = body.new_block();
+            let b_exit = body.new_block();
+
+            body.blocks[b_entry as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(node),
+                    RValue::Load(Place::Field { base: root, index: 0, owner: FieldOwner::Shape(0) }),
+                ),
+                Span::default(),
+            ));
+            body.blocks[b_entry as usize].term = Term::Goto(b_head);
+            body.blocks[b_head as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_body,
+                else_: b_exit,
+            };
+            body.blocks[b_body as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field { base: node, index: 0, owner: FieldOwner::Shape(0) },
+                        RValue::Use(Operand::Copy(Place::Local(other))),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(node),
+                        RValue::Load(Place::Field { base: node, index: 0, owner: FieldOwner::Shape(0) }),
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[b_body as usize].term = Term::Goto(b_head);
+            body.blocks[b_exit as usize].term = Term::Return(None);
+
+            let analysis = Analysis::default();
+            let witnesses = std::collections::BTreeMap::new();
+            let program = Program::new(
+                &analysis,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&body),
+                &witnesses,
+                HashSet::default(),
+            );
+            let _report = count(&mut body, &program);
+            assert!(!body.locals[node as usize].borrowed, "mutating .next must demote cursor to Owned");
+        }
+
+        // Case 2: returning the cursor consumes it and must promote `node` to Owned.
+        {
+            let mut body = Body::new("return_cursor".into(), (Ty::Shape(0), Repr::F64));
+            let root = body.new_local(Ty::Shape(0), Repr::F64, None);
+            let cond = body.new_local(Ty::Bool, Repr::Int, None);
+            let node = body.new_local(Ty::Shape(0), Repr::F64, None);
+            body.params.extend([root, cond]);
+
+            let b_entry = body.new_block();
+            let b_head = body.new_block();
+            let b_body = body.new_block();
+            let b_exit = body.new_block();
+
+            body.blocks[b_entry as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(node), RValue::Use(Operand::Copy(Place::Local(root)))),
+                Span::default(),
+            ));
+            body.blocks[b_entry as usize].term = Term::Goto(b_head);
+            body.blocks[b_head as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_body,
+                else_: b_exit,
+            };
+            body.blocks[b_body as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(node),
+                    RValue::Load(Place::Field { base: node, index: 0, owner: FieldOwner::Shape(0) }),
+                ),
+                Span::default(),
+            ));
+            body.blocks[b_body as usize].term = Term::Goto(b_head);
+            body.blocks[b_exit as usize].term = Term::Return(Some(Operand::Copy(Place::Local(node))));
+
+            let analysis = Analysis::default();
+            let witnesses = std::collections::BTreeMap::new();
+            let program = Program::new(
+                &analysis,
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&body),
+                &witnesses,
+                HashSet::default(),
+            );
+            let _report = count(&mut body, &program);
+            assert!(!body.locals[node as usize].borrowed, "consumed cursor must be Owned");
+        }
+    }
+
+    #[test]
+    fn bound_call_effect_resolution_preserves_borrow_unless_opaque_or_mutating() {
+        // Pure witness target: reads only, writes nothing.
+        let mut pure_target = Body::new("vt_pure_fn".into(), (Ty::Num, Repr::F64));
+        let p0 = pure_target.new_local(Ty::Shape(0), Repr::F64, None);
+        pure_target.params.push(p0);
+        let pbb = pure_target.new_block();
+        pure_target.blocks[pbb as usize].term =
+            Term::Return(Some(Operand::Const(Const::F64(1.0_f64.to_bits()))));
+
+        // Mutating witness target: writes Shape(0) field 0 (same field the caller borrows).
+        let mut mut_target = Body::new("vt_mut_fn".into(), (Ty::Void, Repr::Int));
+        let m0 = mut_target.new_local(Ty::Shape(0), Repr::F64, None);
+        let m1 = mut_target.new_local(Ty::Str, Repr::F64, None);
+        mut_target.params.extend([m0, m1]);
+        let mbb = mut_target.new_block();
+        mut_target.blocks[mbb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field { base: m0, index: 0, owner: FieldOwner::Shape(0) },
+                RValue::Use(Operand::Copy(Place::Local(m1))),
+            ),
+            Span::default(),
+        ));
+        mut_target.blocks[mbb as usize].term = Term::Return(None);
+
+        let build_caller = || {
+            let mut caller = Body::new("caller".into(), (Ty::Str, Repr::F64));
+            let obj = caller.new_local(Ty::Shape(0), Repr::F64, None);
+            let w = caller.new_local(Ty::Iface(1), Repr::F64, None);
+            let s = caller.new_local(Ty::Str, Repr::F64, None);
+            let sink = caller.new_local(Ty::Num, Repr::Int, None);
+            caller.params.extend([obj, w]);
+            let bb = caller.new_block();
+            caller.blocks[bb as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(s),
+                        RValue::Load(Place::Field { base: obj, index: 0, owner: FieldOwner::Shape(0) }),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), view: 1, slot: 0 },
+                        args: vec![Operand::Const(Const::Int(0))],
+                    }),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(sink), RValue::Len(Operand::Copy(Place::Local(s)))),
+                    Span::default(),
+                ),
+            ]);
+            caller.blocks[bb as usize].term = Term::Return(Some(Operand::Const(Const::Str(0))));
+            (caller, s)
+        };
+
+        // Case 1: witness table for view 1 slot 0 resolves to `vt_pure_fn` -> `s` stays Borrowed.
+        {
+            let (mut caller, s) = build_caller();
+            let bodies = vec![caller.clone(), pure_target.clone(), mut_target.clone()];
+            let mut witnesses = std::collections::BTreeMap::new();
+            witnesses.insert(
+                "vt.1.shape0".into(),
+                WitnessTable {
+                    receiver: Ty::Shape(0),
+                    value: None,
+                    entries: vec![Some("vt_pure_fn".into())],
+                    properties: Vec::new(),
+                    view: Some(1),
+                    unwrapped: true,
+                },
+            );
+            let analysis = Analysis::default();
+            let program = Program::new(&analysis, &[], &[], &[], &bodies, &witnesses, HashSet::default());
+            let report = count(&mut caller, &program);
+            assert!(caller.locals[s as usize].borrowed, "pure Callee::Bound must preserve borrow");
+            assert_eq!(report.dups, 0);
+            assert_eq!(report.drops, 0);
+        }
+
+        // Case 2: witness table for view 1 has `receiver == Ty::Unknown` -> opaque (universe includes `vt_mut_fn`) -> `s` becomes Owned.
+        {
+            let (mut caller, s) = build_caller();
+            let bodies = vec![caller.clone(), pure_target.clone(), mut_target.clone()];
+            let mut witnesses = std::collections::BTreeMap::new();
+            witnesses.insert(
+                "vt.1.shape0".into(),
+                WitnessTable {
+                    receiver: Ty::Shape(0),
+                    value: None,
+                    entries: vec![Some("vt_pure_fn".into())],
+                    properties: Vec::new(),
+                    view: Some(1),
+                    unwrapped: true,
+                },
+            );
+            witnesses.insert(
+                "vt.1.unknown".into(),
+                WitnessTable {
+                    receiver: Ty::Unknown,
+                    value: None,
+                    entries: vec![Some("vt_pure_fn".into())],
+                    properties: Vec::new(),
+                    view: Some(1),
+                    unwrapped: false,
+                },
+            );
+            let analysis = Analysis::default();
+            let program = Program::new(&analysis, &[], &[], &[], &bodies, &witnesses, HashSet::default());
+            let _report = count(&mut caller, &program);
+            assert!(!caller.locals[s as usize].borrowed, "Unknown receiver witness must be treated as opaque");
+        }
+    }
+
+    #[test]
+    fn coalesce_allows_pure_readonly_static_call_unless_consuming_alias() {
+        let mut pure_fn = Body::new("pure_read".into(), (Ty::Num, Repr::F64));
+        let p0 = pure_fn.new_local(Ty::Str, Repr::F64, None);
+        pure_fn.params.push(p0);
+        let pbb = pure_fn.new_block();
+        pure_fn.blocks[pbb as usize].term =
+            Term::Return(Some(Operand::Const(Const::F64(42.0_f64.to_bits()))));
+
+        let mut impure_fn = Body::new("impure_write".into(), (Ty::Num, Repr::F64));
+        let ip0 = impure_fn.new_local(Ty::Str, Repr::F64, None);
+        impure_fn.params.push(ip0);
+        let ibb = impure_fn.new_block();
+        impure_fn.blocks[ibb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Global("g.side".into()),
+                RValue::Use(Operand::Const(Const::F64(1.0_f64.to_bits()))),
+            ),
+            Span::default(),
+        ));
+        impure_fn.blocks[ibb as usize].term =
+            Term::Return(Some(Operand::Const(Const::F64(1.0_f64.to_bits()))));
+
+        let make_caller = |callee: &str| {
+            let mut body = Body::new("caller".into(), (Ty::Num, Repr::F64));
+            let x = body.new_local(Ty::Str, Repr::F64, None);
+            let res = body.new_local(Ty::Num, Repr::F64, None);
+            body.params.push(x);
+            let bb = body.new_block();
+            body.blocks[bb as usize].stmts.extend([
+                Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(x))), Span::default()),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(res),
+                        RValue::Call {
+                            func: Callee::Static(callee.into()),
+                            args: vec![Operand::Copy(Place::Local(x))],
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+            ]);
+            body.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+            body
+        };
+
+        let bodies = vec![pure_fn, impure_fn];
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let mut program = Program::new(&analysis, &[], &[], &[], &bodies, &witnesses, HashSet::default());
+
+        assert!(program.effects.is_pure_readonly("pure_read"));
+        assert!(!program.effects.is_pure_readonly("impure_write"));
+
+        // Case 1: pure_read borrows its arg -> Dup + Drop cancel!
+        let mut b1 = make_caller("pure_read");
+        let mut r1 = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut b1, &program, &mut r1);
+        assert_eq!(r1.cancelled, 1);
+        assert_eq!(r1.dups, 0);
+        assert_eq!(r1.drops, 0);
+
+        // Case 2: impure_write mutates a global -> must NOT cancel!
+        let mut b2 = make_caller("impure_write");
+        let mut r2 = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut b2, &program, &mut r2);
+        assert_eq!(r2.cancelled, 0);
+        assert_eq!(r2.dups, 1);
+        assert_eq!(r2.drops, 1);
+
+        // Case 3: pure_read takes arg 0 owned -> must NOT cancel!
+        program.owned_params.insert("pure_read".into(), vec![true]);
+        let mut b3 = make_caller("pure_read");
+        let mut r3 = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut b3, &program, &mut r3);
+        assert_eq!(r3.cancelled, 0);
+        assert_eq!(r3.dups, 1);
+        assert_eq!(r3.drops, 1);
     }
 }

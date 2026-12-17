@@ -107,10 +107,112 @@ pub fn mutable_fields(a: &crate::infer::Analysis, bodies: &[Body]) -> HashSet<(S
     out
 }
 
+/// Identifies split per-file / lazy module initialiser bodies (`is_module_init`
+/// or `ts.init.file.*`) that provably execute at most once per thread:
+/// - synchronous, parameterless, non-teardown, non-closure, non-method bodies;
+/// - never taken as a function value (nor via a `.thunk`);
+/// - called at least once, and every call is a direct `Callee::Static` call
+///   from a non-async `main` / worker root initialiser, outside any CFG cycle,
+///   at most once per root initialiser.
+fn single_run_module_inits(bodies: &[Body]) -> Vec<bool> {
+    let mut safe: Vec<bool> = bodies
+        .iter()
+        .map(|b| {
+            !b.is_teardown
+                && !b.is_async
+                && !b.is_generator
+                && b.coroutine.is_none()
+                && b.params.is_empty()
+                && b.env_shape.is_none()
+                && b.self_class.is_none()
+                && (b.is_module_init || b.name.starts_with("ts.init.file."))
+        })
+        .collect();
+    if !safe.iter().any(|&s| s) {
+        return safe;
+    }
+
+    let name_to_idx: HashMap<&str, usize> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.trim_start_matches('@'), i))
+        .collect();
+
+    let taken = taken_as_values(bodies);
+    for (i, b) in bodies.iter().enumerate() {
+        if !safe[i] {
+            continue;
+        }
+        let bare = b.name.trim_start_matches('@');
+        if taken.contains(bare) || taken.contains(&format!("{bare}.thunk")) {
+            safe[i] = false;
+        }
+    }
+
+    let mut called_by_root = vec![false; bodies.len()];
+    for body in bodies {
+        if body.is_teardown {
+            continue;
+        }
+        let caller_is_root = (body.is_entry || body.name == "main" || body.is_worker)
+            && !body.is_async
+            && !body.is_generator
+            && body.coroutine.is_none();
+        let mut cycles: Option<HashSet<BlockId>> = None;
+        let mut called_here: HashSet<usize> = HashSet::default();
+        for (bidx, blk) in body.blocks.iter().enumerate() {
+            let mut note_callee = |func: &Callee| match func {
+                Callee::Static(name) => {
+                    let Some(&ci) = name_to_idx.get(name.trim_start_matches('@')) else {
+                        return;
+                    };
+                    if !safe[ci] {
+                        return;
+                    }
+                    if !caller_is_root {
+                        safe[ci] = false;
+                        return;
+                    }
+                    let in_cycle = cycles
+                        .get_or_insert_with(|| blocks_on_a_cycle(body))
+                        .contains(&(bidx as BlockId));
+                    if in_cycle || !called_here.insert(ci) {
+                        safe[ci] = false;
+                    } else {
+                        called_by_root[ci] = true;
+                    }
+                }
+                Callee::Lambda { func: name, .. } => {
+                    if let Some(&ci) = name_to_idx.get(name.trim_start_matches('@')) {
+                        safe[ci] = false;
+                    }
+                }
+                _ => {}
+            };
+            for st in &blk.stmts {
+                if let StmtKind::Assign(_, RValue::Call { func, .. })
+                | StmtKind::Eval(RValue::Call { func, .. }) = &st.kind
+                {
+                    note_callee(func);
+                }
+            }
+            if let Term::Call { func, .. } = &blk.term {
+                note_callee(func);
+            }
+        }
+    }
+
+    for (s, &called) in safe.iter_mut().zip(&called_by_root) {
+        *s &= called;
+    }
+    safe
+}
+
 fn stable_globals(bodies: &[Body]) -> HashSet<String> {
+    let module_inits = single_run_module_inits(bodies);
     let mut writes: HashMap<String, u32> = HashMap::default();
     let mut at_init: HashSet<String> = HashSet::default();
-    for body in bodies {
+    for (bi, body) in bodies.iter().enumerate() {
         // A worker's module top level is an initialiser exactly as `main` is:
         // it runs once, before anything else on that thread, and the bindings
         // it writes are that thread's own. Reading `main` alone meant a global
@@ -124,7 +226,7 @@ fn stable_globals(bodies: &[Body]) -> HashSet<String> {
         if body.is_teardown {
             continue;
         }
-        let init = body.name == "main" || body.is_worker;
+        let init = body.name == "main" || body.is_entry || body.is_worker || module_inits[bi];
         let cycles = if init { blocks_on_a_cycle(body) } else { HashSet::default() };
         for (b, blk) in body.blocks.iter().enumerate() {
             let mut wrote = |place: &Place| {
@@ -492,7 +594,10 @@ struct Frozen {
 /// `f` began would answer null.
 fn loads_globals_once(body: &Body) -> bool {
     !(body.is_entry
+        || body.name == "main"
         || body.is_worker
+        || body.is_module_init
+        || body.name.starts_with("ts.init.file.")
         || body.is_teardown
         || body.is_async
         || body.is_generator
@@ -511,7 +616,10 @@ fn loads_globals_once(body: &Body) -> bool {
 /// turn of seventeen instructions.
 pub fn hoist_stable_loads(body: &mut Body, facts: &Facts) -> usize {
     if !loads_globals_once(body) {
-        if (body.is_entry || body.is_worker)
+        if (body.is_entry
+            || body.is_worker
+            || body.is_module_init
+            || body.name.starts_with("ts.init.file."))
             && !body.is_teardown
             && !body.is_async
             && !body.is_generator
@@ -1775,4 +1883,230 @@ pub fn hoist_view_headers(body: &mut Body, effects: &Effects, allow_hoist: bool)
     }
 
     hoisted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_span::Span;
+
+    fn make_init_body(name: &str, global: &str) -> Body {
+        let mut init = Body::new(name.into(), (Ty::Void, Repr::Int));
+        init.is_module_init = true;
+        let bb = init.new_block();
+        init.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Global(global.into()),
+                RValue::Use(Operand::Const(Const::Str(0))),
+            ),
+            Span::default(),
+        ));
+        init.blocks[bb as usize].term = Term::Return(None);
+        init
+    }
+
+    fn make_reader(name: &str, global: &str) -> Body {
+        let mut reader = Body::new(name.into(), (Ty::Str, Repr::F64));
+        let l = reader.new_local(Ty::Str, Repr::F64, None);
+        let bb = reader.new_block();
+        reader.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(global.into()))),
+            Span::default(),
+        ));
+        reader.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(l))));
+        reader
+    }
+
+    #[test]
+    fn stable_globals_recognizes_single_run_module_init() {
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let bb = main.new_block();
+        main.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.init.file.1".into()),
+                args: Vec::new(),
+            }),
+            Span::default(),
+        ));
+        main.blocks[bb as usize].term = Term::Return(None);
+
+        let init = make_init_body("ts.init.file.1", "g.mod_const");
+        let reader = make_reader("read_mod_const", "g.mod_const");
+
+        let facts = Facts::new(&[main, init, reader], HashSet::default());
+        assert!(facts.stable_global("g.mod_const"));
+    }
+
+    #[test]
+    fn stable_globals_rejects_module_init_called_in_loop_twice_or_non_init() {
+        // Case 1: called inside a CFG loop in `main`.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let cond = main.new_local(Ty::Bool, Repr::Int, None);
+            let b0 = main.new_block();
+            let b1 = main.new_block();
+            let b2 = main.new_block();
+            main.blocks[b0 as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(cond), RValue::Use(Operand::Const(Const::Bool(true)))),
+                Span::default(),
+            ));
+            main.blocks[b0 as usize].term = Term::Goto(b1);
+            main.blocks[b1 as usize].stmts.push(Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.init.file.1".into()),
+                    args: Vec::new(),
+                }),
+                Span::default(),
+            ));
+            main.blocks[b1 as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b1,
+                else_: b2,
+            };
+            main.blocks[b2 as usize].term = Term::Return(None);
+
+            let init = make_init_body("ts.init.file.1", "g.looped");
+            let reader = make_reader("read_looped", "g.looped");
+            let facts = Facts::new(&[main, init, reader], HashSet::default());
+            assert!(!facts.stable_global("g.looped"));
+        }
+
+        // Case 2: called twice from `main`.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let bb = main.new_block();
+            for _ in 0..2 {
+                main.blocks[bb as usize].stmts.push(Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Static("ts.init.file.1".into()),
+                        args: Vec::new(),
+                    }),
+                    Span::default(),
+                ));
+            }
+            main.blocks[bb as usize].term = Term::Return(None);
+
+            let init = make_init_body("ts.init.file.1", "g.twice");
+            let reader = make_reader("read_twice", "g.twice");
+            let facts = Facts::new(&[main, init, reader], HashSet::default());
+            assert!(!facts.stable_global("g.twice"));
+        }
+
+        // Case 3: called from a non-init function as well as `main`.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let bb = main.new_block();
+            main.blocks[bb as usize].stmts.push(Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.init.file.1".into()),
+                    args: Vec::new(),
+                }),
+                Span::default(),
+            ));
+            main.blocks[bb as usize].term = Term::Return(None);
+
+            let mut helper = Body::new("helper".into(), (Ty::Void, Repr::Int));
+            let hbb = helper.new_block();
+            helper.blocks[hbb as usize].stmts.push(Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.init.file.1".into()),
+                    args: Vec::new(),
+                }),
+                Span::default(),
+            ));
+            helper.blocks[hbb as usize].term = Term::Return(None);
+
+            let init = make_init_body("ts.init.file.1", "g.non_init_caller");
+            let reader = make_reader("read_non_init", "g.non_init_caller");
+            let facts = Facts::new(&[main, helper, init, reader], HashSet::default());
+            assert!(!facts.stable_global("g.non_init_caller"));
+        }
+
+        // Case 4: taken as a function value via `RValue::Closure`.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let f = main.new_local(Ty::Void, Repr::F64, None);
+            let bb = main.new_block();
+            main.blocks[bb as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Static("ts.init.file.1".into()),
+                        args: Vec::new(),
+                    }),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(f),
+                        RValue::Closure {
+                            func: "ts.init.file.1".into(),
+                            env: Vec::new(),
+                            env_shape: 0,
+                            kind: ClosureKind::Static,
+                            function_kind: crate::ty::FunctionKind::Arrow,
+                        },
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            main.blocks[bb as usize].term = Term::Return(None);
+
+            let init = make_init_body("ts.init.file.1", "g.taken");
+            let reader = make_reader("read_taken", "g.taken");
+            let facts = Facts::new(&[main, init, reader], HashSet::default());
+            assert!(!facts.stable_global("g.taken"));
+        }
+    }
+
+    #[test]
+    fn hoist_stable_loads_does_not_hoist_above_write_in_module_init() {
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let bb = main.new_block();
+        main.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.init.file.1".into()),
+                args: Vec::new(),
+            }),
+            Span::default(),
+        ));
+        main.blocks[bb as usize].term = Term::Return(None);
+
+        let mut init = Body::new("ts.init.file.1".into(), (Ty::Void, Repr::Int));
+        init.is_module_init = true;
+        let tmp = init.new_local(Ty::Str, Repr::F64, None);
+        let ibb = init.new_block();
+        init.blocks[ibb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("g.self_read".into()),
+                    RValue::Use(Operand::Const(Const::Str(0))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(tmp),
+                    RValue::Load(Place::Global("g.self_read".into())),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init.blocks[ibb as usize].term = Term::Return(None);
+
+        let facts = Facts::new(&[main, init.clone()], HashSet::default());
+        assert!(facts.stable_global("g.self_read"));
+        let replaced = hoist_stable_loads(&mut init, &facts);
+        assert_eq!(replaced, 0);
+        // First statement must still be the global write, not a hoisted load.
+        assert!(matches!(
+            &init.blocks[0].stmts[0].kind,
+            StmtKind::Assign(Place::Global(g), _) if g == "g.self_read"
+        ));
+    }
 }

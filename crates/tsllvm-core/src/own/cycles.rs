@@ -95,7 +95,7 @@ pub struct Cyclic {
     /// stores emit value-guarded promotion barriers.
     guarded_shapes: HashSet<u32>,
     /// Traced closure environments (canonical representative and alias indices)
-    /// that are never mutated after construction and have 1..=4 followed
+    /// that are never mutated after construction and have 1..=8 followed
     /// capture slots: allocated without `TS_TRACED` and promoted lazily by
     /// value-guarded checks on their followed capture slots.
     guarded_envs: std::collections::BTreeSet<u32>,
@@ -6503,7 +6503,7 @@ pub fn analyse(
         let fcount = followed_by_owner.get(owner).map_or(0, Vec::len);
         match owner {
             FieldOwner::Shape(s)
-                if !facts.written_shape_rest.contains(s) && fcount <= 4 =>
+                if !facts.written_shape_rest.contains(s) && fcount <= 8 =>
             {
                 lazy_shapes.insert(*s);
                 guarded_shapes.insert(*s);
@@ -6513,12 +6513,12 @@ pub fn analyse(
                     && crate::infer::Infer::native_of(a, c).is_none()
                     && !facts.error_family.contains(c)
                     && (fcount <= 2
-                        || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 6)) =>
+                        || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 10)) =>
             {
                 lazy_classes.insert(c.clone());
             }
             FieldOwner::Env(e)
-                if !facts.mutated_envs.contains(e) && (1..=4).contains(&fcount) =>
+                if !facts.mutated_envs.contains(e) && (1..=8).contains(&fcount) =>
             {
                 guarded_envs.insert(*e);
             }
@@ -7557,7 +7557,7 @@ mod tests {
     }
 
     #[test]
-    fn env_immutable_and_guarded_up_to_four_followed_fields() {
+    fn env_immutable_and_guarded_up_to_eight_followed_fields() {
         use super::*;
         use crate::ty::{FnTy, FunctionKind, Repr};
         use std::sync::Arc;
@@ -7566,22 +7566,16 @@ mod tests {
         let fn_ty = Ty::Fn(Arc::new(FnTy::new(vec![], Ty::Void)));
         let span = oxc_span::Span::default();
 
-        // Env 0: 3 followed captures (immutable, guarded).
-        // Env 1: 5 followed captures (immutable, NOT guarded because > 4).
+        // Env 0: 8 followed captures (immutable, guarded).
+        // Env 1: 9 followed captures (immutable, NOT guarded because > 8).
         // Env 2: 1 followed capture, mutated via Place::Field { owner: Env(2) } (NOT immutable, NOT guarded).
         let envs = vec![
-            vec![
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-            ],
-            vec![
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-                EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false },
-            ],
+            std::iter::repeat_with(|| EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false })
+                .take(8)
+                .collect(),
+            std::iter::repeat_with(|| EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false })
+                .take(9)
+                .collect(),
             vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
         ];
 
@@ -7626,11 +7620,7 @@ mod tests {
                     Place::Local(f0),
                     RValue::Closure {
                         func: "lam0".into(),
-                        env: vec![
-                            Operand::Copy(Place::Local(f0)),
-                            Operand::Copy(Place::Local(f0)),
-                            Operand::Copy(Place::Local(f0)),
-                        ],
+                        env: std::iter::repeat_n(Operand::Copy(Place::Local(f0)), 8).collect(),
                         env_shape: 0,
                         kind: ClosureKind::Fresh,
                         function_kind: FunctionKind::Arrow,
@@ -7643,13 +7633,7 @@ mod tests {
                     Place::Local(f1),
                     RValue::Closure {
                         func: "lam1".into(),
-                        env: vec![
-                            Operand::Copy(Place::Local(f1)),
-                            Operand::Copy(Place::Local(f1)),
-                            Operand::Copy(Place::Local(f1)),
-                            Operand::Copy(Place::Local(f1)),
-                            Operand::Copy(Place::Local(f1)),
-                        ],
+                        env: std::iter::repeat_n(Operand::Copy(Place::Local(f1)), 9).collect(),
                         env_shape: 1,
                         kind: ClosureKind::Fresh,
                         function_kind: FunctionKind::Arrow,
@@ -7686,6 +7670,127 @@ mod tests {
         assert!(cyclic.is_immutable_id(id0));
         assert!(cyclic.is_immutable_id(id1));
         assert!(!cyclic.is_immutable_id(id2));
+    }
+
+    #[test]
+    fn guarded_shapes_and_lazy_classes_respect_expanded_thresholds() {
+        use super::*;
+        use crate::infer::{ClassInfo, Field, Shape};
+        use crate::ty::Repr;
+
+        let span = oxc_span::Span::default();
+        let make_fields = |n: usize| -> Vec<Field> {
+            (0..n)
+                .map(|i| Field {
+                    optional: false,
+                    name: format!("f{i}"),
+                    ty: Ty::Unknown,
+                    repr: Repr::F64,
+                })
+                .collect()
+        };
+        let make_class = |name: &str, n: usize| ClassInfo {
+            presence_words: 0,
+            open: false,
+            index_value: None,
+            name: name.into(),
+            base: None,
+            fields: make_fields(n),
+            field_origins: HashMap::default(),
+            methods: HashMap::default(),
+            vslots: Vec::new(),
+            abstract_members: Vec::new(),
+            is_abstract: false,
+            polymorphic: false,
+            getters: HashMap::default(),
+            setters: HashMap::default(),
+            statics: Vec::new(),
+            proto: Vec::new(),
+            instance_proto: None,
+            hidden: HashSet::default(),
+            static_methods: HashMap::default(),
+            static_getters: HashMap::default(),
+            static_setters: HashMap::default(),
+            ctor: None,
+            constructor_surface: None,
+            ctor_repr: Vec::new(),
+            ctor_min: 0,
+            ctor_rest: false,
+            ctor_length: 0,
+            has_ctor: false,
+            size: (n as u64) * 8,
+            native: None,
+        };
+
+        let mut a = Analysis::default();
+        // Shape 0: 8 followed fields (guarded). Shape 1: 9 followed fields (not guarded).
+        a.shapes.push(Shape { fields: make_fields(8), size: 64, ..Shape::default() });
+        a.shapes.push(Shape { fields: make_fields(9), size: 72, ..Shape::default() });
+        // Class C10: 10 followed fields, immutable outside ctor (lazy).
+        // Class C11: 11 followed fields, immutable outside ctor (not lazy).
+        a.classes.insert("C10".into(), make_class("C10", 10));
+        a.classes.insert("C11".into(), make_class("C11", 11));
+        a.class_order.push("C10".into());
+        a.class_order.push("C11".into());
+        let described = vec![
+            Ty::Shape(0),
+            Ty::Shape(1),
+            Ty::Class("C10".into()),
+            Ty::Class("C11".into()),
+        ];
+        a.described.extend(described.iter().cloned());
+
+        let make_factory = |name: &str, n: u32| -> Body {
+            let ty = Ty::Class(name.into());
+            let mut body = Body::new(format!("ts.factory.{name}"), (ty.clone(), Repr::F64));
+            let val = body.new_local(Ty::Unknown, Repr::F64, None);
+            let obj = body.new_local(ty, Repr::F64, None);
+            body.params.push(val);
+            let bb = body.new_block();
+            body.blocks[bb as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(obj),
+                    RValue::New {
+                        class: name.into(),
+                        args: Vec::new(),
+                        on_stack: false,
+                        ctor: false,
+                    },
+                ),
+                span,
+            ));
+            for idx in 0..n {
+                body.blocks[bb as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field {
+                            base: obj,
+                            index: idx,
+                            owner: FieldOwner::Class(name.into()),
+                        },
+                        RValue::Use(Operand::Copy(Place::Local(val))),
+                    ),
+                    span,
+                ));
+            }
+            body.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(obj))));
+            body
+        };
+
+        let bodies = vec![make_factory("C10", 10), make_factory("C11", 11)];
+        let witnesses = std::collections::BTreeMap::new();
+        let cyclic = analyse(&a, &bodies, &[], &described, &witnesses, false, None);
+
+        assert!(cyclic.is_guarded_shape(0));
+        assert!(cyclic.is_lazy_shape(0));
+        assert!(!cyclic.is_guarded_shape(1));
+        assert!(!cyclic.is_lazy_shape(1));
+        assert!(cyclic.is_lazy_class("C10"));
+        assert!(!cyclic.is_lazy_class("C11"));
+        assert!(cyclic.of(&FieldOwner::Shape(0)).is_some());
+        assert!(cyclic.of(&FieldOwner::Class("C10".into())).is_some());
+        for idx in 0..10u32 {
+            assert!(cyclic.store_guard_child(&FieldOwner::Class("C10".into()), idx, &Ty::Unknown).is_some());
+        }
     }
 
     #[test]

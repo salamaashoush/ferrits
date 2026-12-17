@@ -3746,6 +3746,49 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn witness_any_key_caller(&mut self, prop: &str, n_pos: usize) -> R<String> {
+        let js_nullable = self.is_js_nullable_narrow();
+        let cache_key = (prop.to_string(), n_pos, js_nullable);
+        if let Some(name) = self.any_key_callers.get(&cache_key) {
+            return Ok(name.clone());
+        }
+        let name = format!(
+            "ts.any.call_key.{}.{n_pos}.{}",
+            self.any_key_callers.len(),
+            u8::from(js_nullable)
+        );
+        self.any_key_callers.insert(cache_key.clone(), name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::AnyKeyCaller {
+                name: name.clone(),
+                prop: prop.to_string(),
+                n_pos,
+            });
+            return Ok(name);
+        }
+        match self.build_any_key_caller_body(&name, prop, n_pos) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.any_key_callers.remove(&cache_key);
+                Err(e)
+            }
+        }
+    }
+
+    fn witness_is_array_index(name: &str) -> bool {
+        let b = name.as_bytes();
+        if b.is_empty() || b.len() > 10 || (b.len() > 1 && b[0] == b'0') {
+            return false;
+        }
+        if !b.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        name.parse::<u64>().is_ok_and(|n| n < u64::from(u32::MAX))
+    }
+
     fn witness_entry(
         &mut self, symbol: &str, receiver: &Ty, member: &str, held: Option<&Ty>,
         bound_source: Option<&crate::ty::FnTy>, target: &crate::ty::FnTy,
@@ -3816,23 +3859,9 @@ impl<'a> Builder<'a> {
         {
             // Dynamically looked-up method on a `TsMap` (walking `TsMap.proto`),
             // an `instance_proto` class, `unknown`, or a dynamically-typed
-            // (`unknown`/`any`) member: dispatch directly through `unknown_fn_caller`
-            // without allocating a temporary adapted closure whenever possible.
-            let (value, ty, repr) = match receiver.inner() {
-                Ty::Dict(_) => {
-                    let key = Operand::Const(Const::Str(self.intern(member)));
-                    (self.record_value(recv.clone(), key), Ty::Unknown, Repr::F64)
-                }
-                Ty::Class(c)
-                    if self.a.data_member(receiver, member).is_none()
-                        && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
-                {
-                    let key = Operand::Const(Const::Str(self.intern(member)));
-                    let got = self.class_instance_proto_get(&recv, c, key)?;
-                    (RValue::Use(got), Ty::Unknown, Repr::F64)
-                }
-                _ => self.member_value(recv.clone(), receiver, member, &Ty::Unknown)?,
-            };
+            // (`unknown`/`any`) member: fuse property lookup + invocation into
+            // `ts.any.call_key.*` (`@ts.ckic` inline-cached) whenever sound,
+            // falling back to `member_value` + `unknown_fn_caller` otherwise.
             let fast_unknown_call = !target.rest
                 && !target.construct
                 && !target.abstract_construct
@@ -3842,21 +3871,32 @@ impl<'a> Builder<'a> {
                     .iter()
                     .all(|p| *p != Ty::Never && self.can_widen_to_unknown(p))
                 && self.can_narrow_from_unknown(&target.ret);
-            if fast_unknown_call {
-                let (fn_rv, fn_ty, fn_r) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
-                let fn_val = self.materialise(fn_rv, fn_ty, fn_r);
-                let this_arg = if self.can_widen_to_unknown(receiver) {
-                    let (trv, _, _) =
-                        self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
-                    self.materialise(trv, Ty::Unknown, Repr::F64)
-                } else {
-                    Operand::Const(Const::Undef)
-                };
+            let fuse_any_key = fast_unknown_call
+                && !member.starts_with("@@")
+                && !member.starts_with('#')
+                && !member.starts_with('\0')
+                && !Self::witness_is_array_index(member)
+                && self.can_widen_to_unknown(receiver)
+                && crate::api::property_on(receiver.inner(), member).is_none()
+                && (matches!(receiver.inner(), Ty::Unknown | Ty::Any | Ty::Dict(_))
+                    || matches!(
+                        receiver.inner(),
+                        Ty::Class(c)
+                            if !self.a.unbuilt_classes.contains(c)
+                                && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                                && self.known_desc_id(receiver.inner()).is_some()
+                    ));
+            if fuse_any_key {
+                let (trv, _, _) =
+                    self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let recv_unk = self.materialise(trv, Ty::Unknown, Repr::F64);
+                let msg = Operand::Const(Const::Str(
+                    self.intern(&format!("{member} is not a function")),
+                ));
                 let max_pos = target.params.len();
                 let req = target.required_count().min(max_pos);
                 let mut prefix_args = Vec::with_capacity(2 + max_pos);
-                prefix_args.push(fn_val);
-                prefix_args.push(this_arg);
+                prefix_args.push(recv_unk);
                 for (&local, param_ty) in taken.iter().zip(&target.params).take(req) {
                     let (arv, at, ar) = self.convert(
                         RValue::Use(Operand::Copy(Place::Local(local))),
@@ -3868,7 +3908,8 @@ impl<'a> Builder<'a> {
                     prefix_args.push(self.materialise(arv, at, ar));
                 }
                 if req == max_pos {
-                    let helper = self.witness_unknown_fn_caller(max_pos)?;
+                    prefix_args.push(msg);
+                    let helper = self.witness_any_key_caller(member, max_pos)?;
                     (self.user_call(helper, prefix_args, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64)
                 } else {
                     let out = self.temp(Ty::Unknown, Repr::F64);
@@ -3899,7 +3940,8 @@ impl<'a> Builder<'a> {
                             );
                             call_args.push(self.materialise(arv, at, ar));
                         }
-                        let helper = self.witness_unknown_fn_caller(n)?;
+                        call_args.push(msg.clone());
+                        let helper = self.witness_any_key_caller(member, n)?;
                         let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
                         self.emit(StmtKind::Assign(Place::Local(out), call_rv));
                         self.terminate(Term::Goto(join));
@@ -3916,7 +3958,8 @@ impl<'a> Builder<'a> {
                         );
                         call_args.push(self.materialise(arv, at, ar));
                     }
-                    let helper = self.witness_unknown_fn_caller(max_pos)?;
+                    call_args.push(msg);
+                    let helper = self.witness_any_key_caller(member, max_pos)?;
                     let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
                     self.emit(StmtKind::Assign(Place::Local(out), call_rv));
                     self.terminate(Term::Goto(join));
@@ -3924,17 +3967,115 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Unknown, Repr::F64)
                 }
             } else {
-                let mut callable_sig = target.clone();
-                callable_sig.this_param = Some(Arc::new(Ty::Any));
-                let callable = Ty::Fn(Arc::new(callable_sig.clone()));
-                let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
-                let callee = self.materialise(value, ty, repr);
-                let mut args = self.adapter_arguments(&input, &callable_sig, &[]);
-                args.insert(0, Operand::Const(Const::Undef));
-                self.with_receiver(&mut args, &callable_sig, recv, receiver);
-                (self.closure_call_n(Callee::Closure(callee), args,
-                    Operand::Copy(Place::Local(count)), callable_sig.ret.clone(), Repr::F64),
-                    callable_sig.ret.clone(), Repr::F64)
+                let (value, ty, repr) = match receiver.inner() {
+                    Ty::Dict(_) => {
+                        let key = Operand::Const(Const::Str(self.intern(member)));
+                        (self.record_value(recv.clone(), key), Ty::Unknown, Repr::F64)
+                    }
+                    Ty::Class(c)
+                        if self.a.data_member(receiver, member).is_none()
+                            && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
+                    {
+                        let key = Operand::Const(Const::Str(self.intern(member)));
+                        let got = self.class_instance_proto_get(&recv, c, key)?;
+                        (RValue::Use(got), Ty::Unknown, Repr::F64)
+                    }
+                    _ => self.member_value(recv.clone(), receiver, member, &Ty::Unknown)?,
+                };
+                if fast_unknown_call {
+                    let (fn_rv, fn_ty, fn_r) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
+                    let fn_val = self.materialise(fn_rv, fn_ty, fn_r);
+                    let this_arg = if self.can_widen_to_unknown(receiver) {
+                        let (trv, _, _) =
+                            self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                        self.materialise(trv, Ty::Unknown, Repr::F64)
+                    } else {
+                        Operand::Const(Const::Undef)
+                    };
+                    let max_pos = target.params.len();
+                    let req = target.required_count().min(max_pos);
+                    let mut prefix_args = Vec::with_capacity(2 + max_pos);
+                    prefix_args.push(fn_val);
+                    prefix_args.push(this_arg);
+                    for (&local, param_ty) in taken.iter().zip(&target.params).take(req) {
+                        let (arv, at, ar) = self.convert(
+                            RValue::Use(Operand::Copy(Place::Local(local))),
+                            param_ty.clone(),
+                            Repr::F64,
+                            &Ty::Unknown,
+                            Repr::F64,
+                        );
+                        prefix_args.push(self.materialise(arv, at, ar));
+                    }
+                    if req == max_pos {
+                        let helper = self.witness_unknown_fn_caller(max_pos)?;
+                        (self.user_call(helper, prefix_args, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64)
+                    } else {
+                        let out = self.temp(Ty::Unknown, Repr::F64);
+                        let join = self.fresh();
+                        let default_bb = self.fresh();
+                        let mut arms = Vec::with_capacity(max_pos - req);
+                        let mut arm_bbs = Vec::with_capacity(max_pos - req);
+                        for n in req..max_pos {
+                            let bb = self.fresh();
+                            arms.push((Const::Int(n as i64), bb));
+                            arm_bbs.push((n, bb));
+                        }
+                        self.terminate(Term::Switch {
+                            scrutinee: Operand::Copy(Place::Local(count)),
+                            arms,
+                            default: default_bb,
+                        });
+                        for (n, bb) in arm_bbs {
+                            self.start(bb);
+                            let mut call_args = prefix_args.clone();
+                            for (&local, param_ty) in taken[req..n].iter().zip(&target.params[req..n]) {
+                                let (arv, at, ar) = self.convert(
+                                    RValue::Use(Operand::Copy(Place::Local(local))),
+                                    param_ty.clone(),
+                                    Repr::F64,
+                                    &Ty::Unknown,
+                                    Repr::F64,
+                                );
+                                call_args.push(self.materialise(arv, at, ar));
+                            }
+                            let helper = self.witness_unknown_fn_caller(n)?;
+                            let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
+                            self.emit(StmtKind::Assign(Place::Local(out), call_rv));
+                            self.terminate(Term::Goto(join));
+                        }
+                        self.start(default_bb);
+                        let mut call_args = prefix_args;
+                        for (&local, param_ty) in taken[req..max_pos].iter().zip(&target.params[req..max_pos]) {
+                            let (arv, at, ar) = self.convert(
+                                RValue::Use(Operand::Copy(Place::Local(local))),
+                                param_ty.clone(),
+                                Repr::F64,
+                                &Ty::Unknown,
+                                Repr::F64,
+                            );
+                            call_args.push(self.materialise(arv, at, ar));
+                        }
+                        let helper = self.witness_unknown_fn_caller(max_pos)?;
+                        let call_rv = self.user_call(helper, call_args, Ty::Unknown, Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(out), call_rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Unknown, Repr::F64)
+                    }
+                } else {
+                    let mut callable_sig = target.clone();
+                    callable_sig.this_param = Some(Arc::new(Ty::Any));
+                    let callable = Ty::Fn(Arc::new(callable_sig.clone()));
+                    let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
+                    let callee = self.materialise(value, ty, repr);
+                    let mut args = self.adapter_arguments(&input, &callable_sig, &[]);
+                    args.insert(0, Operand::Const(Const::Undef));
+                    self.with_receiver(&mut args, &callable_sig, recv, receiver);
+                    (self.closure_call_n(Callee::Closure(callee), args,
+                        Operand::Copy(Place::Local(count)), callable_sig.ret.clone(), Repr::F64),
+                        callable_sig.ret.clone(), Repr::F64)
+                }
             }
         } else if let Some(held) = held {
             let (value, ty, repr) = self.member_value(recv.clone(), receiver, member, held)?;

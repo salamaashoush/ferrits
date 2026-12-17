@@ -1680,8 +1680,34 @@ void tsi_closure_maybe_buffer(void *p) {
 
 void ts_closure_drop(void *p) {
   if (!p) return;
+  TsHeader *h = ts_header(p);
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+  const int32_t rc = tsi_rc_read(&h->rc);
+  if (rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(rc > 0, 1)) {
+    const uint32_t kind = (uint32_t)h->kind;
+    if (__builtin_expect(rc == 1, 1)) {
+      TsClosureRef *c = p;
+      if (__builtin_expect((kind & TS_BUFFERED) == 0 && c->properties == NULL, 1)) {
+        h->rc = 0;
+        void (*edrop)(void *) = c->edrop;
+        if (edrop) {
+          if (__builtin_expect(edrop == ts_family_env_drop && c->env != NULL, 0))
+            family_forget_slow(c);
+          edrop(c->env);
+        }
+        ts_free(p, (int64_t)sizeof(TsClosureRef));
+        return;
+      }
+    } else {
+      h->rc = rc - 1;
+      if (__builtin_expect((kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED, 0))
+        tsi_closure_maybe_buffer(p);
+      return;
+    }
+  }
+#endif
   if (!ts_obj_release(p)) {
-    TsHeader *h = ts_header(p);
     if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && tsi_rc_read(&h->rc) > 0)
       tsi_closure_maybe_buffer(p);
     return;
@@ -1693,7 +1719,7 @@ void ts_closure_drop(void *p) {
     edrop(c->env);
   }
   if (__builtin_expect(c->properties != NULL, 0)) function_properties_drop(c, 0);
-  if ((uint32_t)ts_header(p)->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
+  if ((uint32_t)h->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
   else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
 

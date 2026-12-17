@@ -223,7 +223,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
             crate::mir::ask_adapted_arrays(body, &b.adapted_array_targets);
         }
     }
-    let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
+    let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, &b.witnesses, mutable_fields);
     program.infer_answers(&all, &crate::own::count::indirect_entries(analysis, &all, &b.witnesses));
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
@@ -2639,7 +2639,7 @@ fn finish_mir_and_emit(
         }
     }
     let tr_new = std::time::Instant::now();
-    let mut program = crate::own::count::Program::new(analysis, &envs, &frames, &global_types, &bodies, mutable_fields);
+    let mut program = crate::own::count::Program::new(analysis, &envs, &frames, &global_types, &bodies, &witnesses, mutable_fields);
     let t_prog_new = tr_new.elapsed().as_millis();
 
     let tr_prep = std::time::Instant::now();

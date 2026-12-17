@@ -159,10 +159,6 @@ static inline void set_colour(TsCounted *h, uint32_t c) {
   h->kind = (int32_t)(((uint32_t)h->kind & ~TS_COLOUR_MASK) | c);
 }
 
-static inline int buffered(const TsCounted *h) {
-  return ((uint32_t)h->kind & TS_BUFFERED) != 0;
-}
-
 static inline void set_buffered(TsCounted *h, int on) {
   h->kind = (int32_t)(on ? ((uint32_t)h->kind | TS_BUFFERED)
                          : ((uint32_t)h->kind & ~TS_BUFFERED));
@@ -467,7 +463,9 @@ __attribute__((noinline)) void tsi_cycle_candidate(TsCounted *h) {
   // buffered, a listener or a stream's callback handed round once per
   // chunk, and that answer is in the header: asked before the collector,
   // which on Darwin is a call to reach.
-  if (!h || h->rc <= 0 || buffered(h)) return;
+  if (!h || tsi_rc_read(&h->rc) <= 0) return;
+  const uint32_t kind = (uint32_t)h->kind;
+  if (kind & TS_BUFFERED) return;
   struct Collector *const k = &cc;
   if (__builtin_expect(k->collecting == 1, 0)) return;
   check_traceable(h);
@@ -475,7 +473,7 @@ __attribute__((noinline)) void tsi_cycle_candidate(TsCounted *h) {
     k->finish_registered = 1;
     pthread_once(&finish_once, register_finish);
   }
-  h->kind = (int32_t)((uint32_t)h->kind | TS_PURPLE | TS_BUFFERED);
+  h->kind = (int32_t)(kind | TS_PURPLE | TS_BUFFERED);
   roots_push(k, h);
   tsi_stat_cycle(TS_CYS_BUFFERED, 1);
   if (__builtin_expect(k->roots_len - k->roots_head >= k->roots_limit, 0)) {
@@ -532,7 +530,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 8
+#define TS_RECLAIM_WINDOW 16
 #define TS_FIFO_WINDOW 8
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
@@ -582,13 +580,16 @@ static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx
 // in line first, so it stays out of the drop's own code.
 void tsi_cycle_free(TsCounted *h) {
   const uint32_t kind = ((uint32_t)h->kind & ~TS_COLOUR_MASK) | TS_BLACK;
-  h->kind = (int32_t)kind;
-  if ((kind & TS_BUFFERED) == 0) {
+  if (__builtin_expect((kind & TS_BUFFERED) == 0, 0)) {
+    h->kind = (int32_t)kind;
     free_block_kind(h, kind);
     return;
   }
   struct Collector *const k = &cc;
-  if (k->collecting) return;
+  if (__builtin_expect(k->collecting != 0, 0)) {
+    h->kind = (int32_t)kind;
+    return;
+  }
   TsCounted **const roots = k->roots;
   const size_t n = k->roots_len;
   size_t head = k->roots_head;
@@ -627,6 +628,7 @@ void tsi_cycle_free(TsCounted *h) {
       }
     }
   }
+  h->kind = (int32_t)kind;
   k->dead_roots++;
   const size_t active = k->roots_len - k->roots_head;
   if (__builtin_expect((active <= 2048 && k->dead_roots >= 128 && k->dead_roots * 2 >= active)
