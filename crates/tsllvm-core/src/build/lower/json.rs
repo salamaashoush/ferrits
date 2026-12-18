@@ -198,6 +198,21 @@ impl<'a> Builder<'a> {
                 self.start(after);
                 Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out_ty, Repr::F64))
             }
+            Ty::Described => {
+                if self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some() {
+                    let (urv, uty, ur) = self.convert(RValue::Use(r_op), r_ty, r_repr, &Ty::Unknown, Repr::F64);
+                    let unk = self.materialise(urv, uty, ur);
+                    self.json_stringify_with_replacer(
+                        (v, vty, vrepr),
+                        (unk, Ty::Unknown, Repr::F64),
+                        spacing,
+                        span,
+                        answers_absent,
+                    )
+                } else {
+                    self.json_stringify_plain(v, vty, vrepr, spacing, span, answers_absent)
+                }
+            }
             Ty::Any | Ty::Unknown => {
                 let slot = self.temp(out_ty.clone(), Repr::F64);
                 let after = self.fresh();

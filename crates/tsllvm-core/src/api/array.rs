@@ -251,7 +251,9 @@ fn filter_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // A pointer that may be absent is the same word as one that is not, so
     // an array of the one is an array of the other once the absent are gone.
     let present = elem.is_opt() && proved == *elem.inner() && crate::own::table::runtime_counts(&proved);
-    if !(tagged || present) || proved == **elem {
+    // Never widen an element type to `unknown`/`any` from an uninstantiated
+    // generic predicate (e.g. `Predicate.isNotUndefined` before instantiation).
+    if matches!(proved.inner(), Ty::Unknown | Ty::Any) || !(tagged || present) || proved == **elem {
         return Ok(recv);
     }
     Ok(Ty::Array(Arc::new(proved)))

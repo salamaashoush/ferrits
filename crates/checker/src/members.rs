@@ -135,6 +135,18 @@ impl<'a> Checker<'a> {
     /// A base type's members as a derived type sees them, its `this` being
     /// the derived one.
     fn members_of_type_as(&mut self, base: TypeId, this: TypeId) -> Resolved {
+        if self.flags(base).intersects(TypeFlags::INTERSECTION) {
+            let base = self.get_type_with_this_argument(base, Some(this));
+            let mut r = Rc::unwrap_or_clone(self.resolve_structured_type_members(base));
+            for p in self.get_properties_of_type(base) {
+                let name = &self.symbols.get(p).name;
+                if !r.property_map.contains_key(name.as_str()) {
+                    r.property_map.insert(name.clone(), p);
+                    r.properties.push(p);
+                }
+            }
+            return r;
+        }
         let (target, args) = match self.reference_target(base) {
             Some(target) => (target, self.type_arguments(base)),
             None => (base, Vec::new()),

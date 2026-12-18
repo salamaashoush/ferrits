@@ -295,6 +295,7 @@ impl<'a> Infer<'a> {
         // Every place an object is made out of a prototype, and the class
         // each prototype's slots are held in.
         let mut sites: Vec<Site> = Vec::new();
+        let mut proto_this_targets: HashMap<String, Option<u32>> = HashMap::default();
         for f in self.code.clone() {
             self.file = f;
             let sem = self.sem();
@@ -346,13 +347,20 @@ impl<'a> Infer<'a> {
                     continue;
                 };
                 let proto = self.proto_class(sym, file, declarator, binding, init);
-                let cw = self.created_writes(at, descriptors);
+                let proto_target = if let Some(&cached) = proto_this_targets.get(&proto) {
+                    cached
+                } else {
+                    let resolved = self.proto_this_target(file, init);
+                    proto_this_targets.insert(proto.clone(), resolved);
+                    resolved
+                };
+                let cw = self.created_writes(at, descriptors, proto_target);
                 sites.push(Site {
                     file: f,
                     call: c.node_id(),
                     made: cw.made,
-                    declarator: cw.declarator,
                     explicit_target: cw.explicit_target,
+                    target: cw.target,
                     proto,
                     own: cw.own,
                     accessors: cw.accessors,
@@ -406,16 +414,24 @@ impl<'a> Infer<'a> {
         // a layout, and the slots are the prototype's.
         struct CreatedSite {
             file: FileId,
-            declarator: NodeId,
             explicit_target: Option<u32>,
+            target: Option<u32>,
             class: String,
             proto: String,
         }
-        let mut layouts: Vec<(String, Vec<Field>, Option<u32>, String)> = Vec::new();
+        struct CreatedLayout {
+            proto: String,
+            fields: Vec<Field>,
+            explicit_target: Option<u32>,
+            target: Option<u32>,
+            class: String,
+        }
+        let mut layouts: Vec<CreatedLayout> = Vec::new();
         let mut made: HashMap<NodeId, String> = HashMap::default();
         let mut site_accessors: HashMap<String, Vec<ProtoAccessor>> = HashMap::default();
         let mut created_sites: Vec<CreatedSite> = Vec::new();
         for site in sites {
+            self.file = site.file;
             // An object that is itself a prototype holds what it was given
             // and nothing writes it again, so its properties keep their
             // literals the way a `readonly` field does: a `_tag` there is
@@ -425,21 +441,32 @@ impl<'a> Infer<'a> {
             let mut absent = false;
             for w in site.own {
                 absent |= !w.always;
+                let mut w_ty = w.ty;
+                if !prototype
+                    && let Some(tidx) = site.target
+                    && let Some((_, tf)) = self.a.shapes.get(tidx as usize).and_then(|s| s.field(&w.name))
+                    && let Some(adopted) = self.adopt_target_field_ty(&w_ty, w.lit.as_ref(), None, &tf.ty)
+                {
+                    w_ty = adopted;
+                }
                 let ty = match w.lit {
                     Some(lit) if prototype => lit,
-                    _ if !prototype && matches!(w.ty, Ty::Undef | Ty::Null | Ty::Never) => Ty::Unknown,
-                    _ => w.ty,
+                    _ if !prototype && matches!(w_ty, Ty::Undef | Ty::Null | Ty::Never) => Ty::Unknown,
+                    _ => w_ty,
                 };
                 let ty = if w.always { ty } else { ty.opt() };
                 fields.push(Field { optional: !w.always, name: w.name, ty, repr: Repr::F64 });
             }
             let same = |f: &[Field]| f.len() == fields.len()
                 && f.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.optional == b.optional);
-            let class = match layouts
-                .iter()
-                .find(|(p, f, tgt, _)| site.accessors.is_empty() && *p == site.proto && *tgt == site.explicit_target && same(f))
-            {
-                Some((.., class)) => class.clone(),
+            let class = match layouts.iter().find(|l| {
+                site.accessors.is_empty()
+                    && l.proto == site.proto
+                    && l.explicit_target == site.explicit_target
+                    && l.target == site.target
+                    && same(&l.fields)
+            }) {
+                Some(l) => l.class.clone(),
                 None => {
                     let class = self.unique(&format!("{}.object", site.proto.trim_end_matches(".prototype")));
                     self.forget_members(&class);
@@ -454,7 +481,13 @@ impl<'a> Infer<'a> {
                     self.a.class_order.push(class.clone());
                     self.a.classes.insert(class.clone(), info);
                     if site.accessors.is_empty() {
-                        layouts.push((site.proto.clone(), fields, site.explicit_target, class.clone()));
+                        layouts.push(CreatedLayout {
+                            proto: site.proto.clone(),
+                            fields,
+                            explicit_target: site.explicit_target,
+                            target: site.target,
+                            class: class.clone(),
+                        });
                     }
                     class
                 }
@@ -462,8 +495,8 @@ impl<'a> Infer<'a> {
             if !prototype {
                 created_sites.push(CreatedSite {
                     file: site.file,
-                    declarator: site.declarator,
                     explicit_target: site.explicit_target,
+                    target: site.target,
                     class: class.clone(),
                     proto: site.proto.clone(),
                 });
@@ -673,13 +706,20 @@ impl<'a> Infer<'a> {
         }
         self.propagate_proto_accessors();
         // Seed missing data fields declared on explicit `const self: Target = Object.create(P)`
-        // annotations (e.g. `ContextImpl.baseHits`), and align `~effect/*` variance-object
-        // brand slots with `readonly [TypeId]: "~effect/..."` target interfaces (e.g. `Logger`).
+        // annotations (e.g. `ContextImpl.baseHits`), seed missing optional data fields from
+        // inferred target interfaces (e.g. `BigDecimal.normalized?`), widen existing narrow
+        // fields from the target interface (e.g. `QueueProto.object.state` -> `Queue.State`),
+        // and align `~effect/*` variance-object brand slots with
+        // `readonly [TypeId]: "~effect/..."` target interfaces (e.g. `Logger`).
         for cs in created_sites {
             self.file = cs.file;
-            if let Some(target_idx) = cs.explicit_target
+            if let Some((target_idx, optional_only)) = cs
+                .explicit_target
+                .map(|i| (i, false))
+                .or_else(|| cs.target.map(|i| (i, true)))
                 && let Some(tfields) = self.a.shapes.get(target_idx as usize).map(|s| s.fields.clone())
             {
+                let mut seeded_optional = false;
                 for tf in tfields {
                     if matches!(tf.ty.inner(), Ty::Fn(_))
                         || tf.name.starts_with('~')
@@ -687,28 +727,110 @@ impl<'a> Infer<'a> {
                     {
                         continue;
                     }
-                    let present = self.a.classes.get(&cs.class).is_some_and(|ci| {
-                        ci.field(&tf.name).is_some()
-                            || ci.methods.contains_key(&tf.name)
-                            || ci.getters.contains_key(&tf.name)
-                            || ci.setters.contains_key(&tf.name)
-                    }) || self.a.proto_slot(&cs.class, &tf.name).is_some();
-                    if !present
+                    if optional_only
+                        && ((!tf.optional && !tf.ty.is_opt())
+                            || crate::infer::accessor_half(&tf.name).is_some())
+                    {
+                        continue;
+                    }
+                    if !self.class_or_proto_has_member(&cs.class, &tf.name)
                         && let Some(ci) = self.a.classes.get_mut(&cs.class)
                     {
+                        seeded_optional |= optional_only;
+                        let ty = if optional_only && tf.optional {
+                            tf.ty.opt()
+                        } else {
+                            tf.ty
+                        };
                         ci.fields.push(Field {
-                            optional: tf.optional,
+                            optional: optional_only || tf.optional,
                             name: tf.name,
-                            ty: tf.ty,
+                            ty,
                             repr: Repr::F64,
                         });
                     }
                 }
+                if seeded_optional {
+                    self.a.observed_class_properties.insert(cs.class.clone());
+                }
             }
-            let target_idx = cs.explicit_target.or_else(|| self.enclosing_target_shape(cs.declarator, false));
-            self.align_proto_variance_brands(&cs.class, &cs.proto, target_idx);
+            if let Some(target_idx) = cs.target
+                && let Some(tshape) = self.a.shapes.get(target_idx as usize)
+            {
+                let updates: Vec<(usize, Ty)> = self
+                    .a
+                    .classes
+                    .get(&cs.class)
+                    .map(|ci| {
+                        ci.fields
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, f)| {
+                                if f.name.starts_with('~') || f.name.starts_with("@@") {
+                                    return None;
+                                }
+                                let (_, tf) = tshape.field(&f.name)?;
+                                let adopted = self.adopt_target_field_ty(&f.ty, None, None, &tf.ty)?;
+                                let ty = if f.optional { adopted.opt() } else { adopted };
+                                (ty != f.ty).then_some((i, ty))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(ci) = self.a.classes.get_mut(&cs.class) {
+                    for (i, ty) in updates {
+                        ci.fields[i].ty = ty;
+                    }
+                }
+            }
+            self.align_proto_variance_brands(&cs.class, &cs.proto, cs.target);
         }
         self.align_factory_site_brands();
+    }
+
+    /// Whether `class` already carries `name` as an own field/member or inherits it
+    /// along its `base` or `proto_parents` chain.
+    fn class_or_proto_has_member(&self, class: &str, name: &str) -> bool {
+        let Some(root) = self.a.classes.get(class) else {
+            return false;
+        };
+        if root.field(name).is_some()
+            || root.methods.contains_key(name)
+            || root.getters.contains_key(name)
+            || root.setters.contains_key(name)
+            || root.proto.iter().any(|p| p.name == name)
+        {
+            return true;
+        }
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen: HashSet<&str> = HashSet::default();
+        if let Some(base) = &root.base {
+            queue.push_back((base.as_str(), true));
+        }
+        if let Some(parent) = self.a.proto_parents.get(class) {
+            queue.push_back((parent.as_str(), false));
+        }
+        while let Some((k, check_fields)) = queue.pop_front() {
+            if k == class || !seen.insert(k) {
+                continue;
+            }
+            let Some(ci) = self.a.classes.get(k) else { continue };
+            if (check_fields && ci.field(name).is_some())
+                || ci.methods.contains_key(name)
+                || ci.getters.contains_key(name)
+                || ci.setters.contains_key(name)
+                || ci.proto.iter().any(|p| p.name == name)
+            {
+                return true;
+            }
+            if let Some(base) = &ci.base {
+                queue.push_back((base.as_str(), true));
+            }
+            if let Some(parent) = self.a.proto_parents.get(k) {
+                queue.push_back((parent.as_str(), false));
+            }
+        }
+        false
     }
 
     /// Align `~effect/*` variance-object brand slots inherited from `proto_parent`
@@ -1733,6 +1855,7 @@ impl<'a> Infer<'a> {
         &mut self,
         at: oxc_syntax::node::NodeId,
         descriptors: Option<&'a ObjectExpression<'a>>,
+        proto_target: Option<u32>,
     ) -> CreatedWrites {
         let sem = self.sem();
         let nodes = sem.nodes();
@@ -1810,8 +1933,11 @@ impl<'a> Infer<'a> {
         }
         let mut written: Vec<Write> = Vec::new();
         let declarator = nodes.parent_id(made.0);
-        let explicit_target = self.enclosing_target_shape(declarator, true);
-        let mut inferred_target: Option<Option<u32>> = None;
+        let explicit_target = self.enclosing_target_shape_direct(declarator, true);
+        let target = explicit_target
+            .or_else(|| self.enclosing_target_shape_direct(declarator, false))
+            .or(proto_target)
+            .or_else(|| self.enclosing_wrapper_target_shape(declarator));
         if let AstKind::VariableDeclarator(d) = nodes.kind(declarator)
             && let BindingPattern::BindingIdentifier(id) = &d.id
             && let Some(local) = id.symbol_id.get()
@@ -1845,7 +1971,8 @@ impl<'a> Infer<'a> {
                 };
                 let statement = nodes.parent_id(assign);
                 let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_)) && nodes.parent_id(statement) == list;
-                let bare_map_or_set = match a.right.without_parentheses() {
+                let inner_rhs = crate::infer::cast_inner(&a.right);
+                let bare_map_or_set = match inner_rhs {
                     Expression::NewExpression(ne) if ne.type_arguments.is_none() => {
                         match ne.callee.without_parentheses() {
                             Expression::Identifier(id) if id.name == "Map" => Some(true),
@@ -1855,32 +1982,51 @@ impl<'a> Infer<'a> {
                     }
                     _ => None,
                 };
+                let bare_empty_arr = matches!(inner_rhs, Expression::ArrayExpression(arr) if arr.elements.is_empty());
                 let mut ty = self.checked_lowered(a.right.node_id(), a.right.span());
-                let needs_target_container = bare_map_or_set.is_some()
-                    && match &ty {
-                        None => true,
-                        Some(Ty::Map(k, v)) => matches!(k.inner(), Ty::Any | Ty::Unknown) && matches!(v.inner(), Ty::Any | Ty::Unknown),
-                        Some(Ty::Set(e)) => matches!(e.inner(), Ty::Any | Ty::Unknown),
-                        _ => false,
-                    };
-                if needs_target_container {
-                    let target = *inferred_target.get_or_insert_with(|| {
-                        explicit_target.or_else(|| self.enclosing_target_shape(declarator, false))
-                    });
-                    if let Some(tidx) = target
-                        && let Some((_, f)) = self.a.shapes.get(tidx as usize).and_then(|s| s.field(&name))
+                let lit = self.checked_literal(a.right.node_id(), a.right.span()).or_else(|| match inner_rhs {
+                    Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
+                    Expression::BooleanLiteral(b) => Some(Ty::BoolLit(b.value)),
+                    Expression::NumericLiteral(n)
+                        if n.value.fract() == 0.0
+                            && n.value.is_finite()
+                            && n.value >= i64::MIN as f64
+                            && n.value <= i64::MAX as f64 =>
                     {
-                        let matches_kind = matches!(
-                            (bare_map_or_set, f.ty.inner()),
-                            (Some(true), Ty::Map(..)) | (Some(false), Ty::Set(_))
-                        );
-                        if matches_kind {
-                            ty = Some(f.ty.clone());
+                        Some(Ty::NumSet(vec![n.value as i64]))
+                    }
+                    _ => None,
+                });
+                if let Some(tidx) = target
+                    && let Some((_, tf)) = self.a.shapes.get(tidx as usize).and_then(|s| s.field(&name))
+                {
+                    match &ty {
+                        None => {
+                            let matches_container = matches!(
+                                (bare_map_or_set, tf.ty.inner()),
+                                (Some(true), Ty::Map(..)) | (Some(false), Ty::Set(_))
+                            ) || (bare_empty_arr
+                                && matches!(tf.ty.peel_opt(), Ty::Array(te)
+                                    if !matches!(te.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Error | Ty::Void)));
+                            if matches_container {
+                                ty = Some(tf.ty.clone());
+                            } else if let Ty::Union(u) = tf.ty.peel_opt()
+                                && let Expression::ObjectExpression(obj) = inner_rhs
+                                && let Some(info) = self.a.unions.get(*u as usize)
+                                && let Some(tag_val) = object_literal_union_tag(obj, &info.tag, info.numeric)
+                                && matches!(info.member_of(&tag_val), Some(crate::mir::FieldOwner::Shape(_)))
+                            {
+                                ty = Some(tf.ty.clone());
+                            }
+                        }
+                        Some(cur) => {
+                            if let Some(adopted) = self.adopt_target_field_ty(cur, lit.as_ref(), Some(&a.right), &tf.ty) {
+                                ty = Some(adopted);
+                            }
                         }
                     }
                 }
                 let Some(ty) = ty else { continue };
-                let lit = self.checked_literal(a.right.node_id(), a.right.span());
                 written.push(Write { name, ty, lit, span: a.right.span(), always });
             }
         }
@@ -1903,14 +2049,287 @@ impl<'a> Infer<'a> {
                 None => once.push(w),
             }
         }
-        CreatedWrites { made: made.1, own: once, accessors, declarator, explicit_target }
+        CreatedWrites { made: made.1, own: once, accessors, explicit_target, target }
     }
 
-    /// Resolve the declared target shape of an `Object.create(P)` declarator
-    /// from its explicit type annotation (`const self: Target = Object.create(P)`)
-    /// or, when `!explicit_only`, from the enclosing function's return type
-    /// annotation (`(): MutableHashMap<K, V> => { const self = Object.create(...); }`).
+    /// Resolve a prototype's target interface from its own `this: Target`
+    /// method or getter parameter annotations (e.g. `QueueProto.toJSON(this: Queue<...>)`).
+    fn proto_this_target(&mut self, proto_file: FileId, proto_init: NodeId) -> Option<u32> {
+        let fns = {
+            let unit = self.graph.unit(proto_file);
+            let local = unit.local_node_id(proto_init)?;
+            let mut out: Vec<&'a Function<'a>> = Vec::new();
+            match unit.semantic.nodes().kind(local) {
+                AstKind::ObjectExpression(obj) => collect_proto_this_fns_obj(obj, &mut out),
+                AstKind::CallExpression(c) => collect_proto_this_fns_call(c, &mut out),
+                _ => {}
+            }
+            out
+        };
+        if fns.is_empty() {
+            return None;
+        }
+        let save_file = self.file;
+        self.file = proto_file;
+        let mut best: Option<(u32, usize)> = None;
+        for f in fns {
+            let Some(ann) = f
+                .this_param
+                .as_deref()
+                .and_then(|tp| tp.type_annotation.as_ref())
+                .map(|a| &a.type_annotation)
+            else {
+                continue;
+            };
+            if let Some(sid) = self.resolve_target_ann(ann, f.type_parameters.as_deref(), false)
+                && let Some(shape) = self.a.shapes.get(sid as usize)
+                && !shape.fields.is_empty()
+            {
+                let count = shape.fields.len();
+                if best.is_none_or(|(_, prev)| count > prev) {
+                    best = Some((sid, count));
+                }
+            }
+        }
+        self.file = save_file;
+        best.map(|(sid, _)| sid)
+    }
+
+    /// Decide whether a written field on an `Object.create(P)` class should adopt
+    /// `target_ty` from the site's target interface shape.
+    fn adopt_target_field_ty(
+        &self,
+        written: &Ty,
+        lit: Option<&Ty>,
+        rhs: Option<&'a Expression<'a>>,
+        target_ty: &Ty,
+    ) -> Option<Ty> {
+        if written == target_ty {
+            return None;
+        }
+        if matches!(target_ty.peel_opt(), Ty::Unknown | Ty::Any | Ty::Error | Ty::Never | Ty::Void) {
+            return None;
+        }
+        if let Some(wn) = written.nullish()
+            && !target_ty.nullish().is_some_and(|tn| tn.covers(wn))
+        {
+            return None;
+        }
+        if matches!(written, Ty::Undef | Ty::Null | Ty::Never) {
+            return Some(target_ty.clone());
+        }
+        if matches!(written.peel_opt(), Ty::Fn(_)) && matches!(target_ty.peel_opt(), Ty::Fn(_)) {
+            return None;
+        }
+        if matches!(written.peel_opt(), Ty::Class(_))
+            && matches!(target_ty.peel_opt(), Ty::Iface(_) | Ty::Shape(_))
+        {
+            return None;
+        }
+        let type_level_ok = |g: &Ty, w: &Ty| {
+            let mut rel = self.type_relation();
+            rel.type_level = true;
+            rel.no_views = true;
+            rel.compatible_strict_any(g, w)
+        };
+        let shape_keys_match = |wshape: &Shape, tshape: &Shape| -> bool {
+            !tshape.fields.is_empty()
+                && tshape
+                    .fields
+                    .iter()
+                    .all(|tf| tf.optional || tf.name.starts_with("@@") || wshape.field(&tf.name).is_some())
+                && wshape
+                    .fields
+                    .iter()
+                    .all(|wf| wf.name.starts_with("@@") || tshape.field(&wf.name).is_some())
+        };
+        if let Ty::Union(u) = target_ty.peel_opt() {
+            let info = self.a.unions.get(*u as usize)?;
+            if let Some(Expression::ObjectExpression(obj)) = rhs.map(crate::infer::cast_inner)
+                && let Some(tag_val) = object_literal_union_tag(obj, &info.tag, info.numeric)
+                && let Some(crate::mir::FieldOwner::Shape(arm_sid)) = info.member_of(&tag_val)
+                && let Some(ashape) = self.a.shapes.get(arm_sid as usize)
+            {
+                let has_spread = obj
+                    .properties
+                    .iter()
+                    .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)));
+                let wshape = match written.peel_opt() {
+                    Ty::Shape(ws) => self.a.shapes.get(*ws as usize),
+                    _ => None,
+                };
+                let covers_arm = ashape.fields.iter().all(|af| {
+                    af.optional
+                        || af.name.starts_with("@@")
+                        || obj.properties.iter().any(|p| {
+                            matches!(
+                                p,
+                                ObjectPropertyKind::ObjectProperty(pr)
+                                    if pr.key.static_name().as_deref() == Some(af.name.as_str())
+                            )
+                        })
+                        || wshape.is_some_and(|ws| ws.field(&af.name).is_some())
+                        || has_spread
+                });
+                if covers_arm {
+                    return Some(target_ty.clone());
+                }
+            }
+            if type_level_ok(written, target_ty) {
+                return Some(target_ty.clone());
+            }
+            if let Ty::Shape(ws) = written.peel_opt()
+                && let Some(wshape) = self.a.shapes.get(*ws as usize)
+                && let Some((_, wtag)) = wshape.field(&info.tag)
+            {
+                let matches_arm = info.members.iter().any(|(arm_tag, owner)| {
+                    let crate::mir::FieldOwner::Shape(arm_s) = owner else { return false };
+                    let tag_ok = if !info.numeric {
+                        matches!(wtag.ty.peel_opt(), Ty::Str)
+                            || matches!(wtag.ty.peel_opt(), Ty::StrLit(s) if s == arm_tag)
+                    } else {
+                        matches!(wtag.ty.peel_opt(), Ty::Num)
+                            || matches!(wtag.ty.peel_opt(), Ty::NumSet(ns) if ns.len() == 1 && ns[0].to_string() == *arm_tag)
+                    };
+                    tag_ok
+                        && self
+                            .a
+                            .shapes
+                            .get(*arm_s as usize)
+                            .is_some_and(|ashape| shape_keys_match(wshape, ashape))
+                });
+                if matches_arm {
+                    return Some(target_ty.clone());
+                }
+            }
+            return None;
+        }
+        if let Ty::Sum(s) = target_ty.peel_opt() {
+            if self.a.cell_sum == Some(*s) {
+                return None;
+            }
+            if type_level_ok(written, target_ty) {
+                return Some(target_ty.clone());
+            }
+            if let Ty::Shape(ws) = written.peel_opt()
+                && let Some(wshape) = self.a.shapes.get(*ws as usize)
+                && let Some(sinfo) = self.a.sums.get(*s as usize)
+                && sinfo.members.iter().any(|m| {
+                    matches!(m.peel_opt(), Ty::Shape(arm_s) | Ty::Iface(arm_s)
+                        if self.a.shapes.get(*arm_s as usize).is_some_and(|ashape| shape_keys_match(wshape, ashape)))
+                })
+            {
+                return Some(target_ty.clone());
+            }
+            return None;
+        }
+        if matches!(
+            target_ty.peel_opt(),
+            Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::BoolLit(_)
+        ) && (written.is_opt() == target_ty.is_opt() || !target_ty.is_opt())
+        {
+            if type_level_ok(written, target_ty) {
+                return Some(target_ty.clone());
+            }
+            if let Some(l) = lit
+                && type_level_ok(l, target_ty)
+            {
+                return Some(target_ty.clone());
+            }
+            return None;
+        }
+        if let Some(rhs_expr) = rhs {
+            let inner_rhs = crate::infer::cast_inner(rhs_expr);
+            let is_bare_map = matches!(
+                inner_rhs,
+                Expression::NewExpression(ne)
+                    if ne.type_arguments.is_none()
+                        && matches!(ne.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Map")
+            );
+            let is_bare_set = matches!(
+                inner_rhs,
+                Expression::NewExpression(ne)
+                    if ne.type_arguments.is_none()
+                        && matches!(ne.callee.without_parentheses(), Expression::Identifier(id) if id.name == "Set")
+            );
+            let is_empty_arr = matches!(inner_rhs, Expression::ArrayExpression(arr) if arr.elements.is_empty());
+            match (written.peel_opt(), target_ty.peel_opt()) {
+                (Ty::Map(wk, wv), Ty::Map(tk, tv))
+                    if is_bare_map
+                        && matches!(wk.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)
+                        && matches!(wv.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)
+                        && !(matches!(tk.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)
+                            && matches!(tv.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)) =>
+                {
+                    return Some(target_ty.clone());
+                }
+                (Ty::Set(we), Ty::Set(te))
+                    if is_bare_set
+                        && matches!(we.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)
+                        && !matches!(te.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Error | Ty::Void) =>
+                {
+                    return Some(target_ty.clone());
+                }
+                (Ty::Array(we), Ty::Array(te))
+                    if is_empty_arr
+                        && matches!(we.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never)
+                        && !matches!(te.peel_opt(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Error | Ty::Void) =>
+                {
+                    return Some(target_ty.clone());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn resolve_target_ann(
+        &mut self,
+        ann: &'a TSType<'a>,
+        tps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        unwrap_promise: bool,
+    ) -> Option<u32> {
+        let scope = tps.map(|ps| self.own_type_params(ps));
+        let pushed = scope.is_some();
+        if let Some(sc) = scope {
+            self.type_params.push(sc);
+            self.erased_depth += 1;
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let ty = self.resolve(ann);
+        let failed = self.error_mark() != mark;
+        if failed {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        if pushed {
+            self.erased_depth -= 1;
+            self.type_params.pop();
+        }
+        if failed {
+            return None;
+        }
+        if unwrap_promise && let Ty::Promise(inner) = ty.inner() {
+            return inner.named_shape();
+        }
+        ty.named_shape().or_else(|| match ty.inner() {
+            Ty::Fn(sig) if sig.construct => sig.ret.named_shape(),
+            _ => None,
+        })
+    }
+
+    /// Resolve the declared target shape of an `Object.create(P)` declarator.
+    ///
+    /// Reads the explicit type annotation (`const self: Target = Object.create(P)`)
+    /// or, when `!explicit_only`, the enclosing function's return type annotation
+    /// (including `Promise<Target>` and single-result wrappers such as `Effect<Target, ...>`).
     pub(super) fn enclosing_target_shape(&mut self, declarator: NodeId, explicit_only: bool) -> Option<u32> {
+        self.enclosing_target_shape_direct(declarator, explicit_only)
+            .or_else(|| (!explicit_only).then(|| self.enclosing_wrapper_target_shape(declarator)).flatten())
+    }
+
+    fn enclosing_target_shape_direct(&mut self, declarator: NodeId, explicit_only: bool) -> Option<u32> {
         let nodes = self.sem().nodes();
         let mut enclosing_tps: Option<&'a TSTypeParameterDeclaration<'a>> = None;
         let mut enclosing_ret: Option<&'a TSType<'a>> = None;
@@ -1952,31 +2371,68 @@ impl<'a> Infer<'a> {
             _ => (!explicit_only).then_some(enclosing_ret.or(enclosing_var_ann)).flatten(),
         };
         let ann = ann?;
-        let scope = enclosing_tps.map(|ps| self.own_type_params(ps));
-        let pushed = scope.is_some();
-        if let Some(sc) = scope {
-            self.type_params.push(sc);
-            self.erased_depth += 1;
-        }
-        let mark = self.error_mark();
-        let quiet = std::mem::replace(&mut self.quiet, true);
-        let ty = self.resolve(ann);
-        let failed = self.error_mark() != mark;
-        if failed {
-            self.rollback_errors(mark);
-        }
-        self.quiet = quiet;
-        if pushed {
-            self.erased_depth -= 1;
-            self.type_params.pop();
-        }
-        if failed {
-            return None;
-        }
-        ty.named_shape().or_else(|| match ty.inner() {
-            Ty::Fn(sig) if sig.construct => sig.ret.named_shape(),
-            _ => None,
-        })
+        self.resolve_target_ann(ann, enclosing_tps, !explicit_only)
+    }
+
+    /// Resolve a target shape from an enclosing single-result wrapper factory.
+    ///
+    /// Handles `Effect<Target, ...>` and `Promise<Target>` when `declarator` sits
+    /// inside an unannotated callback passed to a call (e.g. `withFiber`, `Effect.map`).
+    fn enclosing_wrapper_target_shape(&mut self, declarator: NodeId) -> Option<u32> {
+        let nodes = self.sem().nodes();
+        let mut cursor = declarator;
+        let mut saw_inner_fn = false;
+        let (outer_tps, outer_ret) = loop {
+            let mut next_fn = None;
+            for anc in nodes.ancestor_ids(cursor) {
+                match nodes.kind(anc) {
+                    AstKind::ArrowFunctionExpression(f) => {
+                        next_fn = Some((
+                            anc,
+                            f.type_parameters.as_deref(),
+                            f.return_type.as_ref().map(|a| &a.type_annotation),
+                        ));
+                        break;
+                    }
+                    AstKind::Function(f) => {
+                        next_fn = Some((
+                            anc,
+                            f.type_parameters.as_deref(),
+                            f.return_type.as_ref().map(|a| &a.type_annotation),
+                        ));
+                        break;
+                    }
+                    AstKind::Class(_) => return None,
+                    _ => {}
+                }
+            }
+            let (fn_anc, tps, ret) = next_fn?;
+            if let Some(ret_ann) = ret {
+                if !saw_inner_fn {
+                    return None;
+                }
+                break (tps, ret_ann);
+            }
+            let fn_node_id = nodes.kind(fn_anc).node_id();
+            let mut call_anc: Option<NodeId> = None;
+            for anc in nodes.ancestor_ids(fn_anc) {
+                match nodes.kind(anc) {
+                    AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_) => continue,
+                    AstKind::CallExpression(c) if c.callee.without_parentheses().node_id() != fn_node_id => {
+                        call_anc = Some(anc);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            cursor = call_anc?;
+            saw_inner_fn = true;
+        };
+        let wrapped = unwrap_single_result_wrapper_ann(outer_ret)?;
+        self.resolve_target_ann(wrapped, outer_tps, false)
     }
 
     /// Detect whether `self.file` is a CommonJS module (no ESM import/export
@@ -3273,8 +3729,8 @@ struct CreatedWrites {
     made: NodeId,
     own: Vec<Write>,
     accessors: Vec<ProtoAccessor>,
-    declarator: NodeId,
     explicit_target: Option<u32>,
+    target: Option<u32>,
 }
 
 struct Site {
@@ -3282,11 +3738,121 @@ struct Site {
     call: NodeId,
     /// The expression whose value the object is.
     made: NodeId,
-    declarator: NodeId,
     explicit_target: Option<u32>,
+    target: Option<u32>,
     proto: String,
     own: Vec<Write>,
     accessors: Vec<ProtoAccessor>,
+}
+
+fn collect_proto_this_fns_desc<'a>(desc: &'a ObjectExpression<'a>, out: &mut Vec<&'a Function<'a>>) {
+    for prop in &desc.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+        let Some(name) = p.key.static_name() else { continue };
+        if !matches!(name.as_ref(), "value" | "get" | "set") {
+            continue;
+        }
+        if let Expression::FunctionExpression(f) = crate::infer::cast_inner(&p.value)
+            && f.this_param.as_deref().and_then(|tp| tp.type_annotation.as_ref()).is_some()
+        {
+            out.push(f);
+        }
+    }
+}
+
+fn collect_proto_this_fns_obj<'a>(obj: &'a ObjectExpression<'a>, out: &mut Vec<&'a Function<'a>>) {
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+        if let Expression::FunctionExpression(f) = crate::infer::cast_inner(&p.value)
+            && f.this_param.as_deref().and_then(|tp| tp.type_annotation.as_ref()).is_some()
+        {
+            out.push(f);
+        }
+    }
+}
+
+fn collect_proto_this_fns_expr<'a>(expr: &'a Expression<'a>, out: &mut Vec<&'a Function<'a>>) {
+    match crate::infer::cast_inner(expr) {
+        Expression::ObjectExpression(obj) => collect_proto_this_fns_obj(obj, out),
+        Expression::CallExpression(c) => collect_proto_this_fns_call(c, out),
+        _ => {}
+    }
+}
+
+fn collect_proto_this_fns_call<'a>(c: &'a CallExpression<'a>, out: &mut Vec<&'a Function<'a>>) {
+    if is_object_assign(c) {
+        for arg in &c.arguments {
+            if let Some(e) = arg.as_expression() {
+                collect_proto_this_fns_expr(e, out);
+            }
+        }
+    } else if let Some((target, _, desc)) = super::define_property_call(c) {
+        collect_proto_this_fns_desc(desc, out);
+        collect_proto_this_fns_expr(target, out);
+    } else if is_object_define_properties(c) {
+        if let Some(base) = c.arguments.first().and_then(|a| a.as_expression()) {
+            collect_proto_this_fns_expr(base, out);
+        }
+        if let Some(Expression::ObjectExpression(desc_map)) =
+            c.arguments.get(1).and_then(|a| a.as_expression()).map(Expression::without_parentheses)
+        {
+            for p in &desc_map.properties {
+                let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                if let Expression::ObjectExpression(d) = pr.value.without_parentheses() {
+                    collect_proto_this_fns_desc(d, out);
+                }
+            }
+        }
+    } else if let Some((_, Some(desc_map))) = create_argument(c) {
+        for p in &desc_map.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+            if let Expression::ObjectExpression(d) = pr.value.without_parentheses() {
+                collect_proto_this_fns_desc(d, out);
+            }
+        }
+    }
+}
+
+fn unwrap_single_result_wrapper_ann<'a>(mut ann: &'a TSType<'a>) -> Option<&'a TSType<'a>> {
+    while let TSType::TSParenthesizedType(p) = ann {
+        ann = &p.type_annotation;
+    }
+    let TSType::TSTypeReference(r) = ann else { return None };
+    let name = match &r.type_name {
+        TSTypeName::IdentifierReference(id) => id.name.as_str(),
+        TSTypeName::QualifiedName(q) => q.right.name.as_str(),
+        TSTypeName::ThisExpression(_) => return None,
+    };
+    if !matches!(name, "Effect" | "Promise") {
+        return None;
+    }
+    r.type_arguments.as_ref()?.params.first()
+}
+
+fn object_literal_union_tag(obj: &ObjectExpression<'_>, tag: &str, numeric: bool) -> Option<String> {
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
+        if pr.computed || pr.method || pr.kind != PropertyKind::Init {
+            continue;
+        }
+        if pr.key.static_name().as_deref() != Some(tag) {
+            continue;
+        }
+        let val = crate::infer::cast_inner(&pr.value);
+        if !numeric {
+            if let Expression::StringLiteral(s) = val {
+                return Some(s.value.as_str().to_string());
+            }
+        } else if let Expression::NumericLiteral(n) = val
+            && n.value.fract() == 0.0
+            && n.value.is_finite()
+            && n.value >= i64::MIN as f64
+            && n.value <= i64::MAX as f64
+        {
+            return Some((n.value as i64).to_string());
+        }
+    }
+    None
 }
 
 /// One property a program writes onto a created object.

@@ -97,12 +97,513 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let Some(args) = self.type_args_for(c, g, hint) else { return Ty::Error };
         let over = self.layout_overrides(c, g, &args);
-        let Some(key) = self.instantiate_fn(g, args, &over) else { return Ty::Error };
+        let (inst_g, inst_args) = match self.curried_hint_args(g, &args, hint) {
+            Some((g2, full)) => (std::borrow::Cow::Owned(g2), full),
+            None => (std::borrow::Cow::Borrowed(g), args),
+        };
+        let Some(key) = self.instantiate_fn(&inst_g, inst_args, &over) else { return Ty::Error };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
         let what = format!("`{}`", g.name);
-        self.tc_sig_call(c, &sig, &what)
+        let picked = self.generic_overload_key(g).and_then(|ov_key| {
+            let prev_quiet = std::mem::replace(&mut self.quiet, true);
+            let prev_qerr = self.quiet_errors;
+            let prev_errs = self.errors.len();
+            let hit = self.matching_overload_set(c, &g.name, &ov_key, hint);
+            self.errors.truncate(prev_errs);
+            self.quiet_errors = prev_qerr;
+            self.quiet = prev_quiet;
+            hit
+        });
+        let result = self.tc_sig_call(c, &sig, &what);
+        let result = if let Some(picked) = picked {
+            let narrow = if sig.is_async
+                && !sig.is_generator
+                && !matches!(picked.ret, Ty::Promise(_))
+            {
+                Ty::Promise(Arc::new(picked.ret))
+            } else {
+                picked.ret
+            };
+            if narrow != result
+                && result != Ty::Error
+                && !matches!(narrow, Ty::Error | Ty::Any | Ty::Unknown)
+            {
+                if matches!(result.inner(), Ty::Sum(_)) && matches!(narrow.inner(), Ty::Fn(_)) {
+                    let _ = self.compatible(&result, &Ty::Unknown);
+                }
+                self.record_narrow_result(c.node_id(), c.span, &result, &narrow);
+                narrow
+            } else {
+                result
+            }
+        } else {
+            result
+        };
+        self.propagate_higher_order_generic(c, g, result)
+    }
+
+    fn generic_overload_key(&self, g: &GenericFn<'a>) -> Option<String> {
+        if self.a.overloads.is_empty() || !matches!(g.decl, GenericSyntax::Fn(_)) {
+            return None;
+        }
+        if let Some(key) = self.a.fn_scope[g.file as usize].get(&g.name)
+            && self.a.overloads.contains_key(key)
+        {
+            return Some(key.clone());
+        }
+        let matches_name = |key: &str| {
+            key == g.name
+                || key
+                    .strip_prefix(&g.name)
+                    .and_then(|rest| rest.strip_prefix('$'))
+                    .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let mut plain_candidates: Vec<&String> = Vec::new();
+        for key in self.a.overloads.keys() {
+            if !matches_name(key) {
+                continue;
+            }
+            if let Some(gms) = self.generic_overloads.get(key) {
+                if gms.iter().flatten().any(|gm| gm.file == g.file) {
+                    return Some(key.clone());
+                }
+                if gms.iter().any(Option::is_some) {
+                    continue;
+                }
+            }
+            if !self.plain_fns.contains_key(key) && !self.a.fns.contains_key(key) {
+                plain_candidates.push(key);
+            }
+        }
+        if plain_candidates.len() == 1 {
+            let has_local_overload = crate::loader::top_level(&self.graph.unit(g.file).program.body)
+                .iter()
+                .filter_map(|t| t.as_fn())
+                .any(|f| {
+                    f.body.is_none()
+                        && f.id.as_ref().is_some_and(|id| id.name.as_str() == g.name.as_str())
+                });
+            if has_local_overload {
+                return Some(plain_candidates[0].clone());
+            }
+        }
+        None
+    }
+
+    /// When a call to a curried generic function (`Filter.has(id)` returning
+    /// `<Input extends ...>(input: Input) => ...`) sits in a contextual
+    /// `Ty::Fn` position (`(Set<number>) => ...`), bind the returned inner
+    /// function's type parameters from `hint` so the outer instantiation
+    /// specializes the returned closure instead of erasing it to its bounds.
+    fn curried_hint_args(
+        &mut self,
+        g: &GenericFn<'a>,
+        outer_args: &HashMap<String, Ty>,
+        hint: Option<&Ty>,
+    ) -> Option<(GenericFn<'a>, HashMap<String, Ty>)> {
+        let Ty::Fn(want_fn) = hint?.inner() else { return None };
+        if want_fn.any {
+            return None;
+        }
+        let (inner_file, tps, inner_formal, inner_ret) = self.returned_generic_fn_syntax(g)?;
+        let inner_params: Vec<TypeParam<'a>> = type_params_of(tps)
+            .into_iter()
+            .filter(|p| !outer_args.contains_key(&p.name) && !g.inner.contains(&p.name))
+            .collect();
+        if inner_params.is_empty() {
+            return None;
+        }
+        let save_file = self.file;
+        self.file = inner_file;
+        self.type_params.push(outer_args.clone());
+        let mut bound = self.bind_inner_fn_hint(&inner_params, inner_formal, inner_ret, want_fn);
+        self.type_params.pop();
+        self.file = save_file;
+        if bound.is_empty() {
+            return None;
+        }
+        let mut g2 = g.clone();
+        let mut full = outer_args.clone();
+        for p in inner_params {
+            if let Some(ty) = bound.remove(&p.name) {
+                g2.inner.push(p.name.clone());
+                full.insert(p.name.clone(), ty);
+                g2.params.push(p);
+            }
+        }
+        Some((g2, full))
+    }
+
+    /// The inner generic function signature returned by a curried `GenericFn`,
+    /// either from its explicit `TSFunctionType` return annotation or from a
+    /// directly returned generic arrow / function expression in its body.
+    fn returned_generic_fn_syntax(
+        &self,
+        g: &GenericFn<'a>,
+    ) -> Option<(
+        FileId,
+        &'a TSTypeParameterDeclaration<'a>,
+        &'a FormalParameters<'a>,
+        Option<&'a TSType<'a>>,
+    )> {
+        if let Some(ret_ann) = g.decl.return_type() {
+            let mut inner = &ret_ann.type_annotation;
+            while let TSType::TSParenthesizedType(p) = inner {
+                inner = &p.type_annotation;
+            }
+            if let TSType::TSFunctionType(ft) = inner
+                && let Some(tps) = ft.type_parameters.as_deref()
+            {
+                return Some((g.file, tps, &ft.params, Some(&ft.return_type.type_annotation)));
+            }
+            return None;
+        }
+        let (body_file, body) = g.code();
+        let returned_expr = match body {
+            GenericSyntax::Arrow(a) => match &a.body {
+                ArrowFunctionBody::FunctionBody(b) if b.statements.len() == 1 => {
+                    match b.statements.first()? {
+                        Statement::ReturnStatement(r) => r.argument.as_ref()?.without_parentheses(),
+                        _ => return None,
+                    }
+                }
+                ArrowFunctionBody::FunctionBody(_) => return None,
+                other => other.as_expression()?.without_parentheses(),
+            },
+            GenericSyntax::Fn(f) => {
+                let stmts = &f.body.as_ref()?.statements;
+                if stmts.len() != 1 {
+                    return None;
+                }
+                match stmts.first()? {
+                    Statement::ReturnStatement(r) => r.argument.as_ref()?.without_parentheses(),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        match returned_expr {
+            Expression::ArrowFunctionExpression(inner) => {
+                let tps = inner.type_parameters.as_deref()?;
+                Some((
+                    body_file,
+                    tps,
+                    &inner.params,
+                    inner.return_type.as_ref().map(|a| &a.type_annotation),
+                ))
+            }
+            Expression::FunctionExpression(inner) => {
+                let tps = inner.type_parameters.as_deref()?;
+                Some((
+                    body_file,
+                    tps,
+                    &inner.params,
+                    inner.return_type.as_ref().map(|a| &a.type_annotation),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Unify an inner generic function signature's type parameters against a
+    /// contextual `Ty::Fn` hint, returning only concrete bindings that satisfy
+    /// their declared constraints.
+    fn bind_inner_fn_hint(
+        &mut self,
+        inner_params: &[TypeParam<'a>],
+        formal: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+        want_fn: &crate::ty::FnTy,
+    ) -> HashMap<String, Ty> {
+        let names: Vec<String> = inner_params.iter().map(|p| p.name.clone()).collect();
+        let mut bound: HashMap<String, Ty> = HashMap::default();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        self.unify_fn_params(formal, want_fn, &names, &mut bound);
+        if let Some(ret_ast) = ret
+            && want_fn.ret != Ty::Never
+        {
+            let mut answered: HashMap<String, Ty> = HashMap::default();
+            self.unify_ty(ret_ast, &want_fn.ret, &names, &mut answered);
+            for (k, v) in answered {
+                if matches!(v.inner(), Ty::Error | Ty::Unknown | Ty::Any) {
+                    continue;
+                }
+                if bound.get(&k).is_none_or(|prev| matches!(prev.inner(), Ty::Unknown | Ty::Any)) {
+                    bound.insert(k, v);
+                }
+            }
+        }
+        bound.retain(|_, v| !matches!(v.inner(), Ty::Error | Ty::Unknown | Ty::Any));
+        if !bound.is_empty() {
+            let mut valid = true;
+            for p in inner_params {
+                let Some(cst) = p.constraint else { continue };
+                let Some(got) = bound.get(&p.name).cloned() else { continue };
+                self.type_params.push(bound.clone());
+                self.in_type_param_constraint += 1;
+                let want = self.resolve(cst);
+                self.in_type_param_constraint -= 1;
+                self.type_params.pop();
+                if want == got || matches!(want.inner(), Ty::Error | Ty::Void) {
+                    continue;
+                }
+                if !self.satisfies_bound(&got, &want, 0) {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                bound.clear();
+            }
+        }
+        self.quiet = quiet;
+        bound
+    }
+
+    /// Resolve an overload's return type when it is a generic `TSFunctionType`
+    /// (`<E>(self: Result<A, E>) => Result<B, E>`) sitting in a contextual
+    /// `Ty::Fn` position (`(Result<A, ConfigError>) => Result<B, ConfigError>`).
+    pub(super) fn resolve_hinted_generic_ret(
+        &mut self,
+        t: &'a TSType<'a>,
+        hint: Option<&Ty>,
+    ) -> Ty {
+        let mut inner = t;
+        while let TSType::TSParenthesizedType(p) = inner {
+            inner = &p.type_annotation;
+        }
+        if let TSType::TSFunctionType(ft) = inner
+            && let Some(tps) = ft.type_parameters.as_deref()
+            && let Some(Ty::Fn(want_fn)) = hint.map(Ty::inner)
+            && !want_fn.any
+        {
+            let inner_params: Vec<TypeParam<'a>> = type_params_of(tps)
+                .into_iter()
+                .filter(|p| !self.composite.contains(&p.name))
+                .collect();
+            if !inner_params.is_empty() {
+                let bound = self.bind_inner_fn_hint(
+                    &inner_params,
+                    &ft.params,
+                    Some(&ft.return_type.type_annotation),
+                    want_fn,
+                );
+                if !bound.is_empty() {
+                    let prev_composite = self.composite.clone();
+                    self.composite.extend(bound.keys().cloned());
+                    self.type_params.push(bound);
+                    let resolved = self.resolve(t);
+                    self.type_params.pop();
+                    self.composite = prev_composite;
+                    return resolved;
+                }
+            }
+        }
+        self.resolve(t)
+    }
+
+    /// Recognize a data-first call to a top-level `dual(arity, <...>(...) => ...)`
+    /// constant so calls whose arguments do not fit the erased `dual` ABI (such
+    /// as monomorphized invariant `Pool<number, never>` against `Pool<unknown,
+    /// unknown>`) can monomorphize the underlying data-first arrow directly.
+    pub(super) fn dual_data_first_generic(
+        &self,
+        c: &'a CallExpression<'a>,
+    ) -> Option<(SymbolId, GenericFn<'a>)> {
+        if c.optional || c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_))) {
+            return None;
+        }
+        let symbol = self.value_symbol(&c.callee)?;
+        if !self.a.is_global.contains(&symbol) {
+            return None;
+        }
+        let ConstInitializer { file, expression: initializer, .. } =
+            self.const_initializers.get(&symbol).copied()?;
+        let mut init = initializer.without_parentheses();
+        loop {
+            match init {
+                Expression::TSAsExpression(cast) => init = cast.expression.without_parentheses(),
+                Expression::TSSatisfiesExpression(cast) => init = cast.expression.without_parentheses(),
+                _ => break,
+            }
+        }
+        let Expression::CallExpression(dual_call) = init else { return None };
+        let is_dual = match dual_call.callee.without_parentheses() {
+            Expression::Identifier(id) => id.name == "dual",
+            Expression::StaticMemberExpression(m) => m.property.name == "dual",
+            _ => false,
+        };
+        if !is_dual || dual_call.arguments.len() != 2 {
+            return None;
+        }
+        let Expression::NumericLiteral(n) =
+            dual_call.arguments[0].as_expression()?.without_parentheses()
+        else {
+            return None;
+        };
+        if !n.value.is_finite() || n.value < 2.0 || n.value > 64.0 || n.value.fract() != 0.0 {
+            return None;
+        }
+        let arity = n.value as usize;
+        if c.arguments.len() < arity {
+            return None;
+        }
+        let mut body_expr = dual_call.arguments[1].as_expression()?.without_parentheses();
+        loop {
+            match body_expr {
+                Expression::TSAsExpression(cast) => body_expr = cast.expression.without_parentheses(),
+                Expression::TSSatisfiesExpression(cast) => body_expr = cast.expression.without_parentheses(),
+                _ => break,
+            }
+        }
+        let Expression::ArrowFunctionExpression(arrow) = body_expr else { return None };
+        let tps = arrow.type_parameters.as_deref()?;
+        if arrow.params.rest.is_none() && c.arguments.len() > arrow.params.items.len() {
+            return None;
+        }
+        let base_name = match c.callee.without_parentheses() {
+            Expression::Identifier(id) => id.name.as_str(),
+            Expression::StaticMemberExpression(m) => m.property.name.as_str(),
+            _ => "dual",
+        };
+        let g = GenericFn {
+            file,
+            name: format!("{base_name}$dual"),
+            params: type_params_of(tps),
+            decl: GenericSyntax::Arrow(arrow),
+            body: None,
+            inner: Vec::new(),
+        };
+        Some((symbol, g))
+    }
+
+    /// Higher-order generic propagation through wrapper functions like
+    /// `memoize<A, O>(f: (a: A) => O): (ast: A) => O`: when the caller passes a
+    /// generic arrow `<T extends AST>(ast: T): T => ...`, preserve its generic
+    /// call signature in `generic_sets` over the single compiled runtime
+    /// closure so calls narrow the erased return back to `T`.
+    fn propagate_higher_order_generic(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        g: &GenericFn<'a>,
+        result: Ty,
+    ) -> Ty {
+        if result.is_opt() {
+            return result;
+        }
+        let Ty::Fn(ft) = result.inner() else { return result };
+        let ft = Arc::clone(ft);
+        if ft.overloads.is_some()
+            || ft.construct
+            || ft.any
+            || !matches!(ft.ret.inner(), Ty::Union(_) | Ty::Sum(_) | Ty::Unknown | Ty::Any)
+        {
+            return result;
+        }
+        let Some(ret_ann) = g.decl.return_type() else { return result };
+        let mut ret_inner = &ret_ann.type_annotation;
+        while let TSType::TSParenthesizedType(p) = ret_inner {
+            ret_inner = &p.type_annotation;
+        }
+        let TSType::TSFunctionType(ret_fn) = ret_inner else { return result };
+        if ret_fn.type_parameters.is_some() {
+            return result;
+        }
+        let outer_names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+        let same_fn_shape = |param_fn: &TSFunctionType<'a>| -> bool {
+            if param_fn.type_parameters.is_some()
+                || param_fn.params.items.len() != ret_fn.params.items.len()
+                || param_fn.params.rest.is_some()
+                || ret_fn.params.rest.is_some()
+            {
+                return false;
+            }
+            let params_match = param_fn.params.items.iter().zip(&ret_fn.params.items).all(|(p, r)| {
+                let (Some(pa), Some(ra)) = (p.type_annotation.as_ref(), r.type_annotation.as_ref()) else {
+                    return false;
+                };
+                let (Some(pn), Some(rn)) = (
+                    param_named(&pa.type_annotation, &outer_names),
+                    param_named(&ra.type_annotation, &outer_names),
+                ) else {
+                    return false;
+                };
+                pn == rn
+            });
+            if !params_match {
+                return false;
+            }
+            let Some(pr) = param_named(&param_fn.return_type.type_annotation, &outer_names) else {
+                return false;
+            };
+            let Some(rr) = param_named(&ret_fn.return_type.type_annotation, &outer_names) else {
+                return false;
+            };
+            pr == rr
+        };
+        for (param, arg) in g.decl.params().items.iter().zip(&c.arguments) {
+            let Some(ann) = param.type_annotation.as_ref() else { continue };
+            let mut param_inner = &ann.type_annotation;
+            while let TSType::TSParenthesizedType(p) = param_inner {
+                param_inner = &p.type_annotation;
+            }
+            let TSType::TSFunctionType(param_fn) = param_inner else { continue };
+            if !same_fn_shape(param_fn) {
+                continue;
+            }
+            let Some(arg_expr) = arg.as_expression() else { continue };
+            let (tps, formal, ret_ty): (
+                &'a TSTypeParameterDeclaration<'a>,
+                &'a FormalParameters<'a>,
+                &'a TSType<'a>,
+            ) = match arg_expr.without_parentheses() {
+                Expression::ArrowFunctionExpression(arrow) => {
+                    let (Some(tps), Some(ret_ann)) =
+                        (arrow.type_parameters.as_deref(), arrow.return_type.as_deref())
+                    else {
+                        continue;
+                    };
+                    (tps, &arrow.params, &ret_ann.type_annotation)
+                }
+                Expression::FunctionExpression(func) => {
+                    let (Some(tps), Some(ret_ann)) =
+                        (func.type_parameters.as_deref(), func.return_type.as_deref())
+                    else {
+                        continue;
+                    };
+                    (tps, &func.params, &ret_ann.type_annotation)
+                }
+                _ => continue,
+            };
+            if formal.items.len() != ft.params.len() || formal.rest.is_some() != ft.rest {
+                continue;
+            }
+            let inner_params = type_params_of(tps);
+            let inner_names: Vec<String> = inner_params.iter().map(|p| p.name.clone()).collect();
+            if param_named(ret_ty, &inner_names).is_none() {
+                continue;
+            }
+            let member = GenericMember {
+                file: self.file,
+                env: self.type_params.clone(),
+                params: inner_params,
+                formal,
+                decl: Decl {
+                    params: &formal.items,
+                    rest: formal.rest.as_deref().and_then(rest_type),
+                    ret: Some(ret_ty),
+                },
+            };
+            if let Some(widest) = self.widest_signature(vec![(*ft).clone()]) {
+                if let Some(set) = widest.overloads {
+                    self.generic_sets.insert(set, vec![Some(member)]);
+                }
+                return Ty::Fn(Arc::new(widest));
+            }
+        }
+        result
     }
 
     /// Parameters whose declared layout the argument merely contains, and the
@@ -1188,6 +1689,7 @@ impl<'a> Infer<'a> {
         // What the check stage inferred for the call: tsc's inference over
         // the same call, the arguments, a function argument's return and the
         // position the call sits in.
+        let mut checked_nevers: HashSet<String> = HashSet::default();
         if out.len() < g_params.len()
             && let Some(call) = call
         {
@@ -1196,12 +1698,23 @@ impl<'a> Infer<'a> {
             if let Some(callee) = callee {
                 self.type_params.extend(callee);
             }
+            let ret_hint_missing_from_checked = ret_hints.iter().any(|(k, rh)| {
+                !rh.refused()
+                    && !matches!(rh.inner(), Ty::Unknown | Ty::Any | Ty::Never)
+                    && checked
+                        .iter()
+                        .find(|(ck, _)| ck == k)
+                        .is_none_or(|(_, ct)| *ct == Ty::Never || !self.compatible(ct, rh))
+            });
             for (name, t) in checked {
                 let Some(tp) = g_params.iter().find(|p| p.name == name) else { continue };
                 if out.contains_key(&name) {
                     continue;
                 }
-                if t == Ty::Never && tp.default.is_some() {
+                if t == Ty::Never {
+                    if tp.default.is_none() && !ret_hint_missing_from_checked {
+                        checked_nevers.insert(name);
+                    }
                     continue;
                 }
                 // Check whether a bare `param: P` argument disagrees with the
@@ -1224,6 +1737,7 @@ impl<'a> Infer<'a> {
                 };
                 let ret_hint_disagrees = ret_hints.get(&name).is_some_and(|rh| {
                     !rh.refused()
+                        && !matches!(rh.inner(), Ty::Unknown | Ty::Any | Ty::Never)
                         && !self.compatible(&t, rh)
                         && !decl_params.iter().enumerate().any(|(idx, param)| {
                             if !is_bare_param(param) {
@@ -1396,6 +1910,14 @@ impl<'a> Infer<'a> {
             let quiet = std::mem::replace(&mut self.quiet, true);
             self.unify_decl_ty(g_file, ret, &want, &names, &mut out);
             self.quiet = quiet;
+        }
+        for p in g_params {
+            if !out.contains_key(&p.name)
+                && p.default.is_none()
+                && checked_nevers.contains(&p.name)
+            {
+                out.insert(p.name.clone(), Ty::Never);
+            }
         }
         self.defaulted_args.clear();
         for p in g_params {
@@ -1784,14 +2306,20 @@ impl<'a> Infer<'a> {
                 // is still the question. Bailing on any mention of a parameter
                 // at all made every combinator written that way "cannot tell
                 // what `B` is", which is the shape a library's `map` has.
-                self.type_params.push(out.clone());
+                let mut scope = out.clone();
+                for (k, v) in hints.ret_hints {
+                    if !matches!(v.inner(), Ty::Unknown | Ty::Any | Ty::Never | Ty::Error) {
+                        scope.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                self.type_params.push(scope.clone());
                 let hint: Option<Vec<Ty>> = want_fn
                     .params
                     .items
                     .iter()
                     .map(|p| {
                         let a = p.type_annotation.as_ref()?;
-                        if mentions_unsettled(&a.type_annotation, names, out) {
+                        if mentions_unsettled(&a.type_annotation, names, &scope) {
                             return None;
                         }
                         Some(self.resolve(&a.type_annotation))
@@ -1864,8 +2392,187 @@ impl<'a> Infer<'a> {
             }
             return;
         }
+        if matches!(arg.without_parentheses(), Expression::CallExpression(_))
+            && let Some(want_ty) = self.call_arg_fn_hint(
+                decl_file,
+                inner_want,
+                names,
+                out,
+                hints.ret_hints,
+            )
+        {
+            let got = self.tc_expr(arg, Some(&want_ty));
+            self.unify_decl_ty(decl_file, want, &got, names, out);
+            return;
+        }
         let got = self.tc_expr(arg, None);
         self.unify_decl_ty(decl_file, want, &got, names, out);
+    }
+
+    fn bind_alias_hint_scope(
+        &mut self,
+        target_file: FileId,
+        params: &[TypeParam<'a>],
+        passed: &[&'a TSType<'a>],
+        cur_names: &[String],
+        cur_scope: &HashMap<String, Ty>,
+    ) -> (Vec<String>, HashMap<String, Ty>) {
+        let next_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut next_scope: HashMap<String, Ty> = HashMap::default();
+        self.type_params.push(cur_scope.clone());
+        for (tp, &arg_ast) in params.iter().zip(passed) {
+            if !mentions_unsettled(arg_ast, cur_names, cur_scope) {
+                let t = self.resolve(arg_ast);
+                if !t.refused() {
+                    next_scope.insert(tp.name.clone(), t);
+                }
+            }
+        }
+        self.type_params.pop();
+        self.file = target_file;
+        for tp in params.iter().skip(passed.len()) {
+            if let Some(def_ast) = tp.default
+                && !mentions_unsettled(def_ast, &next_names, &next_scope)
+            {
+                self.type_params.push(next_scope.clone());
+                let t = self.resolve(def_ast);
+                self.type_params.pop();
+                if !t.refused() {
+                    next_scope.insert(tp.name.clone(), t);
+                }
+            }
+        }
+        (next_names, next_scope)
+    }
+
+    fn call_arg_fn_hint(
+        &mut self,
+        decl_file: FileId,
+        inner_want: &'a TSType<'a>,
+        names: &[String],
+        out: &HashMap<String, Ty>,
+        ret_hints: &HashMap<String, Ty>,
+    ) -> Option<Ty> {
+        struct ResolvedFnSig<'x> {
+            file: FileId,
+            params: &'x FormalParameters<'x>,
+            ret: Option<&'x TSType<'x>>,
+            names: Vec<String>,
+            scope: HashMap<String, Ty>,
+        }
+        let mut cur_file = decl_file;
+        let mut cur_ty = inner_want;
+        let mut cur_names: Vec<String> = names.to_vec();
+        let mut cur_scope = out.clone();
+        for (k, v) in ret_hints {
+            if !matches!(v.inner(), Ty::Unknown | Ty::Any | Ty::Never | Ty::Error) {
+                cur_scope.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        let save_file = self.file;
+        let save_quiet = std::mem::replace(&mut self.quiet, true);
+        let mut resolved_sig: Option<ResolvedFnSig<'a>> = None;
+        for _ in 0..4 {
+            while let TSType::TSParenthesizedType(p) = cur_ty {
+                cur_ty = &p.type_annotation;
+            }
+            match cur_ty {
+                TSType::TSFunctionType(want_fn) => {
+                    if want_fn.params.rest.is_none() {
+                        resolved_sig = Some(ResolvedFnSig {
+                            file: cur_file,
+                            params: &want_fn.params,
+                            ret: Some(&want_fn.return_type.type_annotation),
+                            names: cur_names,
+                            scope: cur_scope,
+                        });
+                    }
+                    break;
+                }
+                TSType::TSTypeReference(r) => {
+                    self.file = cur_file;
+                    let Some((target_file, target_name, is_bare)) = self.resolve_unify_target(&r.type_name) else {
+                        break;
+                    };
+                    if is_bare && cur_names.contains(&target_name) {
+                        break;
+                    }
+                    let passed: Vec<&'a TSType<'a>> = r
+                        .type_arguments
+                        .as_ref()
+                        .map(|a| a.params.iter().collect())
+                        .unwrap_or_default();
+                    if let Some(g) = self.generic_aliases[target_file as usize].get(&target_name).cloned() {
+                        let (next_names, next_scope) =
+                            self.bind_alias_hint_scope(g.file, &g.params, &passed, &cur_names, &cur_scope);
+                        cur_file = g.file;
+                        cur_ty = g.body;
+                        cur_names = next_names;
+                        cur_scope = next_scope;
+                        continue;
+                    }
+                    if r.type_arguments.is_none()
+                        && let Some((alias_file, alias_body)) =
+                            self.aliases[target_file as usize].get(&target_name).copied()
+                    {
+                        cur_file = alias_file;
+                        cur_ty = alias_body;
+                        cur_names.clear();
+                        cur_scope.clear();
+                        continue;
+                    }
+                    if let Some((from, d)) = self.generic_shapes[target_file as usize].get(&target_name).copied()
+                        && d.body.body.len() == 1
+                        && let Some(TSSignature::TSCallSignatureDeclaration(sig)) = d.body.body.first()
+                        && sig.params.rest.is_none()
+                    {
+                        let params = d.type_parameters.as_deref().map(type_params_of).unwrap_or_default();
+                        let (next_names, next_scope) =
+                            self.bind_alias_hint_scope(from, &params, &passed, &cur_names, &cur_scope);
+                        resolved_sig = Some(ResolvedFnSig {
+                            file: from,
+                            params: &sig.params,
+                            ret: sig.return_type.as_ref().map(|r| &r.type_annotation),
+                            names: next_names,
+                            scope: next_scope,
+                        });
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let result = resolved_sig.and_then(|sig| {
+            self.file = sig.file;
+            self.type_params.push(sig.scope.clone());
+            let ps: Option<Vec<Ty>> = sig
+                .params
+                .items
+                .iter()
+                .map(|p| {
+                    let a = p.type_annotation.as_ref()?;
+                    if mentions_unsettled(&a.type_annotation, &sig.names, &sig.scope) {
+                        return None;
+                    }
+                    let t = self.resolve(&a.type_annotation);
+                    (!t.refused()).then_some(t)
+                })
+                .collect();
+            let ret_ty = match sig.ret {
+                Some(rt) if !mentions_unsettled(rt, &sig.names, &sig.scope) => {
+                    let t = self.resolve(rt);
+                    if t.refused() { Ty::Never } else { t }
+                }
+                _ => Ty::Never,
+            };
+            self.type_params.pop();
+            let ps = ps?;
+            (!ps.is_empty() || ret_ty != Ty::Never)
+                .then(|| Ty::Fn(Arc::new(crate::ty::FnTy::new(ps, ret_ty))))
+        });
+        self.quiet = save_quiet;
+        self.file = save_file;
+        result
     }
 
     /// The constraint of one type parameter, where it names a set of literal
@@ -2113,9 +2820,23 @@ impl<'a> Infer<'a> {
             // parameter appears whenever a generic takes a function.
             TSType::TSFunctionType(f) => {
                 let Ty::Fn(got) = got.inner() else { return };
-                self.unify_fn_params(&f.params, got, names, out);
                 let ret = got.ret.clone();
-                self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
+                if let Some(tps) = &f.type_parameters {
+                    let shadowed: Vec<String> = names
+                        .iter()
+                        .filter(|n| !tps.params.iter().any(|p| p.name.name.as_str() == n.as_str()))
+                        .cloned()
+                        .collect();
+                    self.unify_fn_params(&f.params, got, &shadowed, out);
+                    if ret != Ty::Never {
+                        self.unify_ty(&f.return_type.type_annotation, &ret, &shadowed, out);
+                    }
+                } else {
+                    self.unify_fn_params(&f.params, got, names, out);
+                    if ret != Ty::Never {
+                        self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
+                    }
+                }
             }
             TSType::TSConstructorType(c) => {
                 let Ty::Fn(got) = got.inner() else { return };
@@ -2203,6 +2924,7 @@ impl<'a> Infer<'a> {
                     if !found.refused() {
                         match out.get_mut(n) {
                             Some(held) if found.is_opt() && *found.peel_opt() == *held => *held = found,
+                            Some(held) if *held == Ty::Never && found != Ty::Never => *held = found,
                             Some(_) => {}
                             None => {
                                 out.insert(n.to_string(), found);
@@ -2291,6 +3013,92 @@ impl<'a> Infer<'a> {
                         } else {
                             return;
                         }
+                    }
+                    // A sum whose members all originate from the same generic
+                    // declaration (e.g. `Effect<boolean, never, never> |
+                    // Effect<never, PlatformError, never>`) unifies position by
+                    // position by joining each position's arguments across the
+                    // non-`never` members.
+                    (_, Ty::Sum(u)) => {
+                        let Some(members) = self.a.sums.get(*u as usize).map(|s| s.members.clone()) else {
+                            return;
+                        };
+                        let mut extracted: Vec<Vec<Ty>> = Vec::new();
+                        let mut all_ok = true;
+                        for m in &members {
+                            if *m == Ty::Never {
+                                continue;
+                            }
+                            let args = match (n, m.inner()) {
+                                ("Array" | "ReadonlyArray", Ty::Array(e)) if is_bare => Some(vec![(**e).clone()]),
+                                ("Array" | "ReadonlyArray", Ty::ArrayMin(inner, _)) if is_bare => match inner.inner() {
+                                    Ty::Array(e) => Some(vec![(**e).clone()]),
+                                    _ => None,
+                                },
+                                ("Array" | "ReadonlyArray", Ty::OpenTuple(ot)) if is_bare => match ot.array.inner() {
+                                    Ty::Array(e) => Some(vec![(**e).clone()]),
+                                    _ => None,
+                                },
+                                ("Promise", Ty::Promise(e)) if is_bare => Some(vec![(**e).clone()]),
+                                ("Set" | "ReadonlySet", Ty::Set(e)) if is_bare => Some(vec![(**e).clone()]),
+                                ("Map" | "ReadonlyMap", Ty::Map(k, v)) if is_bare => {
+                                    Some(vec![(**k).clone(), (**v).clone()])
+                                }
+                                ("Record", Ty::Dict(v)) if is_bare => Some(vec![Ty::Str, (**v).clone()]),
+                                (_, Ty::Shape(i) | Ty::Iface(i)) => self
+                                    .a
+                                    .shape_origin
+                                    .get(i)
+                                    .and_then(|(from, args)| (from == n).then(|| args.clone())),
+                                (_, Ty::Class(c)) => self
+                                    .a
+                                    .class_origin
+                                    .get(c)
+                                    .and_then(|(from, args)| (from == n).then(|| args.clone())),
+                                _ => None,
+                            };
+                            let Some(args) = args else {
+                                all_ok = false;
+                                break;
+                            };
+                            extracted.push(args);
+                        }
+                        let k = extracted.first().map_or(0, Vec::len);
+                        if !all_ok || k == 0 || !extracted.iter().all(|a| a.len() == k) {
+                            self.alias_args(target_file, n, got, &passed, names, out);
+                            return;
+                        }
+                        let mut joined = Vec::with_capacity(k);
+                        for pos in 0..k {
+                            let mut first: Option<&Ty> = None;
+                            let mut same = true;
+                            for args in &extracted {
+                                let t = &args[pos];
+                                if *t == Ty::Never {
+                                    continue;
+                                }
+                                match first {
+                                    None => first = Some(t),
+                                    Some(f) if f != t => same = false,
+                                    Some(_) => {}
+                                }
+                            }
+                            let ty = match first {
+                                None => Ty::Never,
+                                Some(f) if same => f.clone(),
+                                Some(_) => {
+                                    let mut parts = super::UnionParts::default();
+                                    for args in &extracted {
+                                        if args[pos] != Ty::Never {
+                                            self.collect_member(args[pos].clone(), &mut parts);
+                                        }
+                                    }
+                                    self.assemble_union(Span::default(), parts)
+                                }
+                            };
+                            joined.push(ty);
+                        }
+                        joined
                     }
                     // A generic alias is a rewrite and keeps no layout to
                     // remember what it was made with, so none of the origins
@@ -2403,6 +3211,15 @@ impl<'a> Infer<'a> {
                 args.insert(p.name.clone(), t);
             }
         }
+        for t in args.values_mut() {
+            if let Some(collapsed) = self.collapse_recursive_local_ty(g, t) {
+                *t = collapsed;
+            }
+        }
+        let over: Vec<(usize, Ty)> = over
+            .iter()
+            .map(|(i, t)| (*i, self.collapse_recursive_local_ty(g, t).unwrap_or_else(|| t.clone())))
+            .collect();
         // The layout a parameter was handed is part of what picks a body, the
         // same way a type argument is: two call sites passing different
         // layouts to one structural parameter need two bodies.
@@ -2470,7 +3287,10 @@ impl<'a> Infer<'a> {
             self.file = save_file;
             return None;
         }
-        let plain_is_built = g.code().1.type_parameters().is_none();
+        let plain_is_built = g.code().1.type_parameters().is_none()
+            || !self.generic_fns[g.file as usize]
+                .values()
+                .any(|gf| gf.code().1.node_id() == g.code().1.node_id());
         let scope = if seen == 0 && !plain_is_built { 0 } else { self.fresh_scope() };
         if scope != 0 {
             self.instance_generation.insert(scope, (g.file, g.name.clone(), generation));
@@ -2492,7 +3312,7 @@ impl<'a> Infer<'a> {
         self.type_params.push(args.clone());
         let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
         let mut params = self.param_types(g.decl.params());
-        for (i, t) in over {
+        for (i, t) in &over {
             if let Some(slot) = params.get_mut(*i) {
                 *slot = t.clone();
             }
@@ -2518,11 +3338,19 @@ impl<'a> Infer<'a> {
         } else {
             self.yields_of(&declared, g.decl.is_generator(), g.decl.is_async(), g.decl.span())
         };
-        let ret = if g.decl.is_generator() {
+        let mut ret = if g.decl.is_generator() {
             returned
         } else {
             super::decl::unwrap_async(declared, g.decl.is_async())
         };
+        if self.erased_depth > 0
+            && ret == Ty::Never
+            && g.decl
+                .return_type()
+                .is_some_and(|a| !super::decl::is_literal_never(&a.type_annotation))
+        {
+            ret = Ty::Unknown;
+        }
         let n = params.len();
         let args_use = g.code().1.arguments_use();
         self.a.fns.insert(
@@ -2609,6 +3437,62 @@ impl<'a> Infer<'a> {
         Some(name)
     }
 
+    /// If `k` is a local class minted by an earlier instantiation of `g` whose
+    /// `base` chain already passes through an earlier local class from the same
+    /// `(file, node)` declaration, return that earliest local class so
+    /// polymorphic recursion (e.g. `makeClass`'s `out.extend` calling
+    /// `makeClass(this, ...)`) reaches a cached fixed point.
+    fn collapse_recursive_local_class(&self, g: &GenericFn<'a>, k: &str) -> Option<String> {
+        if !k.starts_with("local.") {
+            return None;
+        }
+        let &(file, scope, class) = self.class_sources.get(k)?;
+        if self
+            .instance_generation
+            .get(&scope)
+            .is_none_or(|(f, name, _)| *f != g.file || *name != g.name)
+        {
+            return None;
+        }
+        let node = class.node_id();
+        let mut earliest: Option<&str> = None;
+        let mut cur = self.a.classes.get(k).and_then(|c| c.base.as_deref());
+        let mut depth = 0;
+        while let Some(base) = cur {
+            if depth >= 64 {
+                break;
+            }
+            depth += 1;
+            if let Some(&(bf, _, bclass)) = self.class_sources.get(base)
+                && bf == file
+                && bclass.node_id() == node
+            {
+                earliest = Some(base);
+            }
+            cur = self.a.classes.get(base).and_then(|c| c.base.as_deref());
+        }
+        earliest.map(str::to_string)
+    }
+
+    fn collapse_recursive_local_ty(&self, g: &GenericFn<'a>, ty: &Ty) -> Option<Ty> {
+        match ty {
+            Ty::Class(k) => self.collapse_recursive_local_class(g, k).map(Ty::Class),
+            Ty::Fn(f) => {
+                if let Ty::Class(k) = &f.ret
+                    && let Some(base) = self.collapse_recursive_local_class(g, k)
+                {
+                    let mut f2 = (**f).clone();
+                    f2.ret = Ty::Class(base);
+                    Some(Ty::Fn(Arc::new(f2)))
+                } else {
+                    None
+                }
+            }
+            Ty::Opt(inner, n) => self.collapse_recursive_local_ty(g, inner).map(|c| c.opt_with(*n)),
+            _ => None,
+        }
+    }
+
     /// A generic name read as a value, which is the body compiled at the
     /// widest each of its parameters admits.
     ///
@@ -2671,10 +3555,24 @@ impl<'a> Infer<'a> {
                 let mut answered: HashMap<String, Ty> = HashMap::default();
                 self.unify_ty(&annotation.type_annotation, &position.ret, &names, &mut answered);
                 for (name, ty) in answered {
-                    read.entry(name).or_insert(ty);
+                    if !matches!(ty, Ty::Error | Ty::Never) {
+                        read.entry(name).or_insert(ty);
+                    }
                 }
             }
-            args.extend(read.into_iter().filter(|(_, ty)| !matches!(ty, Ty::Error | Ty::Never)));
+            for (name, ty) in read {
+                if ty == Ty::Error {
+                    continue;
+                }
+                if matches!(ty, Ty::Never | Ty::Unknown | Ty::Any)
+                    && args
+                        .get(&name)
+                        .is_some_and(|existing| !matches!(existing, Ty::Unknown | Ty::Any))
+                {
+                    continue;
+                }
+                args.insert(name, ty);
+            }
         }
         self.quiet = quiet;
         self.file = save;

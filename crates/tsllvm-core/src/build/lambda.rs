@@ -1512,10 +1512,19 @@ impl<'a> Builder<'a> {
             && from_ty != to_ty
         {
             let src_ty = if ty != from_ty { ty } else { from_ty };
+            if src_ty == to_ty {
+                return Ok((value, src_ty, repr));
+            }
             let (cv, ct, cr) = if matches!(src_ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))
                 && !matches!(to_ty.inner(), Ty::Unknown | Ty::Any)
             {
                 self.checked_narrow(RValue::Use(value), src_ty, repr, &to_ty)?
+            } else if let Some(plan) = self.asserted(&src_ty, &to_ty)
+                && plan != crate::relation::Asserted::Widened
+            {
+                let to_repr = if to_ty.is_bool() { Repr::Int } else { Repr::F64 };
+                let read = self.read_asserted(&plan, value, &src_ty, repr, &to_ty, to_repr)?;
+                return Ok((read, to_ty, to_repr));
             } else {
                 self.convert(RValue::Use(value), src_ty, repr, &to_ty, Repr::F64)
             };

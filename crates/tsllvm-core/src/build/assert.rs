@@ -101,26 +101,6 @@ impl<'a> Builder<'a> {
                 let read = self.read_asserted(plan, value, got, repr, member, Repr::F64)?;
                 self.convert(RValue::Use(read), member.clone(), Repr::F64, want, wr)
             }
-            Asserted::MinLen(least, inner) => {
-                if *least > 0 {
-                    let len = self.into_temp(RValue::Len(value.clone()), Ty::Num, Repr::Int);
-                    let short = self.into_temp(
-                        RValue::Binary(BinOp::Lt, len, Operand::Const(Const::Int(*least as i64))),
-                        Ty::Bool,
-                        Repr::Int,
-                    );
-                    self.stop_where(short);
-                }
-                let read = self.read_asserted(
-                    inner,
-                    value,
-                    unwrap_seq(got),
-                    Repr::F64,
-                    unwrap_seq(want),
-                    Repr::F64,
-                )?;
-                (RValue::Use(read), want.clone(), Repr::F64)
-            }
             Asserted::Empty => {
                 let (Ty::Shape(shape) | Ty::Iface(shape)) = *want.inner() else {
                     unreachable!("`Asserted::Empty` names a shape or interface")
@@ -453,7 +433,6 @@ impl<'a> Builder<'a> {
                 (Ty::Dict(from), Ty::Dict(to)) => self.held_alike(element, from, to),
                 _ => false,
             },
-            Asserted::MinLen(_, inner) => self.held_alike(inner, unwrap_seq(got), unwrap_seq(want)),
         }
     }
 }

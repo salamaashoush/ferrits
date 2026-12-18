@@ -77,6 +77,37 @@ pub(crate) fn discriminants_agree(a: &Analysis, m: &Ty, y: &Ty) -> bool {
     true
 }
 
+/// Downcast from a local anonymous class (such as a class-factory base like
+/// `Schema.Class` / `Schema.Error`) to a subclass whose static `base` chain
+/// passes through a shape-synthesised class (`a.shape_classes`). Both sides
+/// are non-optional polymorphic classes with matching native backing, so a
+/// vtable check against `@vt.<want_cls>` at offset 0 is sound.
+pub(crate) fn factory_class_downcast(a: &Analysis, got: &Ty, want: &Ty) -> Option<String> {
+    let (Ty::Class(got_cls), Ty::Class(want_cls)) = (got, want) else {
+        return None;
+    };
+    if got_cls == want_cls || !got_cls.starts_with("local.") {
+        return None;
+    }
+    let got_info = a.classes.get(got_cls)?;
+    let want_info = a.classes.get(want_cls)?;
+    if !got_info.polymorphic
+        || !want_info.polymorphic
+        || Infer::native_of(a, got_cls) != Infer::native_of(a, want_cls)
+    {
+        return None;
+    }
+    let mut cur = want_info.base.as_deref();
+    for _ in 0..=a.classes.len() {
+        let base = cur?;
+        if a.shape_classes.contains(base) {
+            return Some(got_cls.clone());
+        }
+        cur = a.classes.get(base).and_then(|c| c.base.as_deref());
+    }
+    None
+}
+
 pub(crate) fn shapes_same_layout(a: &Analysis, x: u32, y: u32) -> bool {
     let boxed = RefCell::new(BTreeSet::new());
     let assuming = RefCell::new(FxHashSet::default());
@@ -325,6 +356,12 @@ impl TypeRelation<'_> {
                 if !matches!(object.inner(), Ty::Sum(_) | Ty::Unknown) => {}
             (Ty::Indexed { value, .. }, Ty::Dict(want_v)) => return self.compatible(value, want_v),
             (Ty::Indexed { object, .. }, want) => return self.compatible(object, want),
+            (Ty::Sum(_), Ty::Indexed { .. }) => {
+                return self
+                    .a
+                    .tagged_members(got)
+                    .is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want)));
+            }
             (_, Ty::Indexed { object, value }) => {
                 if !self.compatible(got, object) { return false; }
                 return match got.inner() {
@@ -451,7 +488,7 @@ impl TypeRelation<'_> {
                 | (Ty::Sum(_), Ty::Sum(_) | Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_))
                 | (Ty::Array(_), Ty::Array(_))
                 | (Ty::Dict(_), Ty::Dict(_))
-                | (Ty::Shape(_) | Ty::Iface(_), Ty::Dict(_))
+                | (Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_), Ty::Dict(_))
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if (a.properties.is_some() && b.properties.is_some()) || a.overloads.is_some() || b.overloads.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
@@ -810,6 +847,15 @@ impl TypeRelation<'_> {
                     .clone()
                     .iter()
                     .all(|f| self.compatible(&f.ty, &want))
+            }
+            (Ty::Fn(sig), Ty::Dict(v)) if matches!(**v, Ty::Unknown | Ty::Any) => {
+                sig.properties.is_some_and(|i| {
+                    let want = (**v).clone().opt();
+                    self.a.shapes[i as usize]
+                        .fields
+                        .iter()
+                        .all(|f| self.compatible(&f.ty, &want))
+                })
             }
             (Ty::Shape(i) | Ty::Iface(i), Ty::Union(u)) => {
                 let is_iface = matches!(got, Ty::Iface(_));
@@ -1523,14 +1569,18 @@ impl TypeRelation<'_> {
                     // which an optional member and an `unknown` one admit:
                     // `~lambda.in: unknown` is what Effect's `Lambda` marks a
                     // closure with, and no closure carries it.
-                    // A class's statics are not the closure's properties, so a
-                    // member that names one would read `undefined` where the
-                    // class holds a value: refused until a class value carries
-                    // them. `static_named` is what the checker says it with.
-                    // Where the wanted type is itself a class's constructor, a
-                    // property is read as that class's static, so the static is
-                    // what has to fit.
+                    // A class's statics live on the class rather than in the
+                    // closure's property bag. Where the wanted type is itself a
+                    // class's constructor, a property is read as that class's
+                    // static directly. Where the wanted type is a construct or
+                    // function type with properties (e.g.
+                    // `(new (...args: any[]) => any) & { identifier: string }`),
+                    // `build/expr.rs` attaches each static onto the closure's
+                    // property bag via `ts_function_property_set`, so the static
+                    // must both fit the property type and be boxable into
+                    // `unknown`.
                     let statics_read = crate::infer::class_constructed(b).is_some();
+                    let a_is_class = crate::infer::class_constructed(a).is_some();
                     if !self.a.shapes[want as usize].fields.iter().all(|field| {
                         // A getter defined on the source answers the member
                         // where it is read, so what it answers is what has to
@@ -1560,7 +1610,11 @@ impl TypeRelation<'_> {
                                 Some(t) => self.compatible(&t, &field.ty),
                                 None => field.ty.is_opt(),
                             },
-                            None if static_named(self.a, a, &field.name) => false,
+                            None if a_is_class => match static_type(self.a, a, &field.name) {
+                                Some(t) => self.compatible(&t, &field.ty) && self.compatible(&t, &Ty::Unknown),
+                                None if static_named(self.a, a, &field.name) => false,
+                                None => field.ty.is_opt() || field.ty == Ty::Unknown,
+                            },
                             None => field.ty.is_opt() || field.ty == Ty::Unknown,
                         }
                     }) {
@@ -1603,7 +1657,7 @@ impl TypeRelation<'_> {
                 let a_sum = sum_rest(a);
                 let b_sum = sum_rest(b);
                 let ret_ok = b.ret == Ty::Void
-                    || b.ret == Ty::Bool
+                    || (b.ret == Ty::Bool && self.truthy_bool_ret(&a.ret))
                     // A slot no call can reach, one of whose parameters is
                     // `never`, has no answer to hold a function to: Hono's
                     // `get` at an `E` whose variables have no key.
@@ -1741,7 +1795,7 @@ impl TypeRelation<'_> {
                     && !a_set.is_empty()
                 {
                     let ret_adapt = b.ret == Ty::Void
-                        || b.ret == Ty::Bool
+                        || (b.ret == Ty::Bool && self.truthy_bool_ret(&a.ret))
                         || self.compatible(&a.ret, &b.ret)
                         || (!self.assuming.borrow().contains(&(a.ret.clone(), b.ret.clone()))
                             && self.asserted(&a.ret, &b.ret).is_some());
@@ -1784,6 +1838,59 @@ impl TypeRelation<'_> {
                 }
                 false
             }
+            _ => false,
+        }
+    }
+
+    /// Whether a callback returning `ret` may coerce by truthiness into a
+    /// `boolean` return slot (such as `Array.prototype.filter`, which `api/`
+    /// types as `-> boolean` rather than `-> unknown`).
+    ///
+    /// In JS units any return type coerces by truthiness. In TypeScript, only
+    /// types that can be falsy — primitives, optional/nullable types, `unknown`,
+    /// `any`, and sums whose members are all falsy-capable primitives — may
+    /// coerce to `boolean`. Non-optional objects, interfaces, classes, shapes,
+    /// promises, and sums carrying them (such as `Effect<boolean>` or
+    /// `boolean | Effect<boolean>` in `Schedule.while_`) are always truthy and
+    /// must not match `-> boolean`.
+    fn truthy_bool_ret(&self, ret: &Ty) -> bool {
+        if self.js_erased {
+            return true;
+        }
+        match ret {
+            Ty::Bool
+            | Ty::BoolLit(_)
+            | Ty::Num
+            | Ty::NumSet(_)
+            | Ty::Str
+            | Ty::StrLit(_)
+            | Ty::BigInt
+            | Ty::Null
+            | Ty::Undef
+            | Ty::Void
+            | Ty::Never
+            | Ty::Opt(..)
+            | Ty::Unknown
+            | Ty::Any => true,
+            Ty::Sum(id) => self.a.sums.get(*id as usize).is_some_and(|sum| {
+                !sum.members.is_empty()
+                    && sum.members.iter().all(|m| {
+                        matches!(
+                            m,
+                            Ty::Bool
+                                | Ty::BoolLit(_)
+                                | Ty::Num
+                                | Ty::NumSet(_)
+                                | Ty::Str
+                                | Ty::StrLit(_)
+                                | Ty::BigInt
+                                | Ty::Null
+                                | Ty::Undef
+                                | Ty::Void
+                                | Ty::Never
+                        )
+                    })
+            }),
             _ => false,
         }
     }
@@ -2179,6 +2286,18 @@ impl TypeRelation<'_> {
                 }
                 Ty::Fn(sig) => {
                     stack.push(sig.ret.clone());
+                    stack.extend(sig.params.iter().cloned());
+                    if let Some(this_ty) = sig.this_param.as_deref() {
+                        stack.push(this_ty.clone());
+                    }
+                    if let Some(ov_idx) = sig.overloads
+                        && let Some(ovs) = self.a.fn_sets.get(ov_idx as usize)
+                    {
+                        for ov in ovs {
+                            stack.push(ov.ret.clone());
+                            stack.extend(ov.params.iter().cloned());
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2893,27 +3012,18 @@ impl TypeRelation<'_> {
         want: &Ty,
         seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> Option<Asserted> {
-        // A box read at a promise is any promise the program boxes, each of
-        // which settles through the view to what the assertion names, as a
-        // promise asserted to another does. A promise of `unknown` settles
-        // with whatever was viewed into it, so its view is made whether or
-        // not an `unknown` has a reading at the asserted type: the read asks
-        // which type wrote the value, and converts from that one.
-        if matches!(got, Ty::Unknown | Ty::Any) && let Ty::Promise(w) = want.inner() && !self.type_level {
-            for boxed in &self.a.described {
-                let Ty::Promise(g) = boxed else { continue };
-                if g == w {
-                    continue;
-                }
-                if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted_in(g, w, seen).is_some() {
-                    self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
-                }
-            }
-        }
-        if matches!(got, Ty::Unknown | Ty::Any) && !self.type_level && !self.no_views {
-            self.mark_viewed_interfaces(want);
-        }
+        // A box read at a promise, generator, async generator, or readable
+        // stream is any boxed instance of that producer brand, each of which
+        // settles/yields/receives through `value_views` to what the assertion
+        // names. A producer of `unknown`/`any` settles or yields whatever was
+        // viewed into it, so its view is recorded whether or not an `unknown`
+        // has a reading at the asserted type: the read asks which type wrote
+        // the value, and converts from that one.
         if matches!(got, Ty::Unknown | Ty::Any) && !self.type_level {
+            self.record_unboxed_producer_views(want, seen);
+            if !self.no_views {
+                self.mark_viewed_interfaces(want);
+            }
             self.describe_unboxed_fn_params(want);
         }
         if self.tag_names(got, want) {
@@ -2922,6 +3032,7 @@ impl TypeRelation<'_> {
         if !got.is_opt()
             && !want.is_opt()
             && let Some(base) = crate::infer::Infer::downcast_base(self.a, got, want)
+                .or_else(|| factory_class_downcast(self.a, got, want))
         {
             return Some(Asserted::Instance(base));
         }
@@ -2944,13 +3055,13 @@ impl TypeRelation<'_> {
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => {
                 self.asserted_in(g, w, seen).map(|r| Asserted::Each(Box::new(r)))
             }
-            (Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_), Ty::ArrayMin(w_arr, min)) => {
+            (Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_), Ty::ArrayMin(w_arr, _)) => {
                 let g_arr = match got {
                     Ty::ArrayMin(a, _) => a.as_ref(),
                     Ty::OpenTuple(o) => &o.array,
                     _ => got,
                 };
-                self.asserted_in(g_arr, w_arr, seen).map(|r| Asserted::MinLen(*min, Box::new(r)))
+                self.asserted_in(g_arr, w_arr, seen)
             }
             (Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_), Ty::OpenTuple(w_ot)) => {
                 let g_arr = match got {
@@ -2959,7 +3070,6 @@ impl TypeRelation<'_> {
                     _ => got,
                 };
                 self.asserted_in(g_arr, &w_ot.array, seen)
-                    .map(|r| Asserted::MinLen(w_ot.min_len, Box::new(r)))
             }
             (Ty::ArrayMin(g_arr, _), Ty::Array(_)) => self.asserted_in(g_arr, want, seen),
             (Ty::OpenTuple(g_ot), Ty::Array(_)) => self.asserted_in(&g_ot.array, want, seen),
@@ -3045,6 +3155,14 @@ impl TypeRelation<'_> {
                 self.asserted_in(g, w, seen)?;
                 if !self.type_level {
                     self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                }
+                Some(Asserted::Settled)
+            }
+            (Ty::AsyncGen(g), Ty::AsyncGen(w)) => {
+                self.asserted_in(g, w, seen)?;
+                if !self.type_level {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                    self.a.generator_views.write().unwrap().insert(((**g).clone(), (**w).clone()));
                 }
                 Some(Asserted::Settled)
             }
@@ -3371,6 +3489,67 @@ impl TypeRelation<'_> {
                 self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             _ => None,
+        }
+    }
+
+    fn record_unboxed_producer_views(&self, want: &Ty, seen: &mut FxHashSet<(Ty, Ty)>) {
+        match want.inner() {
+            Ty::Sum(_) => {
+                for member in self.members_of(want.inner()) {
+                    if !matches!(member.inner(), Ty::Sum(_)) {
+                        self.record_unboxed_producer_views(&member, seen);
+                    }
+                }
+            }
+            Ty::Promise(w) | Ty::AsyncGen(w) | Ty::ReadableStream(w) => {
+                let is_async_gen = matches!(want.inner(), Ty::AsyncGen(_));
+                for boxed in &self.a.described {
+                    let g = match (want.inner(), boxed) {
+                        (Ty::Promise(_), Ty::Promise(g))
+                        | (Ty::AsyncGen(_), Ty::AsyncGen(g))
+                        | (Ty::ReadableStream(_), Ty::ReadableStream(g)) => g,
+                        _ => continue,
+                    };
+                    if g == w {
+                        continue;
+                    }
+                    if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted_in(g, w, seen).is_some() {
+                        self.a
+                            .value_views
+                            .write()
+                            .unwrap()
+                            .insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                        if is_async_gen {
+                            self.a
+                                .generator_views
+                                .write()
+                                .unwrap()
+                                .insert(((**g).clone(), (**w).clone()));
+                        }
+                    }
+                }
+            }
+            Ty::Gen(wy, wr, ws) => {
+                for boxed in &self.a.described {
+                    let Ty::Gen(gy, gr, gs) = boxed else { continue };
+                    for (from, to, skip_void_to) in [(gy, wy, false), (gr, wr, true), (ws, gs, true)] {
+                        if from != to
+                            && **from != Ty::Never
+                            && **from != Ty::Void
+                            && (!skip_void_to || **to != Ty::Void)
+                            && (matches!(**from, Ty::Unknown | Ty::Any)
+                                || self.asserted_in(from, to, seen).is_some())
+                        {
+                            self.a
+                                .value_views
+                                .write()
+                                .unwrap()
+                                .insert((ValueProducer::Generator, (**from).clone(), (**to).clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4468,9 +4647,6 @@ pub(crate) enum Asserted {
     Members(Vec<(Ty, Asserted)>),
     /// Each element of an array and each value of a record.
     Each(Box<Asserted>),
-    /// An array asserted to a minimum-length array or open tuple: length
-    /// tested at run time, then the underlying array read as the target's.
-    MinLen(usize, Box<Asserted>),
     /// An array read as a tuple: long enough for the positions that have to
     /// be there, and each of those read as its own position's type. The
     /// tuple is made of what was read, as one read out of an `unknown` is.
@@ -4496,7 +4672,6 @@ impl Asserted {
             | Asserted::Erased(_)
             | Asserted::Members(_)
             | Asserted::Each(_)
-            | Asserted::MinLen(..)
             | Asserted::Positions(_)
             | Asserted::Settled
             | Asserted::Into(..)
@@ -5008,6 +5183,57 @@ mod tests {
                 rel.boxed.borrow().contains(&Ty::Shape(opts)),
                 "unboxing `any` into a typed fn must describe its parameter shapes"
             );
+        });
+    }
+
+    #[test]
+    fn fn_bool_ret_rejects_effect_iface_and_sum() {
+        let mut a = Analysis::default();
+        let effect_shape = push_shape(&mut a, vec![field("_tag", Ty::StrLit("Effect".to_string()))]);
+        let effect_ty = Ty::Iface(effect_shape);
+        let bool_or_effect_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Bool, effect_ty.clone()] });
+        let str_or_bool_sum = a.sums.len() as u32;
+        a.sums.push(SumInfo { members: vec![Ty::Str, Ty::Bool] });
+
+        let fn_with_ret = |ret: Ty| {
+            Ty::Fn(Arc::new(crate::ty::FnTy {
+                properties: None,
+                params: vec![Ty::Num],
+                ret,
+                construct: false,
+                callable_constructor: false,
+                abstract_construct: false,
+                min_args: 1,
+                rest: false,
+                overloads: None,
+                any: false,
+                this_param: None,
+            }))
+        };
+        let want_bool = fn_with_ret(Ty::Bool);
+        let got_effect = fn_with_ret(effect_ty.clone());
+        let got_bool_or_effect = fn_with_ret(Ty::Sum(bool_or_effect_sum));
+        let got_opt_effect = fn_with_ret(effect_ty.opt());
+        let got_str_or_bool = fn_with_ret(Ty::Sum(str_or_bool_sum));
+        let got_unknown = fn_with_ret(Ty::Unknown);
+
+        with_relation(&a, |rel| {
+            assert!(!rel.compatible(&got_effect, &want_bool));
+            assert!(!rel.compatible(&got_bool_or_effect, &want_bool));
+            assert!(rel.compatible(&got_opt_effect, &want_bool));
+            assert!(rel.compatible(&got_str_or_bool, &want_bool));
+            assert!(rel.compatible(&got_unknown, &want_bool));
+        });
+    }
+
+    #[test]
+    fn asserted_array_to_non_empty_array_is_widened() {
+        let a = Analysis::default();
+        let arr = Ty::Array(Arc::new(Ty::Num));
+        let non_empty = Ty::ArrayMin(Arc::new(arr.clone()), 1);
+        with_relation(&a, |rel| {
+            assert_eq!(rel.asserted(&arr, &non_empty), Some(Asserted::Widened));
         });
     }
 }

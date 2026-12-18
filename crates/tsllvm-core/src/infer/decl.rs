@@ -3509,7 +3509,14 @@ impl<'a> Infer<'a> {
             None
         };
         let r = match ret {
-            Some(t) => self.resolve(t),
+            Some(t) => {
+                let resolved = self.resolve(t);
+                if self.erased_depth > 0 && resolved == Ty::Never && !is_literal_never(t) {
+                    Ty::Unknown
+                } else {
+                    resolved
+                }
+            }
             None => Ty::Void,
         };
         if let Some(prev) = saved_erased_scope {
@@ -5216,11 +5223,16 @@ impl<'a> Infer<'a> {
                                 }
                             }
                         }
+                        if let Some(ty) = me.a.fn_property_member(sig, name) {
+                            return ty;
+                        }
                         if me.pending_bases.iter().any(|k| k == class) {
                             me.base_unfilled = true;
                             me.sig_deferred = true;
                             return Ty::Error;
                         }
+                    } else if let Some(ty) = me.a.fn_property_member(sig, name) {
+                        return ty;
                     }
                     if !me.type_params.is_empty() {
                         if let Some(props) = sig.properties {
@@ -6723,7 +6735,11 @@ impl<'a> Infer<'a> {
                 Ty::Dict(Arc::from(cell()))
             }
             TSType::TSTypeReference(r) => match &r.type_name {
-                TSTypeName::IdentifierReference(id) if id.name == "Array" => Ty::Array(Arc::from(cell())),
+                TSTypeName::IdentifierReference(id)
+                    if matches!(id.name.as_str(), "Array" | "ReadonlyArray") =>
+                {
+                    Ty::Array(Arc::from(cell()))
+                }
                 TSTypeName::IdentifierReference(id) if id.name == "Record" => Ty::Dict(Arc::from(cell())),
                 _ => Ty::Unknown,
             },
@@ -8719,20 +8735,174 @@ impl<'a> Infer<'a> {
             return fields;
         };
         for (field, (name, ..)) in fields.iter_mut().zip(key) {
-            let Some(held) = per_field.get(name) else { continue };
-            let mut parts = UnionParts::default();
-            self.collect_member(field.ty.clone(), &mut parts);
-            for t in held {
-                self.collect_member(t.clone(), &mut parts);
+            if let Some(held) = per_field.get(name) {
+                let mut parts = UnionParts::default();
+                self.collect_member(field.ty.clone(), &mut parts);
+                for t in held {
+                    self.collect_member(t.clone(), &mut parts);
+                }
+                field.ty = self.assemble_union(Span::default(), parts);
             }
-            field.ty = self.assemble_union(Span::default(), parts);
+            if let Some(held) = per_field.get(&format!("@@elem:{name}"))
+                && let Ty::Array(elem) = field.ty.inner()
+            {
+                let mut parts = UnionParts::default();
+                self.collect_member((**elem).clone(), &mut parts);
+                for t in held {
+                    self.collect_member(t.clone(), &mut parts);
+                }
+                let widened_elem = self.assemble_union(Span::default(), parts);
+                let arr = Ty::Array(Arc::new(widened_elem));
+                field.ty = match field.ty.nullish() {
+                    Some(n) => arr.opt_with(n),
+                    None => arr,
+                };
+            }
         }
         fields
     }
 
+    fn class_widen_key(cname: &str) -> super::LayoutKey {
+        vec![(format!("@@class:{cname}"), Ty::Void, false)]
+    }
+
+    fn local_widen_key(sym: SymbolId) -> super::LayoutKey {
+        vec![(format!("@@local:{}", sym.index()), Ty::Void, false)]
+    }
+
+    fn class_field_owner<'b>(&'b self, cname: &'b str, prop: &str) -> &'b str {
+        self.a
+            .classes
+            .get(cname)
+            .and_then(|ci| ci.field_origins.get(prop))
+            .map(String::as_str)
+            .unwrap_or(cname)
+    }
+
+    pub(super) fn class_field_widened(&self, cname: &str, prop: &str) -> Option<&[Ty]> {
+        let owner = self.class_field_owner(cname, prop);
+        let key = Self::class_widen_key(owner);
+        self.held_past_by_layout
+            .get(&key)
+            .and_then(|m| m.get(prop))
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn class_elem_widened(&self, cname: &str, prop: &str) -> Option<&[Ty]> {
+        let owner = self.class_field_owner(cname, prop);
+        let key = Self::class_widen_key(owner);
+        self.held_past_by_layout
+            .get(&key)
+            .and_then(|m| m.get(&format!("@@elem:{prop}")))
+            .map(Vec::as_slice)
+    }
+
+    pub(super) fn local_elem_widened(&self, sym: SymbolId) -> Option<&[Ty]> {
+        let key = Self::local_widen_key(sym);
+        self.held_past_by_layout
+            .get(&key)
+            .and_then(|m| m.get("@@elem"))
+            .map(Vec::as_slice)
+    }
+
+    /// Strip sentinel types that were widened into a field or array element via
+    /// `v as unknown as T` stores when reading the slot at its declared type.
+    pub(super) fn strip_cast_widened(&mut self, ty: Ty, widened: &[Ty]) -> Ty {
+        let nullish = ty.nullish();
+        let Ty::Sum(u) = ty.inner() else {
+            return ty;
+        };
+        let Some(members) = self.a.sums.get(*u as usize).map(|s| s.members.clone()) else {
+            return ty;
+        };
+        let kept: Vec<Ty> = members
+            .into_iter()
+            .filter(|m| !widened.contains(m))
+            .collect();
+        if kept.is_empty() {
+            return ty;
+        }
+        let mut parts = UnionParts::default();
+        for m in kept {
+            self.collect_member(m, &mut parts);
+        }
+        let inner = self.assemble_union(Span::default(), parts);
+        match nullish {
+            Some(n) => inner.opt_with(n),
+            None => inner,
+        }
+    }
+
+    fn widen_class_fields(&mut self, cname: &str, fields: &mut [Field]) {
+        let key = Self::class_widen_key(cname);
+        let Some(per_field) = self.held_past_by_layout.get(&key).cloned() else {
+            return;
+        };
+        for field in fields.iter_mut() {
+            if let Some(held) = per_field.get(&field.name) {
+                let mut parts = UnionParts::default();
+                self.collect_member(field.ty.clone(), &mut parts);
+                for t in held {
+                    self.collect_member(t.clone(), &mut parts);
+                }
+                field.ty = self.assemble_union(Span::default(), parts);
+            }
+            if let Some(held) = per_field.get(&format!("@@elem:{}", field.name))
+                && let Ty::Array(elem) = field.ty.inner()
+            {
+                let mut parts = UnionParts::default();
+                self.collect_member((**elem).clone(), &mut parts);
+                for t in held {
+                    self.collect_member(t.clone(), &mut parts);
+                }
+                let widened_elem = self.assemble_union(Span::default(), parts);
+                let arr = Ty::Array(Arc::new(widened_elem));
+                field.ty = match field.ty.nullish() {
+                    Some(n) => arr.opt_with(n),
+                    None => arr,
+                };
+            }
+        }
+    }
+
+    pub(super) fn widen_local_array(&mut self, sym: SymbolId, ty: Ty) -> Ty {
+        let Some(held) = self.local_elem_widened(sym).map(<[Ty]>::to_vec) else {
+            return ty;
+        };
+        let Ty::Array(elem) = ty.inner() else {
+            return ty;
+        };
+        let mut parts = UnionParts::default();
+        self.collect_member((**elem).clone(), &mut parts);
+        for t in held {
+            self.collect_member(t, &mut parts);
+        }
+        let widened_elem = self.assemble_union(Span::default(), parts);
+        let arr = Ty::Array(Arc::new(widened_elem));
+        match ty.nullish() {
+            Some(n) => arr.opt_with(n),
+            None => arr,
+        }
+    }
+
+    fn record_cast_widening(&mut self, key: super::LayoutKey, field_key: String, got: &Ty) {
+        let at = (key, field_key);
+        let mut held = self
+            .held_found
+            .get(&at)
+            .or_else(|| self.held_past.get(&at))
+            .cloned()
+            .unwrap_or_default();
+        if !held.contains(got) {
+            held.push(got.clone());
+        }
+        self.held_found.insert(at, held);
+    }
+
     /// `cache.f = value as unknown as T`, where what is stored is not what
     /// the field declares and the assertion says nothing it can test: Hono
-    /// keeps a promise of a `FormData` in a field typed `FormData` this way.
+    /// keeps a promise of a `FormData` in a field typed `FormData` this way,
+    /// and Effect clears class fields with `AbsentValue as unknown as A`.
     /// node stores the value as it is, so the next reading lays the field
     /// out holding both and this one is refused; a field that already holds
     /// it takes the value from under the assertions, which `cast_stores`
@@ -8755,33 +8925,190 @@ impl<'a> Infer<'a> {
             self.a.cast_stores.insert(right.node_id());
             return;
         }
-        let Some(Ty::Shape(shape)) = self.ty_at_opt(target.object.node_id()).map(|t| t.inner().clone()) else { return };
-        let Some(key) = self.shape_intern.iter().find(|(_, i)| **i == shape).map(|(k, _)| k.clone()) else { return };
-        if key.iter().any(|(_, t, _)| t.numbered_by_reading()) || got.numbered_by_reading() {
+        if got.numbered_by_reading() {
             return;
         }
         let name = target.property.name.as_str();
-        let Some((at, _)) = self.a.shapes[shape as usize].field(name) else { return };
-        let Some((spelled, ..)) = key.get(at) else { return };
-        let at = (key.clone(), spelled.clone());
-        let mut held = self
-            .held_found
-            .get(&at)
-            .or_else(|| self.held_past.get(&at))
-            .cloned()
-            .unwrap_or_default();
-        if !held.contains(&got) {
-            held.push(got.clone());
+        let Some(obj_ty) = self.ty_at_opt(target.object.node_id()).map(|t| t.inner().clone()) else { return };
+        match obj_ty {
+            Ty::Shape(shape) => {
+                let Some(key) = self.shape_intern.iter().find(|(_, i)| **i == shape).map(|(k, _)| k.clone()) else { return };
+                if key.iter().any(|(_, t, _)| t.numbered_by_reading()) {
+                    return;
+                }
+                let Some((at, _)) = self.a.shapes[shape as usize].field(name) else { return };
+                let Some((spelled, ..)) = key.get(at) else { return };
+                let spelled = spelled.clone();
+                self.record_cast_widening(key, spelled, &got);
+                self.err(
+                    target.span,
+                    format!(
+                        "`{name}` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                        self.a.show(field_ty),
+                        self.a.show(&got)
+                    ),
+                );
+            }
+            Ty::Class(cname) => {
+                if self.a.classes.get(&cname).and_then(|ci| ci.field(name)).is_none() {
+                    return;
+                }
+                let owner = self.class_field_owner(&cname, name).to_string();
+                self.record_cast_widening(Self::class_widen_key(&owner), name.to_string(), &got);
+                self.err(
+                    target.span,
+                    format!(
+                        "`{name}` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                        self.a.show(field_ty),
+                        self.a.show(&got)
+                    ),
+                );
+            }
+            _ => {}
         }
-        self.held_found.insert(at, held);
+    }
+
+    /// `value: A = AbsentValue as unknown as A` in a class property initialiser:
+    /// widen the class field on the next reading and bypass the runtime cast
+    /// once the field admits the underlying value.
+    pub(super) fn widen_class_field_init_cast_store(
+        &mut self,
+        cname: &str,
+        fname: &str,
+        right: &'a Expression<'a>,
+        field_ty: &Ty,
+    ) {
+        if self.quiet || self.probing || self.speculative {
+            return;
+        }
+        let Expression::TSAsExpression(outer) = right.without_parentheses() else { return };
+        let Some(source) = cast_to_any(&outer.expression) else { return };
+        let Some(got) = self.ty_at_opt(source.node_id()) else { return };
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) {
+            return;
+        }
+        let asserted = self.ty_at_opt(right.node_id()).unwrap_or(Ty::Unknown);
+        if self.compatible(&got, &asserted) {
+            return;
+        }
+        if self.compatible(&got, field_ty) {
+            self.a.cast_stores.insert(right.node_id());
+            return;
+        }
+        if got.numbered_by_reading() {
+            return;
+        }
+        let owner = self.class_field_owner(cname, fname).to_string();
+        self.record_cast_widening(Self::class_widen_key(&owner), fname.to_string(), &got);
         self.err(
-            target.span,
+            right.span(),
             format!(
-                "`{name}` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                "`{fname}` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
                 self.a.show(field_ty),
                 self.a.show(&got)
             ),
         );
+    }
+
+    /// `this.values[i] = AbsentValue as unknown as A`: widen the array's element
+    /// type on the owning class/shape field or local binding so storing the
+    /// sentinel value under assertions through `unknown` does not trap.
+    pub(super) fn widen_index_cast_store(
+        &mut self,
+        target: &'a ComputedMemberExpression<'a>,
+        right: &'a Expression<'a>,
+        elem_ty: &Ty,
+    ) {
+        if self.quiet || self.probing || self.speculative {
+            return;
+        }
+        let Expression::TSAsExpression(outer) = right.without_parentheses() else { return };
+        let Some(source) = cast_to_any(&outer.expression) else { return };
+        let Some(got) = self.ty_at_opt(source.node_id()) else { return };
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) {
+            return;
+        }
+        let asserted = self.ty_at_opt(right.node_id()).unwrap_or(Ty::Unknown);
+        if self.compatible(&got, &asserted) {
+            return;
+        }
+        if !self
+            .ty_at_opt(target.object.node_id())
+            .is_some_and(|t| matches!(t.inner(), Ty::Array(_)))
+        {
+            return;
+        }
+        if self.compatible(&got, elem_ty) {
+            self.a.cast_stores.insert(right.node_id());
+            return;
+        }
+        if got.numbered_by_reading() {
+            return;
+        }
+        match target.object.without_parentheses() {
+            Expression::StaticMemberExpression(member) => {
+                let prop = member.property.name.as_str();
+                let Some(recv) = self.ty_at_opt(member.object.node_id()).map(|t| t.inner().clone()) else {
+                    return;
+                };
+                match recv {
+                    Ty::Class(cname) => {
+                        if self.a.classes.get(&cname).and_then(|ci| ci.field(prop)).is_none() {
+                            return;
+                        }
+                        let owner = self.class_field_owner(&cname, prop).to_string();
+                        self.record_cast_widening(
+                            Self::class_widen_key(&owner),
+                            format!("@@elem:{prop}"),
+                            &got,
+                        );
+                        self.err(
+                            target.span,
+                            format!(
+                                "`{prop}[]` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                                self.a.show(elem_ty),
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                    Ty::Shape(shape) => {
+                        let Some(key) = self.shape_intern.iter().find(|(_, i)| **i == shape).map(|(k, _)| k.clone()) else {
+                            return;
+                        };
+                        if key.iter().any(|(_, t, _)| t.numbered_by_reading()) {
+                            return;
+                        }
+                        let Some((at, _)) = self.a.shapes[shape as usize].field(prop) else { return };
+                        let Some((spelled, ..)) = key.get(at) else { return };
+                        let field_key = format!("@@elem:{spelled}");
+                        self.record_cast_widening(key, field_key, &got);
+                        self.err(
+                            target.span,
+                            format!(
+                                "`{prop}[]` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                                self.a.show(elem_ty),
+                                self.a.show(&got)
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Expression::Identifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return };
+                self.record_cast_widening(Self::local_widen_key(sym), "@@elem".to_string(), &got);
+                self.err(
+                    target.span,
+                    format!(
+                        "`{}[]` is declared `{}` and is stored a `{}` here, under assertions through `unknown`",
+                        id.name,
+                        self.a.show(elem_ty),
+                        self.a.show(&got)
+                    ),
+                );
+            }
+            _ => {}
+        }
     }
 
     /// `cache[key] = value` where `key` names several of a layout's fields
@@ -13283,17 +13610,18 @@ impl<'a> Infer<'a> {
                 if rebind_hit {
                     f.ty = self.rebind_this_shapes(&f.ty, &this_bases, &target, &mut memo);
                 }
-                let keep = match self.class_member_up(base, &f.name, 0) {
-                    None => true,
-                    Some(ProjectionMember::Field(bf)) => {
+                let member_keep = match self.class_member_up(base, &f.name, 0) {
+                    None => None,
+                    Some(ProjectionMember::Field(bf)) => Some(
                         rebind_hit
                             || (matches!(bf.ty, Ty::Str)
                                 && matches!(f.ty, Ty::StrLit(_) | Ty::StrSet(_)))
                             || (matches!(bf.ty, Ty::Num) && matches!(f.ty, Ty::NumSet(_)))
-                            || (matches!(bf.ty, Ty::Bool) && matches!(f.ty, Ty::BoolLit(_)))
-                    }
-                    Some(_) => false,
+                            || (matches!(bf.ty, Ty::Bool) && matches!(f.ty, Ty::BoolLit(_))),
+                    ),
+                    Some(_) => Some(false),
                 };
+                let keep = member_keep.unwrap_or_else(|| !self.class_proto_has_member(base, &f.name));
                 if keep {
                     extras.push(f);
                 }
@@ -13303,6 +13631,180 @@ impl<'a> Infer<'a> {
             }
         }
         (found, false)
+    }
+
+    /// Whether `base` or an ancestor prototype already provides `name`.
+    ///
+    /// Walks `base` along both `ci.base` and `proto_parents` with a cycle guard,
+    /// checking populated `ci.proto` / prototype members, per-instance
+    /// `instance_proto` declarations, and registered `proto_objects` whose slots
+    /// are populated later by `prototype_objects`.
+    fn class_proto_has_member(&mut self, base: &str, name: &str) -> bool {
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::default();
+        queue.push_back((base.to_string(), false));
+        while let Some((k, is_proto)) = queue.pop_front() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let (has_member, next_base, instance_proto, proto_empty) = match self.a.classes.get(&k) {
+                Some(ci) => {
+                    let has = ci.proto.iter().any(|p| p.name == name)
+                        || (is_proto
+                            && (ci.methods.contains_key(name)
+                                || ci.getters.contains_key(name)
+                                || ci.setters.contains_key(name)));
+                    (has, ci.base.clone(), ci.instance_proto.clone(), ci.proto.is_empty())
+                }
+                None => continue,
+            };
+            if has_member {
+                return true;
+            }
+            if let Some((_, proto_ty)) = instance_proto {
+                match proto_ty.inner() {
+                    Ty::Shape(idx) | Ty::Iface(idx) => {
+                        if self.a.shapes.get(*idx as usize).is_some_and(|s| s.field(name).is_some()) {
+                            return true;
+                        }
+                    }
+                    Ty::Class(pc) => {
+                        queue.push_back((pc.clone(), true));
+                    }
+                    _ => {}
+                }
+                let proto_syms: Vec<SymbolId> = self
+                    .a
+                    .proto_ctors
+                    .iter()
+                    .filter_map(|(ctor_sym, (cls, _))| {
+                        if *cls == k {
+                            self.a.proto_ctor_proto_sym.get(ctor_sym).copied()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for proto_sym in proto_syms {
+                    if self.proto_sym_has_member(proto_sym, name) {
+                        return true;
+                    }
+                }
+            }
+            if proto_empty {
+                let proto_nodes: Vec<NodeId> = self
+                    .a
+                    .proto_objects
+                    .iter()
+                    .filter_map(|(&node, cls)| (*cls == k).then_some(node))
+                    .collect();
+                for node in proto_nodes {
+                    if self.proto_node_has_member(node, name) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(parent_base) = next_base {
+                queue.push_back((parent_base, is_proto));
+            }
+            if let Some(proto_parent) = self.a.proto_parents.get(&k).cloned() {
+                queue.push_back((proto_parent, true));
+            }
+        }
+        false
+    }
+
+    fn proto_sym_has_member(&mut self, sym: SymbolId, name: &str) -> bool {
+        let i = sym.index();
+        let Some((pfile, unit)) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base) else {
+            return false;
+        };
+        let local = SymbolId::from_usize(i - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local.index() >= scoping.symbols_len() {
+            return false;
+        }
+        let decl = scoping.symbol_declaration(local);
+        let oxc_ast::AstKind::VariableDeclarator(d) = unit.semantic.nodes().kind(decl) else {
+            return false;
+        };
+        self.proto_declarator_has_member(pfile as FileId, d, name)
+    }
+
+    fn proto_node_has_member(&mut self, node: NodeId, name: &str) -> bool {
+        let Some((pfile, local)) = self
+            .graph
+            .units
+            .iter()
+            .enumerate()
+            .find_map(|(i, u)| u.local_node_id(node).map(|l| (i as FileId, l)))
+        else {
+            return false;
+        };
+        match self.graph.unit(pfile).semantic.nodes().kind(local) {
+            oxc_ast::AstKind::VariableDeclarator(d) => self.proto_declarator_has_member(pfile, d, name),
+            oxc_ast::AstKind::AssignmentExpression(a) => self.proto_expr_has_member(pfile, &a.right, name),
+            _ => false,
+        }
+    }
+
+    fn proto_declarator_has_member(
+        &mut self,
+        file: FileId,
+        d: &'a VariableDeclarator<'a>,
+        name: &str,
+    ) -> bool {
+        if let BindingPattern::BindingIdentifier(id) = &d.id
+            && self.checked_node_has_member(file, id.node_id(), name)
+        {
+            return true;
+        }
+        d.init.as_ref().is_some_and(|init| self.proto_expr_has_member(file, init, name))
+    }
+
+    fn proto_expr_has_member(&mut self, file: FileId, expr: &'a Expression<'a>, name: &str) -> bool {
+        let inner = crate::infer::cast_inner(expr);
+        if self.checked_node_has_member(file, inner.node_id(), name) {
+            return true;
+        }
+        match inner {
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
+                matches!(
+                    p,
+                    ObjectPropertyKind::ObjectProperty(pr) if prop_name(&pr.key).as_deref() == Some(name)
+                )
+            }),
+            Expression::CallExpression(c) => {
+                matches!(
+                    c.callee.without_parentheses(),
+                    Expression::StaticMemberExpression(m)
+                        if matches!(m.object.without_parentheses(), Expression::Identifier(obj) if obj.name == "Object")
+                            && m.property.name == "create"
+                ) && c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|arg| self.checked_node_has_member(file, arg.without_parentheses().node_id(), name))
+            }
+            _ => false,
+        }
+    }
+
+    fn checked_node_has_member(&mut self, file: FileId, node: NodeId, name: &str) -> bool {
+        let saved_file = std::mem::replace(&mut self.file, file);
+        let found = self.checked_type(node).is_some_and(|t| {
+            let props = self.checked().checker.object_view(t).properties;
+            props.iter().any(|p| {
+                p.name == name
+                    || self
+                        .checked()
+                        .checker
+                        .known_symbol_of_property(&p.name)
+                        .is_some_and(|k| name.strip_prefix("@@") == Some(k))
+            })
+        });
+        self.file = saved_file;
+        found
     }
 
     fn this_origins_of(&self, idx: u32) -> Vec<u32> {
@@ -13799,13 +14301,19 @@ impl<'a> Infer<'a> {
         let saved_scope = self.scope;
         for key in std::mem::take(&mut self.pending_bases) {
             let (file, scope, class) = self.class_sources[&key];
-            // A class in a file nothing evaluates is a type and never a
-            // value, so it has no constructor to hold.
-            if !self.evaluated.contains(&file) {
-                continue;
-            }
+            let evaluated = self.evaluated.contains(&file);
             self.file = file;
             self.scope = scope;
+            // A class in a file nothing evaluates is a type and never a
+            // value, so it has no runtime constructor to hold; still resolve
+            // its base expression quietly so `class_base_signatures` and
+            // inherited static/instance layout are available to `typeof` and
+            // type queries from evaluated files.
+            let saved_quiet = (!evaluated).then(|| {
+                let prev_quiet = std::mem::replace(&mut self.quiet, true);
+                let prev_errors = self.quiet_errors;
+                (prev_quiet, prev_errors)
+            });
             let heritage = class.heritage.as_ref().unwrap();
             let saved_tparams = self.class_args.get(&key).cloned().map(|args| {
                 let prev = self.type_params.len();
@@ -13817,30 +14325,30 @@ impl<'a> Infer<'a> {
             if let Some(prev) = saved_tparams {
                 self.type_params.truncate(prev);
             }
-            if refused {
-                continue;
-            }
-            let Some(base) = base else {
-                // A class a declaration file declares is a type there and
-                // never a layout: its value cannot cross the boundary and an
-                // ambient specifier answers no value import at all, so nothing
-                // constructs one and no offsets are ever read. `@types/node`
-                // writing `class Stream extends EventEmitter` over a surface
-                // this compiler holds in its table rather than as a class is
-                // thirty-three of those, and refusing them stopped programs
-                // that name no stream. What the class does not inherit is
-                // answered where a member is read, by name.
-                if self.graph.unit(self.file).declaration || class.declare {
-                    continue;
+            if !refused {
+                if let Some(base) = base {
+                    self.flattened.remove(&key);
+                    self.set_base(&key, &base);
+                    self.apply_base_extras(&key);
+                    if evaluated && !class.declare {
+                        self.register_class_closure(&key, Vec::new(), None, true);
+                    }
+                } else if evaluated && !self.graph.unit(self.file).declaration && !class.declare {
+                    // A class a declaration file declares is a type there and
+                    // never a layout: its value cannot cross the boundary and an
+                    // ambient specifier answers no value import at all, so nothing
+                    // constructs one and no offsets are ever read. `@types/node`
+                    // writing `class Stream extends EventEmitter` over a surface
+                    // this compiler holds in its table rather than as a class is
+                    // thirty-three of those, and refusing them stopped programs
+                    // that name no stream. What the class does not inherit is
+                    // answered where a member is read, by name.
+                    self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
                 }
-                self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
-                continue;
-            };
-            self.flattened.remove(&key);
-            self.set_base(&key, &base);
-            self.apply_base_extras(&key);
-            if !class.declare {
-                self.register_class_closure(&key, Vec::new(), None, true);
+            }
+            if let Some((prev_quiet, prev_errors)) = saved_quiet {
+                self.quiet = prev_quiet;
+                self.quiet_errors = prev_errors;
             }
         }
         // A directly named subclass still inherits the evaluated constructor
@@ -15037,6 +15545,7 @@ impl<'a> Infer<'a> {
                     fields.push(Field { optional: false, name: slot, ty, repr: Repr::F64 });
                 }
             }
+            self.widen_class_fields(&name, &mut fields);
             let c = self.a.classes.get_mut(&name).unwrap();
             c.statics = statics;
             c.static_methods = static_methods;
@@ -17542,6 +18051,16 @@ pub(super) fn is_import_meta(e: &Expression<'_>) -> bool {
     matches!(e, Expression::ImportMeta(_))
 }
 
+/// Whether a type annotation is literally `never` (possibly parenthesized), as
+/// opposed to a conditional or indexed type that collapsed to `never` under
+/// erased generic parameters.
+pub(super) fn is_literal_never(mut t: &TSType<'_>) -> bool {
+    while let TSType::TSParenthesizedType(p) = t {
+        t = &p.type_annotation;
+    }
+    matches!(t, TSType::TSNeverKeyword(_))
+}
+
 /// One argument of a call after a tuple spread has been written out.
 pub(super) enum Flat<'a> {
     Expr(&'a Expression<'a>),
@@ -19148,15 +19667,26 @@ impl<'a> Infer<'a> {
             // the read side), while `TNext` is contravariant and defaults to
             // `any` in `lib.es2015.iterable.d.ts` so `Generator<T, R, never>`
             // satisfies `Iterator<T, R>` / `Generator<T, R>`.
-            "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
+            "Generator" => {
+                let yields = self.type_arg_or(args, 0, Ty::Unknown);
+                let loose = |t: Ty| if t == Ty::Any { Ty::Unknown } else { t };
+                let returned = loose(self.type_arg_or(args, 1, Ty::Unknown));
+                let sent = self.type_arg_or(args, 2, Ty::Any);
+                return Some(Ty::Gen(Arc::new(yields), Arc::new(returned), Arc::new(sent)));
+            }
+            "IterableIterator" | "Iterable" | "Iterator" => {
                 let yields = self.type_arg(span, &n, args, 0);
                 let loose = |t: Ty| if t == Ty::Any { Ty::Unknown } else { t };
                 let returned = loose(self.type_arg_or(args, 1, Ty::Unknown));
                 let sent = self.type_arg_or(args, 2, Ty::Any);
                 return Some(Ty::Gen(Arc::new(yields), Arc::new(returned), Arc::new(sent)));
             }
-            "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"
-            | "AsyncIterator" => return Some(Ty::AsyncGen(Arc::new(self.type_arg(span, &n, args, 0)))),
+            "AsyncGenerator" => {
+                return Some(Ty::AsyncGen(Arc::new(self.type_arg_or(args, 0, Ty::Unknown))));
+            }
+            "AsyncIterableIterator" | "AsyncIterable" | "AsyncIterator" => {
+                return Some(Ty::AsyncGen(Arc::new(self.type_arg(span, &n, args, 0))));
+            }
             "AbortController" => return Some(Ty::Controller),
             "AbortSignal" => return Some(Ty::Signal),
             // Both come out of `stat` rather than a constructor, so

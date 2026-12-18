@@ -821,6 +821,22 @@ impl<'a> Builder<'a> {
                     pack.sum_direct = Some(packed);
                     continue;
                 }
+                // A dynamic spread into a tuple rest parameter (`(...args: [A, B, ...])`)
+                // uses dynamic cursor packing so both fixed and tuple-rest slots
+                // are filled and counted at runtime.
+                if matches!(pack.rest, Some(Ty::Tuple(_))) {
+                    pack.enable_dynamic(self);
+                }
+                if pack.dynamic.is_some() {
+                    let least = pack.positions.0;
+                    pack.positions = (least, usize::MAX);
+                    self.walk_spread_value(src, &ty, sp.span, |b, value, ty, repr| {
+                        pack.push_dynamic(b, value, ty, repr);
+                        Ok(())
+                    })?;
+                    pack.positions = (least, usize::MAX);
+                    continue;
+                }
                 // Unpack a dynamic array or open-tuple spread (`fn(...args)`)
                 // across remaining fixed parameters (and any trailing rest array).
                 if pack.index < pack.fixed
@@ -911,18 +927,8 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                if pack.dynamic.is_some() {
-                    let least = pack.positions.0;
-                    pack.positions = (least, usize::MAX);
-                    self.walk_spread_value(src, &ty, sp.span, |b, value, ty, repr| {
-                        pack.push_dynamic(b, value, ty, repr);
-                        Ok(())
-                    })?;
-                    pack.positions = (least, usize::MAX);
-                    continue;
-                }
                 let Some(Ty::Array(elem)) = pack.rest else {
-                    if pack.index >= pack.fixed {
+                    if pack.rest.is_none() && pack.index >= pack.fixed {
                         // All fixed parameters are already filled and there is no
                         // rest parameter; JS ignores any extra spread elements.
                         if crate::mir::rc_managed(&ty) {
@@ -1597,6 +1603,9 @@ impl<'a> Builder<'a> {
         }
 
         let callee = self.node_ty(c.callee.node_id());
+        if *callee.inner() == Ty::Never {
+            return self.never_callee_call(c);
+        }
         if matches!(callee.inner(), Ty::Sum(_)) && self.fn_sum(&callee).is_some() {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t.clone(), r);
@@ -1694,6 +1703,87 @@ impl<'a> Builder<'a> {
             return crate::build::lower::ffi::call(self, c, ptr, &sig, c.span);
         }
         err(self.file, c.span, "this call form is not supported yet in the MIR builder")
+    }
+
+    /// Lower a call whose callee was narrowed to `never` (e.g. after an
+    /// exhaustive type guard accompanied by `@ts-expect-error`): read the
+    /// underlying un-narrowed value and invoke it if it is a closure or sum,
+    /// narrowing through `unknown` -> `any_fn` otherwise.
+    fn never_callee_call(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let fallback_result = |this: &Self| {
+            let want = this.node_ty(c.node_id());
+            let wr = if matches!(want, Ty::Any | Ty::Unknown) {
+                Repr::F64
+            } else {
+                this.node_repr(c.node_id())
+            };
+            (RValue::Use(zero_of(&want, wr)), want, wr)
+        };
+        let prev = std::mem::replace(&mut self.no_narrow, true);
+        let read = self.expr(&c.callee);
+        self.no_narrow = prev;
+        let (rv, t, r) = read?;
+        if *t.inner() == Ty::Never {
+            if !matches!(rv, RValue::Use(_)) {
+                self.emit(StmtKind::Eval(rv));
+            }
+            return Ok(fallback_result(self));
+        }
+        if matches!(t.inner(), Ty::Sum(_)) && self.fn_sum(&t).is_some() {
+            let held = self.materialise(rv, t.clone(), r);
+            let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
+            let held = self.snapshot(held, &t, r, impure);
+            return self.fn_sum_call(c, held, &t);
+        }
+        let (rv, t, r, f, is_any) = if let Ty::Fn(f) = t.inner().clone() {
+            let (rv, t, r) = if t.is_opt() {
+                let held = self.materialise(rv, t.clone(), r);
+                let absent = self.is_nullish(held.clone(), &t);
+                self.stop_where(absent);
+                let (payload, pr) = self.payload_of(held, &t, r);
+                (RValue::Use(payload), Ty::Fn(Arc::clone(&f)), pr)
+            } else {
+                (rv, t, r)
+            };
+            (rv, t, r, f, false)
+        } else {
+            let any_fn = Arc::new(crate::ty::FnTy::any_fn());
+            let signature = Ty::Fn(Arc::clone(&any_fn));
+            let (rv, t, r) = if matches!(t.inner(), Ty::Unknown | Ty::Sum(_)) {
+                (rv, t, r)
+            } else if self.can_widen_to_unknown(&t) {
+                self.convert(rv, t, r, &Ty::Unknown, Repr::F64)
+            } else {
+                if !matches!(rv, RValue::Use(_)) {
+                    self.emit(StmtKind::Eval(rv));
+                }
+                self.stop_asserting();
+                let after = self.fresh();
+                self.start(after);
+                return Ok(fallback_result(self));
+            };
+            let (rv, t, r) = self.checked_narrow(rv, t, r, &signature)?;
+            if !matches!(t.inner(), Ty::Fn(_)) {
+                if !matches!(rv, RValue::Use(_)) {
+                    self.emit(StmtKind::Eval(rv));
+                }
+                self.stop_asserting();
+                let after = self.fresh();
+                self.start(after);
+                return Ok(fallback_result(self));
+            }
+            (rv, t, r, any_fn, true)
+        };
+        let held = self.materialise(rv, t.clone(), r);
+        let impure = self.rest_impure(c.arguments.iter().map(|a| a.as_expression()));
+        let held = self.snapshot(held, &t, r, impure);
+        let (args, count) = self.closure_args(c, &f)?;
+        let rv = self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
+        if is_any {
+            Ok((rv, Ty::Any, Repr::F64))
+        } else {
+            self.narrowed_call(c, rv, f.ret.clone(), Repr::F64)
+        }
     }
 
     /// `f!()` or `(f as F)()` where `f` may be absent. node throws off the
@@ -6977,6 +7067,94 @@ impl<'a> Builder<'a> {
         Ok(true)
     }
 
+    /// Emit a direct positional call to a class static method inside an
+    /// `any_key_caller` arm, prepending `this` only when `sig.receiver.is_some()`
+    /// and narrowing `pos_args` identically to `emit_class_method_dispatch_pos_with`.
+    fn emit_static_method_dispatch_pos(
+        &mut self,
+        through: &crate::build::statics::Statics,
+        sig: &FnSig,
+        pos_args: &[Operand],
+    ) -> R<()> {
+        if !self.can_widen_to_unknown(&sig.call_result()) {
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            return Ok(());
+        }
+        let mut call_args: Vec<Operand> = self.static_this(through, sig, Span::default())?.into_iter().collect();
+        let fixed = sig.params.len() - usize::from(sig.rest);
+        for i in 0..fixed {
+            let pty = &sig.params[i];
+            let pr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+            if i < pos_args.len() {
+                match self.narrowed_slot(RValue::Use(pos_args[i].clone()), pty, pr) {
+                    Ok(v) => call_args.push(v),
+                    Err(_) => {
+                        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(invalid));
+                        self.terminate(Term::Unreachable);
+                        return Ok(());
+                    }
+                }
+            } else if pty.is_opt() || matches!(pty.inner(), Ty::Unknown | Ty::Any) {
+                let (rv, t, r) = self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    pty,
+                    pr,
+                );
+                call_args.push(self.materialise(rv, t, r));
+            } else {
+                call_args.push(zero_of(pty, pr));
+            }
+        }
+        if sig.rest {
+            if let Some(Ty::Array(elem)) = sig.params.last().map(Ty::inner) {
+                let er = self.elem_r(elem);
+                let mut rest_items = Vec::with_capacity(pos_args.len().saturating_sub(fixed));
+                for arg in pos_args.iter().skip(fixed) {
+                    match self.narrowed_slot(RValue::Use(arg.clone()), elem, er) {
+                        Ok(v) => rest_items.push(v),
+                        Err(_) => {
+                            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                            self.emit(StmtKind::Eval(invalid));
+                            self.terminate(Term::Unreachable);
+                            return Ok(());
+                        }
+                    }
+                }
+                let rest_arr = self.into_temp(
+                    RValue::Array {
+                        elem: (**elem).clone(),
+                        elem_repr: er,
+                        items: rest_items,
+                        on_stack: false,
+                    },
+                    Ty::Array(Arc::clone(elem)),
+                    Repr::F64,
+                );
+                call_args.push(rest_arr);
+            } else {
+                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(invalid));
+                self.terminate(Term::Unreachable);
+                return Ok(());
+            }
+        }
+        if sig.takes_argc() {
+            call_args.push(Operand::Const(Const::Int(pos_args.len() as i64)));
+        }
+        let ret_ty = sig.call_result();
+        let ret_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+        let rv = self.user_call(sig.ll_name.clone(), call_args, ret_ty.clone(), ret_repr);
+        let (rv, _, _) = self.convert(rv, ret_ty, ret_repr, &Ty::Unknown, Repr::F64);
+        let res = self.materialise(rv, Ty::Unknown, Repr::F64);
+        self.terminate(Term::Return(Some(res)));
+        Ok(())
+    }
+
     /// Whether a concrete `FnTy` can be called directly in positional registers
     /// without going through `unbox_function` / `ts.fnadapt` / rest packing.
     fn is_direct_pos_fn(&self, sig: &crate::ty::FnTy) -> bool {
@@ -7861,7 +8039,7 @@ impl<'a> Builder<'a> {
             ShapeField(u32),
             ShapeGetter(u32),
             Iface(u32),
-            FnStatic(String),
+            FnStatic(String, Ty),
             Gen(Ty, Ty, Ty, i64),
             Iter(Ty),
             GlobalThis,
@@ -7878,7 +8056,7 @@ impl<'a> Builder<'a> {
             ShapeGetter(u32),
             ShapeField(u32, usize, crate::infer::Field),
             Iface(u32),
-            FnStatic(String),
+            FnStatic(String, Ty),
             Gen(Ty, Ty, Ty, i64),
             Iter(Ty),
             GlobalThis,
@@ -8342,10 +8520,11 @@ impl<'a> Builder<'a> {
                             if let Some(class) = crate::infer::class_constructed(&sig)
                                 && self.a.static_member(&class, prop).is_some()
                             {
+                                let fty = Ty::Fn(sig);
                                 let bb = arm_block(
                                     self,
-                                    KeyArmKey::FnStatic(class.clone()),
-                                    KeyArm::FnStatic(class),
+                                    KeyArmKey::FnStatic(class.clone(), fty.clone()),
+                                    KeyArm::FnStatic(class, fty),
                                 );
                                 arms.push((Const::Int(id_val), bb));
                             } else if let Some(fpb) = fn_prop_blk
@@ -8625,8 +8804,7 @@ impl<'a> Builder<'a> {
                             self.emit(StmtKind::Assign(Place::Local(fn_out), RValue::Use(got)));
                             self.terminate(Term::Goto(call_fn_blk));
                         }
-                        KeyArm::FnStatic(class) => {
-                            let fty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+                        KeyArm::FnStatic(class, fty) => {
                             let object = self.into_temp(
                                 RValue::SumGet {
                                     value: recv.clone(),
@@ -8636,24 +8814,90 @@ impl<'a> Builder<'a> {
                                 fty,
                                 Repr::F64,
                             );
-                            let through = crate::build::statics::Statics::Value(object.clone(), class);
-                            match self.static_get(&through, prop, None, Span::default())? {
-                                Some(val) => self.emit_any_key_value_dispatch(
-                                    val,
-                                    &recv,
-                                    None,
-                                    &pos_args,
-                                    (fn_out, call_fn_blk, not_fn_blk),
-                                ),
-                                None => {
-                                    let got = self.rt_call(
-                                        "ts_function_property_get",
-                                        vec![object, key_op.clone(), Operand::Const(Const::Int(1))],
-                                        Ty::Unknown,
-                                        Repr::F64,
-                                    );
-                                    self.emit(StmtKind::Assign(Place::Local(fn_out), got));
-                                    self.terminate(Term::Goto(call_fn_blk));
+                            let static_arms = self.a.static_arms(&class, prop, false, false);
+                            if static_arms.is_empty() {
+                                let got = self.rt_call(
+                                    "ts_function_property_get",
+                                    vec![object, key_op.clone(), Operand::Const(Const::Int(1))],
+                                    Ty::Unknown,
+                                    Repr::F64,
+                                );
+                                self.emit(StmtKind::Assign(Place::Local(fn_out), got));
+                                self.terminate(Term::Goto(call_fn_blk));
+                            } else {
+                                let through = crate::build::statics::Statics::Value(object.clone(), class);
+                                let dispatch_arm = |me: &mut Self, arm: &crate::infer::StaticArm| -> R<()> {
+                                    match &arm.target {
+                                        crate::infer::StaticTarget::Method(key) => {
+                                            if let Some(sig) = me.a.fns.get(key).cloned() {
+                                                me.emit_static_method_dispatch_pos(&through, &sig, &pos_args)?;
+                                            } else {
+                                                let got = me.rt_call(
+                                                    "ts_function_property_get",
+                                                    vec![
+                                                        object.clone(),
+                                                        key_op.clone(),
+                                                        Operand::Const(Const::Int(1)),
+                                                    ],
+                                                    Ty::Unknown,
+                                                    Repr::F64,
+                                                );
+                                                me.emit(StmtKind::Assign(Place::Local(fn_out), got));
+                                                me.terminate(Term::Goto(call_fn_blk));
+                                            }
+                                        }
+                                        crate::infer::StaticTarget::Global { .. }
+                                        | crate::infer::StaticTarget::Slot { .. }
+                                        | crate::infer::StaticTarget::Getter(_) => {
+                                            let val = me.static_arm_get(&through, arm, Span::default())?;
+                                            me.emit_any_key_value_dispatch(
+                                                val,
+                                                &recv,
+                                                None,
+                                                &pos_args,
+                                                (fn_out, call_fn_blk, not_fn_blk),
+                                            );
+                                        }
+                                        crate::infer::StaticTarget::Setter(_) => {
+                                            me.terminate(Term::Goto(not_fn_blk));
+                                        }
+                                    }
+                                    Ok(())
+                                };
+                                if static_arms.len() == 1 {
+                                    dispatch_arm(self, &static_arms[0])?;
+                                } else {
+                                    let mut last = 0;
+                                    for (i, arm) in static_arms.iter().enumerate() {
+                                        if arm.classes.len() > static_arms[last].classes.len() {
+                                            last = i;
+                                        }
+                                    }
+                                    for (i, arm) in static_arms.iter().enumerate() {
+                                        if i == last {
+                                            continue;
+                                        }
+                                        let hit = self.fresh();
+                                        for cls_name in &arm.classes {
+                                            let entry = self.constructor_entry_of(cls_name);
+                                            let is = self.rt_call(
+                                                "ts_class_is",
+                                                vec![object.clone(), Operand::Const(Const::FnRef(entry))],
+                                                Ty::Bool,
+                                                Repr::Int,
+                                            );
+                                            let is = self.into_temp(is, Ty::Bool, Repr::Int);
+                                            let next = self.fresh();
+                                            self.terminate(Term::If { cond: is, then: hit, else_: next });
+                                            self.start(next);
+                                        }
+                                        let rest = self.fresh();
+                                        self.terminate(Term::Goto(rest));
+                                        self.start(hit);
+                                        dispatch_arm(self, arm)?;
+                                        self.start(rest);
+                                    }
+                                    dispatch_arm(self, &static_arms[last])?;
                                 }
                             }
                         }

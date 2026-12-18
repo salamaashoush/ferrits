@@ -39,6 +39,7 @@ impl<'a> Infer<'a> {
         Ok(match indexable(obj) {
             Ty::Any => Ty::Any,
             Ty::Error => Ty::Error,
+            Ty::Never => Ty::Never,
             // An out-of-range argument is undefined, which any already admits.
             Ty::Arguments => Ty::Any,
             Ty::Tuple(ts) => match at {
@@ -133,6 +134,7 @@ impl<'a> Infer<'a> {
         Ok(match indexable(obj) {
             Ty::Any => Ty::Array(Arc::new(Ty::Any)),
             Ty::Error => Ty::Error,
+            Ty::Never => Ty::Array(Arc::new(Ty::Never)),
             Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(Arc::clone(e)),
             Ty::ArrayMin(array, _) => (**array).clone(),
             Ty::OpenTuple(o) => {

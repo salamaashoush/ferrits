@@ -3005,7 +3005,7 @@ impl<'a> Builder<'a> {
         enum NonDescArm {
             Ordered(usize),
             Container(Ty, Ty),
-            DictViews,
+            DictViews(Vec<u32>, Option<(Ty, Ty)>),
         }
 
         #[derive(Clone, PartialEq, Eq, Hash)]
@@ -3021,15 +3021,15 @@ impl<'a> Builder<'a> {
             Ordered(usize),
             BoxedLayout(Option<usize>, Vec<u32>),
             FnDataLayout(u32),
-            FnPropsView(u32, Option<Box<ViewTarget>>),
-            ProtoClass(Vec<usize>, Option<Box<ViewTarget>>),
+            FnPropsView(Vec<u32>, Option<Box<ViewTarget>>),
+            ProtoClass(Vec<usize>, Vec<u32>, Option<Box<DescTarget>>),
             View(ViewTarget),
         }
 
         enum DescFallbackCheck {
             Ordered(usize, Option<crate::mir::DescAsk>),
             FnDataLayout(u32),
-            FnPropsView(u32),
+            FnPropsView(Vec<u32>),
         }
 
         let members = self.a.tagged_members(want.inner()).unwrap_or_default();
@@ -3150,6 +3150,50 @@ impl<'a> Builder<'a> {
                 _ => None,
             })
             .collect();
+        // Structural specificity for ranking `Ty::Shape` (`BoxedLayout`) and
+        // `Ty::Iface` (`ProtoClass`/`View`) candidates: any candidate with
+        // required fields beats an all-optional one, then required literal
+        // discriminants, then required field count, then optional literals.
+        let shapes = self.a.shapes.as_slice();
+        let shape_specificity = |id: u32| -> (bool, usize, usize, usize) {
+            let sh = &shapes[id as usize];
+            let req_lits = sh
+                .fields
+                .iter()
+                .filter(|f| {
+                    !f.optional
+                        && !f.ty.is_opt()
+                        && matches!(f.ty.inner(), Ty::BoolLit(_) | Ty::StrLit(_) | Ty::NumSet(_))
+                })
+                .count();
+            let any_lits = sh
+                .fields
+                .iter()
+                .filter(|f| matches!(f.ty.inner(), Ty::BoolLit(_) | Ty::StrLit(_) | Ty::NumSet(_)))
+                .count();
+            let req_count = sh
+                .fields
+                .iter()
+                .filter(|f| !f.optional && !f.ty.is_opt())
+                .count();
+            (req_count > 0, req_lits, req_count, any_lits)
+        };
+        let checkable_req_count = |id: u32| -> usize {
+            shapes[id as usize]
+                .fields
+                .iter()
+                .filter(|f| {
+                    if f.optional || f.ty.is_opt() {
+                        return false;
+                    }
+                    let name = match crate::infer::accessor_half(&f.name) {
+                        Some((_, prop)) => prop,
+                        None => f.name.as_str(),
+                    };
+                    !name.starts_with("@@")
+                })
+                .count()
+        };
         let mut sorted_views: Vec<u32> = members
             .iter()
             .filter_map(|m| match m {
@@ -3157,14 +3201,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             })
             .collect();
-        sorted_views.sort_by_key(|&v| {
-            let req = self.a.shapes[v as usize]
-                .fields
-                .iter()
-                .filter(|f| !f.optional && !f.ty.is_opt())
-                .count();
-            std::cmp::Reverse(req)
-        });
+        sorted_views.sort_by_key(|&v| std::cmp::Reverse(shape_specificity(v)));
 
         // Precompute described-tier tables when `Ty::Unknown` has a `Described` slot.
         let tier1_fns: Vec<usize> = if fn_count > 1 && desc_tag.is_some() {
@@ -3240,26 +3277,10 @@ impl<'a> Builder<'a> {
                     }
                     if matched.len() > 1 {
                         // Prefer layouts with required literal discriminants
-                        // (e.g. `{ done: true, value: R }` before `{ done?: false, value: Y }`)
-                        // so runtime discriminant tests pick the specific arm first.
-                        matched.sort_by_key(|&i| {
-                            let sh = &self.a.shapes[i as usize];
-                            let req_lits = sh
-                                .fields
-                                .iter()
-                                .filter(|f| {
-                                    !f.optional
-                                        && !f.ty.is_opt()
-                                        && matches!(f.ty.inner(), Ty::BoolLit(_) | Ty::StrLit(_) | Ty::NumSet(_))
-                                })
-                                .count();
-                            let any_lits = sh
-                                .fields
-                                .iter()
-                                .filter(|f| matches!(f.ty.inner(), Ty::BoolLit(_) | Ty::StrLit(_) | Ty::NumSet(_)))
-                                .count();
-                            std::cmp::Reverse((req_lits, any_lits))
-                        });
+                        // and required fields (e.g. `{ done: true, value: R }`
+                        // before `{ done?: false, value: Y }`) so runtime
+                        // discriminant tests pick the specific arm first.
+                        matched.sort_by_key(|&i| std::cmp::Reverse(shape_specificity(i)));
                     }
                     Some((t.clone(), matched))
                 })
@@ -3275,15 +3296,24 @@ impl<'a> Builder<'a> {
         } else {
             None
         };
-        let fn_props_view: Option<u32> = if desc_tag.is_some()
-            && data_layouts.is_empty()
-            && let [view] = sorted_views.as_slice()
-            && self.a.shapes[*view as usize].index_value.is_none()
-        {
-            Some(*view)
+        let mut fn_props_views: Vec<u32> = if desc_tag.is_some() && data_layouts.is_empty() {
+            sorted_views
+                .iter()
+                .copied()
+                .filter(|&view| shapes[view as usize].index_value.is_none())
+                .collect()
         } else {
-            None
+            Vec::new()
         };
+        if fn_props_views.len() > 1 {
+            fn_props_views.sort_by_key(|&v| {
+                std::cmp::Reverse((
+                    checkable_req_count(v) > 0,
+                    shape_specificity(v),
+                    checkable_req_count(v),
+                ))
+            });
+        }
         let is_plain_fn = |t: &Ty| {
             matches!(
                 t,
@@ -3440,8 +3470,8 @@ impl<'a> Builder<'a> {
             if !any_desc_covered && !fn_word_covered {
                 if let Some(layout) = fn_data_layout {
                     desc_fallback_checks.push(DescFallbackCheck::FnDataLayout(layout));
-                } else if let Some(view) = fn_props_view {
-                    desc_fallback_checks.push(DescFallbackCheck::FnPropsView(view));
+                } else if !fn_props_views.is_empty() {
+                    desc_fallback_checks.push(DescFallbackCheck::FnPropsView(fn_props_views.clone()));
                 }
             }
         }
@@ -3449,7 +3479,7 @@ impl<'a> Builder<'a> {
         // Resolve every live described `(id, dty)` once at build time to its
         // single highest-priority `DescTarget` following exact existing order.
         let resolved_descs: Vec<(i64, Option<DescTarget>)> = if desc_tag.is_some() {
-            let resolve_view = |dty: &Ty| -> Option<ViewTarget> {
+            let resolve_view = |dty: &Ty| -> Option<(ViewTarget, u32)> {
                 let cidx = view_candidates.iter().position(|(cand, _, _)| match cand {
                     Ty::Class(c) => matches!(
                         dty,
@@ -3460,7 +3490,8 @@ impl<'a> Builder<'a> {
                 let (cand, view, needs_boxed) = &view_candidates[cidx];
                 let use_boxed = (*needs_boxed || matches!(cand, Ty::Shape(_)) || is_plain_fn(cand))
                     && self.a.shapes[*view as usize].index_value.is_none();
-                Some(if use_boxed { ViewTarget::Boxed(*view) } else { ViewTarget::Typed(cidx) })
+                let target = if use_boxed { ViewTarget::Boxed(*view) } else { ViewTarget::Typed(cidx) };
+                Some((target, *view))
             };
             let resolve_desc = |dty: &Ty| -> Option<DescTarget> {
                 // Tier 1: exact `Ty::Fn` match when union has multiple function members.
@@ -3519,29 +3550,42 @@ impl<'a> Builder<'a> {
                         return Some(DescTarget::Ordered(ord_idx));
                     }
                 }
-                // Phase 4: boxed structural shapes / classes read into target layout(s).
-                if let Some(cidx) = boxed.iter().position(|(cand, _)| match cand {
-                    Ty::Class(c) => matches!(
-                        dty,
-                        Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
-                    ),
-                    other => other == dty,
-                }) {
-                    let matched_layouts = boxed[cidx].1.clone();
-                    let key_cidx = (!has_record_slot).then_some(cidx);
-                    return Some(DescTarget::BoxedLayout(key_cidx, matched_layouts));
-                }
+                // Phase 4/7: rank structural `Ty::Shape` (`BoxedLayout`) and
+                // `Ty::Iface` (`ProtoClass` / `View`) candidates by structural
+                // specificity so an all-optional shape does not shadow an
+                // interface with required fields. Ties keep `BoxedLayout` first.
+                let boxed_match = boxed
+                    .iter()
+                    .position(|(cand, _)| match cand {
+                        Ty::Class(c) => matches!(
+                            dty,
+                            Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
+                        ),
+                        other => other == dty,
+                    })
+                    .map(|cidx| {
+                        let matched_layouts = boxed[cidx].1.clone();
+                        let best_spec = shape_specificity(matched_layouts[0]);
+                        let key_cidx = (!has_record_slot).then_some(cidx);
+                        (DescTarget::BoxedLayout(key_cidx, matched_layouts), best_spec)
+                    });
                 // Phase 5: function carrying properties read into single data layout.
                 if let Some(layout) = fn_data_layout
                     && crate::ty::type_of_name(dty) == "function"
                 {
+                    if let Some((vt, view)) = resolve_view(dty)
+                        && shape_specificity(view) > shape_specificity(layout)
+                    {
+                        return Some(DescTarget::View(vt));
+                    }
                     return Some(DescTarget::FnDataLayout(layout));
                 }
-                // Phase 6: function carrying properties wrapped into single interface view.
-                if let Some(view) = fn_props_view
-                    && crate::ty::type_of_name(dty) == "function"
-                {
-                    return Some(DescTarget::FnPropsView(view, resolve_view(dty).map(Box::new)));
+                // Phase 6: function carrying properties wrapped into interface view(s).
+                if !fn_props_views.is_empty() && crate::ty::type_of_name(dty) == "function" {
+                    return Some(DescTarget::FnPropsView(
+                        fn_props_views.clone(),
+                        resolve_view(dty).map(|(vt, _)| Box::new(vt)),
+                    ));
                 }
                 // Phase 7a: prototype-bearing classes probed at runtime against views.
                 if !proto_classes.is_empty()
@@ -3554,20 +3598,50 @@ impl<'a> Builder<'a> {
                         .map(|(i, _)| i)
                         .collect();
                     if !matching_protos.is_empty() {
+                        if let Some((boxed_target, boxed_spec)) = boxed_match {
+                            let better_views: Vec<u32> = sorted_views
+                                .iter()
+                                .copied()
+                                .filter(|&v| {
+                                    shape_specificity(v) > boxed_spec && checkable_req_count(v) > 0
+                                })
+                                .collect();
+                            if !better_views.is_empty() {
+                                return Some(DescTarget::ProtoClass(
+                                    matching_protos,
+                                    better_views,
+                                    Some(Box::new(boxed_target)),
+                                ));
+                            }
+                            return Some(boxed_target);
+                        }
                         return Some(DescTarget::ProtoClass(
                             matching_protos,
-                            resolve_view(dty).map(Box::new),
+                            sorted_views.clone(),
+                            resolve_view(dty).map(|(vt, _)| Box::new(DescTarget::View(vt))),
                         ));
                     }
                 }
-                // Phase 7b: interface view candidates.
-                resolve_view(dty).map(DescTarget::View)
+                // Phase 7b: compare `BoxedLayout` and interface view candidate.
+                let view_match = resolve_view(dty);
+                match (boxed_match, view_match) {
+                    (Some((boxed_target, boxed_spec)), Some((vt, view))) => {
+                        if shape_specificity(view) > boxed_spec {
+                            Some(DescTarget::View(vt))
+                        } else {
+                            Some(boxed_target)
+                        }
+                    }
+                    (Some((boxed_target, _)), None) => Some(boxed_target),
+                    (None, Some((vt, _))) => Some(DescTarget::View(vt)),
+                    (None, None) => None,
+                }
             };
             let mut out: Vec<(i64, Option<DescTarget>)> = self
                 .live_described_ids()
                 .map(|(id, dty)| (id, resolve_desc(dty)))
                 .collect();
-            if fn_props_view.is_some() && self.live_descs_filter.is_some() {
+            if !fn_props_views.is_empty() && self.live_descs_filter.is_some() {
                 let seen: HashSet<i64> = out.iter().map(|(id, _)| *id).collect();
                 for (i, dty) in self
                     .described_ids_slice()
@@ -3611,13 +3685,29 @@ impl<'a> Builder<'a> {
             && !non_desc_ordered.contains_key(&dict_tag)
         {
             if let [member] = records.as_slice() {
+                let rec_spec = match member.inner() {
+                    Ty::Shape(i) => shape_specificity(*i),
+                    _ => (false, 0, 0, 0),
+                };
+                let better_views: Vec<u32> = sorted_views
+                    .iter()
+                    .copied()
+                    .filter(|&v| shape_specificity(v) > rec_spec && checkable_req_count(v) > 0)
+                    .collect();
                 let bb = self.fresh();
                 tag_arms.push((Const::Int(i64::from(dict_tag)), bb));
-                non_desc_plan.push((bb, NonDescArm::Container(dict_shape, (*member).clone())));
+                if !better_views.is_empty() {
+                    non_desc_plan.push((
+                        bb,
+                        NonDescArm::DictViews(better_views, Some((dict_shape, (*member).clone()))),
+                    ));
+                } else {
+                    non_desc_plan.push((bb, NonDescArm::Container(dict_shape, (*member).clone())));
+                }
             } else if !sorted_views.is_empty() {
                 let bb = self.fresh();
                 tag_arms.push((Const::Int(i64::from(dict_tag)), bb));
-                non_desc_plan.push((bb, NonDescArm::DictViews));
+                non_desc_plan.push((bb, NonDescArm::DictViews(sorted_views.clone(), None)));
             }
         }
         let has_desc_hit = resolved_descs.iter().any(|(_, t)| t.is_some());
@@ -3640,6 +3730,29 @@ impl<'a> Builder<'a> {
         }
 
         // Emit non-Described tag arms (`Num`, `Bool`, `Str`, `Array`, `Dict`).
+        let emit_container = |b: &mut Self, shape: Ty, member: Ty| -> R<()> {
+            let built = match member.inner() {
+                // Cells read as cells: the container itself, as `x as T`
+                // keeps it.
+                Ty::Array(elem) | Ty::Dict(elem) if matches!(**elem, Ty::Unknown | Ty::Any) => {
+                    let raw = b.sum_get(&Ty::Unknown, &shape, value.clone());
+                    b.into_temp(raw, shape, Repr::F64)
+                }
+                Ty::Array(_) => b.unknown_container_as(value, member.inner())?,
+                Ty::Tuple(items) => {
+                    let source = b.sum_get(&Ty::Unknown, &shape, value.clone());
+                    let source = b.into_temp(source, shape, Repr::F64);
+                    b.array_tuple(&source, &Ty::Unknown, items)?
+                }
+                Ty::Dict(_) => b.unknown_container_as(value, member.inner())?,
+                Ty::Shape(i) => b.unknown_shape_as(value, *i)?,
+                _ => unreachable!("filtered above"),
+            };
+            let (rv, _, _) = b.convert(RValue::Use(built), member.inner().clone(), Repr::F64, want, wr);
+            b.emit(StmtKind::Assign(Place::Local(out), rv));
+            b.terminate(Term::Goto(join));
+            Ok(())
+        };
         for (bb, arm) in non_desc_plan {
             self.start(bb);
             match arm {
@@ -3658,29 +3771,9 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(Place::Local(out), rv));
                     self.terminate(Term::Goto(join));
                 }
-                NonDescArm::Container(shape, member) => {
-                    let built = match member.inner() {
-                        // Cells read as cells: the container itself, as `x as T`
-                        // keeps it.
-                        Ty::Array(elem) | Ty::Dict(elem) if matches!(**elem, Ty::Unknown | Ty::Any) => {
-                            let raw = self.sum_get(&Ty::Unknown, &shape, value.clone());
-                            self.into_temp(raw, shape, Repr::F64)
-                        }
-                        Ty::Array(_) => self.unknown_container_as(value, member.inner())?,
-                        Ty::Tuple(items) => {
-                            let source = self.sum_get(&Ty::Unknown, &shape, value.clone());
-                            let source = self.into_temp(source, shape, Repr::F64);
-                            self.array_tuple(&source, &Ty::Unknown, items)?
-                        }
-                        Ty::Dict(_) => self.unknown_container_as(value, member.inner())?,
-                        Ty::Shape(i) => self.unknown_shape_as(value, *i)?,
-                        _ => unreachable!("filtered above"),
-                    };
-                    let (rv, _, _) = self.convert(RValue::Use(built), member.inner().clone(), Repr::F64, want, wr);
-                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                    self.terminate(Term::Goto(join));
-                }
-                NonDescArm::DictViews => {
+                NonDescArm::Container(shape, member) => emit_container(self, shape, member)?,
+                NonDescArm::DictViews(views, fallback) => {
+                    let miss_target = if fallback.is_some() { self.fresh() } else { after_dispatch };
                     let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
                     let raw = self.sum_get(&Ty::Unknown, &dict_ty, value.clone());
                     let dict = self.into_temp(raw, dict_ty.clone(), Repr::F64);
@@ -3691,8 +3784,8 @@ impl<'a> Builder<'a> {
                     };
                     type DictViewPlan = (u32, Vec<(String, Option<Ty>)>, usize);
                     let mut view_plans: Vec<DictViewPlan> =
-                        Vec::with_capacity(sorted_views.len());
-                    for &view in &sorted_views {
+                        Vec::with_capacity(views.len());
+                    for &view in &views {
                         let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
                         for f in &self.a.shapes[view as usize].fields {
                             if f.optional || f.ty.is_opt() {
@@ -3764,7 +3857,7 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::If {
                             cond: can_any_bool,
                             then: check_views,
-                            else_: after_dispatch,
+                            else_: miss_target,
                         });
                         self.start(check_views);
                         global_min_keys
@@ -3875,7 +3968,11 @@ impl<'a> Builder<'a> {
                         self.start(miss);
                     }
                     if !closed_dict {
-                        self.terminate(Term::Goto(after_dispatch));
+                        self.terminate(Term::Goto(miss_target));
+                    }
+                    if let Some((fb_shape, fb_member)) = fallback {
+                        self.start(miss_target);
+                        emit_container(self, fb_shape, fb_member)?;
                     }
                 }
             }
@@ -4108,12 +4205,12 @@ impl<'a> Builder<'a> {
                             self.terminate(Term::If { cond: is, then: target_bb, else_: next });
                             self.start(next);
                         }
-                        DescFallbackCheck::FnPropsView(view) => {
+                        DescFallbackCheck::FnPropsView(views) => {
                             let target_bb = enqueue(
                                 self,
                                 &mut target_blocks,
                                 &mut target_plan,
-                                DescTarget::FnPropsView(view, None),
+                                DescTarget::FnPropsView(views, None),
                             );
                             let is = self.into_temp(
                                 RValue::DescIs {
@@ -4135,7 +4232,15 @@ impl<'a> Builder<'a> {
                 }
             }
 
-            let mut fn_props_yes: Option<(BlockId, u32)> = None;
+            let mut fn_props_witness: Vec<(u32, BlockId)> = Vec::new();
+            let witness_bb_for = |b: &mut Self, list: &mut Vec<(u32, BlockId)>, view: u32| -> BlockId {
+                if let Some((_, bb)) = list.iter().find(|&&(v, _)| v == view) {
+                    return *bb;
+                }
+                let bb = b.fresh();
+                list.push((view, bb));
+                bb
+            };
             while let Some((arm_bb, target)) = target_plan.pop_front() {
                 self.start(arm_bb);
                 match target {
@@ -4179,7 +4284,7 @@ impl<'a> Builder<'a> {
                         self.emit(StmtKind::Assign(Place::Local(out), rv));
                         self.terminate(Term::Goto(join));
                     }
-                    DescTarget::FnPropsView(view, fallback) => {
+                    DescTarget::FnPropsView(views, fallback) => {
                         let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
                         let raw_rv = RValue::SumGet {
                             value: value.clone(),
@@ -4192,16 +4297,190 @@ impl<'a> Builder<'a> {
                         };
                         let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
                         let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
-                        let yes_bb = fn_props_yes.get_or_insert_with(|| (self.fresh(), view)).0;
                         let else_bb = match fallback {
                             Some(vt) => enqueue(self, &mut target_blocks, &mut target_plan, DescTarget::View(*vt)),
                             None => after_dispatch,
                         };
-                        self.terminate(Term::If { cond: has_props, then: yes_bb, else_: else_bb });
+                        if sorted_views.len() == 1 && let [view] = views.as_slice() {
+                            let yes_bb = witness_bb_for(self, &mut fn_props_witness, *view);
+                            self.terminate(Term::If { cond: has_props, then: yes_bb, else_: else_bb });
+                        } else {
+                            let yes_bb = self.fresh();
+                            self.terminate(Term::If { cond: has_props, then: yes_bb, else_: else_bb });
+                            self.start(yes_bb);
+                            let is_obj_proto = |name: &str| -> bool {
+                                name == "constructor"
+                                    || crate::api::all()
+                                        .any(|m| m.surface == "Object.prototype" && m.name == name)
+                            };
+                            let mut closed_all = false;
+                            for &view in &views {
+                                let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
+                                for f in &self.a.shapes[view as usize].fields {
+                                    if f.optional || f.ty.is_opt() {
+                                        continue;
+                                    }
+                                    let name = match crate::infer::accessor_half(&f.name) {
+                                        Some((_, prop)) => prop,
+                                        None => f.name.as_str(),
+                                    };
+                                    if name.starts_with("@@") {
+                                        continue;
+                                    }
+                                    let lit = match f.ty.inner() {
+                                        Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
+                                        Ty::NumSet(nums) if nums.len() == 1 => Some(f.ty.inner().clone()),
+                                        _ => None,
+                                    };
+                                    if let Some((_, existing_lit)) =
+                                        req_fields.iter_mut().find(|(n, _)| n == name)
+                                    {
+                                        if existing_lit.is_none() {
+                                            *existing_lit = lit;
+                                        }
+                                    } else {
+                                        req_fields.push((name.to_string(), lit));
+                                    }
+                                }
+                                req_fields.sort_by_key(|(name, lit)| {
+                                    let tier = if lit.is_some() {
+                                        0u8
+                                    } else if is_obj_proto(name) {
+                                        3u8
+                                    } else if name.starts_with('~')
+                                        || name.starts_with('_')
+                                        || name.starts_with('$')
+                                        || name.contains('/')
+                                    {
+                                        1u8
+                                    } else {
+                                        2u8
+                                    };
+                                    (tier, std::cmp::Reverse(name.len()))
+                                });
+                                let target_bb = witness_bb_for(self, &mut fn_props_witness, view);
+                                if req_fields.is_empty() {
+                                    self.terminate(Term::Goto(target_bb));
+                                    closed_all = true;
+                                    break;
+                                }
+                                let miss = self.fresh();
+                                let has_fn = self.property_has_getter(&Ty::Unknown, true)?;
+                                for (name, lit) in &req_fields {
+                                    let key = Operand::Const(Const::Str(self.intern(name)));
+                                    let has_raw = self.user_call(
+                                        has_fn.clone(),
+                                        vec![value.clone(), key.clone(), Operand::Const(Const::Int(1))],
+                                        Ty::Num,
+                                        Repr::Int,
+                                    );
+                                    let has_raw = self.into_temp(has_raw, Ty::Num, Repr::Int);
+                                    let has = self.into_temp(
+                                        RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
+                                        Ty::Bool,
+                                        Repr::Int,
+                                    );
+                                    let next_check = self.fresh();
+                                    self.terminate(Term::If { cond: has, then: next_check, else_: miss });
+                                    self.start(next_check);
+                                    if let Some(lit_ty) = lit {
+                                        let val = self.described_property_get(value, &Ty::Unknown, key)?;
+                                        match lit_ty {
+                                            Ty::StrLit(expected) => {
+                                                if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
+                                                    let is_s_bb = self.fresh();
+                                                    self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: miss });
+                                                    self.start(is_s_bb);
+                                                    let (s_rv, _, _) = self.convert_unguarded(
+                                                        RValue::Use(val),
+                                                        Ty::Unknown,
+                                                        Repr::F64,
+                                                        &Ty::Str,
+                                                        Repr::F64,
+                                                    );
+                                                    let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+                                                    let exp = Operand::Const(Const::Str(self.intern(expected)));
+                                                    let eq_rv =
+                                                        self.rt_call("ts_str_eq", vec![s_op, exp], Ty::Bool, Repr::Int);
+                                                    let eq = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
+                                                    let ok_bb = self.fresh();
+                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                                                    self.start(ok_bb);
+                                                }
+                                            }
+                                            Ty::BoolLit(expected) => {
+                                                if let Some(is_bool) = self.narrow_test(&val, &Ty::Unknown, &Ty::Bool) {
+                                                    let is_b_bb = self.fresh();
+                                                    self.terminate(Term::If {
+                                                        cond: is_bool,
+                                                        then: is_b_bb,
+                                                        else_: miss,
+                                                    });
+                                                    self.start(is_b_bb);
+                                                    let (b_rv, _, _) = self.convert_unguarded(
+                                                        RValue::Use(val),
+                                                        Ty::Unknown,
+                                                        Repr::F64,
+                                                        &Ty::Bool,
+                                                        Repr::Int,
+                                                    );
+                                                    let b_op = self.materialise(b_rv, Ty::Bool, Repr::Int);
+                                                    let eq = self.into_temp(
+                                                        RValue::Binary(
+                                                            BinOp::Eq,
+                                                            b_op,
+                                                            Operand::Const(Const::Bool(*expected)),
+                                                        ),
+                                                        Ty::Bool,
+                                                        Repr::Int,
+                                                    );
+                                                    let ok_bb = self.fresh();
+                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                                                    self.start(ok_bb);
+                                                }
+                                            }
+                                            Ty::NumSet(nums) if nums.len() == 1 => {
+                                                if let Some(is_num) = self.narrow_test(&val, &Ty::Unknown, &Ty::Num) {
+                                                    let is_n_bb = self.fresh();
+                                                    self.terminate(Term::If { cond: is_num, then: is_n_bb, else_: miss });
+                                                    self.start(is_n_bb);
+                                                    let (n_rv, _, _) = self.convert_unguarded(
+                                                        RValue::Use(val),
+                                                        Ty::Unknown,
+                                                        Repr::F64,
+                                                        &Ty::Num,
+                                                        Repr::F64,
+                                                    );
+                                                    let n_op = self.materialise(n_rv, Ty::Num, Repr::F64);
+                                                    let eq = self.into_temp(
+                                                        RValue::Binary(
+                                                            BinOp::Eq,
+                                                            n_op,
+                                                            Operand::Const(Const::F64((nums[0] as f64).to_bits())),
+                                                        ),
+                                                        Ty::Bool,
+                                                        Repr::Int,
+                                                    );
+                                                    let ok_bb = self.fresh();
+                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                                                    self.start(ok_bb);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                self.terminate(Term::Goto(target_bb));
+                                self.start(miss);
+                            }
+                            if !closed_all {
+                                self.terminate(Term::Goto(else_bb));
+                            }
+                        }
                     }
-                    DescTarget::ProtoClass(proto_indices, fallback) => {
+                    DescTarget::ProtoClass(proto_indices, views, fallback) => {
                         let else_bb = match fallback {
-                            Some(vt) => enqueue(self, &mut target_blocks, &mut target_plan, DescTarget::View(*vt)),
+                            Some(fb) => enqueue(self, &mut target_blocks, &mut target_plan, *fb),
                             None => after_dispatch,
                         };
                         let mut closed_all = false;
@@ -4215,7 +4494,7 @@ impl<'a> Builder<'a> {
                             };
                             let obj = self.into_temp(raw, cty.clone(), Repr::F64);
                             let mut closed_cls = false;
-                            for &view in &sorted_views {
+                            for &view in &views {
                                 let mut req_fields: Vec<(String, Option<Ty>)> = self.a.shapes[view as usize]
                                     .fields
                                     .iter()
@@ -4367,7 +4646,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if let Some((yes_bb, view)) = fn_props_yes {
+            for (view, yes_bb) in fn_props_witness {
                 self.start(yes_bb);
                 let iface = Ty::Iface(view);
                 let (rv, _, _) =

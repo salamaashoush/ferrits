@@ -124,6 +124,13 @@ enum DescGetArmKey {
     },
 }
 
+pub(in crate::build) struct RawAssertedMember {
+    pub rv: RValue,
+    pub ty: Ty,
+    pub repr: Repr,
+    pub narrow_target: Option<Ty>,
+}
+
 impl<'a> Builder<'a> {
     /// Program-wide shared overflow-dict fallback helper for described member reads.
     ///
@@ -1272,7 +1279,22 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         match e {
             ChainElement::StaticMemberExpression(m) => {
-                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
+                let receiver = self.property_receiver(&m.object, m.node_id());
+                if !m.optional && !Self::has_optional_link(&m.object) {
+                    let want = self.node_ty(m.node_id());
+                    let wr = self.node_repr(m.node_id());
+                    if let Some(read) = self.member_through_narrowed_union_prop(
+                        receiver,
+                        m.property.name.as_str(),
+                        None,
+                        m.node_id(),
+                        (&want, wr),
+                        m.span,
+                    )? {
+                        return Ok(read);
+                    }
+                }
+                let base = self.chain_base(receiver, m.optional, bail)?;
                 self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)
             }
             ChainElement::ComputedMemberExpression(m) => {
@@ -1480,8 +1502,27 @@ impl<'a> Builder<'a> {
                 self.expr(object)?
             }
             Expression::StaticMemberExpression(m) => {
-                let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
-                self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
+                let receiver = self.property_receiver(&m.object, m.node_id());
+                let narrowed = if !m.optional && !Self::has_optional_link(&m.object) {
+                    let want = self.node_ty(m.node_id());
+                    let wr = self.node_repr(m.node_id());
+                    self.member_through_narrowed_union_prop(
+                        receiver,
+                        m.property.name.as_str(),
+                        None,
+                        m.node_id(),
+                        (&want, wr),
+                        m.span,
+                    )?
+                } else {
+                    None
+                };
+                if let Some(read) = narrowed {
+                    read
+                } else {
+                    let base = self.chain_base(receiver, m.optional, bail)?;
+                    self.member_on(base, m.property.name.as_str(), m.node_id(), m.span)?
+                }
             }
             Expression::ComputedMemberExpression(m) => {
                 if let Some(got) = self.global_const_slot_read(m)? {
@@ -1632,6 +1673,28 @@ impl<'a> Builder<'a> {
         want: &Ty,
         wr: Repr,
     ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some(raw) = self.member_through_shape_assertion_raw(obj_expr, prop, index_expr)? else {
+            return Ok(None);
+        };
+        let Some(narrow_target) = raw.narrow_target else {
+            return Ok(Some((raw.rv, raw.ty, raw.repr)));
+        };
+        let (narrow_rv, narrow_ty, narrow_r) =
+            self.checked_narrow(raw.rv, raw.ty, raw.repr, &narrow_target)?;
+        Ok(Some(self.convert(narrow_rv, narrow_ty, narrow_r, want, wr)))
+    }
+
+    /// Raw property read through `(x as ShapeOrIface).k` or `(x as ShapeOrIface)[k]`.
+    ///
+    /// Returns the raw property read before `checked_narrow` so callers that
+    /// only probe truthiness or read into `unknown` / `any` can use it directly
+    /// without trapping on an absent or differently typed field.
+    pub(in crate::build) fn member_through_shape_assertion_raw(
+        &mut self,
+        obj_expr: &'a Expression<'a>,
+        prop: &str,
+        index_expr: Option<&'a Expression<'a>>,
+    ) -> R<Option<RawAssertedMember>> {
         let Expression::TSAsExpression(cast) = obj_expr.without_parentheses() else {
             return Ok(None);
         };
@@ -1733,7 +1796,12 @@ impl<'a> Builder<'a> {
         }
         let (orv, ot, or_) = self.expr(&cast.expression)?;
         if *ot.inner() == Ty::Never {
-            return Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Never, Repr::F64)));
+            return Ok(Some(RawAssertedMember {
+                rv: RValue::Use(Operand::Const(Const::Undef)),
+                ty: Ty::Never,
+                repr: Repr::F64,
+                narrow_target: None,
+            }));
         }
         let o = self.materialise(orv, ot.clone(), or_);
         let o = if let Some(idx) = index_expr {
@@ -1770,9 +1838,12 @@ impl<'a> Builder<'a> {
         } else {
             field_ty
         };
-        let (narrow_rv, narrow_ty, narrow_r) =
-            self.checked_narrow(read_rv, read_ty, read_r, &narrow_target)?;
-        Ok(Some(self.convert(narrow_rv, narrow_ty, narrow_r, want, wr)))
+        Ok(Some(RawAssertedMember {
+            rv: read_rv,
+            ty: read_ty,
+            repr: read_r,
+            narrow_target: Some(narrow_target),
+        }))
     }
 
     fn static_member_read(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
@@ -2051,6 +2122,16 @@ impl<'a> Builder<'a> {
         {
             return Ok(read);
         }
+        if let Some(read) = self.member_through_narrowed_union_prop(
+            object,
+            prop,
+            None,
+            node,
+            (&_ty, _repr),
+            m.span,
+        )? {
+            return Ok(read);
+        }
         let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.member_on((o, ot, or_), prop, node, m.span)
@@ -2137,6 +2218,440 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    /// Whether `owner` (a member of discriminated union `u`) matches the
+    /// CFA-narrowed type `narrowed`, either directly or via a widened layout
+    /// recorded in `union_arms(u)`.
+    fn union_arm_matches_narrowed(&self, u: u32, owner: &FieldOwner, narrowed: &Ty) -> bool {
+        match narrowed {
+            Ty::Shape(s) | Ty::Iface(s) => {
+                *owner == FieldOwner::Shape(*s)
+                    || self.a.union_arms(u).iter().any(|(_, layout, member)| {
+                        *layout == FieldOwner::Shape(*s) && member == owner
+                    })
+            }
+            Ty::Class(c) => {
+                matches!(owner, FieldOwner::Class(mc) if mc == c)
+                    || self.a.union_arms(u).iter().any(|(_, layout, member)| {
+                        matches!(layout, FieldOwner::Class(mc) if mc == c) && member == owner
+                    })
+            }
+            Ty::Union(u2) => self.a.unions.get(*u2 as usize).is_some_and(|sub| {
+                sub.members.iter().any(|(_, sm)| {
+                    sm == owner
+                        || self
+                            .a
+                            .union_arms(u)
+                            .iter()
+                            .any(|(_, layout, member)| layout == sm && member == owner)
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    /// Read a field off a discriminated union whose value was CFA-narrowed to a
+    /// narrower type (e.g. a single arm `Closing`), after a potentially mutating
+    /// call could have overwritten the holding property with another arm (e.g.
+    /// `Done`).
+    ///
+    /// Dispatches on the runtime `UnionIndex` header word so every arm of `u`
+    /// that declares `prop` with a compatible type loads it at that arm's own
+    /// exact offset, while arms lacking `prop` (or carrying an incompatible
+    /// type) jump to `default` and trap via `ts_unknown_cast` instead of
+    /// reading out of bounds.
+    fn union_field_narrowed(
+        &mut self,
+        o: &Operand,
+        u: u32,
+        prop: &str,
+        want: (&Ty, Repr),
+        narrowed: &Ty,
+        span: Span,
+    ) -> R<RValue> {
+        let (ty, repr) = want;
+        let info = self.a.unions[u as usize].clone();
+        let narrowed_field_ty: Option<Ty> = info.members.iter().find_map(|(_, owner)| {
+            if self.union_arm_matches_narrowed(u, owner, narrowed) {
+                self.a
+                    .member_fields(owner)
+                    .iter()
+                    .find(|f| f.name == prop)
+                    .map(|f| f.ty.clone())
+            } else {
+                None
+            }
+        });
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut bodies: Vec<(BlockId, FieldOwner, usize, crate::infer::Field)> = Vec::new();
+        for (_, owner) in &info.members {
+            let fields = self.a.member_fields(owner);
+            let Some(at) = fields.iter().position(|f| f.name == prop) else {
+                continue;
+            };
+            let Some(id) = self.a.layout_id(owner) else {
+                continue;
+            };
+            let field = &fields[at];
+            let compat = self.union_arm_matches_narrowed(u, owner, narrowed)
+                || field.ty == *ty
+                || narrowed_field_ty.as_ref().is_some_and(|nt| field.ty == *nt)
+                || {
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let relation = crate::relation::TypeRelation {
+                        a: self.a,
+                        boxed: &boxed,
+                        assuming: &assuming,
+                        widened: &widened,
+                        viewed: &viewed,
+                        no_views: false,
+                        type_level: false,
+                        js_erased: false,
+                    };
+                    relation.compatible_strict_any(&field.ty, ty) && widened.borrow().is_empty()
+                };
+            if !compat {
+                continue;
+            }
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(id)), b));
+            bodies.push((b, owner.clone(), at, field.clone()));
+        }
+        self.alias_arms(u, &mut arms);
+        let Some(l) = o.local() else {
+            return err(
+                self.file,
+                span,
+                "this field access is not supported yet in the MIR builder",
+            );
+        };
+        let idx = self.into_temp(RValue::UnionIndex(o.clone()), Ty::Num, Repr::Int);
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: idx, arms, default });
+        for (b, owner, at, f) in bodies {
+            self.start(b);
+            let receiver_at = match &owner {
+                FieldOwner::Class(name) => self.a.receiver_field(name, prop),
+                _ => None,
+            };
+            let place = Place::Field { base: l, index: at as u32, owner };
+            if let Some(at_recv) = receiver_at {
+                self.receiver_field_value(l, place.clone(), &f.ty, at_recv, prop)?;
+            }
+            let (rv, _, _) = self.convert(RValue::Load(place), f.ty, f.repr, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+    }
+
+    /// Safe property read off a mutable-property union narrowed by CFA
+    /// (`self.state.exit` where `self.state` has declared type `Ty::Union(u)`
+    /// narrowed to a single arm `Closing`, after a call may have overwritten
+    /// `self.state` with another arm such as `Done`).
+    ///
+    /// Evaluates the inner property at its un-narrowed `Ty::Union(u)` type
+    /// (keeping Perceus drop dispatch sound too) and dispatches `prop` through
+    /// `union_field_narrowed` (or the union tag reader when `prop == info.tag`).
+    fn member_through_narrowed_union_prop(
+        &mut self,
+        obj_expr: &'a Expression<'a>,
+        prop: &str,
+        index_expr: Option<&'a Expression<'a>>,
+        node: NodeId,
+        want: (&Ty, Repr),
+        span: Span,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let (want_ty, wr) = want;
+        if matches!(want_ty.inner(), Ty::Never | Ty::Error)
+            || self.a.cast_reads.contains(&node)
+            || self.a.described_reads.contains(&node)
+            || self.a.any_reads.contains(&node)
+            || self.a.indexed_reads.contains(&node)
+        {
+            return Ok(None);
+        }
+        let inner_expr = obj_expr.without_parentheses();
+        let (inner_obj_expr, inner_prop, inner_index_expr, inner_node, inner_span) =
+            match inner_expr {
+                Expression::StaticMemberExpression(inner) if !inner.optional => (
+                    self.property_receiver(&inner.object, inner.node_id()),
+                    std::borrow::Cow::Borrowed(inner.property.name.as_str()),
+                    None,
+                    inner.node_id(),
+                    inner.span,
+                ),
+                Expression::ComputedMemberExpression(inner) if !inner.optional => {
+                    let Some(crate::infer::IndexKey::Named(key)) =
+                        self.a.index_plan(self.scope, inner.expression.node_id())
+                    else {
+                        return Ok(None);
+                    };
+                    (
+                        self.property_receiver(&inner.object, inner.node_id()),
+                        std::borrow::Cow::Owned(key.clone()),
+                        Some(&inner.expression),
+                        inner.node_id(),
+                        inner.span,
+                    )
+                }
+                _ => return Ok(None),
+            };
+        if self.a.worklet_port_types.contains_key(&inner_node)
+            || self.a.implied_narrow.contains_key(&(self.scope, inner_node))
+            || self.a.implied_narrow.contains_key(&(self.scope, obj_expr.node_id()))
+            || self.a.cast_reads.contains(&inner_node)
+            || self.a.described_reads.contains(&inner_node)
+            || self.a.any_reads.contains(&inner_node)
+            || self.a.indexed_reads.contains(&inner_node)
+        {
+            return Ok(None);
+        }
+        if matches!(
+            inner_obj_expr.without_parentheses(),
+            Expression::TSAsExpression(_) | Expression::Super(_) | Expression::ImportMeta(_)
+        ) || self.enum_value(inner_obj_expr).is_some()
+            || self.class_value(inner_obj_expr).is_some()
+            || self.module_of(inner_obj_expr).is_some()
+            || self.namespace_of(inner_obj_expr).is_some()
+            || self.prototype_surface_of(inner_obj_expr).is_some()
+            || self.global_name(inner_obj_expr).is_some()
+            || crate::loader::global_object(inner_obj_expr).is_some()
+        {
+            return Ok(None);
+        }
+        let inner_obj_ty =
+            if matches!(inner_obj_expr.without_parentheses(), Expression::ThisExpression(_)) {
+                if self.detached {
+                    return Ok(None);
+                }
+                self.this_local
+                    .map(|l| self.body.ty_of(l).clone())
+                    .or_else(|| self.node_ty_opt(inner_obj_expr.node_id()))
+            } else {
+                self.node_ty_opt(inner_obj_expr.node_id())
+            };
+        let Some(inner_obj_ty) = inner_obj_ty else {
+            return Ok(None);
+        };
+        if inner_obj_ty.is_opt()
+            || self.a.ext_property(&inner_obj_ty, inner_prop.as_ref(), false).is_some()
+        {
+            return Ok(None);
+        }
+        let declared_ty = match &inner_obj_ty {
+            Ty::Shape(s) | Ty::Iface(s) => self
+                .a
+                .shapes
+                .get(*s as usize)
+                .and_then(|sh| sh.field(inner_prop.as_ref()))
+                .map(|(_, f)| f.ty.clone()),
+            Ty::Class(c) => self.a.classes.get(c).and_then(|ci| {
+                if !self.a.class_member_visible(c, inner_prop.as_ref()) {
+                    return None;
+                }
+                ci.field(inner_prop.as_ref())
+                    .map(|(_, f)| f.ty.clone())
+                    .or_else(|| ci.getters.get(inner_prop.as_ref()).map(|g| g.ret.clone()))
+                    .or_else(|| self.a.proto_slot(c, inner_prop.as_ref()).map(|(_, f)| f.ty))
+            }),
+            _ => None,
+        };
+        let Some(declared_ty) = declared_ty else {
+            return Ok(None);
+        };
+        let Ty::Union(u) = *declared_ty.inner() else {
+            return Ok(None);
+        };
+        let Some(info) = self.a.unions.get(u as usize).cloned() else {
+            return Ok(None);
+        };
+        let Some(narrowed_ty) = self.node_ty_opt(inner_node) else {
+            return Ok(None);
+        };
+        if narrowed_ty.is_opt() {
+            return Ok(None);
+        }
+        let narrowed_matches_union = match &narrowed_ty {
+            Ty::Shape(s) | Ty::Iface(s) => {
+                info.members.iter().any(|(_, o)| *o == FieldOwner::Shape(*s))
+                    || self
+                        .a
+                        .union_arms(u)
+                        .iter()
+                        .any(|(_, l, _)| *l == FieldOwner::Shape(*s))
+            }
+            Ty::Class(c) => {
+                info.members
+                    .iter()
+                    .any(|(_, o)| matches!(o, FieldOwner::Class(mc) if mc == c))
+                    || self
+                        .a
+                        .union_arms(u)
+                        .iter()
+                        .any(|(_, l, _)| matches!(l, FieldOwner::Class(mc) if mc == c))
+            }
+            Ty::Union(u2) if *u2 != u => self.a.unions.get(*u2 as usize).is_some_and(|sub| {
+                !sub.members.is_empty()
+                    && sub.members.len() < info.members.len()
+                    && sub.members.iter().all(|(_, sm)| {
+                        info.members.iter().any(|(_, m)| m == sm)
+                            || self.a.union_arms(u).iter().any(|(_, l, _)| l == sm)
+                    })
+            }),
+            _ => false,
+        };
+        if !narrowed_matches_union {
+            return Ok(None);
+        }
+        if self.a.ext_property(&narrowed_ty, prop, false).is_some() {
+            return Ok(None);
+        }
+        if prop == "constructor"
+            && crate::ty::made_by_constructor(&narrowed_ty)
+            && matches!(want_ty.inner(), Ty::Fn(_) | Ty::Unknown | Ty::Any)
+            && !self
+                .a
+                .data_member(&narrowed_ty, prop)
+                .is_some_and(|d| matches!(d.inner(), Ty::Fn(_)))
+        {
+            return Ok(None);
+        }
+        if prop != info.tag {
+            let narrowed_has_field = match &narrowed_ty {
+                Ty::Shape(s) | Ty::Iface(s) => self
+                    .a
+                    .shapes
+                    .get(*s as usize)
+                    .is_some_and(|sh| sh.field(prop).is_some()),
+                Ty::Class(c) => self
+                    .a
+                    .classes
+                    .get(c)
+                    .is_some_and(|ci| !ci.getters.contains_key(prop) && ci.field(prop).is_some()),
+                Ty::Union(u2) => self.a.unions.get(*u2 as usize).is_some_and(|sub| {
+                    sub.members
+                        .iter()
+                        .all(|(_, o)| self.a.member_fields(o).iter().any(|f| f.name == prop))
+                }),
+                _ => false,
+            };
+            if !narrowed_has_field {
+                return Ok(None);
+            }
+            let has_narrowed_arm = info.members.iter().any(|(_, owner)| {
+                self.union_arm_matches_narrowed(u, owner, &narrowed_ty)
+                    && self.a.layout_id(owner).is_some()
+                    && self.a.member_fields(owner).iter().any(|f| f.name == prop)
+            });
+            if !has_narrowed_arm {
+                return Ok(None);
+            }
+        }
+        let (union_rv, union_ty, union_repr) = if let Some(nested) = self
+            .member_through_narrowed_union_prop(
+                inner_obj_expr,
+                inner_prop.as_ref(),
+                inner_index_expr,
+                inner_node,
+                (&declared_ty, Repr::F64),
+                inner_span,
+            )?
+        {
+            nested
+        } else {
+            let prev_no_narrow = std::mem::replace(&mut self.no_narrow, false);
+            let base_read = self.expr(inner_obj_expr);
+            self.no_narrow = prev_no_narrow;
+            let (base_rv, base_ty, base_repr) = base_read?;
+            if *base_ty.inner() == Ty::Never {
+                return Ok(Some((
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Never,
+                    Repr::F64,
+                )));
+            }
+            let base_o = self.materialise(base_rv, base_ty.clone(), base_repr);
+            let base_o = if let Some(idx) = inner_index_expr {
+                let impure = self.rest_impure(std::iter::once(Some(idx)));
+                let base_o = self.snapshot(base_o, &base_ty, base_repr, impure);
+                let (krv, kt, kr) = self.expr(idx)?;
+                let _ = self.materialise(krv, kt, kr);
+                base_o
+            } else {
+                base_o
+            };
+            self.member_on_as(
+                (base_o, base_ty, base_repr),
+                inner_prop.as_ref(),
+                declared_ty.clone(),
+                Repr::F64,
+                Some(inner_node),
+                inner_span,
+            )?
+        };
+        if *union_ty.inner() == Ty::Never {
+            return Ok(Some((
+                RValue::Use(Operand::Const(Const::Undef)),
+                Ty::Never,
+                Repr::F64,
+            )));
+        }
+        let union_o = self.materialise(union_rv, union_ty.clone(), union_repr);
+        let union_o = if let Some(idx) = index_expr {
+            let impure = self.rest_impure(std::iter::once(Some(idx)));
+            let union_o = self.snapshot(union_o, &union_ty, union_repr, impure);
+            let (krv, kt, kr) = self.expr(idx)?;
+            let _ = self.materialise(krv, kt, kr);
+            union_o
+        } else {
+            union_o
+        };
+        let union_o = if union_ty.is_opt() {
+            let nullish = self.is_nullish(union_o.clone(), &union_ty);
+            let (bad, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: nullish, then: bad, else_: ok });
+            self.start(bad);
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let (urv, ut, ur) = self.convert(
+                RValue::Use(union_o),
+                union_ty,
+                union_repr,
+                &Ty::Union(u),
+                Repr::F64,
+            );
+            self.materialise(urv, ut, ur)
+        } else {
+            union_o
+        };
+        if prop == info.tag {
+            return self
+                .member_on_as(
+                    (union_o, Ty::Union(u), Repr::F64),
+                    prop,
+                    want_ty.clone(),
+                    wr,
+                    Some(node),
+                    span,
+                )
+                .map(Some);
+        }
+        let rv = self.union_field_narrowed(&union_o, u, prop, (want_ty, wr), &narrowed_ty, span)?;
+        Ok(Some((rv, want_ty.clone(), wr)))
     }
 
     /// A class's own name and its constructor's length, where the class is
@@ -3484,6 +3999,16 @@ impl<'a> Builder<'a> {
                 Some(&m.expression),
                 &want,
                 wr,
+            )? {
+                return Ok(read);
+            }
+            if let Some(read) = self.member_through_narrowed_union_prop(
+                object,
+                &prop,
+                Some(&m.expression),
+                m.node_id(),
+                (&want, wr),
+                m.span,
             )? {
                 return Ok(read);
             }

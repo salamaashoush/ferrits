@@ -1712,19 +1712,31 @@ impl<'a> Infer<'a> {
             {
                 return Some(Ty::Unknown);
             }
+            let span = reference.span();
+            // A nominal narrowing (`x is MyClass`, `x instanceof MyClass`, or a
+            // discriminated union) answers that nominal type directly; running
+            // `narrow_unknown` first would degrade it to a `{}` / `Described` sum.
+            let lowered = self.lower_narrowed(span, n);
+            if let Ok((t, _)) = &lowered
+                && matches!(t.inner(), Ty::Class(_) | Ty::Union(_))
+            {
+                if matches!(t.inner(), Ty::Union(_)) {
+                    self.order_reads.borrow_mut().insert(t.clone());
+                }
+                return Some(t.clone());
+            }
             if let Some(t) = self.narrow_unknown(file, node) {
                 return Some(t);
             }
             // A test naming a type of its own, `instanceof Error`, answers
             // that type and none of the box's shapes; it is what the value is
             // unboxed to.
-            let span = reference.span();
-            return Some(match self.lower_narrowed(span, n) {
+            return Some(match lowered {
                 Ok((t, _)) if !matches!(t.inner(), Ty::Sum(_) | Ty::Error | Ty::Any | Ty::Unknown) => {
                     // A guard's narrowing is the read `x as T` makes, so the
                     // layout it builds keeps what the document had past its
                     // type, as that read's does.
-                    if matches!(t.inner(), Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_)) {
+                    if matches!(t.inner(), Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_)) {
                         self.order_reads.borrow_mut().insert(t.clone());
                     }
                     t

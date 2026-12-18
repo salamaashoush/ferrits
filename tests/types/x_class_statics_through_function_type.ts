@@ -1,8 +1,6 @@
-// tsllvm-refuses: reading a class's statics through a function type is not built yet
-// A class value where a construct signature with properties is wanted. The
-// statics are the class's own variables and the closure carries none of them,
-// so `c.count` read `undefined` where node reads 3: a wrong answer, refused
-// until a class value carries its statics.
+// A class value where a construct signature with properties is wanted.
+// Coercing the class constructor copies its static fields onto the function
+// value so `c.count` reads 3, matching node.
 interface Ctor {
   new (): object;
   count?: number;

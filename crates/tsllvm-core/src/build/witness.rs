@@ -2902,6 +2902,78 @@ impl<'a> Builder<'a> {
         Ok(body)
     }
 
+    /// Bind a static method that reads `this` to its class constructor value
+    /// via a 1-capture closure, so structural/witness reads succeed without
+    /// hitting `static_arm_get`'s detached-method refusal.
+    fn bound_static_method(
+        &mut self,
+        of: &super::statics::Statics,
+        key: &str,
+        member: &str,
+        msig: &crate::infer::FnSig,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(this_ty) = msig.receiver.clone() else {
+            return Ok(self.fn_as_value(key, msig));
+        };
+        let Some(this_op) = self.static_this(of, msig, self.span)? else {
+            return Ok(self.fn_as_value(key, msig));
+        };
+        let func = format!("{}.static_bound", msig.ll_name.trim_start_matches('@'));
+        let env_key = format!("\0static:{func}");
+        let env_shape = *self.bound_envs.entry(env_key).or_insert_with(|| {
+            let i = self.envs.len() as u32;
+            self.envs.push(vec![crate::mir::EnvSlot {
+                ll: this_ty.ll_held(Repr::F64),
+                ty: this_ty.clone(),
+                cell: false,
+            }]);
+            i
+        });
+        let mut signature = msig.as_value();
+        signature.this_param = None;
+        let kind = Self::fn_kind(msig.is_async, msig.is_generator);
+        self.record_fn_meta(&func, member, msig.min_args as u32, kind, None);
+        if self.bound_thunks.insert(func.clone()) {
+            let saved = self.swap_out();
+            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+            let (env, taken, count) =
+                self.start_adapter_body(&func, &signature, Ty::Undef, Some(env_shape));
+            let bound_this = self.into_temp(
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: 0,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+                this_ty,
+                Repr::F64,
+            );
+            let input = AdapterInput { sig: &signature, taken: &taken, count };
+            let mut args = vec![bound_this];
+            args.extend(self.adapter_arguments(&input, &signature, &msig.param_repr));
+            if msig.takes_argc() {
+                args.push(Operand::Copy(Place::Local(count)));
+            }
+            let (ret, repr) = if msig.is_async || msig.is_generator {
+                (msig.call_result(), Repr::F64)
+            } else {
+                (msig.ret.clone(), msig.ret_repr)
+            };
+            let rv = self.call_with(Callee::Static(msig.ll_name.clone()), args, ret.clone(), repr);
+            let built = self.finish_adapter_body(rv, ret, repr, &signature.ret);
+            self.unwind_entry = saved_unwind_entry;
+            self.swap_in(saved);
+            self.extra.push(built);
+        }
+        let closure = RValue::Closure {
+            func,
+            env: vec![this_op],
+            env_shape,
+            kind: ClosureKind::Fresh,
+            function_kind: crate::ty::FunctionKind::NonConstructor,
+        };
+        Ok((closure, Ty::Fn(Arc::new(signature)), Repr::F64))
+    }
+
     /// One data member read off a value of a known layout: a field of a
     /// layout or a class, a class getter, or a callable's property.
     pub(in crate::build) fn member_value(&mut self, recv: Operand, receiver: &Ty, member: &str, held: &Ty) -> R<(RValue, Ty, Repr)> {
@@ -2938,9 +3010,89 @@ impl<'a> Builder<'a> {
             && let Some(class) = crate::infer::class_constructed(sig)
             && self.a.static_member(&class, member).is_some()
         {
-            let of = super::statics::Statics::Value(recv.clone(), class);
-            if let Some((rv, ty, repr)) = self.static_get(&of, member, Some((held.clone(), Repr::F64)), self.span)? {
-                return Ok(self.convert(rv, ty, repr, held, Repr::F64));
+            let arms = self.a.static_arms(&class, member, false, false);
+            if !arms.is_empty() {
+                let of = super::statics::Statics::Value(recv.clone(), class);
+                let needs_special = arms.iter().any(|arm| match &arm.target {
+                    crate::infer::StaticTarget::Method(key) => {
+                        self.a.fns.get(key).is_none_or(|msig| msig.receiver.is_some())
+                    }
+                    crate::infer::StaticTarget::Setter(_) => true,
+                    _ => false,
+                });
+                if !needs_special {
+                    if let Some((rv, ty, repr)) =
+                        self.static_get(&of, member, Some((held.clone(), Repr::F64)), self.span)?
+                    {
+                        return Ok(self.convert(rv, ty, repr, held, Repr::F64));
+                    }
+                } else if arms.len() == 1 {
+                    match &arms[0].target {
+                        crate::infer::StaticTarget::Method(key) => {
+                            if let Some(msig) = self.a.fns.get(key).cloned() {
+                                let (rv, ty, repr) = self.bound_static_method(&of, key, member, &msig)?;
+                                return Ok(self.convert(rv, ty, repr, held, Repr::F64));
+                            }
+                            // Generic static method with no monomorphic body: fall
+                            // through to `function_property_read`.
+                        }
+                        crate::infer::StaticTarget::Setter(_) => {
+                            if !held.nullish().is_some_and(|n| n.undef) && !matches!(held, Ty::Unknown | Ty::Any) {
+                                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                                self.emit(StmtKind::Eval(refuse));
+                                self.terminate(Term::Unreachable);
+                                let after = self.fresh();
+                                self.start(after);
+                                return Ok((RValue::Use(zero_of(held, Repr::F64)), held.clone(), Repr::F64));
+                            }
+                            return Ok(self.convert(
+                                RValue::Use(Operand::Const(Const::Undef)),
+                                Ty::Undef,
+                                Repr::F64,
+                                held,
+                                Repr::F64,
+                            ));
+                        }
+                        _ => {
+                            let (rv, ty, repr) = self.static_arm_get(&of, &arms[0], self.span)?;
+                            return Ok(self.convert(rv, ty, repr, held, Repr::F64));
+                        }
+                    }
+                } else {
+                    let out = self.temp(held.clone(), Repr::F64);
+                    let keyed: Vec<(Vec<String>, crate::infer::StaticArm)> =
+                        arms.into_iter().map(|arm| (arm.classes.clone(), arm)).collect();
+                    let span = self.span;
+                    self.class_arms(&recv, &keyed, |b, arm| {
+                        let (rv, ty, repr) = match &arm.target {
+                            crate::infer::StaticTarget::Method(key) => {
+                                if let Some(msig) = b.a.fns.get(key).cloned() {
+                                    if msig.receiver.is_some() {
+                                        b.bound_static_method(&of, key, member, &msig)?
+                                    } else {
+                                        b.fn_as_value(key, &msig)
+                                    }
+                                } else {
+                                    b.function_property_read_inner(
+                                        recv.clone(),
+                                        member,
+                                        held,
+                                        Repr::F64,
+                                        true,
+                                    )?
+                                }
+                            }
+                            crate::infer::StaticTarget::Setter(_) => {
+                                (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+                            }
+                            _ => b.static_arm_get(&of, arm, span)?,
+                        };
+                        let (rv, _, _) = b.convert(rv, ty, repr, held, Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                        Ok(())
+                    })?;
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), held.clone(), Repr::F64));
+                }
             }
         }
         if let Some((rv, t)) = self.function_meta(recv.clone(), receiver, member) {

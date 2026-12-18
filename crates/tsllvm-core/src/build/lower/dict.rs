@@ -765,10 +765,39 @@ impl<'a> Builder<'a> {
             // turns out to have: a record's entries, and those of an
             // object of some layout the program boxes, written directly
             // into `d` without allocating a throwaway `TsMap`.
-            Ty::Unknown | Ty::Sum(_) if matches!(vty, Ty::Unknown | Ty::Any) => {
+            Ty::Unknown | Ty::Any | Ty::Sum(_) if matches!(vty, Ty::Unknown | Ty::Any) => {
                 let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), sr, &Ty::Unknown, Repr::F64);
                 let value = self.materialise(rv, t, r);
                 self.spread_unknown_into(d, &value);
+            }
+            // Spreading `unknown` / `any` into a typed record (`Record<string, V>`)
+            // gathers any runtime entries via `spread_unknown_into` and converts each
+            // entry into `V` via `record_into`, skipping null/undefined.
+            Ty::Unknown | Ty::Any => {
+                let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), sr, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, t, r);
+                let is_undef = self.into_temp(
+                    RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let is_null = self.into_temp(
+                    RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(Const::Null)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let is_nil = self.into_temp(RValue::Binary(BinOp::BitOr, is_undef, is_null), Ty::Bool, Repr::Int);
+                let spread_b = self.fresh();
+                let done_b = self.fresh();
+                self.terminate(Term::If { cond: is_nil, then: done_b, else_: spread_b });
+                self.start(spread_b);
+                let tmp_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                let tmp_rv = self.dict_new(&Ty::Unknown, tmp_ty.clone());
+                let tmp = self.into_temp(tmp_rv, tmp_ty, Repr::F64);
+                self.spread_unknown_into(&tmp, &value);
+                self.record_into(d, vty, &tmp, &Ty::Unknown)?;
+                self.terminate(Term::Goto(done_b));
+                self.start(done_b);
             }
             _ => {
                 return err(

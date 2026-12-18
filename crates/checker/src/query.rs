@@ -321,6 +321,7 @@ impl Checker<'_> {
     /// `{ [key: string]: value }`.
     pub fn string_record_of(&mut self, value: TypeId) -> TypeId {
         let t = self.create_anonymous_type(None, None);
+        self.types[t.0 as usize].object_flags |= crate::types::ObjectFlags::OBJECT_REST_TYPE;
         let index_infos = vec![crate::types::IndexInfo { key: self.string, value, readonly: false, declaration: None }];
         self.resolved.insert(t, Rc::new(crate::types::Resolved { index_infos, ..Default::default() }));
         t

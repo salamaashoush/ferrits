@@ -612,6 +612,7 @@ impl<'a> Builder<'a> {
                 Some(fb) => self.lambda(f.node_id(), &f.params, LamBody::Block(fb), f.span),
                 None => err(self.file, f.span, "a function expression needs a body"),
             },
+            Expression::ImportMeta(_) => self.import_meta(e.span(), e.node_id()),
             Expression::ImportExpression(i) => {
                 let ty = self.node_ty(e.node_id());
                 let Ty::Promise(held) = &ty else {
@@ -682,9 +683,9 @@ impl<'a> Builder<'a> {
             return Ok(read);
         }
         if matches!(want, Ty::Unknown | Ty::Any)
-            && let Some(read) = self.asserted_member_whole(e)?
+            && let Some((rv, ty, repr)) = self.asserted_member_whole(e)?
         {
-            return Ok(read);
+            return Ok(self.convert(rv, ty, repr, want, wr));
         }
         // A replacer's answer, which is what this expression is where the flag
         // is up. The flag reaches the arms of a `?:` and what a literal holds,
@@ -709,16 +710,99 @@ impl<'a> Builder<'a> {
         Ok(self.convert(rv, ty, repr, want, wr))
     }
 
+    /// Evaluate an expression whose value is only tested for truthiness.
+    ///
+    /// Reading a member off an asserted view (`(u as Reference<S>)[k]`) as the
+    /// operand of `!x` or `x ? a : b` probes whether the property is truthy
+    /// without narrowing it to the asserted field type first, so an absent or
+    /// mismatched property evaluates to falsy instead of trapping.
+    pub(in crate::build) fn expr_for_truthy(
+        &mut self,
+        e: &'a Expression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let Some(read) = self.asserted_member_whole(e)? {
+            return Ok(read);
+        }
+        self.expr(e)
+    }
+
+    /// Lower standalone `import.meta` as its `{ url, dirname, filename }` shape,
+    /// matching `import.meta.<prop>` in `build/member.rs`.
+    fn import_meta(&mut self, span: Span, node: NodeId) -> R<(RValue, Ty, Repr)> {
+        let ty = self.node_ty(node);
+        let repr = self.node_repr(node);
+        let (Ty::Shape(shape_idx) | Ty::Iface(shape_idx)) = *ty.inner() else {
+            return err(self.file, span, "`import.meta` was not typed as an object shape");
+        };
+        let ordered = self.a.shapes[shape_idx as usize].ordered;
+        let shape_fields = self.a.shapes[shape_idx as usize].fields.clone();
+        let entry_path = (self.file == self.graph.entry).then(|| {
+            let path = self.rt_call("ts_exec_path", vec![], Ty::Str, Repr::F64);
+            self.into_temp(path, Ty::Str, Repr::F64)
+        });
+        let mut fields = Vec::with_capacity(shape_fields.len());
+        let mut present = crate::mir::Presence::default();
+        let mut steps = Vec::new();
+        for (fi, field) in shape_fields.iter().enumerate() {
+            let value = match field.name.as_str() {
+                "filename" | "dirname" | "url" => {
+                    let rv = if let Some(path) = &entry_path {
+                        match field.name.as_str() {
+                            "filename" => RValue::Use(path.clone()),
+                            "dirname" => {
+                                self.rt_call("ts_path_dirname", vec![path.clone()], Ty::Str, Repr::F64)
+                            }
+                            _ => {
+                                let url = self.rt_call(
+                                    "ts_path_to_file_url",
+                                    vec![path.clone()],
+                                    Ty::Url,
+                                    Repr::F64,
+                                );
+                                let url = self.into_temp(url, Ty::Url, Repr::F64);
+                                self.rt_call("ts_url_href", vec![url], Ty::Str, Repr::F64)
+                            }
+                        }
+                    } else {
+                        let text = self.graph.unit(self.file).meta(&field.name).unwrap_or_default();
+                        let i = self.intern(&text);
+                        RValue::Use(Operand::Const(Const::Str(i)))
+                    };
+                    let (cv, ct, cr) = self.convert(rv, Ty::Str, Repr::F64, &field.ty, field.repr);
+                    present.set(fi);
+                    if ordered {
+                        steps.push(crate::mir::LogStep::Key(fi as u32));
+                    }
+                    self.materialise(cv, ct, cr)
+                }
+                _ => zero_of(&field.ty, field.repr),
+            };
+            fields.push(value);
+        }
+        if ordered {
+            present.log = Some(steps);
+        }
+        let built = RValue::Object {
+            shape: shape_idx,
+            fields,
+            present,
+            spread: Vec::new(),
+            on_stack: false,
+        };
+        Ok(self.convert(built, Ty::Shape(shape_idx), Repr::F64, &ty, repr))
+    }
+
     /// A member of a view an assertion made, read where an `unknown` is
-    /// wanted: what the object holds under the name, whatever that is.
+    /// wanted or where only its truthiness is tested: what the object holds
+    /// under the name, whatever that is.
     ///
     /// `doc as Manifest` names what a program expects the object to hold and
     /// proves nothing, which is why the code that follows one reads a
-    /// member into an `unknown` and asks what it got. Read at the member's
-    /// declared type first, a value that is not that type would stop before
-    /// the program could ask, where node hands it over. So this read is the
-    /// object's own, and the check the assertion owes is made by whatever
-    /// reads the member at its type.
+    /// member into an `unknown` (or tests `!!(u as Reference<S>)[k]`) and asks
+    /// what it got. Read at the member's declared type first, a value that is
+    /// not that type would stop before the program could ask, where node hands
+    /// it over. So this read is the object's own, and the check the assertion
+    /// owes is made by whatever reads the member at its type.
     fn asserted_member_whole(&mut self, e: &'a Expression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
         let asserted = |b: &Self, object: &Expression<'a>| match b.node_ty_opt(object.node_id()) {
             Some(Ty::Iface(view)) if b.a.asserted_views.iter().any(|(_, made)| *made == view) => Some(view),
@@ -726,17 +810,46 @@ impl<'a> Builder<'a> {
         };
         match e.without_parentheses() {
             Expression::StaticMemberExpression(m) if !m.optional => {
+                let object = self.property_receiver(&m.object, m.node_id());
+                if let Some(raw) =
+                    self.member_through_shape_assertion_raw(object, m.property.name.as_str(), None)?
+                {
+                    return Ok(Some((raw.rv, raw.ty, raw.repr)));
+                }
                 let Some(view) = asserted(self, &m.object) else { return Ok(None) };
                 let (rv, ty, repr) = self.expr(&m.object)?;
                 let receiver = self.materialise(rv, ty, repr);
                 Ok(Some(self.view_property_get(receiver, view, m.property.name.as_str())))
             }
             Expression::ComputedMemberExpression(m) if !m.optional => {
+                let object = self.property_receiver(&m.object, m.node_id());
+                let prop = match self.a.index_plan(self.scope, m.expression.node_id()) {
+                    Some(crate::infer::IndexKey::Named(key)) => Some(key.clone()),
+                    _ => None,
+                };
+                if let Some(prop) = prop
+                    && let Some(raw) =
+                        self.member_through_shape_assertion_raw(object, &prop, Some(&m.expression))?
+                {
+                    return Ok(Some((raw.rv, raw.ty, raw.repr)));
+                }
                 let Some(view) = asserted(self, &m.object) else { return Ok(None) };
+                if self.node_ty_opt(m.expression.node_id()).is_some_and(|t| {
+                    matches!(t.inner(), Ty::Symbol | Ty::UniqueSym(_))
+                }) {
+                    return Ok(None);
+                }
                 let (rv, ty, repr) = self.expr(&m.object)?;
                 let receiver = self.materialise(rv, ty, repr);
-                let (rv, ty, repr) = self.expr_as(&m.expression, &Ty::Str, Repr::F64)?;
-                let key = self.materialise(rv, ty, repr);
+                let impure = self.rest_impure(std::iter::once(Some(&m.expression)));
+                let receiver = self.snapshot(receiver, &Ty::Iface(view), Repr::F64, impure);
+                let (rv, kt, kr) = self.expr(&m.expression)?;
+                let key = self.materialise(rv, kt.clone(), kr);
+                let key = if kt.is_str() && !kt.is_opt() {
+                    key
+                } else {
+                    self.to_string_op(key, &kt, kr, m.expression.span())?
+                };
                 Ok(Some((self.view_index_get(receiver, view, key), Ty::Unknown, Repr::F64)))
             }
             _ => Ok(None),
@@ -774,6 +887,27 @@ impl<'a> Builder<'a> {
         {
             return (rv, ty, repr);
         }
+        // A literal `undefined as any` / `null as any` flowing into a typed
+        // slot (e.g. `arr[i] = undefined as any`, `let k: K = undefined as any`,
+        // `{ field: undefined as any }`) carries a constant sentinel rather
+        // than a dynamic `unknown` value. Normalize it before `tagged_converter`
+        // intercepts `(Ty::Unknown, want)` so it lands directly in the
+        // `Ty::Undef | Ty::Null` handling in `convert_body` instead of a doomed
+        // runtime unbox trap (e.g. `ts.unbox.view(0)`). Dynamic `unknown`
+        // values remain fully checked.
+        let ty = match (&ty, &rv) {
+            (Ty::Unknown, RValue::Use(Operand::Const(Const::Undef)))
+                if !matches!(want, Ty::Unknown | Ty::Any) =>
+            {
+                Ty::Undef
+            }
+            (Ty::Unknown, RValue::Use(Operand::Const(Const::Null)))
+                if !matches!(want, Ty::Unknown | Ty::Any) =>
+            {
+                Ty::Null
+            }
+            _ => ty,
+        };
         // Out of a `T | Promise<T>` cell into the pointer an awaitable is,
         // which says itself which of the two it is.
         if let (Ty::Sum(_), Ty::Awaitable(_)) = (&ty, want) {
@@ -1102,6 +1236,12 @@ impl<'a> Builder<'a> {
             matches!(t, Ty::Sum(_)) && a.tagged_members(t).is_some_and(|members| members.contains(&Ty::Described))
         };
         if let Ty::Iface(shape) = ty.inner()
+            && !(matches!(want.inner(), Ty::Gen(..))
+                && (self.a.iterator_of(&ty).is_some()
+                    || self.a.shapes[*shape as usize].field("next").is_some()))
+            && !(matches!(want.inner(), Ty::AsyncGen(_))
+                && (self.a.async_iterator_of(&ty).is_some()
+                    || self.a.shapes[*shape as usize].field("next").is_some()))
             && (*want.inner() == Ty::Unknown
                 || (cell(self.a, want.inner())
                     && matches!(
@@ -1329,17 +1469,192 @@ impl<'a> Builder<'a> {
         // would cost the value its identity: `removeEventListener` compares
         // the function it is given with the one `add` was, and a second
         // adapter over one listener is not the first.
-        if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want)
-            && !crate::ty::fn_abi_same(src, dst, self.a.target)
-        {
-            let (src, dst) = ((**src).clone(), (**dst).clone());
-            let is_sum_rest = |f: &crate::ty::FnTy| {
-                f.rest && matches!(f.params.last().map(Ty::inner), Some(Ty::Sum(_)))
-            };
-            if is_sum_rest(&src) || is_sum_rest(&dst) {
-                return self.fn_sum_rest_adapter(rv, src, dst, want, wr);
+        if let (Ty::Fn(src), Ty::Fn(dst)) = (&ty, want) {
+            let attach_statics = crate::infer::class_constructed(src)
+                .filter(|_| dst.properties.is_some() && crate::infer::class_constructed(dst).is_none());
+            let abi_differs = !crate::ty::fn_abi_same(src, dst, self.a.target);
+            if abi_differs || attach_statics.is_some() {
+                let (src_fn, dst_fn) = ((**src).clone(), (**dst).clone());
+                let is_sum_rest = |f: &crate::ty::FnTy| {
+                    f.rest && matches!(f.params.last().map(Ty::inner), Some(Ty::Sum(_)))
+                };
+                if let Some(class) = attach_statics {
+                    let orig_ctor = self.materialise(rv, ty.clone(), repr);
+                    let (out_rv, out_ty, out_repr) = if abi_differs {
+                        if is_sum_rest(&src_fn) || is_sum_rest(&dst_fn) {
+                            self.fn_sum_rest_adapter(
+                                RValue::Use(orig_ctor.clone()),
+                                src_fn,
+                                dst_fn.clone(),
+                                want,
+                                wr,
+                            )
+                        } else {
+                            self.fn_adapter(
+                                RValue::Use(orig_ctor.clone()),
+                                src_fn,
+                                dst_fn.clone(),
+                                want,
+                                wr,
+                            )
+                        }
+                    } else {
+                        (RValue::Use(orig_ctor.clone()), want.clone(), wr)
+                    };
+                    let out_fn = self.materialise(out_rv, out_ty.clone(), out_repr);
+                    let props = dst_fn
+                        .properties
+                        .expect("`attach_statics` checked `dst.properties.is_some()`");
+                    let fields: Vec<(String, bool)> = self.a.shapes[props as usize]
+                        .fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.optional))
+                        .collect();
+                    let of = super::statics::Statics::Value(orig_ctor.clone(), class.clone());
+                    for (name, optional) in fields {
+                        let arms = self.a.static_arms(&class, &name, false, false);
+                        if arms.is_empty() {
+                            continue;
+                        }
+                        let has_unreadable = arms.iter().any(|arm| match &arm.target {
+                            crate::infer::StaticTarget::Method(key) => {
+                                self.a.fns.get(key).is_none_or(|msig| msig.receiver.is_some())
+                            }
+                            crate::infer::StaticTarget::Setter(_) => true,
+                            _ => false,
+                        });
+                        if has_unreadable {
+                            // Generic, setter-only, or `this`-reading static methods cannot be
+                            // read through `static_get`. For a single-arm required `this`-reading
+                            // static method, bind `orig_ctor` as `this` in a small closure; skip
+                            // optional or otherwise unbindable ones cleanly rather than aborting.
+                            if !optional
+                                && let [arm] = arms.as_slice()
+                                && let crate::infer::StaticTarget::Method(key) = &arm.target
+                                && let Some(msig) = self.a.fns.get(key).cloned()
+                                && let Some(recv_ty) = msig.receiver.clone()
+                                && !self.a.native_fns.contains_key(&msig.ll_name)
+                                && !self.a.unbuilt_classes.contains(&class)
+                                && key
+                                    .split_once(".static.")
+                                    .is_none_or(|(owner, _)| !self.a.unbuilt_classes.contains(owner))
+                            {
+                                let (recv_rv, recv_t, recv_r) = self.convert(
+                                    RValue::Use(orig_ctor.clone()),
+                                    ty.clone(),
+                                    repr,
+                                    &recv_ty,
+                                    Repr::F64,
+                                );
+                                let bound_this = self.materialise(recv_rv, recv_t, recv_r);
+                                let ll = recv_ty.ll_repr(Repr::F64);
+                                let env_shape = if let Some(i) = self.envs.iter().position(|s| {
+                                    s.len() == 1 && !s[0].cell && s[0].ll == ll && s[0].ty == recv_ty
+                                }) {
+                                    i as u32
+                                } else {
+                                    let i = self.envs.len() as u32;
+                                    self.envs.push(vec![crate::mir::EnvSlot {
+                                        ll,
+                                        ty: recv_ty.clone(),
+                                        cell: false,
+                                    }]);
+                                    i
+                                };
+                                let mut bound_sig = msig.as_value();
+                                bound_sig.this_param = None;
+                                let symbol = format!("ts.{key}.bound_static.{env_shape}");
+                                if self.lifted.insert(symbol.clone()) {
+                                    let saved = self.swap_out();
+                                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                                    let (env, taken, count) = self.start_adapter_body(
+                                        &symbol,
+                                        &bound_sig,
+                                        Ty::Undef,
+                                        Some(env_shape),
+                                    );
+                                    let this_op = self.into_temp(
+                                        RValue::Load(Place::Field {
+                                            base: env,
+                                            index: 0,
+                                            owner: FieldOwner::Env(env_shape),
+                                        }),
+                                        recv_ty.clone(),
+                                        Repr::F64,
+                                    );
+                                    let input = super::lambda::AdapterInput {
+                                        sig: &bound_sig,
+                                        taken: &taken,
+                                        count,
+                                    };
+                                    let mut args = vec![this_op];
+                                    args.extend(self.adapter_arguments(
+                                        &input,
+                                        &bound_sig,
+                                        &msig.param_repr,
+                                    ));
+                                    if msig.takes_argc() {
+                                        args.push(Operand::Copy(Place::Local(count)));
+                                    }
+                                    let (ret_ty, ret_repr) = if msig.is_async || msig.is_generator {
+                                        (msig.call_result(), Repr::F64)
+                                    } else {
+                                        (msig.ret.clone(), msig.ret_repr)
+                                    };
+                                    let call_rv = self.call_with(
+                                        Callee::Static(msig.ll_name.clone()),
+                                        args,
+                                        ret_ty.clone(),
+                                        ret_repr,
+                                    );
+                                    let built = self.finish_adapter_body(
+                                        call_rv,
+                                        ret_ty,
+                                        ret_repr,
+                                        &bound_sig.ret,
+                                    );
+                                    self.unwind_entry = saved_unwind_entry;
+                                    self.swap_in(saved);
+                                    self.extra.push(built);
+                                }
+                                let closure_rv = RValue::Closure {
+                                    func: symbol,
+                                    env: vec![bound_this],
+                                    env_shape,
+                                    kind: ClosureKind::Fresh,
+                                    function_kind: crate::ty::FunctionKind::NonConstructor,
+                                };
+                                self.function_property_set(
+                                    out_fn.clone(),
+                                    &name,
+                                    closure_rv,
+                                    Ty::Fn(Arc::new(bound_sig)),
+                                    Repr::F64,
+                                );
+                            }
+                            continue;
+                        }
+                        match self.static_get(&of, &name, Some((Ty::Unknown, Repr::F64)), self.span) {
+                            Ok(Some((val_rv, val_ty, val_repr))) => {
+                                self.function_property_set(
+                                    out_fn.clone(),
+                                    &name,
+                                    val_rv,
+                                    val_ty,
+                                    val_repr,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => self.record(e),
+                        }
+                    }
+                    return (RValue::Use(out_fn), out_ty, out_repr);
+                }
+                if is_sum_rest(&src_fn) || is_sum_rest(&dst_fn) {
+                    return self.fn_sum_rest_adapter(rv, src_fn, dst_fn, want, wr);
+                }
+                return self.fn_adapter(rv, src_fn, dst_fn, want, wr);
             }
-            return self.fn_adapter(rv, src, dst, want, wr);
         }
         if let (Ty::Tuple(from), Ty::Tuple(to)) = (&ty, want)
             && from.as_slice() != to.as_slice()
@@ -2228,6 +2543,45 @@ impl<'a> Builder<'a> {
                                 }
                             };
                         }
+                        // Defense-in-depth: if a `Ty::Fn` pointer is ever null
+                        // at runtime (e.g. an uninitialized optional/dynamic
+                        // closure field), produce `undefined` (`Const::Undef`)
+                        // instead of allocating a `{ desc_id: Ty::Fn, payload: NULL }`
+                        // box that would crash `ts_function_property_query(NULL)`.
+                        if matches!(ty.inner(), Ty::Fn(_)) {
+                            let out = self.temp(want.clone(), wr);
+                            let is_null = self.into_temp(
+                                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let (absent_bb, box_bb, join_bb) =
+                                (self.fresh(), self.fresh(), self.fresh());
+                            self.terminate(Term::If {
+                                cond: is_null,
+                                then: absent_bb,
+                                else_: box_bb,
+                            });
+                            self.start(absent_bb);
+                            self.emit(StmtKind::Assign(
+                                Place::Local(out),
+                                RValue::Use(Operand::Const(Const::Undef)),
+                            ));
+                            self.terminate(Term::Goto(join_bb));
+                            self.start(box_bb);
+                            let desc = Some(ty.inner().clone());
+                            self.emit(StmtKind::Assign(
+                                Place::Local(out),
+                                RValue::SumNew { tag, slot, value: o, desc, on_stack: false },
+                            ));
+                            self.terminate(Term::Goto(join_bb));
+                            self.start(join_bb);
+                            return (
+                                RValue::Use(Operand::Copy(Place::Local(out))),
+                                want.clone(),
+                                wr,
+                            );
+                        }
                         let desc = Some(ty.inner().clone());
                         return (RValue::SumNew { tag, slot, value: o, desc, on_stack: false }, want.clone(), wr);
                     }
@@ -2554,6 +2908,38 @@ impl<'a> Builder<'a> {
                 }
                 let got = self.tagged_member_read(&g, want.inner(), o, wr);
                 return (RValue::Use(got), want.clone(), wr);
+            }
+            // A sum carrying multiple distinct function variants (e.g. dual
+            // APIs like `Effect.provideService` returning `Effect | FnA | FnB`)
+            // narrowed to a single `Fn`: switch on the sum tag and convert
+            // every `Fn` variant instead of picking only the first one.
+            if matches!((&g, want.inner()), (Ty::Sum(_), Ty::Fn(_)))
+                && !ty.is_opt()
+                && !want.is_opt()
+                && self
+                    .a
+                    .tagged_members(&g)
+                    .is_some_and(|ms| ms.iter().filter(|m| matches!(m, Ty::Fn(_))).count() >= 2)
+            {
+                let o = self.materialise(rv, ty, repr);
+                let target = want.clone();
+                let span = self.span;
+                let read = self.dispatch_members(o, &g, target.clone(), wr, span, |b, held, member| {
+                    if matches!(member, Ty::Fn(_)) {
+                        Ok(b.convert(RValue::Use(held), member, Repr::F64, &target, wr))
+                    } else {
+                        let fail = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(fail));
+                        b.terminate(Term::Unreachable);
+                        let after = b.fresh();
+                        b.start(after);
+                        Ok((RValue::Use(zero_of(&target, wr)), target.clone(), wr))
+                    }
+                });
+                return read.unwrap_or_else(|e| {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                });
             }
             if let Some(m) = self
                 .tagged_member_for(&g, want.inner())
@@ -3048,6 +3434,119 @@ impl<'a> Builder<'a> {
             }
             (Ty::Dict(_), Ty::Indexed { object, .. }) => {
                 self.convert(rv, (**object).clone(), repr, want, wr)
+            }
+            (Ty::Dict(v), Ty::Fn(sig)) if matches!(**v, Ty::Unknown | Ty::Any) => {
+                let vty = (**v).clone();
+                let sig_props = sig.properties;
+                let ctor_class = crate::infer::class_constructed(sig);
+                let src = self.materialise(rv, ty.clone(), repr);
+                let made = self.dict_new(&vty, want.clone());
+                let d = self.into_temp(made, want.clone(), Repr::F64);
+                let names_ty = Ty::Array(Arc::new(Ty::Str));
+                let dyn_keys = self.rt_call(
+                    "ts_function_property_keys",
+                    vec![src.clone()],
+                    names_ty.clone(),
+                    Repr::F64,
+                );
+                let dyn_keys = self.into_temp(dyn_keys, names_ty, Repr::F64);
+                let base = dyn_keys.local().expect("a temporary is a local");
+                let _ = self.each_index(&dyn_keys, |b, index| {
+                    let key = b.into_temp(
+                        RValue::Load(Place::Index { base, index: Box::new(index) }),
+                        Ty::Str,
+                        Repr::F64,
+                    );
+                    let val = b.rt_call(
+                        "ts_function_property_get",
+                        vec![src.clone(), key.clone(), Operand::Const(Const::Int(1))],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    let val = b.into_temp(val, Ty::Unknown, Repr::F64);
+                    b.dict_set(d.clone(), key, val);
+                    Ok(())
+                });
+                if let Some(class) = ctor_class {
+                    let static_names: Vec<String> = self
+                        .a
+                        .classes
+                        .get(&class)
+                        .map(|info| {
+                            info.statics
+                                .iter()
+                                .filter(|f| !f.name.starts_with('#') && !f.name.starts_with("@@"))
+                                .map(|f| f.name.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let of = super::statics::Statics::Value(src.clone(), class);
+                    for name in static_names {
+                        match self.static_get(&of, &name, Some((Ty::Unknown, Repr::F64)), self.span) {
+                            Ok(Some((val_rv, val_ty, val_repr))) => {
+                                let (cv, ct, cr) =
+                                    self.convert(val_rv, val_ty, val_repr, &Ty::Unknown, Repr::F64);
+                                let val = self.materialise(cv, ct, cr);
+                                let key = Operand::Const(Const::Str(self.intern(&name)));
+                                self.dict_set(d.clone(), key, val);
+                            }
+                            Ok(None) => {}
+                            Err(e) => self.record(e),
+                        }
+                    }
+                }
+                if let Some(props) = sig_props {
+                    let field_names: Vec<String> = self.a.shapes[props as usize]
+                        .fields
+                        .iter()
+                        .filter(|f| !f.name.starts_with('#') && !f.name.starts_with("@@"))
+                        .map(|f| f.name.clone())
+                        .collect();
+                    for name in field_names {
+                        let key = Operand::Const(Const::Str(self.intern(&name)));
+                        let in_dict = self.rt_call(
+                            "ts_map_has_str",
+                            vec![d.clone(), key.clone()],
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let in_dict = self.into_temp(in_dict, Ty::Num, Repr::Int);
+                        let missing = self.into_temp(
+                            RValue::Binary(BinOp::Eq, in_dict, Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (check_fn, skip) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: missing, then: check_fn, else_: skip });
+                        self.start(check_fn);
+                        let has_prop = self.rt_call(
+                            "ts_function_property_query",
+                            vec![src.clone(), key.clone()],
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let has_prop = self.into_temp(has_prop, Ty::Num, Repr::Int);
+                        let present = self.into_temp(
+                            RValue::Binary(BinOp::Ne, has_prop, Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let copy_prop = self.fresh();
+                        self.terminate(Term::If { cond: present, then: copy_prop, else_: skip });
+                        self.start(copy_prop);
+                        let val = self.rt_call(
+                            "ts_function_property_get",
+                            vec![src.clone(), key.clone(), Operand::Const(Const::Int(1))],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let val = self.into_temp(val, Ty::Unknown, Repr::F64);
+                        self.dict_set(d.clone(), key, val);
+                        self.terminate(Term::Goto(skip));
+                        self.start(skip);
+                    }
+                }
+                (RValue::Use(d), want.clone(), Repr::F64)
             }
             (Ty::Dict(v), Ty::Iface(view)) => {
                 let vty = (**v).clone();
@@ -3637,6 +4136,17 @@ impl<'a> Builder<'a> {
                             || matches!(f.ty.inner(), Ty::Unknown | Ty::Any | Ty::Never)
                             || (matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_))
                                 && matches!(f.ty.inner(), Ty::Shape(_) | Ty::Iface(_)))
+                            || relation.asserted(&t, &f.ty).is_some()
+                            || matches!(
+                                (t.inner(), f.ty.inner()),
+                                (Ty::Array(fe), Ty::Array(te))
+                                    if relation.compatible(fe, te)
+                                        || relation.compatible(te, fe)
+                                        || relation.asserted(fe, te).is_some()
+                            )
+                            || ((matches!(t.inner(), Ty::Sum(_) | Ty::Union(_))
+                                || matches!(f.ty.inner(), Ty::Sum(_) | Ty::Union(_)))
+                                && relation.compatible(&f.ty, &t))
                     }
                     None => open_shape,
                 }
@@ -6829,6 +7339,25 @@ impl<'a> Builder<'a> {
             let u = self.materialise(urv, ut, ur);
             return self.checked_narrow(RValue::Use(u), Ty::Unknown, Repr::F64, want);
         }
+        // A sum carrying multiple distinct function variants (e.g. dual APIs
+        // like `Effect.provideService` returning `Effect | FnA | FnB`) narrowed
+        // to a single `Fn`: bypass single-tag `narrow_guard` so `convert`
+        // dispatches over all `Fn` arms and traps non-`Fn` arms with
+        // `ts_unknown_cast`.
+        if matches!((got.inner(), want.inner()), (Ty::Sum(_), Ty::Fn(_)))
+            && !self.guarded
+            && !got.is_opt()
+            && !want.is_opt()
+            && self.a.tagged_members(got.inner()).is_some_and(|ms| {
+                !crate::ty::shape_tagged(got.inner(), &ms)
+                    && ms.iter().filter(|m| matches!(m.inner(), Ty::Fn(_))).count() >= 2
+            })
+        {
+            self.guarded = true;
+            let out = self.convert(RValue::Use(v), got, r, want, Repr::F64);
+            self.guarded = false;
+            return Ok(out);
+        }
         // Narrowing one tagged sum to another (e.g. `Exit<unknown, unknown>` to
         // `Exit<A, SchemaError>`): dispatch member-by-member through
         // `read_asserted` rather than testing a single tag in `narrow_guard`.
@@ -6883,6 +7412,60 @@ impl<'a> Builder<'a> {
     ) -> Option<Operand> {
         if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Sum(_)) { return None; }
         let of = got.inner().clone();
+        if fn_match == FnMatch::Any
+            && matches!((&of, want.inner()), (Ty::Sum(_), Ty::Fn(_)))
+            && let Some(ms) = self.a.tagged_members(&of)
+            && !ms.contains(&Ty::Described)
+        {
+            let fn_tags: Vec<u8> = ms
+                .iter()
+                .filter(|m| matches!(m.inner(), Ty::Fn(_)))
+                .filter_map(|m| self.a.slot_of(&of, m).map(|(_, tag)| tag))
+                .collect();
+            if fn_tags.len() >= 2 {
+                let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+                let mut ok: Option<Operand> = None;
+                for tag in fn_tags {
+                    let eq = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Eq,
+                            seen.clone(),
+                            Operand::Const(Const::Int(i64::from(tag))),
+                        ),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    ok = Some(match ok {
+                        None => eq,
+                        Some(prev) => self.into_temp(
+                            RValue::Binary(BinOp::BitOr, prev, eq),
+                            Ty::Bool,
+                            Repr::Int,
+                        ),
+                    });
+                }
+                let mut ok = ok?;
+                if let Some(nullish) = want.nullish() {
+                    for (allowed, absent) in
+                        [(nullish.null, Const::Null), (nullish.undef, Const::Undef)]
+                    {
+                        if allowed {
+                            let missing = self.into_temp(
+                                RValue::Binary(BinOp::Eq, v.clone(), Operand::Const(absent)),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            ok = self.into_temp(
+                                RValue::Binary(BinOp::BitOr, ok, missing),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                        }
+                    }
+                }
+                return Some(ok);
+            }
+        }
         let member = self.tagged_member_for(&of, want.inner())?;
         let (_, tag) = self.a.slot_of(&of, &member)?;
         let seen = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
@@ -7726,16 +8309,84 @@ impl<'a> Builder<'a> {
             }
         };
 
-        let views = self.a.value_views.read().unwrap();
         let mut sources = std::collections::BTreeSet::from([ty.clone()]);
+        // A generator boxed into `unknown` may have been collected into
+        // `a.described` after `asserted_in` ran, or narrowed back without
+        // `asserted_in`. Include its yielded, returned, and sent types when
+        // they can flow into `ty`.
+        let mut described_sources: Vec<Ty> = Vec::new();
+        if kind == crate::infer::ValueProducer::Generator {
+            for boxed in self.a.described.iter().chain(self.fresh_descs.iter()) {
+                if let Ty::Gen(gy, gr, gs) = boxed {
+                    for from in [gy.as_ref(), gr.as_ref()] {
+                        if from != ty && !matches!(from, Ty::Never | Ty::Void) {
+                            described_sources.push(from.clone());
+                        }
+                    }
+                    if gs.as_ref() == ty
+                        || (matches!(gs.as_ref(), Ty::Unknown | Ty::Any)
+                            && matches!(ty, Ty::Unknown | Ty::Any))
+                    {
+                        described_sources.push(Ty::Unknown);
+                        described_sources.push(Ty::Any);
+                    }
+                }
+            }
+        }
+        if !described_sources.is_empty() {
+            let boxed = std::cell::RefCell::default();
+            let assuming = std::cell::RefCell::default();
+            let widened = std::cell::RefCell::default();
+            let viewed = std::cell::RefCell::default();
+            let js_erased = self.graph.unit(self.file).program.source_type.is_javascript();
+            let relation = crate::relation::TypeRelation {
+                a: self.a,
+                boxed: &boxed,
+                assuming: &assuming,
+                widened: &widened,
+                viewed: &viewed,
+                no_views: false,
+                type_level: true,
+                js_erased,
+            };
+            for from in described_sources {
+                if matches!(ty, Ty::Unknown | Ty::Any)
+                    || matches!(from, Ty::Unknown | Ty::Any)
+                    || relation.compatible(&from, ty)
+                    || relation.asserted(&from, ty).is_some()
+                {
+                    sources.insert(from);
+                }
+            }
+        }
+        let views = self.a.value_views.read().unwrap();
         loop {
             let before = sources.len();
             for (producer, from, to) in views.iter() {
-                if *producer == kind && sources.contains(to) { sources.insert(from.clone()); }
+                if *producer == kind
+                    && (sources.contains(to)
+                        || (*to == Ty::Any && sources.contains(&Ty::Unknown))
+                        || (*to == Ty::Unknown && sources.contains(&Ty::Any)))
+                {
+                    sources.insert(from.clone());
+                }
             }
             if sources.len() == before { break; }
         }
         drop(views);
+        // `@vops(Ty::Unknown)` and `@vops(Ty::Any)` are distinct runtime tables
+        // even though both hold tagged `TsVal` cells. Whenever either can reach
+        // this unpack site, check both.
+        if (sources.contains(&Ty::Unknown) && *ty != Ty::Unknown)
+            || (matches!(ty, Ty::Unknown | Ty::Any) && sources.len() > 1)
+        {
+            sources.insert(Ty::Any);
+        }
+        if (sources.contains(&Ty::Any) && *ty != Ty::Any)
+            || (matches!(ty, Ty::Unknown | Ty::Any) && sources.len() > 1)
+        {
+            sources.insert(Ty::Unknown);
+        }
         sources.remove(ty);
         sources.remove(&Ty::Never);
 
@@ -7758,6 +8409,9 @@ impl<'a> Builder<'a> {
         let mut ordered_sources: Vec<Ty> = Vec::with_capacity(sources.len());
         if sources.contains(&Ty::Unknown) && seen_keys.insert(value_ops_key(&Ty::Unknown)) {
             ordered_sources.push(Ty::Unknown);
+        }
+        if sources.contains(&Ty::Any) && seen_keys.insert(value_ops_key(&Ty::Any)) {
+            ordered_sources.push(Ty::Any);
         }
         for source in sources {
             if !seen_keys.insert(value_ops_key(&source)) {
@@ -7833,7 +8487,10 @@ impl<'a> Builder<'a> {
                 let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: !views, type_level: false, js_erased: false };
                 let whole = relation.compatible(&source, ty);
                 let present = !whole && views && source.is_opt() && !ty.is_opt() && relation.compatible(source.inner(), ty);
-                (*source.inner() != Ty::Unknown && (whole || present), present)
+                let sum_has_slot = !matches!(ty.inner(), Ty::Sum(_))
+                    || matches!(source.inner(), Ty::Sum(_) | Ty::Union(_))
+                    || self.tagged_member_for(ty.inner(), source.inner()).is_some();
+                (!matches!(source.inner(), Ty::Unknown | Ty::Any) && sum_has_slot && (whole || present), present)
             };
             let (direct, present) = direct;
             // What may be absent where the answer may not be is present or
@@ -9970,7 +10627,11 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
-        let (rv, t, r) = self.expr(&u.argument)?;
+        let (rv, t, r) = if matches!(op, UnOp::Not) {
+            self.expr_for_truthy(&u.argument)?
+        } else {
+            self.expr(&u.argument)?
+        };
         let v = self.materialise(rv, t.clone(), r);
         if matches!(op, UnOp::BitNot) {
             // Complement performs the same numeric conversion before its
@@ -10792,6 +11453,13 @@ impl<'a> Builder<'a> {
         let node = node_id_of_logical(l);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        if l.operator == LogicalOperator::And
+            && self.a.folded_tests.get(&(self.scope, l.left.node_id())) == Some(&false)
+        {
+            let (lrv, lt, lr) = self.expr(&l.left)?;
+            let lv = self.materialise(lrv, lt.clone(), lr);
+            return Ok(self.convert(RValue::Use(lv), lt, lr, &ty, repr));
+        }
         if l.operator == LogicalOperator::Coalesce
             && let Some(result) = self.lookup_or(&l.left, &l.right, &ty, repr)?
         {
@@ -11691,12 +12359,17 @@ impl<'a> Builder<'a> {
         let node = node_id_of_cond(c);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
-        let out = self.temp(ty.clone(), repr);
 
         // The arms are a replacer's answer where the whole is; the test is not.
         let answering = std::mem::replace(&mut self.json_answering, false);
-        let (trv, tt, tr) = self.expr(&c.test)?;
+        let (trv, tt, tr) = self.expr_for_truthy(&c.test)?;
         let tv = self.materialise(trv, tt.clone(), tr);
+        if let Some(&live) = self.a.folded_tests.get(&(self.scope, c.test.node_id())) {
+            self.json_answering = answering;
+            let live_arm = if live { &c.consequent } else { &c.alternate };
+            return self.expr_as(live_arm, &ty, repr);
+        }
+        let out = self.temp(ty.clone(), repr);
         let cond = self.truthy(tv, &tt);
         let a = self.fresh();
         let b = self.fresh();

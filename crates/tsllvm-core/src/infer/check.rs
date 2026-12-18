@@ -2502,10 +2502,33 @@ impl<'a> Infer<'a> {
     /// the caller.
     pub(super) fn tc_body_of(&mut self, f: GenericSyntax<'a>, name: &str, sig: &FnSig) {
         let name = name.to_string();
-        let sig = sig.clone();
+        let mut sig = sig.clone();
+        if self.erased_depth > 0
+            && sig.ret == Ty::Never
+            && f.return_type()
+                .is_some_and(|a| !crate::infer::decl::is_literal_never(&a.type_annotation))
+        {
+            sig.ret = Ty::Unknown;
+            if let Some(entry) = self.a.fns.get_mut(&name) {
+                entry.ret = Ty::Unknown;
+            }
+        }
+        let body_is_any = f.return_type().is_some_and(|a| {
+            let mut t = &a.type_annotation;
+            while let TSType::TSParenthesizedType(p) = t {
+                t = &p.type_annotation;
+            }
+            matches!(t, TSType::TSAnyKeyword(_))
+        });
+        let saved_ret = if body_is_any && sig.ret != Ty::Any {
+            sig.ret = Ty::Any;
+            self.a.fns.get_mut(&name).map(|entry| std::mem::replace(&mut entry.ret, Ty::Any))
+        } else {
+            None
+        };
         self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span());
         self.bind_params(f.params(), &sig.params);
-        let prev = self.cur_fn.replace(FnKey::Free(name));
+        let prev = self.cur_fn.replace(FnKey::Free(name.clone()));
         let prev_yield = std::mem::replace(
             &mut self.yield_ty,
             sig.is_generator.then(|| sig.yields.clone()),
@@ -2517,10 +2540,7 @@ impl<'a> Infer<'a> {
         match f.body() {
             Some(LamBody::Block(body)) => {
                 self.tc_seq(&body.statements);
-                let answered = {
-                    let ex = self.exhaustive_in(self.file);
-                    always_returns(&body.statements, &ex)
-                };
+                let answered = self.always_returns(&body.statements);
                 if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                     self.err(f.span(), "not all code paths return a value");
                 }
@@ -2542,6 +2562,11 @@ impl<'a> Infer<'a> {
         }
         if sig.receiver.is_some() {
             self.this_sym.pop();
+        }
+        if let Some(prev_ret) = saved_ret
+            && let Some(entry) = self.a.fns.get_mut(&name)
+        {
+            entry.ret = prev_ret;
         }
         self.yield_ty = prev_yield;
         self.in_async = prev_async;
@@ -2599,10 +2624,7 @@ impl<'a> Infer<'a> {
             );
             let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
             self.tc_seq(&body.statements);
-            let answered = {
-                let ex = self.exhaustive_in(self.file);
-                always_returns(&body.statements, &ex)
-            };
+            let answered = self.always_returns(&body.statements);
             if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                 self.err(f.span, "not all code paths return a value");
             }
@@ -2671,10 +2693,7 @@ impl<'a> Infer<'a> {
                     );
                     let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                     self.tc_seq(&body.statements);
-                    let answered = {
-                        let ex = self.exhaustive_in(self.file);
-                        always_returns(&body.statements, &ex)
-                    };
+                    let answered = self.always_returns(&body.statements);
                     if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                         self.err(f.span, "not all code paths return a value");
                     }
@@ -2751,10 +2770,7 @@ impl<'a> Infer<'a> {
         );
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
         self.tc_seq(&b.statements);
-        let answered = {
-            let ex = self.exhaustive_in(self.file);
-            always_returns(&b.statements, &ex)
-        };
+        let answered = self.always_returns(&b.statements);
         if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
             self.err(m.span, "not all code paths return a value");
         }
@@ -2800,6 +2816,9 @@ impl<'a> Infer<'a> {
                 let got = self.in_body_elsewhere(v, want.as_ref());
                 self.this_sym.pop();
                 if let Some(w) = want {
+                    if let Some(n) = &name {
+                        self.widen_class_field_init_cast_store(&cname, n, v, &w);
+                    }
                     self.check(v.span(), &got, &w);
                 }
                 if let Some(n) = name {
@@ -2887,10 +2906,7 @@ impl<'a> Infer<'a> {
                 let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                 if let Some(b) = &f.body {
                     self.tc_seq(&b.statements);
-                    let answered = {
-                        let ex = self.exhaustive_in(self.file);
-                        always_returns(&b.statements, &ex)
-                    };
+                    let answered = self.always_returns(&b.statements);
                     if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                         self.err(m.span, "not all code paths return a value");
                     }
@@ -2955,10 +2971,7 @@ impl<'a> Infer<'a> {
                     let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
                     if let Some(b) = &f.body {
                         self.tc_seq(&b.statements);
-                        let answered = {
-                            let ex = self.exhaustive_in(self.file);
-                            always_returns(&b.statements, &ex)
-                        };
+                        let answered = self.always_returns(&b.statements);
                         if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
                             self.err(m.span, "not all code paths return a value");
                         }
@@ -4207,8 +4220,36 @@ impl<'a> Infer<'a> {
     fn member_for_bound(&mut self, got: &Ty, name: &str) -> Option<Ty> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let t = self.tc_member_of(got.clone(), name, Span::default());
+        let out = if t != Ty::Error && t != Ty::Void {
+            Some(t)
+        } else {
+            let recv = Self::member_receiver(&self.a, got.inner().widen_lits(), name);
+            crate::api::method(&recv, name).map(|m| {
+                let mut sig = self.api_signature(m, &recv, Span::default());
+                if m.ret_from.is_some() {
+                    if sig.ret == Ty::Void {
+                        sig.ret = Ty::Unknown;
+                    }
+                    for p in &mut sig.params {
+                        if let Ty::Fn(f) = p
+                            && f.ret == Ty::Void
+                        {
+                            let mut erased = (**f).clone();
+                            erased.ret = Ty::Unknown;
+                            *p = Ty::Fn(Arc::new(erased));
+                        }
+                    }
+                }
+                Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
+                    sig.params,
+                    sig.ret,
+                    sig.min,
+                    false,
+                )))
+            })
+        };
         self.quiet = quiet;
-        (t != Ty::Error && t != Ty::Void).then_some(t)
+        out
     }
 
     fn first_disagreement(&self, got: &Ty, want: &Ty) -> Option<String> {
@@ -4820,9 +4861,16 @@ impl<'a> Infer<'a> {
                     }
                     return;
                 }
-                self.tc_stmt(&s.consequent);
+                let pos_narrow = self.positive_predicate_narrowing(&s.test);
+                let cons_narrow = pos_narrow.as_ref().and_then(|(sym, o, n, on_true)| {
+                    on_true.then_some((*sym, o, n))
+                });
+                let alt_narrow = pos_narrow.as_ref().and_then(|(sym, o, n, on_true)| {
+                    (!*on_true).then_some((*sym, o, n))
+                });
+                self.with_var_ty(cons_narrow, |me| me.tc_stmt(&s.consequent));
                 if let Some(a) = &s.alternate {
-                    self.tc_stmt(a);
+                    self.with_var_ty(alt_narrow, |me| me.tc_stmt(a));
                 }
             }
             Statement::WhileStatement(s) => {
@@ -5258,14 +5306,11 @@ impl<'a> Infer<'a> {
                     if let Some((sym, orig_ty, _)) = narrowed {
                         self.set_var_ty(sym, orig_ty);
                     }
-                    let exits = {
-                        let ex = self.exhaustive_in(self.file);
-                        always_returns(&case.consequent, &ex)
-                            || case.consequent.iter().any(|st| {
-                                matches!(st, Statement::BreakStatement(_) | Statement::ContinueStatement(_))
-                            })
-                            || case.consequent.last().is_some_and(stmt_terminates_case)
-                    };
+                    let exits = self.always_returns(&case.consequent)
+                        || case.consequent.iter().any(|st| {
+                            matches!(st, Statement::BreakStatement(_) | Statement::ContinueStatement(_))
+                        })
+                        || case.consequent.last().is_some_and(stmt_terminates_case);
                     if exits {
                         pending_tags.clear();
                         pending_unknown = false;
@@ -5600,7 +5645,11 @@ impl<'a> Infer<'a> {
     }
 
     fn predicate_provably_false(&self, arg_ty: &Ty, pred_ty: &Ty) -> bool {
-        if arg_ty.is_opt() {
+        self.predicate_provably_false_at(arg_ty, pred_ty, 0)
+    }
+
+    fn predicate_provably_false_at(&self, arg_ty: &Ty, pred_ty: &Ty, depth: u8) -> bool {
+        if depth >= 6 || arg_ty.is_opt() {
             return false;
         }
         let is_prim = |t: &Ty| -> Option<u8> {
@@ -5633,26 +5682,61 @@ impl<'a> Infer<'a> {
                     | Ty::Fn(_)
                     | Ty::Date
                     | Ty::RegExp
+                    | Ty::Regex
                     | Ty::TypedArray(_)
                     | Ty::ArrayBuffer
                     | Ty::Promise(_)
+                    | Ty::Gen(..)
+                    | Ty::AsyncGen(_)
+                    | Ty::Iter(_)
             )
         };
-        fn disjoint_from_prim(a: &Analysis, prim: u8, target: &Ty) -> bool {
+        fn disjoint_from_prim(a: &Analysis, arg: &Ty, prim: u8, target: &Ty) -> bool {
             if let Some(n) = target.nullish() {
                 if (n.null && prim == 5) || (n.undef && prim == 6) {
                     return false;
                 }
-                return disjoint_from_prim(a, prim, target.inner());
+                return disjoint_from_prim(a, arg, prim, target.inner());
             }
             match target {
                 Ty::Any | Ty::Unknown | Ty::Error | Ty::Never | Ty::Described => false,
                 Ty::Sum(u) => a.sums.get(*u as usize).is_some_and(|s| {
-                    !s.members.is_empty() && s.members.iter().all(|m| disjoint_from_prim(a, prim, m))
+                    !s.members.is_empty() && s.members.iter().all(|m| disjoint_from_prim(a, arg, prim, m))
                 }),
-                Ty::Num | Ty::NumSet(_) => prim != 0,
-                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => prim != 1,
-                Ty::Bool | Ty::BoolLit(_) => prim != 2,
+                Ty::Num => prim != 0,
+                Ty::NumSet(bs) => {
+                    prim != 0
+                        || matches!(
+                            arg,
+                            Ty::NumSet(as_)
+                                if !as_.is_empty()
+                                    && !bs.is_empty()
+                                    && as_.iter().all(|n| !bs.contains(n))
+                        )
+                }
+                Ty::Str => prim != 1,
+                Ty::StrLit(b) => {
+                    prim != 1
+                        || match arg {
+                            Ty::StrLit(a) => a != b,
+                            Ty::StrSet(as_) => !as_.contains(b),
+                            _ => false,
+                        }
+                }
+                Ty::StrSet(bs) => {
+                    prim != 1
+                        || match arg {
+                            Ty::StrLit(a) => !bs.contains(a),
+                            Ty::StrSet(as_) => {
+                                !as_.is_empty()
+                                    && !bs.is_empty()
+                                    && as_.iter().all(|s| !bs.contains(s))
+                            }
+                            _ => false,
+                        }
+                }
+                Ty::Bool => prim != 2,
+                Ty::BoolLit(b) => prim != 2 || matches!(arg, Ty::BoolLit(a) if a != b),
                 Ty::BigInt => prim != 3,
                 Ty::Symbol | Ty::UniqueSym(_) => prim != 4,
                 Ty::Null => prim != 5,
@@ -5672,9 +5756,13 @@ impl<'a> Infer<'a> {
                 | Ty::Fn(_)
                 | Ty::Date
                 | Ty::RegExp
+                | Ty::Regex
                 | Ty::TypedArray(_)
                 | Ty::ArrayBuffer
-                | Ty::Promise(_) => true,
+                | Ty::Promise(_)
+                | Ty::Gen(..)
+                | Ty::AsyncGen(_)
+                | Ty::Iter(_) => true,
                 _ => false,
             }
         }
@@ -5702,34 +5790,281 @@ impl<'a> Infer<'a> {
                 _ => false,
             }
         }
-        if let Some(p) = is_prim(arg_ty) {
-            return disjoint_from_prim(&self.a, p, pred_ty);
+        fn is_object_proto_prop(name: &str) -> bool {
+            matches!(
+                name,
+                "toString"
+                    | "valueOf"
+                    | "hasOwnProperty"
+                    | "constructor"
+                    | "isPrototypeOf"
+                    | "propertyIsEnumerable"
+                    | "toLocaleString"
+            )
         }
-        if is_concrete_obj(arg_ty) {
-            return only_primitives(&self.a, pred_ty);
+        fn same_class_family(a: &Analysis, sub: &str, base: &str) -> bool {
+            if sub == base {
+                return true;
+            }
+            let base_decl = a.class_declarations.get(base).map(|(f, n, _)| (*f, *n));
+            let mut cur = Some(sub);
+            for _ in 0..=a.classes.len() {
+                let Some(k) = cur else { break };
+                if k == base {
+                    return true;
+                }
+                if let Some(bd) = base_decl
+                    && a.class_declarations.get(k).is_some_and(|(f, n, _)| (*f, *n) == bd)
+                {
+                    return true;
+                }
+                cur = a.classes.get(k).and_then(|ci| ci.base.as_deref());
+            }
+            false
+        }
+        fn builtin_has_prop(a: &Analysis, ty: &Ty, name: &str) -> bool {
+            if is_object_proto_prop(name)
+                || crate::api::property_on(ty, name).is_some()
+                || crate::api::method(ty, name).is_some()
+            {
+                return true;
+            }
+            match ty {
+                Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::TypedArray(_) => {
+                    name == "@@iterator" || name.parse::<usize>().is_ok()
+                }
+                Ty::Map(..) | Ty::Set(_) | Ty::Gen(..) | Ty::Iter(_) => name == "@@iterator",
+                Ty::AsyncGen(_) => name == "@@asyncIterator",
+                Ty::Fn(sig) => {
+                    matches!(name, "call" | "apply" | "bind" | "length" | "name" | "prototype")
+                        || a.fn_property_member(sig, name).is_some()
+                }
+                _ => false,
+            }
+        }
+        fn class_or_subclass_can_have(a: &Analysis, class: &str, name: &str) -> bool {
+            if is_object_proto_prop(name) {
+                return true;
+            }
+            let check_one = |ci: &ClassInfo| {
+                ci.open
+                    || ci.index_value.is_some()
+                    || ci.instance_proto.is_some()
+                    || ci.field(name).is_some()
+                    || ci.getters.contains_key(name)
+                    || ci.methods.contains_key(name)
+                    || ci.proto.iter().any(|f| f.name == name)
+            };
+            let Some(info) = a.classes.get(class) else {
+                return true;
+            };
+            if check_one(info) {
+                return true;
+            }
+            for (sub, sub_info) in &a.classes {
+                if sub != class && Infer::derives_from(a, sub, class) && check_one(sub_info) {
+                    return true;
+                }
+            }
+            false
+        }
+        fn union_members(a: &Analysis, u: u32) -> Option<Vec<Ty>> {
+            let info = a.unions.get(u as usize)?;
+            if info.members.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(info.members.len());
+            for (_, owner) in &info.members {
+                match owner {
+                    FieldOwner::Shape(s) => out.push(Ty::Shape(*s)),
+                    FieldOwner::Class(c) => out.push(Ty::Class(c.clone())),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+
+        if let Some(p) = is_prim(arg_ty) {
+            return disjoint_from_prim(&self.a, arg_ty, p, pred_ty);
         }
         if let Ty::Sum(u) = arg_ty {
             return self.a.sums.get(*u as usize).is_some_and(|s| {
                 !s.members.is_empty()
-                    && s.members.iter().all(|m| {
-                        is_prim(m).is_some_and(|p| disjoint_from_prim(&self.a, p, pred_ty))
-                            || (is_concrete_obj(m) && only_primitives(&self.a, pred_ty))
-                    })
+                    && s.members
+                        .iter()
+                        .all(|m| self.predicate_provably_false_at(m, pred_ty, depth + 1))
             });
         }
-        false
+        if let Ty::Union(u) = arg_ty {
+            return union_members(&self.a, *u).is_some_and(|ms| {
+                ms.iter()
+                    .all(|m| self.predicate_provably_false_at(m, pred_ty, depth + 1))
+            });
+        }
+        if is_concrete_obj(arg_ty) && only_primitives(&self.a, pred_ty) {
+            return true;
+        }
+
+        let pred_inner = pred_ty.inner();
+        match pred_inner {
+            Ty::Any | Ty::Unknown | Ty::Error | Ty::Never | Ty::Described => return false,
+            Ty::Sum(u) => {
+                return self.a.sums.get(*u as usize).is_some_and(|s| {
+                    !s.members.is_empty()
+                        && s.members
+                            .iter()
+                            .all(|m| self.predicate_provably_false_at(arg_ty, m, depth + 1))
+                });
+            }
+            Ty::Union(u) => {
+                return union_members(&self.a, *u).is_some_and(|ms| {
+                    ms.iter()
+                        .all(|m| self.predicate_provably_false_at(arg_ty, m, depth + 1))
+                });
+            }
+            _ => {}
+        }
+
+        // Object-vs-object disjointness.
+        match (arg_ty, pred_inner) {
+            // Two concrete classes with no inheritance relationship.
+            (Ty::Class(a), Ty::Class(b)) => {
+                !self.a.shape_classes.contains(a)
+                    && !self.a.shape_classes.contains(b)
+                    && !same_class_family(&self.a, a, b)
+                    && !same_class_family(&self.a, b, a)
+            }
+            // Builtin non-record container / primitive-like object vs a user class.
+            (
+                Ty::Array(_)
+                | Ty::Tuple(_)
+                | Ty::ArrayMin(..)
+                | Ty::OpenTuple(_)
+                | Ty::TypedArray(_)
+                | Ty::ArrayBuffer
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Date
+                | Ty::RegExp
+                | Ty::Regex
+                | Ty::Promise(_)
+                | Ty::Gen(..)
+                | Ty::AsyncGen(_)
+                | Ty::Iter(_),
+                Ty::Class(c),
+            ) => {
+                !self.a.shape_classes.contains(c)
+                    && Self::native_of(&self.a, c).as_ref() != Some(arg_ty)
+            }
+            // Builtin container / function vs a shape/interface requiring a property
+            // or symbol that the builtin does not have (e.g. `Array` vs `Chunk`).
+            (
+                Ty::Array(_)
+                | Ty::Tuple(_)
+                | Ty::ArrayMin(..)
+                | Ty::OpenTuple(_)
+                | Ty::TypedArray(_)
+                | Ty::ArrayBuffer
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Date
+                | Ty::RegExp
+                | Ty::Regex
+                | Ty::Promise(_)
+                | Ty::Gen(..)
+                | Ty::AsyncGen(_)
+                | Ty::Iter(_),
+                Ty::Shape(p) | Ty::Iface(p),
+            ) => self.a.shapes.get(*p as usize).is_some_and(|pred_sh| {
+                pred_sh.fields.iter().any(|pf| {
+                    !pf.optional
+                        && !pf.ty.is_opt()
+                        && !builtin_has_prop(&self.a, arg_ty, &pf.name)
+                })
+            }),
+            (Ty::Fn(sig), Ty::Shape(p) | Ty::Iface(p)) if !sig.any && !sig.construct => {
+                self.a.shapes.get(*p as usize).is_some_and(|pred_sh| {
+                    pred_sh.fields.iter().any(|pf| {
+                        !pf.optional
+                            && !pf.ty.is_opt()
+                            && !builtin_has_prop(&self.a, arg_ty, &pf.name)
+                    })
+                })
+            }
+            // Closed class (and all its subclasses) lacking a required property of a
+            // shape/interface predicate.
+            (Ty::Class(c), Ty::Shape(p) | Ty::Iface(p)) => {
+                self.a.shapes.get(*p as usize).is_some_and(|pred_sh| {
+                    pred_sh.fields.iter().any(|pf| {
+                        !pf.optional
+                            && !pf.ty.is_opt()
+                            && !class_or_subclass_can_have(&self.a, c, &pf.name)
+                    })
+                })
+            }
+            // Shape / interface vs shape / interface: missing properties never
+            // prove disjointness in TypeScript because an object may implement
+            // both interfaces. Disjointness holds only when both sides require
+            // a common property whose types are provably contradictory (e.g.
+            // conflicting literal discriminants or disjoint primitives).
+            (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(p) | Ty::Iface(p)) => {
+                let (Some(arg_sh), Some(pred_sh)) =
+                    (self.a.shapes.get(*a as usize), self.a.shapes.get(*p as usize))
+                else {
+                    return false;
+                };
+                pred_sh.fields.iter().any(|pf| {
+                    !pf.optional
+                        && !pf.ty.is_opt()
+                        && arg_sh.field(&pf.name).is_some_and(|(_, af)| {
+                            !af.optional
+                                && !af.ty.is_opt()
+                                && self.predicate_provably_false_at(&af.ty, &pf.ty, depth + 1)
+                        })
+                })
+            }
+            // Shape / interface vs concrete class: missing properties never
+            // prove disjointness because a class or subclass may implement the
+            // interface, or an interface value may hold an instance of the
+            // class. Disjointness holds only when both sides require a common
+            // data field whose types are provably contradictory.
+            (Ty::Shape(a) | Ty::Iface(a), Ty::Class(c)) => {
+                let (Some(arg_sh), Some(ci)) =
+                    (self.a.shapes.get(*a as usize), self.a.classes.get(c))
+                else {
+                    return false;
+                };
+                ci.fields.iter().any(|cf| {
+                    !cf.optional
+                        && !cf.ty.is_opt()
+                        && !cf.name.starts_with('#')
+                        && arg_sh.field(&cf.name).is_some_and(|(_, af)| {
+                            !af.optional
+                                && !af.ty.is_opt()
+                                && self.predicate_provably_false_at(&af.ty, &cf.ty, depth + 1)
+                        })
+                })
+            }
+            _ => false,
+        }
     }
 
     /// What a test typed in a generic instance answers there for certain:
     /// its type where that is a literal, `Array.isArray(x)` where `x` is
     /// an array or a type no array is, `typeof e === "tag"` over a concrete
-    /// type, disjoint type-predicate calls, and `false && rhs`.
-    fn instance_answer(&self, test: &Expression<'a>) -> Option<Ty> {
+    /// type, disjoint type-predicate calls, `!expr`, and `false && rhs`.
+    pub(super) fn instance_answer(&self, test: &Expression<'a>) -> Option<Ty> {
         let typed = |me: &Self, n: NodeId| if me.scope == 0 {
             me.a.ty.get(&n).cloned()
         } else {
             me.a.scoped_ty.get(&(me.scope, n)).cloned()
         };
+        if let Expression::UnaryExpression(u) = test.without_parentheses()
+            && u.operator == UnaryOperator::LogicalNot
+            && let Some(Ty::BoolLit(b)) = self.instance_answer(&u.argument)
+        {
+            return Some(Ty::BoolLit(!b));
+        }
         if let Expression::LogicalExpression(l) = test.without_parentheses()
             && l.operator == LogicalOperator::And
             && matches!(self.instance_answer(&l.left), Some(Ty::BoolLit(false)))
@@ -6011,25 +6346,19 @@ impl<'a> Infer<'a> {
                     } else {
                         self.tc_stmt(st);
                     }
-                    if folded.is_none() && s.alternate.is_none() {
-                        let exits = {
-                            let ex = self.exhaustive_in(self.file);
-                            stmt_returns(&s.consequent, &ex)
-                        };
-                        if exits {
-                            self.collect_non_null_disjuncts(&s.test, &mut non_null);
-                            if !typeof_aliases.is_empty() {
-                                let neg = self.alias_false_narrowings(
-                                    &s.test,
-                                    &typeof_aliases,
-                                    &non_null,
-                                    &narrowed_object,
-                                );
-                                for (sym, ty, is_obj) in neg {
-                                    self.apply_alias_narrow(sym, ty, &mut saved_tys);
-                                    if is_obj {
-                                        narrowed_object.insert(sym);
-                                    }
+                    if folded.is_none() && s.alternate.is_none() && self.stmt_returns(&s.consequent) {
+                        self.collect_non_null_disjuncts(&s.test, &mut non_null);
+                        if !typeof_aliases.is_empty() {
+                            let neg = self.alias_false_narrowings(
+                                &s.test,
+                                &typeof_aliases,
+                                &non_null,
+                                &narrowed_object,
+                            );
+                            for (sym, ty, is_obj) in neg {
+                                self.apply_alias_narrow(sym, ty, &mut saved_tys);
+                                if is_obj {
+                                    narrowed_object.insert(sym);
                                 }
                             }
                         }
@@ -6044,7 +6373,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn symbol_unmutated(&self, sym: SymbolId) -> bool {
+    pub(super) fn symbol_unmutated(&self, sym: SymbolId) -> bool {
         let base = self.graph.unit(self.file).sym_base;
         sym.index().checked_sub(base).is_some_and(|local| {
             let scoping = self.sem().scoping();
@@ -6896,6 +7225,10 @@ impl<'a> Infer<'a> {
                 }
                 (Some(a), Some(e)) => {
                     let want = self.declared_binding(id, &a.type_annotation);
+                    let want = match self.binding_sym(id) {
+                        Some(s) => self.widen_local_array(s, want),
+                        None => want,
+                    };
                     // Bound before the initializer is typed, not after.
                     //
                     // `const server = http.createServer((req, res) => { ...
@@ -6914,7 +7247,13 @@ impl<'a> Infer<'a> {
                     self.check(e.span(), &got, &want);
                     want
                 }
-                (Some(a), None) => self.declared_binding(id, &a.type_annotation),
+                (Some(a), None) => {
+                    let want = self.declared_binding(id, &a.type_annotation);
+                    match self.binding_sym(id) {
+                        Some(s) => self.widen_local_array(s, want),
+                        None => want,
+                    }
+                }
                 // `let aliases = {}` that is only ever assigned records of
                 // one type is a record of that type which starts empty.
                 // `tsc` types the binding `{}`, which takes any of them and
@@ -6980,6 +7319,21 @@ impl<'a> Infer<'a> {
                     let outer = std::mem::replace(&mut self.bound_to, here);
                     let got = self.init_scope(id, |me| me.tc_expr(e, None));
                     self.bound_to = outer;
+                    let got = if let Some(s) = self.binding_sym(id)
+                        && self.local_elem_widened(s).is_some()
+                        && matches!(got.inner(), Ty::Array(_))
+                    {
+                        let widened = self.widen_local_array(s, got.clone());
+                        if widened != got {
+                            let retyped = self.init_scope(id, |me| me.tc_expr(e, Some(&widened)));
+                            self.check(e.span(), &retyped, &widened);
+                            widened
+                        } else {
+                            got
+                        }
+                    } else {
+                        got
+                    };
                     if let Some(first) = &provisional {
                         self.self_typed_agrees(first, &got, id.name.as_str(), e.span());
                     }
@@ -7279,11 +7633,42 @@ fn empty_container(e: &Expression<'_>) -> bool {
 /// Conservative "every path returns" check: enough to catch the common shapes
 /// without building a CFG.
 impl Infer<'_> {
-    /// The switches in this file that name every value their discriminant can
-    /// take, as the predicate the returns analysis asks.
-    pub(super) fn exhaustive_in(&self, file: u32) -> impl Fn(u32) -> bool + '_ {
-        let set = &self.exhaustive;
-        move |start| set.contains(&(file, start))
+    pub(super) fn always_returns(&self, stmts: &[Statement<'_>]) -> bool {
+        stmts.iter().any(|s| self.stmt_returns(s))
+    }
+
+    pub(super) fn stmt_returns(&self, s: &Statement<'_>) -> bool {
+        match s {
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+            Statement::ExpressionStatement(es) => {
+                matches!(self.ty_at_opt(es.expression.node_id()), Some(Ty::Never))
+            }
+            Statement::BlockStatement(b) => self.always_returns(&b.body),
+            Statement::IfStatement(i) => i
+                .alternate
+                .as_ref()
+                .is_some_and(|a| self.stmt_returns(&i.consequent) && self.stmt_returns(a)),
+            Statement::WhileStatement(w) => {
+                matches!(&w.test, Expression::BooleanLiteral(b) if b.value) && !has_break(&w.body)
+            }
+            Statement::ForStatement(f) => f.test.is_none() && !has_break(&f.body),
+            Statement::LabeledStatement(l) => self.stmt_returns(&l.body),
+            // A `default` catches whatever the arms did not name, and a switch
+            // that names every value its discriminant can take leaves nothing for
+            // one to catch. Either way no arm may fall out.
+            Statement::SwitchStatement(s) => {
+                (s.cases.iter().any(|c| c.test.is_none())
+                    || self.exhaustive.contains(&(self.file, s.span.start)))
+                    && s.cases
+                        .iter()
+                        .all(|c| c.consequent.is_empty() || self.always_returns(&c.consequent))
+            }
+            Statement::TryStatement(t) => {
+                self.always_returns(&t.block.body)
+                    && t.handler.as_ref().is_none_or(|h| self.always_returns(&h.body.body))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -7332,46 +7717,6 @@ fn stmt_terminates_case(s: &Statement<'_>) -> bool {
                 && i.alternate.as_ref().is_some_and(stmt_terminates_case)
         }
         Statement::LabeledStatement(l) => stmt_terminates_case(&l.body),
-        _ => false,
-    }
-}
-
-/// Whether a switch at this offset was proved to name every value its
-/// discriminant can take. See the `SwitchStatement` arm of `tc_stmt`.
-pub(super) type Exhaustive<'x> = &'x dyn Fn(u32) -> bool;
-
-pub(super) fn always_returns(stmts: &[Statement<'_>], ex: Exhaustive<'_>) -> bool {
-    stmts.iter().any(|s| stmt_returns(s, ex))
-}
-
-
-pub(super) fn stmt_returns(s: &Statement<'_>, ex: Exhaustive<'_>) -> bool {
-    match s {
-        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
-        Statement::BlockStatement(b) => always_returns(&b.body, ex),
-        Statement::IfStatement(i) => {
-            i.alternate
-                .as_ref()
-                .is_some_and(|a| stmt_returns(&i.consequent, ex) && stmt_returns(a, ex))
-        }
-        Statement::WhileStatement(w) => {
-            matches!(&w.test, Expression::BooleanLiteral(b) if b.value) && !has_break(&w.body)
-        }
-        Statement::ForStatement(f) => f.test.is_none() && !has_break(&f.body),
-        Statement::LabeledStatement(l) => stmt_returns(&l.body, ex),
-        // A `default` catches whatever the arms did not name, and a switch
-        // that names every value its discriminant can take leaves nothing for
-        // one to catch. Either way no arm may fall out.
-        Statement::SwitchStatement(s) => {
-            (s.cases.iter().any(|c| c.test.is_none()) || ex(s.span.start))
-                && s.cases
-                    .iter()
-                    .all(|c| c.consequent.is_empty() || always_returns(&c.consequent, ex))
-        }
-        Statement::TryStatement(t) => {
-            always_returns(&t.block.body, ex)
-                && t.handler.as_ref().is_none_or(|h| always_returns(&h.body.body, ex))
-        }
         _ => false,
     }
 }

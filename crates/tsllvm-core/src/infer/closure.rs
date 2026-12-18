@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use rustc_hash::FxHashSet as HashSet;
 use super::*;
-use super::check::{always_returns};
 
 use oxc_ast_visit::Visit;
 
@@ -623,10 +622,7 @@ impl<'a> Infer<'a> {
         let mut found = std::mem::replace(&mut self.return_collect, outer).map(|(_, all, _)| all).unwrap_or_default();
         self.quiet = quiet;
         // A path off the end answers `undefined` as a bare `return` does.
-        let falls_off = {
-            let ex = self.exhaustive_in(self.file);
-            !super::check::always_returns(stmts, &ex)
-        };
+        let falls_off = !self.always_returns(stmts);
         if !found.is_empty() && falls_off {
             found.push((true, Ty::Void));
         }
@@ -809,6 +805,24 @@ impl<'a> Infer<'a> {
                                 && h != declared
                                 && self.satisfies_bound(&h, &declared, 0) =>
                         {
+                            if p.initializer.is_none()
+                                && !self.type_relation().compatible(&h, &declared)
+                                && self.type_relation().asserted(&h, &declared).is_some()
+                            {
+                                let (from_ty, to_ty) = if p.optional {
+                                    (
+                                        h.clone().opt_with(Nullish::UNDEF),
+                                        declared.clone().opt_with(Nullish::UNDEF),
+                                    )
+                                } else {
+                                    (h.clone(), declared.clone())
+                                };
+                                narrow_body = Some(declared);
+                                self.a.checked_param_narrows.insert(
+                                    binding_pattern_node_id(&p.pattern),
+                                    (from_ty, to_ty),
+                                );
+                            }
                             h
                         }
                         // A bare `MessageEvent` is `MessageEvent<any>`, and a
@@ -1060,19 +1074,31 @@ impl<'a> Infer<'a> {
         };
         let declared_ret = match ret_ann {
             _ if is_generator => Some(gen_ret),
-            // `: any` on a closure inside a generic function's instance is
-            // the implementation saying nothing, and the position says what
-            // it answers; the body is typed against that rather than
-            // trusted, which is what Effect's factories need of the closure
-            // each returns.
-            Some(a) => match (self.resolve(&a.type_annotation), hint_fn.as_ref()) {
-                (Ty::Unknown | Ty::Any, Some(f))
-                    if !self.type_params.is_empty() && f.ret != Ty::Unknown && f.ret != Ty::Never =>
+            // `: unknown` on a closure inside a generic function's instance
+            // (typically an unspecialized type parameter) takes the contextual
+            // return type when available; an explicit `: any` annotation is
+            // preserved so bodies like `(...literals): any => { return ... }`
+            // are checked against `any` rather than an opaque branded return
+            // type. Under `erased_depth > 0`, a non-literal `never` (from a
+            // conditional/indexed type collapsing over erased type params) is
+            // lifted to `unknown`.
+            Some(a) => {
+                let mut resolved = self.resolve(&a.type_annotation);
+                if self.erased_depth > 0
+                    && resolved == Ty::Never
+                    && !super::decl::is_literal_never(&a.type_annotation)
                 {
-                    Some(f.ret.clone())
+                    resolved = Ty::Unknown;
                 }
-                (t, _) => Some(t),
-            },
+                match (resolved, hint_fn.as_ref()) {
+                    (Ty::Unknown, Some(f))
+                        if !self.type_params.is_empty() && f.ret != Ty::Unknown && f.ret != Ty::Never =>
+                    {
+                        Some(f.ret.clone())
+                    }
+                    (t, _) => Some(t),
+                }
+            }
             // `Never` in a hint means the caller wants the return type
             // inferred, which is how `map` gets its element type. So does
             // `Awaitable`, and for the same reason: the position accepts the
@@ -1247,17 +1273,11 @@ impl<'a> Infer<'a> {
                 // The same check a named function gets, run after `tc_seq` so
                 // exhaustive switches inside the body have already been recorded.
                 let voidable = crate::infer::check::voidable_ret(&inner_ret);
-                if !voidable && !is_generator {
-                    let answered = {
-                        let ex = self.exhaustive_in(self.file);
-                        always_returns(&b.statements, &ex)
-                    };
-                    if !answered {
-                        self.err(
-                            b.span,
-                            format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
-                        );
-                    }
+                if !voidable && !is_generator && !self.always_returns(&b.statements) {
+                    self.err(
+                        b.span,
+                        format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
+                    );
                 }
             }
             LamBody::Expr(e) => {

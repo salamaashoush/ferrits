@@ -1009,7 +1009,8 @@ impl<'a> Infer<'a> {
 
     /// Whether `t` is a valid `JSON.stringify` replacer argument: `null`,
     /// `undefined`, a function, an array or tuple of property names, `any`,
-    /// `unknown`, optional thereof, or a sum of those.
+    /// `unknown`, narrowed `unknown` (`Described` or a sum carrying it),
+    /// optional thereof, or a sum of those.
     fn is_json_replacer_ty(&self, t: &Ty) -> bool {
         let names = |e: &Ty| {
             matches!(
@@ -1025,11 +1026,20 @@ impl<'a> Infer<'a> {
             )
         };
         match t.inner() {
-            Ty::Null | Ty::Undef | Ty::Void | Ty::Fn(_) | Ty::Any | Ty::Unknown | Ty::Error => true,
+            Ty::Null
+            | Ty::Undef
+            | Ty::Void
+            | Ty::Fn(_)
+            | Ty::Any
+            | Ty::Unknown
+            | Ty::Described
+            | Ty::Error => true,
             Ty::Array(e) => names(e),
             Ty::Tuple(items) => items.iter().all(names),
             Ty::Sum(_) => self.a.tagged_members(t.inner()).is_some_and(|ms| {
-                !ms.is_empty() && ms.iter().all(|m| self.is_json_replacer_ty(m))
+                !ms.is_empty()
+                    && (ms.contains(&Ty::Described)
+                        || ms.iter().all(|m| self.is_json_replacer_ty(m)))
             }),
             _ => false,
         }
@@ -5249,7 +5259,13 @@ impl<'a> Infer<'a> {
             .iter()
             .filter_map(|a| a.as_expression())
             .map(|e| {
-                self.callee_predicate(e)
+                let expr = e.without_parentheses();
+                self.a
+                    .fn_value
+                    .get(&(self.scope, expr.node_id()))
+                    .and_then(|key| self.a.fns.get(key))
+                    .and_then(|sig| sig.predicate.clone())
+                    .or_else(|| self.callee_predicate(e))
                     .filter(|p| !p.asserts && !p.bare && p.param == 0)
                     .map(|p| p.ty)
             })
@@ -9140,6 +9156,7 @@ impl<'a> Infer<'a> {
                 self.err(c.span, format!("`{cls}` has no base class"));
                 return Ty::Void;
             };
+            let dynamic_base = self.a.class_base_signatures.contains_key(&cls);
             let sig = self.a.class_base_signatures.get(&cls).cloned()
                 .unwrap_or_else(|| self.a.classes[&base].constructor_type());
             // Synthesized forwarding constructors (`constructor() { super(...arguments); }`)
@@ -9166,7 +9183,14 @@ impl<'a> Infer<'a> {
                 }
                 return Ty::Void;
             }
-            self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super`");
+            if dynamic_base && !self.type_params.is_empty() && !sig.rest {
+                let prev_arity = self.cast_arity;
+                self.cast_arity = Some(usize::MAX);
+                self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super`");
+                self.cast_arity = prev_arity;
+            } else {
+                self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super`");
+            }
             return Ty::Void;
         }
         if let Some(t) = self.tc_call_apply(c) {
@@ -9799,17 +9823,49 @@ impl<'a> Infer<'a> {
         // produced four errors, three of them about the recovery type rather
         // than about anything the program wrote.
         if matches!(callee.inner(), Ty::Never | Ty::Error) {
+            let is_never = *callee.inner() == Ty::Never;
             for a in &c.arguments {
-                if let Some(e) = a.as_expression() {
-                    self.tc_expr(e, None);
+                match a {
+                    Argument::SpreadElement(sp) => {
+                        let at = self.tc_expr(&sp.argument, None);
+                        if is_never {
+                            match at.inner() {
+                                Ty::Array(e) => {
+                                    let _ = self.compatible(e, &Ty::Unknown);
+                                }
+                                Ty::Tuple(parts) => {
+                                    for p in parts.iter() {
+                                        let _ = self.compatible(p, &Ty::Unknown);
+                                    }
+                                }
+                                Ty::OpenTuple(ot) => {
+                                    for p in &ot.head {
+                                        let _ = self.compatible(p, &Ty::Unknown);
+                                    }
+                                    let _ = self.compatible(&ot.rest, &Ty::Unknown);
+                                }
+                                _ => {
+                                    let _ = self.compatible(&at, &Ty::Unknown);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(e) = a.as_expression() {
+                            let at = self.tc_expr(e, None);
+                            if is_never {
+                                let _ = self.compatible(&at, &Ty::Unknown);
+                            }
+                        }
+                    }
                 }
             }
-            // The callee's own answer, so a call on something already refused
-            // stays refused rather than becoming a `never` the next operation
-            // has something to say about: `throw Symbol()` reported that the
-            // `Symbol` was not a value and then that a `never` cannot be
-            // thrown, and only the first was the program's.
-            return callee.inner().clone();
+            // A `never`-narrowed callee (for instance after an exhaustive guard
+            // with `@ts-expect-error`) still lowers to a dynamic call whose
+            // runtime result is unknown (`any`), whereas an already-errored
+            // callee stays `Ty::Error` so downstream operations do not report
+            // secondary errors on it.
+            return if is_never { Ty::Any } else { Ty::Error };
         }
         // A C function, whose signature travels on the value: what it takes
         // and what it answers are the C types the `dlopen` named, and `int32`
@@ -9876,6 +9932,17 @@ impl<'a> Infer<'a> {
             let before_fit = self.errors.len();
             match self.overload_call_fits(c, set, hint) {
                 Err(()) => {
+                    if !callee.is_opt()
+                        && let Some((symbol, g)) = self.dual_data_first_generic(c)
+                    {
+                        self.errors.truncate(before_fit);
+                        self.a.captured.insert(symbol);
+                        let result = self.tc_generic_call(c, &g, hint);
+                        if self.a.call_target.contains_key(&(self.scope, c.node_id())) {
+                            self.a.static_alias_calls.insert((self.scope, c.node_id()));
+                        }
+                        return result;
+                    }
                     let after_fit = self.errors.len();
                     for a in &c.arguments {
                         if let Some(e) = a.as_expression() {
@@ -9952,6 +10019,9 @@ impl<'a> Infer<'a> {
         }
         let ret = ft.ret.clone();
         if let Some(narrow) = matched {
+            if matches!(ret.inner(), Ty::Sum(_)) && matches!(narrow.inner(), Ty::Fn(_)) {
+                let _ = self.compatible(&ret, &Ty::Unknown);
+            }
             self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
             return if c.optional && callee.is_opt() { narrow.opt() } else { narrow };
         }
@@ -10106,6 +10176,16 @@ impl<'a> Infer<'a> {
     /// `None` where the callee is not that shape, or no member binds, which
     /// leaves the call to the value path and its entry.
     fn curried_call(&mut self, c: &'a CallExpression<'a>, callee: &Ty, hint: Option<&Ty>) -> Option<Ty> {
+        struct CurriedHit {
+            k2: String,
+            sig2_ret: Ty,
+            concrete_ret: Ty,
+            params: Vec<Ty>,
+            min_args: usize,
+            rest: bool,
+            ret: Ty,
+        }
+
         let Expression::CallExpression(outer) = c.callee.without_parentheses() else { return None };
         let Ty::Fn(ft) = callee.inner() else { return None };
         let set = ft.overloads?;
@@ -10119,12 +10199,31 @@ impl<'a> Infer<'a> {
             Some(a) => a.params.iter().collect(),
             None => Vec::new(),
         };
-        for (i, member) in members.into_iter().enumerate() {
-            let Some(member) = member else { continue };
+        let multi = members.len() > 1;
+        let preferred = if multi {
+            self.checked_overload(c.node_id()).filter(|&i| i < members.len())
+        } else {
+            None
+        };
+        let mut order: Vec<usize> = Vec::with_capacity(members.len());
+        if let Some(p) = preferred {
+            order.push(p);
+        }
+        for i in 0..members.len() {
+            if preferred != Some(i) {
+                order.push(i);
+            }
+        }
+        let plain_args = c.arguments.iter().all(|a| a.as_expression().is_some());
+        let mut selected: Option<CurriedHit> = None;
+        let mut fallback: Option<CurriedHit> = None;
+        for i in order {
+            let Some(member) = members[i].as_ref() else { continue };
             let depth = self.type_params.len();
             let prev_caller = self.caller_scope.replace(depth);
             self.type_params.extend(member.env.iter().cloned());
             let before = self.errors.len();
+            let prev_quiet_errors = self.quiet_errors;
             let quiet = std::mem::replace(&mut self.quiet, true);
             let bound = self.read_type_args(
                 super::generic::CallSite { span: c.span, node: Some(c.node_id()) },
@@ -10137,6 +10236,7 @@ impl<'a> Infer<'a> {
                 hint,
             );
             self.quiet = quiet;
+            self.quiet_errors = prev_quiet_errors;
             self.errors.truncate(before);
             self.type_params.truncate(depth);
             self.caller_scope = prev_caller;
@@ -10165,15 +10265,60 @@ impl<'a> Infer<'a> {
                 }
                 None => (concrete.params.clone(), concrete.min_args, concrete.rest, concrete.ret.clone()),
             };
-            self.a.call_target.insert((self.scope, outer.node_id()), k2);
-            self.set_ty(outer.node_id(), sig2.ret);
-            self.tc_call_args_rest(c, &params, min_args, rest, &format!("`{}`", g.name));
-            if ret != concrete.ret {
-                self.record_narrow_result(c.node_id(), c.span, &concrete.ret, &ret);
+            let hit = CurriedHit {
+                k2,
+                sig2_ret: sig2.ret,
+                concrete_ret: concrete.ret.clone(),
+                params,
+                min_args,
+                rest,
+                ret,
+            };
+            if multi && plain_args {
+                let sig = ArgumentTypes {
+                    params: &hit.params,
+                    min_args: hit.min_args,
+                    rest: hit.rest,
+                };
+                let fits = if !sig.takes(c.arguments.len()) {
+                    false
+                } else {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let speculative = std::mem::replace(&mut self.speculative, true);
+                    let prev_q = self.quiet_errors;
+                    let prev_e = self.errors.len();
+                    let ok = c.arguments.iter().enumerate().all(|(j, arg)| {
+                        let Some(e) = arg.as_expression() else { return true };
+                        let Some(want) = sig.argument_type(j) else { return false };
+                        let got = self.tc_expr(e, Some(want));
+                        self.quiet_errors == prev_q
+                            && self.errors.len() == prev_e
+                            && self.compatible(&got, want)
+                    });
+                    self.quiet = quiet;
+                    self.speculative = speculative;
+                    self.quiet_errors = prev_q;
+                    self.errors.truncate(prev_e);
+                    ok
+                };
+                if !fits {
+                    if fallback.is_none() {
+                        fallback = Some(hit);
+                    }
+                    continue;
+                }
             }
-            return Some(ret);
+            selected = Some(hit);
+            break;
         }
-        None
+        let hit = selected.or(fallback)?;
+        self.a.call_target.insert((self.scope, outer.node_id()), hit.k2);
+        self.set_ty(outer.node_id(), hit.sig2_ret);
+        self.tc_call_args_rest(c, &hit.params, hit.min_args, hit.rest, &format!("`{}`", g.name));
+        if hit.ret != hit.concrete_ret {
+            self.record_narrow_result(c.node_id(), c.span, &hit.concrete_ret, &hit.ret);
+        }
+        Some(hit.ret)
     }
 
     /// Whether a call fits a generic member of an overload set, and the
@@ -10233,7 +10378,7 @@ impl<'a> Infer<'a> {
             self.type_params.push(args_map);
             let mut params = self.param_types(member.formal);
             let ret = match member.decl.ret {
-                Some(t) => self.resolve(t),
+                Some(t) => self.resolve_hinted_generic_ret(t, hint),
                 None => Ty::Void,
             };
             let predicate = self.predicate_type(member.decl.ret, member.formal);

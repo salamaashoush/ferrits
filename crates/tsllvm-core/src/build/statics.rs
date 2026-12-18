@@ -99,7 +99,7 @@ impl<'a> Builder<'a> {
     /// of the class that declared the static: a class below it with a
     /// constructor of its own is called through the declaring class's
     /// parameters, as it is wherever a `typeof Base` holds it.
-    fn static_this(&mut self, of: &Statics, sig: &FnSig, span: Span) -> R<Option<Operand>> {
+    pub(in crate::build) fn static_this(&mut self, of: &Statics, sig: &FnSig, span: Span) -> R<Option<Operand>> {
         let Some(want) = &sig.receiver else { return Ok(None) };
         let value = self.statics_value(of, span)?;
         let held = match value.local() {
@@ -182,7 +182,7 @@ impl<'a> Builder<'a> {
     ///
     /// The arm naming the most classes is what is left once the others have
     /// said no, so a static one class declares again costs one compare.
-    fn class_arms<T>(
+    pub(in crate::build) fn class_arms<T>(
         &mut self,
         value: &Operand,
         arms: &[(Vec<String>, T)],
@@ -226,7 +226,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn static_arm_get(&mut self, of: &Statics, arm: &StaticArm, span: Span) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn static_arm_get(&mut self, of: &Statics, arm: &StaticArm, span: Span) -> R<(RValue, Ty, Repr)> {
         if let Some((place, ty, repr)) = self.static_arm_place(of, arm, span)? {
             return Ok((RValue::Load(place), ty, repr));
         }

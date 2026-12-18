@@ -54,7 +54,7 @@ fn reviver_params(_: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {
 
 members! {
     "JSON" {
-        opt1 stringify(Str, Str, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
+        opt1 stringify(Unknown, Unknown, Num) -> Str = Lower::Custom(crate::build::lower::json::stringify);
         // The reviver is called for every name and value from the leaves up,
         // by a walk emitted once a program, with the object or array holding
         // the value as its receiver: a `function` reviver reads that as

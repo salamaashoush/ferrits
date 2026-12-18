@@ -3410,6 +3410,21 @@ pub fn is_builtin_instance(m: &Ty, named: &Ty) -> bool {
     if let (Ty::Promise(_), Ty::Promise(_))
         | (Ty::Map(..), Ty::Map(..))
         | (Ty::Set(_), Ty::Set(_))
+        | (Ty::Iter(_), Ty::Iter(_))
+        | (Ty::Gen(..), Ty::Gen(..))
+        | (Ty::AsyncGen(_), Ty::AsyncGen(_))
+        | (Ty::ReadableStream(_), Ty::ReadableStream(_))
+        | (Ty::StreamReader(_), Ty::StreamReader(_))
+        | (Ty::StreamController(_), Ty::StreamController(_))
+        | (Ty::WritableStream(_), Ty::WritableStream(_))
+        | (Ty::StreamWriter(_), Ty::StreamWriter(_))
+        | (Ty::TransformStream(..), Ty::TransformStream(..))
+        | (Ty::TransformController(_), Ty::TransformController(_))
+        | (Ty::AsyncLocalStorage(_), Ty::AsyncLocalStorage(_))
+        | (Ty::Statement(_), Ty::Statement(_))
+        | (Ty::PgStatement(_), Ty::PgStatement(_))
+        | (Ty::RowIter(_), Ty::RowIter(_))
+        | (Ty::Group(_), Ty::Group(_))
         | (Ty::FormData(_), Ty::FormData(_))
         | (Ty::File, Ty::Blob) = (m, named)
     {
@@ -3792,6 +3807,9 @@ pub fn walked(t: &Ty, asynchronous: bool) -> Option<bool> {
         Ty::Array(_) | Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Set(_) | Ty::Map(..) | Ty::TypedArray(_) => {
             Some(!asynchronous)
         }
+        // A plain record (`Record<string, T>`) only holds string keys and never
+        // carries `Symbol.iterator` or `Symbol.asyncIterator`.
+        Ty::Dict(_) => Some(false),
         _ => None,
     }
 }
