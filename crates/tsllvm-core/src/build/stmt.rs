@@ -973,12 +973,23 @@ impl<'a> Builder<'a> {
         src_ty: &Ty,
         src_repr: Repr,
     ) -> R<()> {
+        if (*src_ty == Ty::Never && !matches!(pattern, BindingPattern::BindingIdentifier(_)))
+            || (matches!(src_ty.inner(), Ty::Never | Ty::Void)
+                && matches!(pattern, BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)))
+        {
+            return self.bind_pattern_dead(pattern);
+        }
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
                 if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
-                    let (conv, _, _) =
+                    let (conv, got, _) =
                         self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                    let conv = if got == Ty::Void && ty != Ty::Void {
+                        RValue::Use(zero_of(&ty, repr))
+                    } else {
+                        conv
+                    };
                     self.emit(StmtKind::Assign(Place::Global(name), conv));
                     return Ok(());
                 }
@@ -986,8 +997,13 @@ impl<'a> Builder<'a> {
                 let repr = self.var_repr(sym);
                 let (l, early) = self.declared_local(sym, id.name.as_str());
                 let boxed = self.body.locals[l as usize].boxed;
-                let (conv, _, _) =
+                let (conv, got, _) =
                     self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                let conv = if got == Ty::Void && ty != Ty::Void {
+                    RValue::Use(zero_of(&ty, repr))
+                } else {
+                    conv
+                };
                 if early {
                     let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
                     self.emit(StmtKind::Assign(dest, conv));
@@ -1155,6 +1171,52 @@ impl<'a> Builder<'a> {
                 let (v, ty, repr) = self.defaulted(src, src_ty, src_repr, &p.right)?;
                 self.bind_pattern(&p.left, v, &ty, repr)
             }
+        }
+    }
+
+    /// Initialise every name bound by `pattern` to its type's zero value when
+    /// the destructured source has no runtime payload (`never` or `void`).
+    fn bind_pattern_dead(&mut self, pattern: &'a BindingPattern<'a>) -> R<()> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                    self.emit(StmtKind::Assign(Place::Global(name), RValue::Use(zero_of(&ty, repr))));
+                    return Ok(());
+                }
+                let ty = self.var_ty(sym);
+                let repr = self.var_repr(sym);
+                let (l, early) = self.declared_local(sym, id.name.as_str());
+                let boxed = self.body.locals[l as usize].boxed;
+                let zero = zero_of(&ty, repr);
+                if early {
+                    let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
+                    self.emit(StmtKind::Assign(dest, RValue::Use(zero)));
+                    return Ok(());
+                }
+                let rv = if boxed { RValue::NewCell(zero) } else { RValue::Use(zero) };
+                self.emit(StmtKind::Assign(Place::Local(l), rv));
+                Ok(())
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for prop in &o.properties {
+                    self.bind_pattern_dead(&prop.value)?;
+                }
+                if let Some(rest) = &o.rest {
+                    self.bind_pattern_dead(&rest.argument)?;
+                }
+                Ok(())
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for el in a.elements.iter().flatten() {
+                    self.bind_pattern_dead(el)?;
+                }
+                if let Some(rest) = &a.rest {
+                    self.bind_pattern_dead(&rest.argument)?;
+                }
+                Ok(())
+            }
+            BindingPattern::AssignmentPattern(p) => self.bind_pattern_dead(&p.left),
         }
     }
 
@@ -3309,6 +3371,7 @@ impl<'a> Builder<'a> {
         subject_ty: Ty,
     ) -> R<()> {
         match subject_ty.inner().clone() {
+            Ty::Never => return Ok(()),
             Ty::Set(_) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Keys),
             Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
             Ty::Gen(e, ..) => return self.for_of_sync(s, d, subject, Arc::unwrap_or_clone(e), SyncIterator::Generator),
@@ -3388,7 +3451,12 @@ impl<'a> Builder<'a> {
             // already established that the positions agree about their type,
             // which is what lets the loop bind one.
             Ty::Tuple(items) => {
-                let elem = items.first().cloned().unwrap_or(Ty::Void);
+                let Some(elem) = items.first().cloned() else {
+                    return Ok(());
+                };
+                if elem == Ty::Never {
+                    return Ok(());
+                }
                 let array = self.tuple_array(&subject, &items, &elem)?;
                 (array, Ty::Array(Arc::new(elem)))
             }
@@ -3456,6 +3524,9 @@ impl<'a> Builder<'a> {
                 )
             }
         };
+        if elem == Ty::Never {
+            return Ok(());
+        }
         self.iterate_array(subject, elem, LoopTarget::Decl(&d.id), &s.body, s.span, s.r#await)
     }
 

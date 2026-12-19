@@ -329,9 +329,24 @@ impl<'a> Infer<'a> {
                 };
                 unify_generic_hint(&declared.type_annotation, &receiver, &names, &mut read);
             }
-            for (declared, passed) in g.decl.params().items.iter().zip(&pos.params) {
-                if let Some(annotation) = declared.type_annotation.as_deref() {
-                    unify_generic_hint(&annotation.type_annotation, passed, &names, &mut read);
+            for (i, declared) in g.decl.params().items.iter().enumerate() {
+                let passed = if pos.rest {
+                    let fixed = pos.params.len().saturating_sub(1);
+                    if i < fixed {
+                        pos.params.get(i).cloned()
+                    } else {
+                        match pos.params.last().map(Ty::inner) {
+                            Some(Ty::Array(elem)) => Some((**elem).clone()),
+                            Some(Ty::Tuple(parts)) => parts.get(i - fixed).cloned(),
+                            Some(Ty::Unknown | Ty::Any) => Some(Ty::Unknown),
+                            _ => None,
+                        }
+                    }
+                } else {
+                    pos.params.get(i).cloned()
+                };
+                if let (Some(annotation), Some(passed)) = (declared.type_annotation.as_deref(), passed) {
+                    unify_generic_hint(&annotation.type_annotation, &passed, &names, &mut read);
                 }
             }
             let mut refined = false;
@@ -668,6 +683,7 @@ impl<'a> Infer<'a> {
         // is read as the position's type with the test an assertion makes, so a
         // member no value of the program has is the test that never fails.
         if let Some(h) = hint
+            && self.no_narrow_node != Some(id)
             && !matches!(h.inner(), Ty::Unknown | Ty::Any | Ty::Void | Ty::Never)
             && !matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Error | Ty::Never)
             && self.consumed_as_value(id)
@@ -3463,6 +3479,12 @@ impl<'a> Infer<'a> {
                         Some(own) => own,
                         None if as_never_in_unknown => self.tc_expr(x, hint),
                         None if alone || empty_so_far => self.tc_expr(x, None),
+                        None if !annotated && inferred.is_some() => {
+                            let prev = self.no_narrow_node.replace(x.without_parentheses().node_id());
+                            let ty = self.tc_expr(x, inferred.as_ref());
+                            self.no_narrow_node = prev;
+                            ty
+                        }
                         None => self.tc_expr(x, inferred.as_ref()),
                     };
                     // Under a `const` type parameter the elements keep the
@@ -3486,10 +3508,16 @@ impl<'a> Infer<'a> {
                         Some(w) if let Some(joined) = join_fns(w, &t) => inferred = Some(joined),
                         Some(w) if holds_never(w) && self.compatible(w, &t) => inferred = Some(t),
                         Some(w) if holds_never(&t) && self.compatible(&t, w) => {}
-                        // Joined by the relation alone: an `unknown` after a
-                        // `boolean` is the union of the two, where reading it
-                        // into the first one's type would test its truth.
-                        Some(w) if !self.type_relation().compatible(&t, w) || matches!(t, Ty::Null | Ty::Undef) || matches!(w.inner(), Ty::Null | Ty::Undef) => {
+                        // Joined by the relation alone: an `unknown` or `any`
+                        // after a concrete element widens the array rather than
+                        // forcing the element into the first element's type.
+                        Some(w)
+                            if !self.type_relation().compatible(&t, w)
+                                || matches!(t, Ty::Null | Ty::Undef)
+                                || (matches!(t.inner(), Ty::Any | Ty::Unknown)
+                                    && !matches!(w.inner(), Ty::Any | Ty::Unknown))
+                                || matches!(w.inner(), Ty::Null | Ty::Undef) =>
+                        {
                             let mut members = UnionParts::default();
                             self.collect_member(w.clone(), &mut members);
                             self.collect_member(t, &mut members);

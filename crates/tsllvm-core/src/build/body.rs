@@ -442,6 +442,31 @@ impl<'a> Builder<'a> {
         self.settle_live_witnesses(&mut bodies, &mut lazy_state);
         if phase {
             eprintln!("    build_all/post_settle: {} ms (total {} bodies)", t_build.elapsed().as_millis(), bodies.len());
+            let mut by_prefix: HashMap<&str, (usize, usize)> = HashMap::default();
+            for b in &bodies {
+                let key = if let Some(rest) = b.name.strip_prefix("ts.") {
+                    let end = rest.find('.').map_or(b.name.len(), |i| 3 + i);
+                    &b.name[..end]
+                } else if let Some(rest) = b.name.strip_prefix("vt.") {
+                    let end = rest.find('.').map_or(b.name.len(), |i| 3 + i);
+                    &b.name[..end]
+                } else if b.name.starts_with("lambda.") {
+                    "lambda"
+                } else {
+                    "other"
+                };
+                let e = by_prefix.entry(key).or_default();
+                e.0 += 1;
+                e.1 += b.blocks.len();
+            }
+            let mut top: Vec<_> = by_prefix.into_iter().collect();
+            top.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+            let summary: Vec<String> = top
+                .into_iter()
+                .take(12)
+                .map(|(k, (n, blks))| format!("{k}={n}({blks}b)"))
+                .collect();
+            eprintln!("    build_all/body_breakdown: {}", summary.join(", "));
         }
         self.defer_witnesses = false;
         self.stub_unbuilt_methods(&mut bodies);
@@ -547,7 +572,7 @@ impl<'a> Builder<'a> {
         }
         let mut scanned_bodies: usize = 0;
         let mut dirty_bodies: Vec<usize> = Vec::new();
-        type HelperStamp = (usize, usize, usize, usize, usize, usize);
+        type HelperStamp = (usize, usize, usize, usize, usize, usize, bool);
         let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
         let mut pure_cache = crate::mir::PureInitCache::default();
         let mut seen_iface_desc_syms: HashSet<String> = HashSet::default();
@@ -948,6 +973,7 @@ impl<'a> Builder<'a> {
                 live_fn_desc_order.len(),
                 0,
                 self.fresh_descs.len(),
+                live_has_fn_props_rt,
             );
             if self.a.napi_addons.is_empty() {
                 self.live_descs_filter = Some(allowed_descs);
@@ -1158,6 +1184,9 @@ impl<'a> Builder<'a> {
                 let mut rebuilt_count = 0usize;
                 let step6_extra_before = self.extra.len();
                 for (h, idx, prev_lens) in &mut materialized_helpers {
+                    if !live.bodies.contains(h.name()) {
+                        continue;
+                    }
                     let mut next_stamp = filter_lens;
                     let needs_rebuild = if !has_filter {
                         if let DeferredHelper::ViewUnbox { of, shape, .. } = &*h {
@@ -1167,13 +1196,31 @@ impl<'a> Builder<'a> {
                                     .tagged_members(of.inner())
                                     .is_some_and(|ms| ms.contains(&Ty::Described));
                             let by_name = self.a.shapes[*shape as usize].index_value.is_none();
+                            let fn_props_flip = by_name
+                                && !prev_lens.6
+                                && live_has_fn_props_rt
+                                && self.fresh_descs.iter().any(|t| matches!(t, Ty::Fn(_)));
                             has_desc
-                                && prev_lens.5 < filter_lens.5
-                                && self.fresh_descs[prev_lens.5..filter_lens.5].iter().any(|t| {
-                                    self.view_unbox_delta_may_admit(t, *shape)
-                                        || (by_name
-                                            && matches!(t, Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_)))
-                                })
+                                && (fn_props_flip
+                                    || (prev_lens.5 < filter_lens.5
+                                        && self.fresh_descs[prev_lens.5..filter_lens.5]
+                                            .iter()
+                                            .any(|t| {
+                                                self.view_unbox_delta_may_admit(t, *shape)
+                                                    || (by_name
+                                                        && match t {
+                                                            Ty::Symbol | Ty::UniqueSym(_) => true,
+                                                            Ty::Fn(sig) => {
+                                                                live_has_fn_props_rt
+                                                                    || sig.properties.is_some()
+                                                                    || crate::infer::class_constructed(
+                                                                        sig,
+                                                                    )
+                                                                    .is_some()
+                                                            }
+                                                            _ => false,
+                                                        })
+                                            })))
                         } else {
                             false
                         }
@@ -1215,14 +1262,32 @@ impl<'a> Builder<'a> {
                                                 .is_some_and(|t| self.view_unbox_delta_may_admit(t, *shape))
                                         })));
                             let by_name = self.a.shapes[*shape as usize].index_value.is_none();
+                            let fn_props_flip = by_name
+                                && !prev_lens.6
+                                && live_has_fn_props_rt
+                                && self.fresh_descs.iter().any(|t| matches!(t, Ty::Fn(_)));
                             let fresh_delta = !live_delta
                                 && has_desc
-                                && prev_lens.5 < filter_lens.5
-                                && self.fresh_descs[prev_lens.5..filter_lens.5].iter().any(|t| {
-                                    self.view_unbox_delta_may_admit(t, *shape)
-                                        || (by_name
-                                            && matches!(t, Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_)))
-                                });
+                                && (fn_props_flip
+                                    || (prev_lens.5 < filter_lens.5
+                                        && self.fresh_descs[prev_lens.5..filter_lens.5]
+                                            .iter()
+                                            .any(|t| {
+                                                self.view_unbox_delta_may_admit(t, *shape)
+                                                    || (by_name
+                                                        && match t {
+                                                            Ty::Symbol | Ty::UniqueSym(_) => true,
+                                                            Ty::Fn(sig) => {
+                                                                live_has_fn_props_rt
+                                                                    || sig.properties.is_some()
+                                                                    || crate::infer::class_constructed(
+                                                                        sig,
+                                                                    )
+                                                                    .is_some()
+                                                            }
+                                                            _ => false,
+                                                        })
+                                            })));
                             let class_delta = !live_delta
                                 && !fresh_delta
                                 && has_desc
@@ -1439,8 +1504,72 @@ impl<'a> Builder<'a> {
                         DeferredHelper::MapProtoGetter { .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.2 < filter_lens.2
                         }
-                        DeferredHelper::LayoutReader { document: false, .. }
-                        | DeferredHelper::UnionReader { .. }
+                        DeferredHelper::LayoutReader { document: false, shape, .. } => {
+                            (prev_lens.3 == 0 && filter_lens.3 > 0)
+                                || (prev_lens.0 < filter_lens.0
+                                    && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                        match desc_list.get(id as usize) {
+                                            Some(Ty::Shape(i)) => {
+                                                *i != *shape
+                                                    && !self.a.same_shape_layout(*i, *shape)
+                                            }
+                                            Some(t @ Ty::Iface(_)) => {
+                                                *t != self.a.shape_ty(*shape)
+                                            }
+                                            Some(t @ Ty::Class(_)) => {
+                                                self.reads_into(t, *shape)
+                                                    && self.discriminants_agree(
+                                                        t,
+                                                        &Ty::Shape(*shape),
+                                                    )
+                                            }
+                                            _ => false,
+                                        }
+                                    }))
+                        }
+                        DeferredHelper::PropertyAdapter { prototype, presence, .. } => {
+                            let inner = prototype.inner();
+                            let class_hit = |c: &str| {
+                                prev_lens.2 < filter_lens.2
+                                    && live_class_order[prev_lens.2..].iter().any(|k| {
+                                        k.as_str() == c
+                                            || crate::infer::Infer::derives_from(self.a, k, c)
+                                    })
+                            };
+                            let widened_shape_hit = |s: u32| {
+                                prev_lens.1 < filter_lens.1
+                                    && self.a.widened.get(&s).is_some_and(|wider| {
+                                        live_shape_order[prev_lens.1..]
+                                            .iter()
+                                            .any(|w| *w != s && wider.contains(w))
+                                    })
+                            };
+                            match inner {
+                                Ty::Unknown | Ty::Any => prev_lens.0 < filter_lens.0,
+                                Ty::Class(c) => class_hit(c),
+                                Ty::Shape(s) => presence.is_some() && widened_shape_hit(*s),
+                                Ty::Union(id) => {
+                                    presence.is_some()
+                                        && self.a.union_arms(*id).iter().any(
+                                            |(_, _, member)| match member {
+                                                FieldOwner::Class(c) => class_hit(c),
+                                                FieldOwner::Shape(s) => widened_shape_hit(*s),
+                                                _ => false,
+                                            },
+                                        )
+                                }
+                                _ => self.a.tagged_members(inner).is_some_and(|ms| {
+                                    (ms.contains(&Ty::Described) && prev_lens.0 < filter_lens.0)
+                                        || (presence.is_some()
+                                            && ms.iter().any(|m| match m.inner() {
+                                                Ty::Class(c) => class_hit(c),
+                                                Ty::Shape(s) => widened_shape_hit(*s),
+                                                _ => false,
+                                            }))
+                                }),
+                            }
+                        }
+                        DeferredHelper::UnionReader { .. }
                         | DeferredHelper::BoxedRecord { .. }
                         | DeferredHelper::BoxedFieldsView { .. }
                         | DeferredHelper::ViewOpsGetSym { .. }
@@ -1452,7 +1581,6 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::UnknownIdxSetter { .. }
                         | DeferredHelper::UnknownIdxNumSetter { .. }
                         | DeferredHelper::UnknownDeleter { .. }
-                        | DeferredHelper::PropertyAdapter { .. }
                         | DeferredHelper::DescribedReader { .. }
                         | DeferredHelper::ProtoOfUnknown { .. }
                         | DeferredHelper::ObjToString { .. }
@@ -1600,8 +1728,49 @@ impl<'a> Builder<'a> {
             let mut cur = Some(c.as_str());
             let mut depth = 0usize;
             while let Some(name) = cur {
-                if self.discriminants_agree(&Ty::Class(name.to_string()), &view) {
-                    return true;
+                let cty = Ty::Class(name.to_string());
+                if self.discriminants_agree(&cty, &view) {
+                    let open = crate::infer::class_rest_slot(self.a, name).is_some()
+                        || self
+                            .a
+                            .classes
+                            .get(name)
+                            .is_none_or(|ci| ci.instance_proto.is_some());
+                    if open {
+                        return true;
+                    }
+                    let has_witness = self.view_tables.get(&shape).is_some_and(|syms| {
+                        syms.iter()
+                            .any(|sym| self.witnesses.get(sym).is_some_and(|w| w.receiver == cty))
+                    });
+                    if has_witness {
+                        return true;
+                    }
+                    let required_ok = sh.fields.iter().all(|f| {
+                        if f.optional
+                            || f.ty.is_opt()
+                            || matches!(f.ty.inner(), Ty::Unknown | Ty::Any)
+                        {
+                            return true;
+                        }
+                        let fname = match crate::infer::accessor_half(&f.name) {
+                            Some((_, p)) => p,
+                            None => f.name.as_str(),
+                        };
+                        fname.starts_with("@@")
+                            || matches!(
+                                fname,
+                                "toString" | "valueOf" | "hasOwnProperty" | "constructor"
+                            )
+                            || self.a.data_member(&cty, fname).is_some()
+                            || self.a.data_member(&cty, &f.name).is_some()
+                            || (matches!(f.ty.inner(), Ty::Fn(_))
+                                && (self.a.bound_method(&cty, fname).is_some()
+                                    || self.a.bound_method(&cty, &f.name).is_some()))
+                    });
+                    if required_ok {
+                        return true;
+                    }
                 }
                 depth += 1;
                 if depth > 64 {

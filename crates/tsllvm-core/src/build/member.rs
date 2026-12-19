@@ -780,6 +780,27 @@ impl<'a> Builder<'a> {
                 let (is_desc, not_desc) = (self.fresh(), self.fresh());
                 self.terminate(Term::If { cond: both, then: is_desc, else_: not_desc });
                 self.start(not_desc);
+                if prop == "constructor" && mode >= 2 {
+                    let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                    let (rv, test_ty, tr) = self.instance_value_test(subject.clone(), &Ty::Unknown, &dict_ty)?;
+                    let is_dict = self.materialise(rv, test_ty, tr);
+                    let (dict_bb, rt_bb) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_dict, then: dict_bb, else_: rt_bb });
+                    self.start(dict_bb);
+                    let dict_rv = self.sum_get(&Ty::Unknown, &dict_ty, subject.clone());
+                    let dict_val = self.into_temp(dict_rv, dict_ty.clone(), Repr::F64);
+                    let (rv, _, _) = self.constructor_of_dict(
+                        dict_val,
+                        &dict_ty,
+                        Some(subject.clone()),
+                        &Ty::Unknown,
+                        Repr::F64,
+                        Span::default(),
+                    )?;
+                    let res = self.materialise(rv, Ty::Unknown, Repr::F64);
+                    self.terminate(Term::Return(Some(res)));
+                    self.start(rt_bb);
+                }
                 let rv = if mode >= 2 {
                     let key = Operand::Const(Const::Str(self.intern(prop)));
                     self.rt_call("ts_unknown_member", vec![subject.clone(), key], Ty::Unknown, Repr::F64)
@@ -909,7 +930,10 @@ impl<'a> Builder<'a> {
             DescribedMiss::RuntimeBound => 3,
         };
         let ids = self.described_ids_slice();
-        let any_holder = ids.iter().any(|t| self.described_holds(t, prop));
+        let any_holder = ids.iter().any(|t| self.described_holds(t, prop))
+            || (prop == "constructor"
+                && mode >= 2
+                && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some());
         let any_rest = ids
             .iter()
             .chain(self.fresh_descs.iter())
@@ -1041,7 +1065,16 @@ impl<'a> Builder<'a> {
     /// view's length and offsets, or a property the API table declares.
     pub(in crate::build) fn described_holds(&self, t: &Ty, prop: &str) -> bool {
         match t {
-            Ty::Shape(_) => self.a.member_has_field(t, prop),
+            Ty::Shape(_) => {
+                self.a.member_has_field(t, prop)
+                    || (prop == "constructor"
+                        && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some())
+            }
+            Ty::Dict(_) => {
+                (prop == "constructor"
+                    && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some())
+                    || crate::api::property_on(t, prop).is_some()
+            }
             Ty::Class(c) => {
                 self.a.member_has_field(t, prop)
                     || self.a.proto_slot(c, prop).is_some_and(|(owner, _)| {
@@ -1052,12 +1085,8 @@ impl<'a> Builder<'a> {
                             || (ci.methods.contains_key(prop)
                                 && !ci.abstract_members.iter().any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop)))
                             || (prop == "constructor"
-                                && !self.a.unbuilt_classes.contains(c)
-                                && !ci.is_abstract
-                                && crate::infer::Infer::native_of(self.a, c).is_none()
-                                && !self.a.proto_objects.values().any(|p| p == c)
-                                && !self.a.class_closures.get(c).is_some_and(|local| !local.global)
-                                && self.a.described.contains(&Ty::Fn(Arc::new(ci.constructor_type()))))
+                                && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+                                && self.has_unknown_ctor_class(t))
                     })
             }
             Ty::Fn(sig) => {
@@ -2748,115 +2777,106 @@ impl<'a> Builder<'a> {
         self.function_property_get_inner(function, name, ty, repr, check)
     }
 
-    /// `x.constructor`: the class an object was made by, as a value.
-    ///
-    /// Known while compiling for an object of a class nothing extends. One
-    /// whose class has subclasses says which it is through its vtable, and
-    /// every class it can be is known, so the read is a test per class,
-    /// the deepest first so that each one that answers yes is the object's
-    /// own. A record's and an array's are `Object` and `Array`, which are
-    /// not values here, and those stop the program by name where they are
-    /// reached, as a walk over a value it has no arm for does.
-    fn constructor_of(&mut self, object: Operand, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
-        if matches!(of, Ty::Iface(_)) {
-            let (rv, ut, ur) = self.convert(RValue::Use(object), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
-            let inner = self.materialise(rv, ut, ur);
-            return self.constructor_of(inner, &Ty::Unknown, ty, repr, span);
+    /// Inheritance depth of `k` (0 for a root class).
+    fn class_depth(&self, k: &str) -> usize {
+        let mut n = 0usize;
+        let mut at = self.a.classes.get(k).and_then(|ci| ci.base.clone());
+        while let Some(b) = at {
+            n += 1;
+            at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
         }
-        if matches!(of, Ty::Unknown | Ty::Any) {
-            let has_class = self
-                .described_ids_slice()
-                .iter()
-                .any(|t| self.is_unknown_ctor_class(t));
-            if has_class {
-                let helper = if let Some(name) = &self.ctor_of_unknown_helper {
-                    name.clone()
-                } else {
-                    let name = "ts.ctor_of.unknown".to_string();
-                    self.ctor_of_unknown_helper = Some(name.clone());
-                    if self.defer_witnesses {
-                        self.defer_helper(crate::build::DeferredHelper::CtorOfUnknown {
-                            name: name.clone(),
-                        });
-                    } else {
-                        let built = self.build_ctor_of_unknown_body(&name)?;
-                        self.extra.push(built);
-                    }
-                    name
-                };
-                let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
-                let call = self.user_call(helper, vec![object], any_fn.clone(), Repr::F64);
-                return Ok(self.convert(call, any_fn, Repr::F64, ty, repr));
-            }
-        }
-        if let Ty::Class(class) = of
-            && self.a.classes.contains_key(class)
-            && crate::infer::Infer::native_of(self.a, class).is_none()
+        n
+    }
+
+    /// Canonical `Object` constructor function value (`Object.prototype.constructor`).
+    fn object_constructor_value(&mut self, span: Span) -> R<(RValue, Ty, Repr)> {
+        let member = crate::api::find("Object.prototype", "constructor")
+            .expect("Object.prototype.constructor");
+        self.api_as_value(member, span)
+    }
+
+    /// Constructor function value for an instance of `class`: loads the
+    /// per-instance `#constructor$<class>` field for non-global class closures
+    /// (such as `Data.TaggedClass(...)`), otherwise returns the static/global
+    /// constructor value.
+    fn constructor_of_instance(&mut self, object: Operand, class: &str, span: Span) -> R<(RValue, Ty, Repr)> {
+        if let Some(local) = self.a.class_closures.get(class).cloned()
+            && !local.global
+            && let Some((index, field)) = self
+                .a
+                .classes
+                .get(class)
+                .and_then(|ci| ci.field(&local.constructor_field))
+                .map(|(i, f)| (i, f.clone()))
         {
-            let depth = |k: &str| {
-                let mut n = 0usize;
-                let mut at = self.a.classes.get(k).and_then(|ci| ci.base.clone());
-                while let Some(b) = at {
-                    n += 1;
-                    at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
-                }
-                n
+            let class_ty = Ty::Class(class.to_string());
+            let obj_local = match object.local() {
+                Some(l) if self.body.locals[l as usize].ty == class_ty => l,
+                _ => self
+                    .into_temp(RValue::Use(object), class_ty, Repr::F64)
+                    .local()
+                    .expect("materialised class"),
             };
-            let mut family = self.a.class_values(class);
-            family.sort_by_key(|k| std::cmp::Reverse(depth(k)));
-            if family.len() <= 1 {
-                let (rv, made, r) = self.constructor_value(class, span)?;
-                return Ok(self.convert(rv, made, r, ty, repr));
-            }
-            let key = (class.clone(), ty.clone(), repr);
-            let helper = if let Some(name) = self.ctor_of_helpers.get(&key) {
-                name.clone()
-            } else {
-                let name = format!("ts.ctor_of.{}.{}", crate::build::sanitise(class), self.ctor_of_helpers.len());
-                let saved = self.swap_out();
-                self.body = Body::new(name.clone(), (ty.clone(), repr));
-                self.body.small = true;
-                let input = self.body.new_local(Ty::Class(class.clone()), Repr::F64, None);
-                self.body.params.push(input);
-                let entry = self.fresh();
-                self.start_entry(entry);
-                let recv = Operand::Copy(Place::Local(input));
-                let out = self.temp(ty.clone(), repr);
-                let join = self.fresh();
-                let mut res: R<()> = Ok(());
-                for k in &family {
-                    let test = RValue::IsExactClass { value: recv.clone(), base: class.clone(), class: k.clone() };
-                    let hit = self.into_temp(test, Ty::Bool, Repr::Int);
-                    let (yes, no) = (self.fresh(), self.fresh());
-                    self.terminate(Term::If { cond: hit, then: yes, else_: no });
-                    self.start(yes);
-                    match self.constructor_value(k, span) {
-                        Ok((rv, made, r)) => {
-                            let (rv, _, _) = self.convert(rv, made, r, ty, repr);
-                            self.emit(StmtKind::Assign(Place::Local(out), rv));
-                            self.terminate(Term::Goto(join));
-                        }
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                    self.start(no);
-                }
-                if res.is_ok() {
-                    self.terminate(Term::Unreachable);
-                    self.start(join);
-                    self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
-                }
-                let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
-                self.swap_in(saved);
-                res?;
-                self.extra.push(built);
-                self.ctor_of_helpers.insert(key, name.clone());
-                name
+            return Ok((
+                RValue::Load(Place::Field {
+                    base: obj_local,
+                    index: index as u32,
+                    owner: FieldOwner::Class(class.to_string()),
+                }),
+                field.ty,
+                Repr::F64,
+            ));
+        }
+        self.constructor_value(class, span)
+    }
+
+    /// `x.constructor` for a plain structural shape: own `"constructor"` field
+    /// if declared, `undefined` for `null_proto` shapes, otherwise the
+    /// canonical `Object` constructor.
+    fn constructor_of_shape(
+        &mut self,
+        object: Operand,
+        shape: u32,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let Some((index, field)) = self
+            .a
+            .shapes
+            .get(shape as usize)
+            .and_then(|sh| sh.field("constructor"))
+            .map(|(i, f)| (i, f.clone()))
+        {
+            let shape_ty = Ty::Shape(shape);
+            let obj_local = match object.local() {
+                Some(l) if self.body.locals[l as usize].ty == shape_ty => l,
+                _ => self
+                    .into_temp(RValue::Use(object), shape_ty, Repr::F64)
+                    .local()
+                    .expect("materialised shape"),
             };
-            let call = self.user_call(helper, vec![object], ty.clone(), repr);
-            return Ok((call, ty.clone(), repr));
+            let load = RValue::Load(Place::Field {
+                base: obj_local,
+                index: index as u32,
+                owner: FieldOwner::Shape(shape),
+            });
+            return Ok(self.convert(load, field.ty, field.repr, ty, repr));
+        }
+        if self.a.shapes.get(shape as usize).is_some_and(|sh| sh.null_proto) {
+            return Ok(self.convert(
+                RValue::Use(Operand::Const(Const::Undef)),
+                Ty::Undef,
+                Repr::F64,
+                ty,
+                repr,
+            ));
+        }
+        if !matches!(ty.inner(), Ty::Unknown | Ty::Any)
+            || self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+        {
+            let (rv, made, r) = self.object_constructor_value(span)?;
+            return Ok(self.convert(rv, made, r, ty, repr));
         }
         let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(stop));
@@ -2866,58 +2886,486 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Const(Const::Undef)), ty.clone(), repr))
     }
 
+    /// `x.constructor` for a dynamic `Dict` record: own `"constructor"` entry
+    /// if present, `undefined` for null-prototype records (`Object.create(null)`),
+    /// custom prototype's `"constructor"` property if present, otherwise the
+    /// canonical `Object` constructor.
+    fn constructor_of_dict(
+        &mut self,
+        dict: Operand,
+        of: &Ty,
+        recv_unknown: Option<Operand>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let ctor_key = Operand::Const(Const::Str(self.intern("constructor")));
+        let out = self.temp(ty.clone(), repr);
+        let join = self.fresh();
+
+        let has_own = self.rt_call("ts_map_has_str", vec![dict.clone(), ctor_key.clone()], Ty::Bool, Repr::Int);
+        let has_own = self.into_temp(has_own, Ty::Bool, Repr::Int);
+        let (own_bb, check_null_bb) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has_own, then: own_bb, else_: check_null_bb });
+
+        self.start(own_bb);
+        let own_rv = self.rt_call("ts_map_get_str_unknown_own", vec![dict.clone(), ctor_key.clone()], Ty::Unknown, Repr::F64);
+        let (own_rv, _, _) = self.convert(own_rv, Ty::Unknown, Repr::F64, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), own_rv));
+        self.terminate(Term::Goto(join));
+
+        self.start(check_null_bb);
+        let is_null = self.rt_call("ts_map_is_null_proto", vec![dict.clone()], Ty::Bool, Repr::Int);
+        let is_null = self.into_temp(is_null, Ty::Bool, Repr::Int);
+        let (null_bb, check_proto_bb) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_null, then: null_bb, else_: check_proto_bb });
+
+        self.start(null_bb);
+        let (undef_rv, _, _) = self.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            ty,
+            repr,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), undef_rv));
+        self.terminate(Term::Goto(join));
+
+        self.start(check_proto_bb);
+        let proto_rv = self.rt_call("ts_map_get_proto", vec![dict.clone()], Ty::Unknown, Repr::F64);
+        let proto = self.into_temp(proto_rv, Ty::Unknown, Repr::F64);
+        let has_proto = self.into_temp(
+            RValue::Binary(BinOp::Ne, proto.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (proto_bb, default_bb) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has_proto, then: proto_bb, else_: default_bb });
+
+        self.start(proto_bb);
+        let receiver = match recv_unknown {
+            Some(u) => u,
+            None if self.can_widen_to_unknown(of) => {
+                let (urv, ut, ur) = self.convert(RValue::Use(dict), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                self.materialise(urv, ut, ur)
+            }
+            None => Operand::Const(Const::Undef),
+        };
+        let getter = self.map_proto_getter();
+        let pv = self.user_call(getter, vec![proto, ctor_key, receiver], Ty::Unknown, Repr::F64);
+        let pv = self.into_temp(pv, Ty::Unknown, Repr::F64);
+        let found = self.into_temp(
+            RValue::Binary(BinOp::Ne, pv.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let proto_hit_bb = self.fresh();
+        self.terminate(Term::If { cond: found, then: proto_hit_bb, else_: default_bb });
+
+        self.start(proto_hit_bb);
+        let (prv, _, _) = self.convert(RValue::Use(pv), Ty::Unknown, Repr::F64, ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), prv));
+        self.terminate(Term::Goto(join));
+
+        self.start(default_bb);
+        if !matches!(ty.inner(), Ty::Unknown | Ty::Any)
+            || self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+        {
+            let (rv, made, r) = self.object_constructor_value(span)?;
+            let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        } else {
+            let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(stop));
+            self.terminate(Term::Unreachable);
+        }
+
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr))
+    }
+
+    /// `x.constructor`: the constructor function for an object value.
+    ///
+    /// Handles class instances (including polymorphic subclasses via
+    /// `IsExactClass` and non-global class closures via their `#constructor$`
+    /// instance field), plain structural shapes, dynamic `Dict` records
+    /// (own `"constructor"`, null-prototype `undefined`, custom prototype
+    /// lookup, and default `Object`), and dynamic `unknown`/`any` values via
+    /// `ts.ctor_of.unknown`.
+    fn constructor_of(&mut self, object: Operand, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
+        if matches!(of, Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_))
+            || (matches!(of, Ty::Described) && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some())
+        {
+            let (rv, ut, ur) = self.convert(RValue::Use(object), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let inner = self.materialise(rv, ut, ur);
+            return self.constructor_of(inner, &Ty::Unknown, ty, repr, span);
+        }
+        if matches!(of, Ty::Unknown | Ty::Any) {
+            let helper = if let Some(name) = &self.ctor_of_unknown_helper {
+                name.clone()
+            } else {
+                let name = "ts.ctor_of.unknown".to_string();
+                self.ctor_of_unknown_helper = Some(name.clone());
+                if self.defer_witnesses {
+                    self.defer_helper(crate::build::DeferredHelper::CtorOfUnknown {
+                        name: name.clone(),
+                    });
+                } else {
+                    let built = self.build_ctor_of_unknown_body(&name)?;
+                    self.extra.push(built);
+                }
+                name
+            };
+            let call = self.user_call(helper, vec![object], Ty::Unknown, Repr::F64);
+            return Ok(self.convert(call, Ty::Unknown, Repr::F64, ty, repr));
+        }
+        if let Ty::Shape(s) = of {
+            return self.constructor_of_shape(object, *s, ty, repr, span);
+        }
+        if matches!(of, Ty::Dict(_)) {
+            return self.constructor_of_dict(object, of, None, ty, repr, span);
+        }
+        if let Ty::Class(class) = of
+            && self.a.classes.contains_key(class)
+            && crate::infer::Infer::native_of(self.a, class).is_none()
+        {
+            let mut family: Vec<String> = self
+                .a
+                .class_values(class)
+                .into_iter()
+                .filter(|k| {
+                    self.live_classes_filter.as_ref().is_none_or(|live| live.contains(k.as_str()))
+                        && self.is_constructible_class(k)
+                })
+                .collect();
+            family.sort_by_key(|k| std::cmp::Reverse(self.class_depth(k)));
+            if family.len() == 1 {
+                let (rv, made, r) = self.constructor_of_instance(object, &family[0], span)?;
+                return Ok(self.convert(rv, made, r, ty, repr));
+            }
+            if family.len() > 1 {
+                let key = (class.clone(), ty.clone(), repr);
+                let helper = if let Some(name) = self.ctor_of_helpers.get(&key) {
+                    name.clone()
+                } else {
+                    let name = format!("ts.ctor_of.{}.{}", crate::build::sanitise(class), self.ctor_of_helpers.len());
+                    let saved = self.swap_out();
+                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                    self.body = Body::new(name.clone(), (ty.clone(), repr));
+                    self.body.small = true;
+                    let input = self.body.new_local(Ty::Class(class.clone()), Repr::F64, None);
+                    self.body.params.push(input);
+                    let entry = self.fresh();
+                    self.start_entry(entry);
+                    let recv = Operand::Copy(Place::Local(input));
+                    let out = self.temp(ty.clone(), repr);
+                    let join = self.fresh();
+                    let last_is_class = family.last().is_some_and(|last| last == class);
+                    let check_len = if last_is_class { family.len() - 1 } else { family.len() };
+                    let mut res: R<()> = Ok(());
+                    for k in &family[..check_len] {
+                        let test = RValue::IsExactClass { value: recv.clone(), base: class.clone(), class: k.clone() };
+                        let hit = self.into_temp(test, Ty::Bool, Repr::Int);
+                        let (yes, no) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: hit, then: yes, else_: no });
+                        self.start(yes);
+                        match self.constructor_of_instance(recv.clone(), k, span) {
+                            Ok((rv, made, r)) => {
+                                let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                                self.terminate(Term::Goto(join));
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                        self.start(no);
+                    }
+                    if res.is_ok() {
+                        if last_is_class {
+                            match self.constructor_of_instance(recv, class, span) {
+                                Ok((rv, made, r)) => {
+                                    let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                                    self.terminate(Term::Goto(join));
+                                }
+                                Err(e) => {
+                                    res = Err(e);
+                                }
+                            }
+                        } else {
+                            self.terminate(Term::Unreachable);
+                        }
+                    }
+                    if res.is_ok() {
+                        self.start(join);
+                        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+                    }
+                    let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                    self.unwind_entry = saved_unwind_entry;
+                    self.swap_in(saved);
+                    res?;
+                    self.extra.push(built);
+                    self.ctor_of_helpers.insert(key, name.clone());
+                    name
+                };
+                let call = self.user_call(helper, vec![object], ty.clone(), repr);
+                return Ok((call, ty.clone(), repr));
+            }
+        }
+        let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(stop));
+        self.terminate(Term::Unreachable);
+        let dead = self.fresh();
+        self.start(dead);
+        Ok((RValue::Use(Operand::Const(Const::Undef)), ty.clone(), repr))
+    }
+
+    fn is_constructible_class(&self, k: &str) -> bool {
+        self.a.classes.get(k).is_some_and(|ci| !ci.is_abstract)
+            && !self.a.unbuilt_classes.contains(k)
+            && !self.a.proto_objects.values().any(|p| p == k)
+            && !self.a.synth_errors.iter().any(|e| e == k)
+            && !matches!(
+                k,
+                "Error"
+                    | "AggregateError"
+                    | "CancellationError"
+                    | "ErrnoException"
+                    | "DOMException"
+                    | "SuppressedError"
+            )
+            && crate::infer::Infer::native_of(self.a, k).is_none()
+            && self.a.class_closures.get(k).is_none_or(|local| {
+                local.global
+                    || self
+                        .a
+                        .classes
+                        .get(k)
+                        .and_then(|ci| ci.field(&local.constructor_field))
+                        .is_some()
+            })
+    }
+
     fn is_unknown_ctor_class(&self, t: &Ty) -> bool {
         matches!(
             t,
             Ty::Class(k)
-                if self.a.class_values.contains(k)
-                    && self.a.classes.contains_key(k)
-                    && !self.a.unbuilt_classes.contains(k)
-                    && !self.a.synth_errors.iter().any(|e| e == k)
-                    && !matches!(
-                        k.as_str(),
-                        "Error"
-                            | "AggregateError"
-                            | "CancellationError"
-                            | "ErrnoException"
-                            | "DOMException"
-                            | "SuppressedError"
-                    )
-                    && crate::infer::Infer::native_of(self.a, k).is_none()
-                    && self.a.class_closures.get(k).is_none_or(|local| local.global)
+                if (self.a.class_values.contains(k) || self.a.instantiated.contains(k))
+                    && self.is_constructible_class(k)
         )
     }
 
+    fn unknown_ctor_family(&self, class: &str) -> Vec<String> {
+        let mut family: Vec<String> = self
+            .a
+            .class_values(class)
+            .into_iter()
+            .filter(|k| {
+                self.live_classes_filter.as_ref().is_none_or(|live| live.contains(k.as_str()))
+                    && self.is_unknown_ctor_class(&Ty::Class(k.clone()))
+            })
+            .collect();
+        family.sort_by_key(|k| std::cmp::Reverse(self.class_depth(k)));
+        family
+    }
+
+    fn has_unknown_ctor_class(&self, t: &Ty) -> bool {
+        matches!(t, Ty::Class(k) if !self.unknown_ctor_family(k).is_empty())
+    }
+
     pub(in crate::build) fn build_ctor_of_unknown_body(&mut self, name: &str) -> R<Body> {
-        let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
         let saved = self.swap_out();
         let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
-        self.body = Body::new(name.to_string(), (any_fn.clone(), Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.push(input);
         let entry = self.fresh();
         self.start_entry(entry);
         let recv = Operand::Copy(Place::Local(input));
-        let out = self.temp(any_fn.clone(), Repr::F64);
+        let out = self.temp(Ty::Unknown, Repr::F64);
         let join = self.fresh();
+        let self_sym = name.to_string();
         let built = (|| -> R<()> {
-            self.desc_switch(
-                &recv,
-                Some(&Ty::Unknown),
-                join,
-                |me, t| me.is_unknown_ctor_class(t),
-                |me, _, t| {
-                    let Ty::Class(k) = t else { unreachable!() };
-                    let (rv, made, r) = me.constructor_value(k, me.span)?;
-                    let (rv, _, _) = me.convert(rv, made, r, &any_fn, Repr::F64);
-                    me.emit(StmtKind::Assign(Place::Local(out), rv));
-                    Ok(())
-                },
+            if self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some() {
+                let dtag = self.desc_tag(&Ty::Unknown);
+                let tag = self.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+                let is_desc = self.into_temp(
+                    RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(dtag)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let non_null = self.into_temp(
+                    RValue::Binary(BinOp::Ne, recv.clone(), Operand::Const(Const::Null)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let non_undef = self.into_temp(
+                    RValue::Binary(BinOp::Ne, recv.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let present = self.into_temp(RValue::Binary(BinOp::BitAnd, non_null, non_undef), Ty::Bool, Repr::Int);
+                let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is_desc, present), Ty::Bool, Repr::Int);
+                let (sw_bb, after_desc) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: both, then: sw_bb, else_: after_desc });
+
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut obj_ctor_bb: Option<BlockId> = None;
+                let mut null_proto_bb: Option<BlockId> = None;
+                let mut iface_bb: Option<(BlockId, Ty)> = None;
+                let mut desc_dict_bb: Option<BlockId> = None;
+                let mut custom_shapes: Vec<(BlockId, u32)> = Vec::new();
+                let mut class_arms: Vec<(BlockId, String)> = Vec::new();
+                let entries: Vec<(i64, Ty)> = self
+                    .live_described_ids()
+                    .map(|(id, t)| (id, t.clone()))
+                    .collect();
+                for (id, t) in entries {
+                    match &t {
+                        Ty::Shape(s) => {
+                            let has_own_ctor = self
+                                .a
+                                .shapes
+                                .get(*s as usize)
+                                .and_then(|sh| sh.field("constructor"))
+                                .is_some();
+                            if has_own_ctor {
+                                let bb = self.fresh();
+                                arms.push((Const::Int(id), bb));
+                                custom_shapes.push((bb, *s));
+                            } else if self.a.shapes.get(*s as usize).is_some_and(|sh| sh.null_proto) {
+                                let bb = *null_proto_bb.get_or_insert_with(|| self.fresh());
+                                arms.push((Const::Int(id), bb));
+                            } else {
+                                let bb = *obj_ctor_bb.get_or_insert_with(|| self.fresh());
+                                arms.push((Const::Int(id), bb));
+                            }
+                        }
+                        Ty::Iface(_) => {
+                            let (bb, _) = iface_bb.get_or_insert_with(|| (self.fresh(), t.clone()));
+                            arms.push((Const::Int(id), *bb));
+                        }
+                        Ty::Dict(_) => {
+                            let bb = *desc_dict_bb.get_or_insert_with(|| self.fresh());
+                            arms.push((Const::Int(id), bb));
+                        }
+                        Ty::Class(k) if self.has_unknown_ctor_class(&t) => {
+                            let bb = self.fresh();
+                            arms.push((Const::Int(id), bb));
+                            class_arms.push((bb, k.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                self.start(sw_bb);
+                if arms.is_empty() {
+                    self.terminate(Term::Goto(after_desc));
+                } else {
+                    let did = self.into_temp(RValue::DescId(recv.clone()), Ty::Num, Repr::Int);
+                    self.terminate(Term::Switch { scrutinee: did, arms, default: after_desc });
+                }
+                if let Some(bb) = obj_ctor_bb {
+                    self.start(bb);
+                    let (rv, made, r) = self.object_constructor_value(self.span)?;
+                    let (rv, _, _) = self.convert(rv, made, r, &Ty::Unknown, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                if let Some(bb) = null_proto_bb {
+                    self.start(bb);
+                    let (rv, _, _) = self.convert(
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        Ty::Undef,
+                        Repr::F64,
+                        &Ty::Unknown,
+                        Repr::F64,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                if let Some((bb, sample_iface)) = iface_bb {
+                    self.start(bb);
+                    let raw = RValue::SumGet {
+                        value: recv.clone(),
+                        ty: sample_iface.clone(),
+                        slot: crate::ty::SumSlot::Desc,
+                    };
+                    let obj = self.into_temp(raw, sample_iface.clone(), Repr::F64);
+                    let (urv, _, _) = self.convert(RValue::Use(obj), sample_iface, Repr::F64, &Ty::Unknown, Repr::F64);
+                    let inner = self.materialise(urv, Ty::Unknown, Repr::F64);
+                    let call = self.user_call(self_sym.clone(), vec![inner], Ty::Unknown, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), call));
+                    self.terminate(Term::Goto(join));
+                }
+                if let Some(bb) = desc_dict_bb {
+                    self.start(bb);
+                    let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                    let raw = RValue::SumGet {
+                        value: recv.clone(),
+                        ty: dict_ty.clone(),
+                        slot: crate::ty::SumSlot::Desc,
+                    };
+                    let obj = self.into_temp(raw, dict_ty.clone(), Repr::F64);
+                    let (rv, _, _) = self.constructor_of_dict(
+                        obj,
+                        &dict_ty,
+                        Some(recv.clone()),
+                        &Ty::Unknown,
+                        Repr::F64,
+                        self.span,
+                    )?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                for (bb, s) in custom_shapes {
+                    self.start(bb);
+                    let st = Ty::Shape(s);
+                    let raw = RValue::SumGet { value: recv.clone(), ty: st.clone(), slot: crate::ty::SumSlot::Desc };
+                    let obj = self.into_temp(raw, st, Repr::F64);
+                    let (rv, _, _) = self.constructor_of_shape(obj, s, &Ty::Unknown, Repr::F64, self.span)?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                for (bb, k) in class_arms {
+                    self.start(bb);
+                    let ct = Ty::Class(k.clone());
+                    let raw = RValue::SumGet { value: recv.clone(), ty: ct.clone(), slot: crate::ty::SumSlot::Desc };
+                    let obj = self.into_temp(raw, ct.clone(), Repr::F64);
+                    let (rv, _, _) = self.constructor_of(obj, &ct, &Ty::Unknown, Repr::F64, self.span)?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                self.start(after_desc);
+            }
+            let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+            let (rv, test_ty, tr) = self.instance_value_test(recv.clone(), &Ty::Unknown, &dict_ty)?;
+            let is_dict = self.materialise(rv, test_ty, tr);
+            let (dict_bb, miss_bb) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_dict, then: dict_bb, else_: miss_bb });
+
+            self.start(dict_bb);
+            let dict_rv = self.sum_get(&Ty::Unknown, &dict_ty, recv.clone());
+            let dict_val = self.into_temp(dict_rv, dict_ty.clone(), Repr::F64);
+            let (rv, _, _) = self.constructor_of_dict(
+                dict_val,
+                &dict_ty,
+                Some(recv),
+                &Ty::Unknown,
+                Repr::F64,
+                self.span,
             )?;
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+
+            self.start(miss_bb);
             let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(stop));
             self.terminate(Term::Unreachable);
+
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
             Ok(())
@@ -3290,6 +3738,8 @@ impl<'a> Builder<'a> {
             && crate::ty::made_by_constructor(ot.inner())
             && matches!(ty.inner(), Ty::Fn(_) | Ty::Unknown | Ty::Any)
             && !self.a.data_member(&ot, prop).is_some_and(|declared| matches!(declared.inner(), Ty::Fn(_)))
+            && self.a.declared_field(&ot, prop).is_none()
+            && !matches!(ot.inner(), Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(prop)))
         {
             return self.constructor_of(o.clone(), ot.inner(), &ty, repr, span);
         }
@@ -3342,16 +3792,18 @@ impl<'a> Builder<'a> {
             // A class instance or a layout in the box is asked by its id,
             // which the runtime's read cannot do: `(err as any).message` is
             // the error's message and not `undefined`.
-            let declared = self.a.described.iter().any(|t| {
-                self.described_holds(t, prop)
-                    || matches!(t, Ty::Shape(i) if crate::infer::shape_rest_slot(self.a, *i).is_some())
-                    || matches!(t, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()
-                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
-                        || self.a.class_order.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c)
-                            && (self.described_holds(&Ty::Class(k.clone()), prop)
-                                || crate::infer::class_rest_slot(self.a, k).is_some()
-                                || self.a.classes.get(k).is_some_and(|ci| ci.instance_proto.is_some()))))
-            });
+            let declared = (prop == "constructor"
+                && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some())
+                || self.a.described.iter().any(|t| {
+                    self.described_holds(t, prop)
+                        || matches!(t, Ty::Shape(i) if crate::infer::shape_rest_slot(self.a, *i).is_some())
+                        || matches!(t, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                            || self.a.class_order.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c)
+                                && (self.described_holds(&Ty::Class(k.clone()), prop)
+                                    || crate::infer::class_rest_slot(self.a, k).is_some()
+                                    || self.a.classes.get(k).is_some_and(|ci| ci.instance_proto.is_some()))))
+                });
             if declared {
                 let (rv, t, r) = self.described_member_read_impl(&o, &Ty::Unknown, prop, DescribedMiss::Runtime)?;
                 return Ok(self.convert(rv, t, r, &ty, repr));

@@ -839,7 +839,7 @@ impl Analysis {
     /// The class whose statics a class reads at its own level: itself, or
     /// for an instantiation of a generic declaration, that declaration's
     /// home.
-    fn static_level<'k>(&'k self, class: &'k str) -> &'k str {
+    pub fn static_level<'k>(&'k self, class: &'k str) -> &'k str {
         self.static_level.get(class).map(String::as_str).unwrap_or(class)
     }
 
@@ -3353,6 +3353,63 @@ impl Analysis {
                 .map(|k| self.shapes.len() as u32 + k),
             _ => None,
         }
+    }
+
+    /// Release AST-level frontend tables that are only read during MIR lowering
+    /// (`build_mir_initial`), reclaiming hundreds of MB before storage planning,
+    /// DCE, compaction, and LLVM IR emission.
+    pub fn release_frontend_tables(&mut self) {
+        self.ty = HashMap::default();
+        self.repr = HashMap::default();
+        self.var_ty = HashMap::default();
+        self.var_repr = HashMap::default();
+        self.var_mut = HashMap::default();
+        self.var_predicate = HashMap::default();
+        self.predicate_narrowed = HashSet::default();
+        self.checked_param_narrows = HashMap::default();
+        self.scoped_ty = HashMap::default();
+        self.scoped_repr = HashMap::default();
+        self.scoped_var_ty = HashMap::default();
+        self.scoped_var_repr = HashMap::default();
+        self.scoped_index_key = HashMap::default();
+        self.scoped_accessor_layouts = HashMap::default();
+        self.scoped_key_names = HashMap::default();
+        self.lambdas = HashMap::default();
+        self.receiver_fields = HashMap::default();
+        self.receiver_field_calls = HashMap::default();
+        self.receiver_field_instances = HashMap::default();
+        self.family_refs = HashMap::default();
+        self.narrow_call = HashMap::default();
+        self.implied_narrow = HashMap::default();
+        self.index_key = HashMap::default();
+        self.accessor_layouts = HashMap::default();
+        self.key_names = HashMap::default();
+        self.literal_keys = HashMap::default();
+        self.spread_orders = HashMap::default();
+        self.rest_members = HashMap::default();
+        self.spread_members = HashMap::default();
+        self.union_calls = HashMap::default();
+        self.keyed_calls = HashMap::default();
+        self.described_calls = HashMap::default();
+        self.ext_targets = HashMap::default();
+        self.ext_bodies = Vec::new();
+        self.fn_sets = Vec::new();
+        self.overloads = HashMap::default();
+        self.exports = Vec::new();
+        self.fn_scope = Vec::new();
+        self.class_scope = Vec::new();
+        self.enum_scope = Vec::new();
+        self.generic_class_decls = Vec::new();
+        self.loop_guards = HashMap::default();
+        self.slice_guards = HashMap::default();
+        self.folded_tests = HashMap::default();
+        self.const_str = HashMap::default();
+        self.const_str_at = HashMap::default();
+        self.const_num = HashSet::default();
+        self.file_module_members = HashMap::default();
+        self.proto_assigns = HashMap::default();
+        self.created = HashMap::default();
+        self.created_scoped = HashMap::default();
     }
 
     /// Contiguous `[lo, hi]` `layout_id` range for `class` and all its
@@ -6198,7 +6255,22 @@ pub struct Infer<'a> {
     param_value: HashMap<SymbolId, Ty>,
     /// On-demand value resolution starts after module declarations are bound.
     initializers_ready: bool,
+    /// Set once `resolve_hierarchy` has finalized class layouts and base prefixes.
+    hierarchy_resolved: bool,
     resolving_constructors: HashSet<SymbolId>,
+    /// Nesting depth of `resolve_constructor_class`, so generic class factories
+    /// whose explicit return annotation is `any` or a curried function eagerly
+    /// populate `callable_returns` before `constructed_base` falls back.
+    resolving_callable_origin: u32,
+    /// Concrete constructor classes passed to construct-typed parameters of
+    /// generic class factories, keyed by `(scope, param_sym)`. Read only by
+    /// `callable_origin` so `TSTypeReference` never mistakes the parameter for
+    /// a local class type.
+    param_ctor_origins: HashMap<(u32, SymbolId), String>,
+    /// Expression whose contextual hint is only a sibling inference hint (e.g.
+    /// an element of an unannotated array literal) and must not trigger
+    /// `implied_narrow`.
+    no_narrow_node: Option<NodeId>,
     /// Functions with members assigned where they are declared, by binding.
     expandos: HashMap<SymbolId, expando::Expando<'a>>,
     /// The top-level functions whose members are typed.
@@ -6484,6 +6556,10 @@ pub struct Infer<'a> {
     cur_class: Option<String>,
     /// The arguments an open instance takes this reading, from the last.
     rebound: HashMap<Site, Vec<Ty>>,
+    /// Generic class declarations erased to `Ty::Unknown` because an erased
+    /// (`unknown`) instance is constructed while a concrete uninstantiated
+    /// specialization is referenced (e.g. `self as HashMapImpl<K, V>`).
+    erased_classes: HashSet<(FileId, NodeId)>,
     /// Each open instance made, and the contexts it was read in.
     open_sites: HashMap<String, Vec<Site>>,
     /// The parameters `read_type_args` last fell back to a default for.
@@ -6994,6 +7070,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
                 found.refined = inf.refinements_found();
                 found.refused = inf.refusals_found();
                 found.absent = inf.absent_found.clone();
+                found.erased_classes = inf.erased_classes_found();
                 found.described = inf.boxed_types();
                 if !inf.errors.is_empty() {
                     reusable_checked = reuse_checked(inf.checked.take());
@@ -7028,17 +7105,19 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         let refined_new = found.refined.iter().any(|(at, ty)| carry.refined.get(at) != Some(ty));
         let refused_new = found.refused.iter().any(|at| !carry.refused.contains(at));
         let absent_new = found.absent.iter().any(|at| !carry.absent.contains(at));
+        let erased_new = found.erased_classes.iter().any(|d| !carry.erased_classes.contains(d));
         let converged = !described_new
             && !rebound_new
             && !widened_new
             && !refined_new
             && !refused_new
-            && !absent_new;
+            && !absent_new
+            && !erased_new;
         if phase {
             eprintln!(
                 "    infer round {round}: {round_ms} ms (checker_reused={reused}, converged={converged}, \
                  described={described_new}, rebound={rebound_new}, widened={widened_new}, \
-                 refined={refined_new}, refused={refused_new}, absent={absent_new})"
+                 refined={refined_new}, refused={refused_new}, absent={absent_new}, erased={erased_new})"
             );
         }
 
@@ -7055,6 +7134,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         carry.refined.extend(std::mem::take(&mut found.refined));
         carry.refused.extend(std::mem::take(&mut found.refused));
         carry.absent.extend(std::mem::take(&mut found.absent));
+        carry.erased_classes.extend(std::mem::take(&mut found.erased_classes));
         carry.refined.retain(|at, _| !carry.refused.contains(at));
     }
 
@@ -7115,6 +7195,8 @@ pub(crate) struct Carry {
     refused: HashSet<NodeId>,
     /// The bindings held as possibly absent though declared present.
     absent: HashSet<SymbolId>,
+    /// Generic class declarations erased to `Ty::Unknown` across rounds.
+    erased_classes: HashSet<(FileId, NodeId)>,
 }
 
 /// Where an annotation's reading comes from, said so the next reading can
@@ -7245,7 +7327,11 @@ fn typed<'a>(
         param_declared: HashMap::default(),
         param_value: HashMap::default(),
         initializers_ready: false,
+        hierarchy_resolved: false,
         resolving_constructors: HashSet::default(),
+        resolving_callable_origin: 0,
+        param_ctor_origins: HashMap::default(),
+        no_narrow_node: None,
         expandos: HashMap::default(),
         expandos_settled: HashSet::default(),
         expandos_resolving: HashSet::default(),
@@ -7322,6 +7408,7 @@ fn typed<'a>(
         cur_fn: None,
         cur_class: None,
         rebound,
+        erased_classes: carry.erased_classes.clone(),
         open_sites: HashMap::default(),
         defaulted_args: Vec::new(),
         caller_scope: None,
@@ -7741,6 +7828,7 @@ fn typed<'a>(
     }
     inf.bound_method_instances();
     inf.resolve_hierarchy();
+    inf.hierarchy_resolved = true;
     inf.lowered_types.clear();
     crate::own::table::set_native_classes(
         inf.a.classes.keys()
@@ -7825,7 +7913,7 @@ fn typed<'a>(
     // depend on; a body typed over a broken declaration reports about the
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
-        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() };
+        let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone(), erased_classes: inf.erased_classes_found() };
         return Err(Box::new((inf.errors, carry, inf.checked.take())));
     }
 
@@ -7929,10 +8017,10 @@ pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) 
     crate::own::table::set_native_classes(HashMap::default());
     let mut first = typed(graph, opts, &Carry::default(), true, None);
     let carry = match &first {
-        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() },
-        Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone(), absent: failed.1.absent.clone() },
+        Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone(), erased_classes: inf.erased_classes_found() },
+        Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone(), absent: failed.1.absent.clone(), erased_classes: failed.1.erased_classes.clone() },
     };
-    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() && carry.absent.is_empty() {
+    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() && carry.absent.is_empty() && carry.erased_classes.is_empty() {
         first
     } else {
         let chk = match &mut first {
@@ -8481,8 +8569,14 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.a.layout_order = inf.a.class_order.clone();
     inf.a.class_order.retain(|c| !unbuilt.contains(c));
     // Nor is one ever in a box, so a read through `unknown` asks about the
-    // classes that can be there.
-    inf.a.described.retain(|t| !matches!(t, Ty::Class(c) if unbuilt.contains(c)));
+    // classes that can be there. Also drop stale/unbuilt class constructors so
+    // `instanceof` and `ts_class_is` never reference a class absent from `classes`.
+    inf.a.described.retain(|t| match t {
+        Ty::Class(c) => !unbuilt.contains(c) && inf.a.classes.contains_key(c),
+        Ty::Fn(f) => crate::infer::class_constructed(f)
+            .is_none_or(|c| !unbuilt.contains(&c) && inf.a.classes.contains_key(&c)),
+        _ => true,
+    });
     inf.a.unbuilt_classes = unbuilt;
     Ok(inf.a)
 }

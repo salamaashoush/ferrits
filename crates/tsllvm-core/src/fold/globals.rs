@@ -181,57 +181,126 @@ impl<'a> Effects<'a> {
     }
 }
 
-fn prefix(body: &Body, writes: &HashMap<String, usize>, strings: &[String], effects: &mut Effects<'_>) -> HashMap<String, Value> {
-    let mut globals = HashMap::default();
-    let mut reads = HashSet::default();
-    let mut facts = vec![Fact::Unknown; body.locals.len()];
-    let cycles = crate::mir::blocks_on_a_cycle(body);
-    let mut seen = vec![false; body.blocks.len()];
-    let mut at = 0;
-    while !seen[at] {
-        if cycles.contains(&(at as BlockId)) { break; }
-        seen[at] = true;
-        let block = &body.blocks[at];
-        if block.catches { break; }
-        for stmt in &block.stmts {
-            match &stmt.kind {
-                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
-                StmtKind::Assign(place, rv) => {
-                    let value = evaluate(rv, &facts, strings).ok();
-                    if !place_reads(body, place, &mut reads, false)
-                        || !effects.rvalue(body, rv, &mut reads, value.is_some())
-                    { return globals; }
-                    match place {
-                        Place::Local(l) => {
-                            facts[*l as usize] = value.map_or(Fact::Unknown, Fact::Known);
-                        }
-                        Place::Global(name) => {
-                            if let Some(value) = value
-                                && writes.get(name) == Some(&1) && !reads.contains(name)
-                            { globals.insert(name.clone(), value); }
-                        }
-                        _ => {}
-                    }
+fn init_file_callee<'a>(func: &'a Callee, args: &[Operand]) -> Option<&'a str> {
+    if !args.is_empty() { return None; }
+    let Callee::Static(name) = func else { return None };
+    let sym = name.trim_start_matches('@');
+    sym.starts_with("ts.init.file.").then_some(sym)
+}
+
+fn collect_thread_inits(bodies: &[Body], root: usize, names: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut out = vec![root];
+    let mut seen = HashSet::default();
+    seen.insert(root);
+    let mut stack = vec![root];
+    while let Some(idx) = stack.pop() {
+        for block in &bodies[idx].blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Eval(RValue::Call { func, args }) = &stmt.kind
+                    && let Some(sym) = init_file_callee(func, args)
+                    && let Some(&callee) = names.get(sym)
+                    && seen.insert(callee)
+                {
+                    out.push(callee);
+                    stack.push(callee);
                 }
-                StmtKind::Eval(rv) if effects.rvalue(body, rv, &mut reads, evaluate(rv, &facts, strings).is_ok()) => {}
-                _ => return globals,
             }
-        }
-        match &block.term {
-            Term::Goto(next) => at = *next as usize,
-            Term::Call { func, args, dest, ret, unwind } if outer_unwind(body, *unwind)
-                && args.iter().all(|o| operand_reads(body, o, &mut reads)) && effects.call(func, &mut reads) =>
+            if let Term::Call { func, args, dest: None, .. } = &block.term
+                && let Some(sym) = init_file_callee(func, args)
+                && let Some(&callee) = names.get(sym)
+                && seen.insert(callee)
             {
-                if let Some(place) = dest {
-                    if !place_reads(body, place, &mut reads, false) { break; }
-                    if let Place::Local(local) = place { facts[*local as usize] = Fact::Unknown; }
-                }
-                at = *ret as usize;
+                out.push(callee);
+                stack.push(callee);
             }
-            _ => break,
         }
     }
-    globals
+    out
+}
+
+struct PrefixWalk<'a, 'b> {
+    bodies: &'a [Body],
+    writes: &'b HashMap<String, usize>,
+    strings: &'b [String],
+    effects: &'b mut Effects<'a>,
+    globals: HashMap<String, (usize, Value)>,
+    reads: HashSet<String>,
+    visiting_inits: HashSet<usize>,
+}
+
+impl<'a> PrefixWalk<'a, '_> {
+    fn walk(&mut self, body_idx: usize) -> bool {
+        let body = &self.bodies[body_idx];
+        let mut facts = vec![Fact::Unknown; body.locals.len()];
+        let cycles = crate::mir::blocks_on_a_cycle(body);
+        let mut seen = vec![false; body.blocks.len()];
+        let mut at = 0;
+        while !seen[at] {
+            if cycles.contains(&(at as BlockId)) { return false; }
+            seen[at] = true;
+            let block = &body.blocks[at];
+            if block.catches { return false; }
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                    StmtKind::Assign(place, rv) => {
+                        let value = evaluate(rv, &facts, self.strings).ok();
+                        if !place_reads(body, place, &mut self.reads, false)
+                            || !self.effects.rvalue(body, rv, &mut self.reads, value.is_some())
+                        { return false; }
+                        match place {
+                            Place::Local(l) => {
+                                facts[*l as usize] = value.map_or(Fact::Unknown, Fact::Known);
+                            }
+                            Place::Global(name) => {
+                                if let Some(value) = value
+                                    && self.writes.get(name) == Some(&1) && !self.reads.contains(name)
+                                { self.globals.insert(name.clone(), (body_idx, value)); }
+                            }
+                            _ => {}
+                        }
+                    }
+                    StmtKind::Eval(RValue::Call { func, args })
+                        if let Some(sym) = init_file_callee(func, args)
+                            && let Some(&callee) = self.effects.names.get(sym) =>
+                    {
+                        if !self.visiting_inits.insert(callee) { return false; }
+                        let ok = self.walk(callee);
+                        self.visiting_inits.remove(&callee);
+                        if !ok { return false; }
+                    }
+                    StmtKind::Eval(rv) if self.effects.rvalue(body, rv, &mut self.reads, evaluate(rv, &facts, self.strings).is_ok()) => {}
+                    _ => return false,
+                }
+            }
+            match &block.term {
+                Term::Goto(next) => at = *next as usize,
+                Term::Return(None) => return true,
+                Term::Call { func, args, dest: None, ret, unwind }
+                    if outer_unwind(body, *unwind)
+                        && let Some(sym) = init_file_callee(func, args)
+                        && let Some(&callee) = self.effects.names.get(sym) =>
+                {
+                    if !self.visiting_inits.insert(callee) { return false; }
+                    let ok = self.walk(callee);
+                    self.visiting_inits.remove(&callee);
+                    if !ok { return false; }
+                    at = *ret as usize;
+                }
+                Term::Call { func, args, dest, ret, unwind } if outer_unwind(body, *unwind)
+                    && args.iter().all(|o| operand_reads(body, o, &mut self.reads)) && self.effects.call(func, &mut self.reads) =>
+                {
+                    if let Some(place) = dest {
+                        if !place_reads(body, place, &mut self.reads, false) { return false; }
+                        if let Place::Local(local) = place { facts[*local as usize] = Fact::Unknown; }
+                    }
+                    at = *ret as usize;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
 }
 
 pub fn run(bodies: &mut [Body], strings: &mut Vec<String>, ptr_bytes: u64) {
@@ -244,11 +313,27 @@ pub fn run(bodies: &mut [Body], strings: &mut Vec<String>, ptr_bytes: u64) {
     // Analyzed synchronous calls may run, but none can observe a candidate
     // before its sole store. Opaque calls and suspension remain prefix barriers.
     let mut found: HashMap<String, (Value, usize)> = HashMap::default();
+    let mut seen_stores: HashSet<(usize, String)> = HashSet::default();
     let mut differ: HashSet<String> = HashSet::default();
     let mut effects = Effects::new(bodies);
     for &at in &initializers {
-        let own = writes_in(bodies, &[at]);
-        for (name, value) in prefix(&bodies[at], &own, strings, &mut effects) {
+        let thread_bodies = collect_thread_inits(bodies, at, &effects.names);
+        let own = writes_in(bodies, &thread_bodies);
+        let mut walk = PrefixWalk {
+            bodies,
+            writes: &own,
+            strings,
+            effects: &mut effects,
+            globals: HashMap::default(),
+            reads: HashSet::default(),
+            visiting_inits: HashSet::default(),
+        };
+        walk.visiting_inits.insert(at);
+        let _ = walk.walk(at);
+        for (name, (storing_body, value)) in walk.globals {
+            if !seen_stores.insert((storing_body, name.clone())) {
+                continue;
+            }
             match found.get_mut(&name) {
                 Some((seen, count)) if *seen == value => *count += 1,
                 Some(_) => { differ.insert(name); }

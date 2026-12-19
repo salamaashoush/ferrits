@@ -348,7 +348,10 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn resolve_constructor_class(&mut self, expression: &'a Expression<'a>) -> Option<String> {
-        self.resolve_callable_origin(expression).and_then(CallableOrigin::into_constructor)
+        self.resolving_callable_origin += 1;
+        let out = self.resolve_callable_origin(expression).and_then(CallableOrigin::into_constructor);
+        self.resolving_callable_origin -= 1;
+        out
     }
 
     /// Follow returned functions as well as constructors. The body identifies
@@ -360,8 +363,14 @@ impl<'a> Infer<'a> {
             Expression::TSSatisfiesExpression(cast) => return self.resolve_callable_origin(&cast.expression),
             Expression::TSNonNullExpression(cast) => return self.resolve_callable_origin(&cast.expression),
             Expression::CallExpression(call) => {
+                if let Some(origin) = self.callable_origin(expression) {
+                    self.a.callable_calls.insert((self.scope, call.node_id()), origin.clone());
+                    return Some(origin);
+                }
                 self.resolve_callable_origin(&call.callee);
-                self.tc_expr(expression, None);
+                if self.callable_origin(expression).is_none() {
+                    self.tc_expr(expression, None);
+                }
                 let origin = self.callable_origin(expression);
                 if let Some(origin) = &origin {
                     self.a.callable_calls.insert((self.scope, call.node_id()), origin.clone());
@@ -444,6 +453,9 @@ impl<'a> Infer<'a> {
             let name = self.sem().scoping().symbol_name(SymbolId::from_usize(symbol.index() - self.graph.unit(self.file).sym_base)).to_string();
             self.self_typed_agrees(first, &actual, &name, initializer.expression.span());
         }
+        if let Some(origin) = self.callable_origin(initializer.expression) {
+            self.a.callable_values.insert(symbol, origin);
+        }
         let ty = self.with_expando(symbol, hint.unwrap_or(actual));
         self.set_var_ty(symbol, ty);
     }
@@ -452,7 +464,7 @@ impl<'a> Infer<'a> {
         self.callable_origin(expression).and_then(CallableOrigin::into_constructor)
     }
 
-    fn callable_origin(&self, expression: &Expression<'a>) -> Option<CallableOrigin> {
+    pub(super) fn callable_origin(&self, expression: &Expression<'a>) -> Option<CallableOrigin> {
         let expression = expression.without_parentheses();
         if let Some(class) = self.class_value(expression) {
             return Some(CallableOrigin::Constructor(class));
@@ -476,7 +488,12 @@ impl<'a> Infer<'a> {
                     return Some(CallableOrigin::Function(key.clone()));
                 }
                 let sym = self.sym_of(id)?;
-                if let Some(class) = self.a.local_class_symbols.get(&(self.scope, sym)) {
+                if let Some(class) = self
+                    .a
+                    .local_class_symbols
+                    .get(&(self.scope, sym))
+                    .or_else(|| self.param_ctor_origins.get(&(self.scope, sym)))
+                {
                     return Some(CallableOrigin::Constructor(class.clone()));
                 }
                 match self.var_ty_of(sym)? {
@@ -511,28 +528,62 @@ impl<'a> Infer<'a> {
 
     /// An origin is known only when every return names the same callable.
     /// Nested functions and class methods have their own returns.
-    pub(super) fn callable_return_origin(&self, body: GenericSyntax<'a>) -> Option<CallableOrigin> {
+    pub(super) fn callable_return_origin(&mut self, body: GenericSyntax<'a>) -> Option<CallableOrigin> {
         self.callable_return_body(&body.body()?)
     }
 
-    fn callable_return_body(&self, body: &LamBody<'a>) -> Option<CallableOrigin> {
-        struct Returns<'i, 'a> { infer: &'i Infer<'a>, origins: Vec<Option<CallableOrigin>> }
-        impl<'a> Visit<'a> for Returns<'_, 'a> {
-            fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
-                self.origins.push(statement.argument.as_ref().and_then(|expr| self.infer.callable_origin(expr)));
+    pub(super) fn callable_return_body(&mut self, body: &LamBody<'a>) -> Option<CallableOrigin> {
+        fn collect_returns<'a>(stmt: &'a Statement<'a>, out: &mut Vec<Option<&'a Expression<'a>>>) {
+            match stmt {
+                Statement::ReturnStatement(r) => out.push(r.argument.as_ref()),
+                Statement::BlockStatement(b) => {
+                    for s in &b.body { collect_returns(s, out); }
+                }
+                Statement::IfStatement(i) => {
+                    collect_returns(&i.consequent, out);
+                    if let Some(alt) = &i.alternate { collect_returns(alt, out); }
+                }
+                Statement::SwitchStatement(sw) => {
+                    for c in &sw.cases {
+                        for s in &c.consequent { collect_returns(s, out); }
+                    }
+                }
+                Statement::TryStatement(t) => {
+                    for s in &t.block.body { collect_returns(s, out); }
+                    if let Some(h) = &t.handler {
+                        for s in &h.body.body { collect_returns(s, out); }
+                    }
+                    if let Some(f) = &t.finalizer {
+                        for s in &f.body { collect_returns(s, out); }
+                    }
+                }
+                Statement::WhileStatement(w) => collect_returns(&w.body, out),
+                Statement::DoWhileStatement(w) => collect_returns(&w.body, out),
+                Statement::ForStatement(f) => collect_returns(&f.body, out),
+                Statement::ForInStatement(f) => collect_returns(&f.body, out),
+                Statement::ForOfStatement(f) => collect_returns(&f.body, out),
+                Statement::LabeledStatement(l) => collect_returns(&l.body, out),
+                _ => {}
             }
-            fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
-            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
-            fn visit_class(&mut self, _: &Class<'a>) {}
         }
-        let mut returns = Returns { infer: self, origins: Vec::new() };
+        let mut exprs = Vec::new();
         match body {
-            LamBody::Block(block) => returns.visit_function_body(block),
-            LamBody::Expr(expression) => returns.origins.push(self.callable_origin(expression)),
+            LamBody::Block(block) => {
+                for s in &block.statements { collect_returns(s, &mut exprs); }
+            }
+            LamBody::Expr(expression) => exprs.push(Some(expression)),
         }
+        let resolve = self.resolving_callable_origin > 0;
         let mut result = None;
-        for origin in returns.origins {
-            let origin = origin?;
+        for expr in exprs {
+            let expr = expr?;
+            let origin = self.callable_origin(expr).or_else(|| {
+                if !resolve { return None; }
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let out = self.resolve_callable_origin(expr);
+                self.quiet = quiet;
+                out
+            })?;
             if result.as_ref().is_some_and(|previous| previous != &origin) { return None; }
             result = Some(origin);
         }
@@ -1291,14 +1342,14 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        if this_param.is_some() {
-            self.this_sym.pop();
-        }
         let name = self.lam(node).unwrap().ll_name.clone();
         if let Some(class) = self.callable_return_body(&body) {
             self.a.callable_returns.insert(name, class);
         } else {
             self.a.callable_returns.remove(&name);
+        }
+        if this_param.is_some() {
+            self.this_sym.pop();
         }
         self.cur_fn = prev;
         self.binds_arguments.pop();

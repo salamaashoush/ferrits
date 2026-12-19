@@ -31,20 +31,20 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 3444 of 3805 built members compile, 361 refused by name
+### `wasm32-wasip1`: 3447 of 3805 built members compile, 358 refused by name
 
-- `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 51: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 56: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:https`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 39: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 43: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:tls`, 32: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 16: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -76,20 +76,20 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3467 of 3805 built members compile, 338 refused by name
+### `wasm32-wasip1-threads`: 3470 of 3805 built members compile, 335 refused by name
 
-- `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 10: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 51: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 56: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:https`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 39: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 43: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:tls`, 32: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one

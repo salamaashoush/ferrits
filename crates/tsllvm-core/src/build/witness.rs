@@ -21,10 +21,6 @@ pub(super) enum PropertyAccess {
     /// is per layout, and whether a layout's optional field holds a function
     /// is per value.
     Present,
-    /// `member in value`, or its own-property half, for a name known while
-    /// compiling: each layout answers it from its own fields rather than by
-    /// comparing the name with every one of them as the program runs.
-    HasNamed(bool),
     /// The value as this layout of data members, for code compiled against
     /// the layout and handed the view.
     Layout(u32),
@@ -134,7 +130,7 @@ impl<'a> Builder<'a> {
             PropertyAccess::Has(_) => (3, 0),
             PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Delete => (4, 0),
             PropertyAccess::Keys => (5, 0),
-            PropertyAccess::Present | PropertyAccess::HasNamed(_) => (6, 0),
+            PropertyAccess::Present => (6, 0),
             PropertyAccess::Layout(target) => (7, target),
             PropertyAccess::IndexWrite => (8, 0),
             PropertyAccess::IndexDelete => (9, 0),
@@ -171,7 +167,7 @@ impl<'a> Builder<'a> {
             _ => {
                 let (params, ret) = match access {
                     PropertyAccess::Keys => (Vec::new(), Ty::Array(Arc::new(Ty::Str))),
-                    PropertyAccess::Present | PropertyAccess::HasNamed(_) => (Vec::new(), Ty::Bool),
+                    PropertyAccess::Present => (Vec::new(), Ty::Bool),
                     PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
                     PropertyAccess::Read => (Vec::new(), Ty::Unknown),
                     PropertyAccess::Write => (vec![Ty::Unknown], Ty::Void),
@@ -885,14 +881,14 @@ impl<'a> Builder<'a> {
             _ => {
                 let (params, ret) = match access {
                     PropertyAccess::Keys => (Vec::new(), Ty::Array(Arc::new(Ty::Str))),
-                    PropertyAccess::Present | PropertyAccess::HasNamed(_) => (Vec::new(), Ty::Bool),
+                    PropertyAccess::Present => (Vec::new(), Ty::Bool),
                     PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
                     PropertyAccess::Read => (Vec::new(), Ty::Unknown),
                     PropertyAccess::Write => (vec![Ty::Unknown], Ty::Void),
                     _ => (Vec::new(), Ty::Void),
                 };
                 self.start_adapter_body(name, &crate::ty::FnTy::new(params, ret), Ty::Undef, None);
-                matches!(access, PropertyAccess::Read | PropertyAccess::Write | PropertyAccess::Present | PropertyAccess::HasNamed(_))
+                matches!(access, PropertyAccess::Read | PropertyAccess::Write | PropertyAccess::Present)
                     .then(|| Operand::Const(Const::Str(self.intern(member))))
             }
         };
@@ -905,7 +901,7 @@ impl<'a> Builder<'a> {
                 (PropertyAccess::Write | PropertyAccess::IndexWrite | PropertyAccess::IndexDelete, Some(key)) => {
                     self.rt_call("ts_null_write", vec![absent, key], Ty::Void, Repr::Int)
                 }
-                (PropertyAccess::Has(_) | PropertyAccess::HasNamed(_), Some(key)) => {
+                (PropertyAccess::Has(_), Some(key)) => {
                     self.rt_call("ts_null_in", vec![absent, key], Ty::Void, Repr::Int)
                 }
                 (_, Some(key)) => self.rt_call("ts_null_read", vec![absent, key], Ty::Void, Repr::Int),
@@ -978,7 +974,6 @@ impl<'a> Builder<'a> {
                 PropertyAccess::Inspect => (5, 0, String::new()),
                 PropertyAccess::Keys => (6, 0, String::new()),
                 PropertyAccess::Present => (7, 0, member.clone()),
-                PropertyAccess::HasNamed(_) => (8, 0, member.clone()),
                 PropertyAccess::Layout(target) => (9, target, String::new()),
                 PropertyAccess::Delete => (10, 0, String::new()),
                 PropertyAccess::IndexWrite => (11, 0, String::new()),
@@ -1044,77 +1039,6 @@ impl<'a> Builder<'a> {
             } else {
                 match getter {
                     Ok(getter) => self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(getter),
-                    Err(error) => self.record(error),
-                }
-            }
-            return;
-        }
-        if let PropertyAccess::HasNamed(inherited) = access {
-            let on_proto = inherited && (
-                member == "constructor"
-                || {
-                    let surfaces = crate::api::surfaces_for(receiver.inner());
-                    let untabled: &[&str] = if surfaces.contains(&"Array.prototype") {
-                        crate::api::array::UNTABLED
-                    } else {
-                        &[]
-                    };
-                    untabled.contains(&member.as_str())
-                        || crate::api::all().any(|m| {
-                            m.name == member
-                                && (m.surface == "Object.prototype" || surfaces.contains(&m.surface))
-                        })
-                }
-            );
-            let provably_absent = match receiver.inner() {
-                Ty::Shape(idx) => {
-                    !self.may_hold_rest(*idx)
-                        && !self.a.widened.get(idx).is_some_and(|w| w.iter().any(|x| x != idx))
-                        && self.a.shapes.get(*idx as usize).is_some_and(|sh| {
-                            sh.field(&member).is_none() && (!on_proto || sh.null_proto)
-                        })
-                }
-                Ty::Class(cls) => {
-                    !on_proto
-                        && crate::infer::class_rest_slot(self.a, cls).is_none()
-                        && self.a.classes.contains_key(cls)
-                        && self.a.class_order.iter().all(|sub| {
-                            !crate::infer::Infer::derives_from(self.a, sub, cls)
-                                || (self.a.classes.get(sub).is_some_and(|ci| {
-                                    (!inherited || ci.instance_proto.is_none())
-                                        && ci.fields.iter().all(|f| {
-                                            f.name.starts_with('#')
-                                                || f.name.starts_with("@@")
-                                                || f.name != member
-                                        })
-                                }) && (!inherited || !self.class_proto_names(sub).iter().any(|n| n == &member)))
-                        })
-                }
-                _ => false,
-            };
-            if provably_absent {
-                return;
-            }
-            let key = (receiver.clone(), member.clone(), inherited);
-            if let Some(shared) = self.shared_vt_has_named.get(&key).cloned() {
-                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared);
-                return;
-            }
-            let shared = format!("vt.has.{}", self.shared_vt_has_named.len());
-            self.shared_vt_has_named.insert(key.clone(), shared.clone());
-            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
-            let saved = self.swap_out();
-            let built = self.witness_has_named(&shared, &receiver, &member, inherited);
-            self.swap_in(saved);
-            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
-                self.refusals.truncate(refusals_before);
-                self.refused = None;
-                self.shared_vt_has_named.remove(&key);
-                let stub = self.shared_property_refusal_stub(access);
-                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
-            } else {
-                match built {
-                    Ok(body) => self.extra.push(body),
                     Err(error) => self.record(error),
                 }
             }
@@ -1407,7 +1331,7 @@ impl<'a> Builder<'a> {
         match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
             PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Keys => unreachable!("walks are built above"),
-            PropertyAccess::Present | PropertyAccess::HasNamed(_) => unreachable!("presence is built above"),
+            PropertyAccess::Present => unreachable!("presence is built above"),
             PropertyAccess::Layout(_) => unreachable!("a layout's entry is built above"),
             PropertyAccess::Delete => unreachable!("a removal is built above"),
             PropertyAccess::IndexWrite | PropertyAccess::IndexDelete => {
@@ -1524,12 +1448,6 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn view_index_has(&mut self, recv: Operand, view: u32, key: Operand, inherited: bool) -> RValue {
-        if let Operand::Const(Const::Str(name)) = key {
-            let name = self.strings[name as usize].clone();
-            let slot = self.view_property_slot(view, &name, PropertyAccess::HasNamed(inherited));
-            self.require_property_receiver(recv.clone());
-            return self.closure_call(Callee::Bound { witness: recv, view, slot }, Vec::new(), 0, Ty::Bool, Repr::Int);
-        }
         let slot = self.view_property_slot(view, "", PropertyAccess::Has(inherited));
         self.require_property_receiver(recv.clone());
         let rv = self.closure_call(Callee::Bound { witness: recv, view, slot }, vec![key], 1, Ty::Num, Repr::Int);
@@ -1713,14 +1631,6 @@ impl<'a> Builder<'a> {
             }
             (None, _) => RValue::Use(Operand::Const(Const::Bool(self.a.bound_method(receiver, member).is_some()))),
         };
-        Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
-    }
-
-    fn witness_has_named(&mut self, symbol: &str, receiver: &Ty, member: &str, inherited: bool) -> R<Body> {
-        let target = crate::ty::FnTy::new(Vec::new(), Ty::Bool);
-        let (data, _, _) = self.start_adapter_body(symbol, &target, receiver.clone(), None);
-        let key = Operand::Const(Const::Str(self.intern(member)));
-        let rv = self.object_has_property(Operand::Copy(Place::Local(data)), receiver, key, inherited)?;
         Ok(self.finish_adapter_body(rv, Ty::Bool, Repr::Int, &Ty::Bool))
     }
 
@@ -2861,14 +2771,39 @@ impl<'a> Builder<'a> {
                 &recv,
                 Some(&Ty::Unknown),
                 join,
-                |me, holder| {
-                    matches!(holder, Ty::Shape(_))
-                        && (me.a.data_member(holder, member).is_some()
-                            || me.rest_receiver(holder).is_some())
+                |me, holder| match holder {
+                    Ty::Shape(_) => {
+                        me.a.data_member(holder, member).is_some()
+                            || me.rest_receiver(holder).is_some()
+                    }
+                    Ty::Class(c) if !me.a.unbuilt_classes.contains(c) => {
+                        me.a.classes.get(c).is_some_and(|ci| {
+                            ci.field(member).is_some() || ci.setters.contains_key(member)
+                        }) || me.rest_receiver(holder).is_some()
+                            || c == "Error"
+                    }
+                    _ => false,
                 },
                 |me, object, holder| {
-                    let Ty::Shape(shape) = *holder else { unreachable!() };
-                    match me.a.data_member(holder, member) {
+                    let owner = match holder {
+                        Ty::Shape(shape) => FieldOwner::Shape(*shape),
+                        Ty::Class(class) => FieldOwner::Class(class.clone()),
+                        _ => unreachable!(),
+                    };
+                    let direct_member = match holder {
+                        Ty::Shape(_) => me.a.data_member(holder, member),
+                        Ty::Class(c) => me.a.classes.get(c).and_then(|ci| {
+                            if let Some((_, f)) = ci.field(member) {
+                                Some(f.ty.clone())
+                            } else if let Some(s) = ci.setters.get(member) {
+                                s.params.first().cloned()
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => None,
+                    };
+                    match direct_member {
                         Some(held) => {
                             let (rv, ty, repr) = me.convert(
                                 RValue::Use(value.clone()),
@@ -2880,9 +2815,12 @@ impl<'a> Builder<'a> {
                             let v = me.materialise(rv, ty, repr);
                             me.member_store(object, holder, member, &held, v)?;
                         }
+                        None if matches!(holder, Ty::Class(c) if c == "Error") => {
+                            me.member_store(object, holder, member, &Ty::Unknown, value.clone())?;
+                        }
                         None => {
                             let key = Operand::Const(Const::Str(me.intern(member)));
-                            me.store_named(&object, &FieldOwner::Shape(shape), key, value.clone(), me.span)?;
+                            me.store_named(&object, &owner, key, value.clone(), me.span)?;
                         }
                     }
                     Ok(())
@@ -2905,7 +2843,7 @@ impl<'a> Builder<'a> {
     /// Bind a static method that reads `this` to its class constructor value
     /// via a 1-capture closure, so structural/witness reads succeed without
     /// hitting `static_arm_get`'s detached-method refusal.
-    fn bound_static_method(
+    pub(in crate::build) fn bound_static_method(
         &mut self,
         of: &super::statics::Statics,
         key: &str,
@@ -3121,6 +3059,17 @@ impl<'a> Builder<'a> {
             return self.function_property_read(recv, member, held, Repr::F64);
         }
         if *receiver.inner() == Ty::Unknown {
+            if member.starts_with("@@") {
+                let (rv, ty, r) = self.described_member_read(
+                    &recv,
+                    &Ty::Unknown,
+                    member,
+                    NodeId::DUMMY,
+                    self.span,
+                    super::member::DescribedMiss::Runtime,
+                )?;
+                return Ok(self.convert(rv, ty, r, held, Repr::F64));
+            }
             let getter = self.property_getter(&Ty::Unknown)?;
             let key = Operand::Const(Const::Str(self.intern(member)));
             let call = RValue::Call { func: Callee::Static(getter), args: vec![recv, key, Operand::Const(Const::Int(1))] };
@@ -3518,10 +3467,30 @@ impl<'a> Builder<'a> {
             }
         }
         let mut arms = Vec::new();
+        let mut seen_tables: HashSet<String> = HashSet::default();
         for (is_view, id, ty) in candidates {
             let symbol = format!("vt.{}.{}", view, crate::ty::sanitise_ty(&format!("{}", ty.inner())));
             self.ensure_witness_table(&symbol, &ty, view);
-            arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
+            if seen_tables.insert(symbol.clone()) {
+                arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
+            }
+        }
+        // Any concrete shape/class that already has a witness table for `view`
+        // (e.g. built via recast or direct witness conversion) must also be
+        // accepted by `ts.view.<view>` so it agrees with `ts.bound.lookup`.
+        for symbol in self.tables_of_view(view) {
+            if !seen_tables.insert(symbol.clone()) {
+                continue;
+            }
+            let receiver = self.witnesses[&symbol].receiver.clone();
+            let id = match receiver.inner() {
+                Ty::Shape(s) => self.a.layout_id(&FieldOwner::Shape(*s)),
+                Ty::Class(c) => self.a.layout_id(&FieldOwner::Class(c.clone())),
+                _ => None,
+            };
+            if let Some(id) = id {
+                arms.push(crate::mir::ViewArm { is_view: false, id, table: symbol });
+            }
         }
         self.ensure_witness_table(&crate::mir::absent_witness(view), &Ty::Undef, view);
         if self.a.shapes.get(view as usize).is_some_and(|s| s.index_value.is_none()) {
@@ -3640,6 +3609,7 @@ impl<'a> Builder<'a> {
             }
         }
         let mut new_arms = Vec::new();
+        let mut seen_new: HashSet<String> = existing;
         for (is_view, id, ty) in candidates {
             let symbol = format!("vt.{}.{}", view, crate::ty::sanitise_ty(&format!("{}", ty.inner())));
             let mut added_live = false;
@@ -3648,13 +3618,35 @@ impl<'a> Builder<'a> {
                 added_live = true;
                 changed = true;
             }
-            if !existing.contains(&symbol) {
+            if seen_new.insert(symbol.clone()) {
                 added_live = true;
                 new_arms.push(crate::mir::ViewArm { is_view, id, table: symbol.clone() });
                 changed = true;
             }
             if added_live {
                 newly_live_tables.push(symbol.trim_start_matches('@').to_string());
+            }
+        }
+        // Any live concrete shape/class that already has a witness table for
+        // `view` (e.g. created by direct witness conversion or `settle_recasts`)
+        // must also be present in `ts.view.<view>` so `ts.view.<view>` matches
+        // every layout that `ts.bound.lookup.<view>.*` dispatches.
+        for symbol in self.tables_of_view(view) {
+            if !seen_new.insert(symbol.clone()) {
+                continue;
+            }
+            let receiver = self.witnesses[&symbol].receiver.clone();
+            let id = match receiver.inner() {
+                Ty::Shape(s) if live_shapes.contains(s) => self.a.layout_id(&FieldOwner::Shape(*s)),
+                Ty::Class(c) if live_classes.contains(c) => {
+                    self.a.layout_id(&FieldOwner::Class(c.clone()))
+                }
+                _ => None,
+            };
+            if let Some(id) = id {
+                new_arms.push(crate::mir::ViewArm { is_view: false, id, table: symbol.clone() });
+                newly_live_tables.push(symbol.trim_start_matches('@').to_string());
+                changed = true;
             }
         }
         if !new_arms.is_empty() {
@@ -3840,12 +3832,9 @@ impl<'a> Builder<'a> {
         receiver: &Ty,
         ret: &Ty,
     ) -> (RValue, Ty, Repr) {
-        let can_box = self.a.tagged_member_of(&Ty::Unknown, receiver.inner()).is_some()
-            || matches!(
-                receiver.inner(),
-                Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_) | Ty::Null | Ty::Undef
-            )
-            || self.a.described.contains(receiver.inner());
+        let can_box = self.can_widen_to_unknown(receiver)
+            || (crate::ty::describable(receiver.inner())
+                && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some());
         if !can_box {
             return (
                 self.closure_call_n(Callee::Closure(callee), args, argc, ret.clone(), Repr::F64),
@@ -3974,7 +3963,8 @@ impl<'a> Builder<'a> {
             let callee = self.into_temp(RValue::Load(Place::Global(g)), f.ty, Repr::F64);
             let mut args = self.adapter_arguments(&input, source, &[]);
             if source.this_param.is_some() {
-                args.insert(0, recv);
+                args.insert(0, Operand::Const(Const::Undef));
+                self.with_receiver(&mut args, source, recv, receiver);
                 (self.closure_call_n(Callee::Closure(callee), args,
                     Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                     source.ret.clone(), Repr::F64)

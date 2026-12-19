@@ -208,7 +208,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
-    crate::own::storage::run(&mut all, analysis, &mut b.witnesses);
+    crate::own::storage::run(&mut all, analysis, &mut b.witnesses, &mut b.recasts);
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
@@ -372,7 +372,7 @@ pub fn build_for_link(input: &Path, opts: &Options) -> (Module, Toolchain) {
     let allocator = Allocator::default();
     let graph = load(input, &allocator, opts);
     let tc = Toolchain::select(graph.compilation.target.triple.clone());
-    let analysis = analyze(&graph, opts);
+    let mut analysis = analyze(&graph, opts);
     let direct_cg = resolve_direct_llvm_opts(&graph, opts, &tc);
     let t1 = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
@@ -387,10 +387,12 @@ pub fn build_for_link(input: &Path, opts: &Options) -> (Module, Toolchain) {
     };
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let module = if analysis.wasm.is_empty() {
-        // Free the parser arena, ASTs, source buffers, and oxc semantic tables
-        // BEFORE storage, inlining, RC, cycle analysis, and IR emission allocate.
+        // Free the parser arena, ASTs, source buffers, oxc semantic tables,
+        // and frontend-only Analysis maps BEFORE storage, inlining, RC,
+        // compaction, cycle analysis, and IR emission allocate.
         drop(graph);
         drop(allocator);
+        analysis.release_frontend_tables();
         llvm_backend::elf_link::trim_heap();
         match finish_mir_and_emit(&analysis, artifacts, &module_name, opts, direct_cg.as_ref()) {
             Ok(m) => m,
@@ -431,7 +433,7 @@ pub fn check_owned(input: &Path, opts: &Options) -> (Module, Option<String>) {
     let allocator = Allocator::default();
     let graph = load(input, &allocator, opts);
     let target_triple = graph.compilation.target.triple.clone();
-    let analysis = analyze(&graph, opts);
+    let mut analysis = analyze(&graph, opts);
     let t1 = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let artifacts = match build_mir_initial(&graph, &analysis, phase) {
@@ -445,10 +447,12 @@ pub fn check_owned(input: &Path, opts: &Options) -> (Module, Option<String>) {
     };
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let module = if analysis.wasm.is_empty() {
-        // Free the parser arena, ASTs, source buffers, and oxc semantic tables
-        // BEFORE storage, inlining, RC, cycle analysis, and IR emission allocate.
+        // Free the parser arena, ASTs, source buffers, oxc semantic tables,
+        // and frontend-only Analysis maps BEFORE storage, inlining, RC,
+        // compaction, cycle analysis, and IR emission allocate.
         drop(graph);
         drop(allocator);
+        analysis.release_frontend_tables();
         llvm_backend::elf_link::trim_heap();
         match finish_mir_and_emit(&analysis, artifacts, &module_name, opts, None) {
             Ok(m) => m,
@@ -2381,6 +2385,7 @@ fn build_mir_initial(
         };
         let _ = prune_unreachable(&mut bodies, &mut tables, &[], analysis, phase, "reach(pre)");
     }
+    bodies.shrink_to_fit();
     llvm_backend::elf_link::trim_heap();
     // What every `tsllvm:parallel` body touches, followed through the calls it
     // makes. Here rather than at the call it was lowered from, because that is
@@ -2606,7 +2611,7 @@ fn finish_mir_and_emit(
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    crate::own::storage::run(&mut bodies, analysis, &mut witnesses);
+    crate::own::storage::run(&mut bodies, analysis, &mut witnesses, &mut recasts);
     if phase {
         eprintln!("  storage: {} ms", ts.elapsed().as_millis());
     }
@@ -2643,8 +2648,10 @@ fn finish_mir_and_emit(
     let t_prog_new = tr_new.elapsed().as_millis();
 
     let tr_prep = std::time::Instant::now();
+    let rc_workers = if bodies.len() > 8192 { 8 } else { 24 };
+    llvm_backend::elf_link::trim_heap();
     let prep_results: Vec<(bool, Option<Vec<verify::Problem>>)> =
-        crate::mir::par_map_lpt(&mut bodies, 24, |body| {
+        crate::mir::par_map_lpt(&mut bodies, rc_workers, |body| {
             if let Err(problems) = verify::verify(body) {
                 return (false, Some(problems));
             }
@@ -2698,7 +2705,7 @@ fn finish_mir_and_emit(
         }
     } else {
         let cnt_results: Vec<(bool, Option<Vec<verify::Problem>>)> =
-            crate::mir::par_map_lpt(&mut bodies, 24, |body| {
+            crate::mir::par_map_lpt(&mut bodies, rc_workers, |body| {
                 let unwinds = |c: &Callee| unwinding.may_unwind(c);
                 crate::own::unwind::prune_non_unwinding(body, &unwinds);
                 let r = crate::own::count::count_prepared(body, &program);
@@ -2758,6 +2765,8 @@ fn finish_mir_and_emit(
         prune_unreachable(&mut bodies, &mut tables, &frames, analysis, phase, "reach")
     };
     drop(global_types);
+    bodies.shrink_to_fit();
+    llvm_backend::elf_link::trim_heap();
 
     let t_cmp = std::time::Instant::now();
     let (layout_map, desc_map) = tsllvm_core::compact::compact_post_dce(

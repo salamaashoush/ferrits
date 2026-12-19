@@ -123,6 +123,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // the constructor it extends, borrowed from its environment.
     rt("ts_class_is", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_class_base", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_class_find_home", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
     rt("ts_fn_define_prop", "void", &["ptr", "ptr", "ptr", "ptr", "i32"], Flag::UNKNOWN),
     rt("ts_require_property_receiver", "void", &["ptr"], Flag::NONE),
@@ -136,6 +137,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_prototype_child", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_map_child", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_release_white", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_function_set_statics", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_set_prototype", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_check_initialized", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_keys_of_nothing", "ptr", &[], Flag::COLD),
@@ -144,11 +146,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_proto_of_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
     // A witness: the value that crossed into a structural type, and letting go
     // of one. Slot zero holds the element operations for that value.
-    rt("ts_iface_identity", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::READS),
+    rt("ts_iface_identity", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::SLOT0),
     rt("ts_unknown_identity", "ptr", &["ptr"], Flag::NOUNWIND),
-    rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE).own(Own::READS),
+    rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE).own(Own::SLOT0),
     rt("ts_iface_is_wrapped", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::READS),
-    rt("ts_iface_unwrap", "i32", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_iface_unwrap", "i32", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::DEFAULT),
     rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),
     // A tagged value compared with one of its members, for the two members
     // whose equality is not their pointer's: a string compares by content and
@@ -195,6 +197,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_is_js_object", "i32", &["ptr"], f3(Flag::NOUNWIND, Flag::UNKNOWN, Flag::READONLY)),
     rt("ts_method_this_set", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_method_this_take", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_prop_get_this", "ptr", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_method_this_clear", "void", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_proxy_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_error_set_prop", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),

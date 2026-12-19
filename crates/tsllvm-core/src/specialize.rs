@@ -2963,6 +2963,7 @@ fn run_case_c_for_caller(
                                 function_kind: g_info.function_kind,
                             },
                         );
+                        h_clone.locals[dst_l as usize].borrowed = false;
                         h_clone.locals[dst_l as usize].borrows = None;
                     }
                 }
@@ -3450,6 +3451,7 @@ pub fn run_with_budget(
                                             function_kind: g_info.function_kind,
                                         },
                                     );
+                                    h_clone.locals[dst_l as usize].borrowed = false;
                                     h_clone.locals[dst_l as usize].borrows = None;
                                 }
                             }

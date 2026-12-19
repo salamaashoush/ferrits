@@ -101,7 +101,10 @@ impl<'a> Infer<'a> {
             Some((g2, full)) => (std::borrow::Cow::Owned(g2), full),
             None => (std::borrow::Cow::Borrowed(g), args),
         };
-        let Some(key) = self.instantiate_fn(&inst_g, inst_args, &over) else { return Ty::Error };
+        let ctor_origins = self.ctor_param_origins(c, &inst_g, &inst_args);
+        let Some(key) = self.instantiate_fn_with_ctors(&inst_g, inst_args, &over, &ctor_origins) else {
+            return Ty::Error;
+        };
         let scope = self.scope;
         self.a.call_target.insert((scope, c.node_id()), key.clone());
         let Some(sig) = self.a.fns.get(&key).cloned() else { return Ty::Error };
@@ -2887,6 +2890,45 @@ impl<'a> Infer<'a> {
             // `None<A>` against a `Some<number>` inserts nothing and the
             // `None<number>` beside it is what settles `A`.
             TSType::TSUnionType(u) => {
+                // `T | undefined`, `T | null`, `T | null | undefined`: strip the
+                // matching nullishness and unify the single non-nullish arm
+                // against the whole remaining type (so `A | undefined` against
+                // `(Span | ExternalSpan) | undefined` binds `A` to the whole
+                // union rather than its first member).
+                let mut u_null = false;
+                let mut u_undef = false;
+                let mut non_nullish: Vec<&'a TSType<'a>> = Vec::new();
+                for arm in &u.types {
+                    let mut inner = arm;
+                    while let TSType::TSParenthesizedType(p) = inner {
+                        inner = &p.type_annotation;
+                    }
+                    match inner {
+                        TSType::TSNullKeyword(_) => u_null = true,
+                        TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => u_undef = true,
+                        _ => non_nullish.push(inner),
+                    }
+                }
+                if non_nullish.len() == 1 && (u_null || u_undef) {
+                    let stripped = match got {
+                        Ty::Opt(inner, n) => {
+                            let rem = crate::ty::Nullish {
+                                null: n.null && !u_null,
+                                undef: n.undef && !u_undef,
+                            };
+                            if rem.null || rem.undef {
+                                Ty::Opt(Arc::clone(inner), rem)
+                            } else {
+                                (**inner).clone()
+                            }
+                        }
+                        Ty::Null if u_null => return,
+                        Ty::Undef | Ty::Void if u_undef => return,
+                        other => other.clone(),
+                    };
+                    self.unify_ty(non_nullish[0], &stripped, names, out);
+                    return;
+                }
                 let members: Vec<Ty> = match got.inner() {
                     Ty::Union(i) => match self.a.unions.get(*i as usize) {
                         Some(info) => {
@@ -3195,13 +3237,81 @@ impl<'a> Infer<'a> {
         self.close_tuple(builder).ok()
     }
 
+    /// Concrete constructor classes passed to construct-typed parameters of a
+    /// generic class factory (e.g. `makeClass(Data.Class, ...)` where
+    /// `Data.Class`'s public annotation erases the concrete class to an
+    /// interface). Binding these in the instance's scope lets `class extends
+    /// Inherited` inherit the real base constructor and `super(...)` chain.
+    fn ctor_param_origins(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        g: &GenericFn<'a>,
+        args: &HashMap<String, Ty>,
+    ) -> Vec<(usize, String)> {
+        if self.probing {
+            return Vec::new();
+        }
+        // Only generic class factories that actually declare `class extends ...`
+        // inside their body need concrete constructor-class specialization.
+        struct HasClassExtends { found: bool }
+        impl<'b> oxc_ast_visit::Visit<'b> for HasClassExtends {
+            fn visit_class(&mut self, c: &oxc_ast::ast::Class<'b>) {
+                if c.heritage.is_some() {
+                    self.found = true;
+                }
+            }
+        }
+        let mut scan = HasClassExtends { found: false };
+        match g.code().1.body() {
+            Some(LamBody::Block(b)) => oxc_ast_visit::Visit::visit_function_body(&mut scan, b),
+            Some(LamBody::Expr(e)) => oxc_ast_visit::Visit::visit_expression(&mut scan, e),
+            None => {}
+        }
+        if !scan.found {
+            return Vec::new();
+        }
+        let save_file = self.file;
+        self.file = g.file;
+        self.type_params.push(args.clone());
+        let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
+        let params = self.param_types(g.decl.params());
+        self.composite = saved_composite;
+        self.type_params.pop();
+        self.file = save_file;
+        let mut out = Vec::new();
+        for (i, want) in params.iter().enumerate() {
+            if !matches!(want.inner(), Ty::Fn(sig) if sig.construct && !matches!(sig.ret.inner(), Ty::Class(_))) {
+                continue;
+            }
+            let Some(arg) = c.arguments.get(i).and_then(|a| a.as_expression()) else {
+                continue;
+            };
+            if let Some(cls) = self.resolve_constructor_class(arg)
+                && self.a.classes.contains_key(&cls)
+            {
+                out.push((i, cls));
+            }
+        }
+        out
+    }
+
     /// The body compiled for one set of type arguments, by the name a call to
     /// it emits.
     pub(super) fn instantiate_fn(
         &mut self,
         g: &GenericFn<'a>,
+        args: HashMap<String, Ty>,
+        over: &[(usize, Ty)],
+    ) -> Option<String> {
+        self.instantiate_fn_with_ctors(g, args, over, &[])
+    }
+
+    fn instantiate_fn_with_ctors(
+        &mut self,
+        g: &GenericFn<'a>,
         mut args: HashMap<String, Ty>,
         over: &[(usize, Ty)],
+        ctor_origins: &[(usize, String)],
     ) -> Option<String> {
         if self.member_read_pending { return None; }
         for p in &g.params {
@@ -3220,20 +3330,54 @@ impl<'a> Infer<'a> {
             .iter()
             .map(|(i, t)| (*i, self.collapse_recursive_local_ty(g, t).unwrap_or_else(|| t.clone())))
             .collect();
+        let ctor_origins: Vec<(usize, String)> = ctor_origins
+            .iter()
+            .map(|(i, cls)| (*i, self.collapse_recursive_local_class(g, cls).unwrap_or_else(|| cls.clone())))
+            .collect();
         // The layout a parameter was handed is part of what picks a body, the
         // same way a type argument is: two call sites passing different
         // layouts to one structural parameter need two bodies.
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
+        key.extend(ctor_origins.iter().map(|(_, cls)| Ty::Class(cls.clone())));
         if self.probing
             && key.iter().any(|t| (*t == Ty::Never && !self.unsettled.is_empty()) || t.refused())
         {
             return None;
         }
         let id = (g.file, g.name.clone(), key.clone());
-        if let Some(k) = self.fn_instances.get(&id) {
-            return Some(k.clone());
+        if let Some(k) = self.fn_instances.get(&id).cloned() {
+            if self.resolving_callable_origin > 0
+                && !self.a.callable_returns.contains_key(&k)
+                && !g.decl.is_generator()
+                && self.return_inference_depth < 128
+                && self.a.fns.get(&k).is_some_and(|sig| {
+                    matches!(&sig.ret, Ty::Unknown | Ty::Any | Ty::Fn(_))
+                })
+                && let Some((_, _, scope, _)) = self
+                    .pending_instances
+                    .iter()
+                    .find(|(_, _, _, name)| *name == k)
+                    .cloned()
+            {
+                let (body_file, body) = g.code();
+                let saved_file = self.file;
+                let saved_scope = self.scope;
+                self.file = body_file;
+                self.scope = scope;
+                self.type_params.push(args.clone());
+                let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
+                self.return_inference_depth += 1;
+                let sig = self.a.fns[&k].clone();
+                let _ = self.infer_body_return(body, &k, &sig);
+                self.return_inference_depth -= 1;
+                self.composite = saved_composite;
+                self.type_params.pop();
+                self.file = saved_file;
+                self.scope = saved_scope;
+            }
+            return Some(k);
         }
         // The first set of arguments for a declaration is typed into the
         // program's own maps: with one instantiation it is an ordinary
@@ -3294,6 +3438,19 @@ impl<'a> Infer<'a> {
         let scope = if seen == 0 && !plain_is_built { 0 } else { self.fresh_scope() };
         if scope != 0 {
             self.instance_generation.insert(scope, (g.file, g.name.clone(), generation));
+        }
+        if !ctor_origins.is_empty() {
+            let (ctor_body_file, ctor_body) = g.code();
+            let sym_base = self.graph.unit(ctor_body_file).sym_base;
+            for &(i, ref cls) in &ctor_origins {
+                if let Some(param) = ctor_body.params().items.get(i)
+                    && let BindingPattern::BindingIdentifier(id) = &param.pattern
+                    && let Some(local_sym) = id.symbol_id.get()
+                {
+                    let sym = SymbolId::from_usize(sym_base + local_sym.index());
+                    self.param_ctor_origins.insert((scope, sym), cls.clone());
+                }
+            }
         }
         let mangled = format!(
             "{}${}",
@@ -3381,7 +3538,9 @@ impl<'a> Infer<'a> {
             key: name.clone(),
         });
         let infer_return = g.decl.return_type().is_none();
-        let constructor = matches!(&self.a.fns[&name].ret, Ty::Fn(sig) if sig.construct);
+        let constructor = matches!(&self.a.fns[&name].ret, Ty::Fn(sig) if sig.construct)
+            || (self.resolving_callable_origin > 0
+                && matches!(&self.a.fns[&name].ret, Ty::Unknown | Ty::Any | Ty::Fn(_)));
         if unsaid {
             let saved_file = self.file;
             let saved_scope = self.scope;
@@ -3540,12 +3699,27 @@ impl<'a> Infer<'a> {
                 };
                 self.unify_ty(&declared.type_annotation, &receiver, &names, &mut read);
             }
-            for (declared, passed) in g.decl.params().items.iter().zip(&position.params) {
-                if let Some(annotation) = declared.type_annotation.as_deref() {
+            for (i, declared) in g.decl.params().items.iter().enumerate() {
+                let passed = if position.rest {
+                    let fixed = position.params.len().saturating_sub(1);
+                    if i < fixed {
+                        position.params.get(i).cloned()
+                    } else {
+                        match position.params.last().map(Ty::inner) {
+                            Some(Ty::Array(elem)) => Some((**elem).clone()),
+                            Some(Ty::Tuple(parts)) => parts.get(i - fixed).cloned(),
+                            Some(Ty::Unknown | Ty::Any) => Some(Ty::Unknown),
+                            _ => None,
+                        }
+                    }
+                } else {
+                    position.params.get(i).cloned()
+                };
+                if let (Some(annotation), Some(passed)) = (declared.type_annotation.as_deref(), passed) {
                     if !declared.optional {
                         self.unify_nested += 1;
                     }
-                    self.unify_ty(&annotation.type_annotation, passed, &names, &mut read);
+                    self.unify_ty(&annotation.type_annotation, &passed, &names, &mut read);
                     if !declared.optional {
                         self.unify_nested -= 1;
                     }
@@ -3643,8 +3817,14 @@ impl<'a> Infer<'a> {
         // those parameters so `this` and self-typed fields have identical
         // runtime representations.
         let self_erased = self.self_erased_class_params(g.file, g.decl, &g.name, &g.params);
+        let force_erased = self.erased_classes.contains(&(g.file, g.decl.node_id()));
         let mut any_self_erased = false;
         for (p, erase) in g.params.iter().zip(self_erased) {
+            let erase = if force_erased && matches!(erase, SelfErased::None) {
+                SelfErased::Unknown
+            } else {
+                erase
+            };
             match erase {
                 SelfErased::None => {}
                 SelfErased::Unknown => {
@@ -4067,6 +4247,63 @@ impl<'a> Infer<'a> {
     /// sites whose value flowed into two instances.
     pub(super) fn rebinds_found(&self) -> HashMap<super::Site, Vec<Ty>> {
         self.rebinds.iter().filter_map(|(site, key)| Some((site.clone(), key.clone()?))).collect()
+    }
+
+    /// Generic class declarations that have both an instantiated erased
+    /// specialization (all type args `unknown`/`any`) and an uninstantiated
+    /// concrete specialization (e.g. `new HashMapImpl<any, any>(...)` paired
+    /// with `self as HashMapImpl<K, V>`). Erasing such declarations to one
+    /// canonical `unknown` specialization ensures runtime downcasts match the
+    /// constructed instances.
+    pub(super) fn erased_classes_found(&self) -> HashSet<(FileId, NodeId)> {
+        // Any base class of an instantiated class is itself constructed via
+        // `super(...)`, and any specialization extended by a subclass must keep
+        // its concrete type parameters (e.g. `Socket extends Duplex<string |
+        // Buffer, Buffer>` -> `Readable<string | Buffer>`).
+        let mut live_constructed: HashSet<&str> = HashSet::default();
+        let mut extended_bases: HashSet<&str> = HashSet::default();
+        for info in self.a.classes.values() {
+            if let Some(base) = info.base.as_deref() {
+                extended_bases.insert(base);
+            }
+        }
+        for cls in &self.a.instantiated {
+            let mut cur = Some(cls.as_str());
+            while let Some(name) = cur {
+                if !live_constructed.insert(name) {
+                    break;
+                }
+                cur = self.a.classes.get(name).and_then(|info| info.base.as_deref());
+            }
+        }
+        let mut by_decl: HashMap<(FileId, NodeId), (bool, bool, bool)> = HashMap::default();
+        for (cls, (_, args)) in &self.a.class_origin {
+            if args.is_empty() {
+                continue;
+            }
+            let Some(&(file, node, _)) = self.a.class_declarations.get(cls) else {
+                continue;
+            };
+            let all_erased = args.iter().all(|t| matches!(t.inner(), Ty::Unknown | Ty::Any));
+            let constructed = live_constructed.contains(cls.as_str());
+            let is_base = extended_bases.contains(cls.as_str());
+            let entry = by_decl.entry((file, node)).or_insert((false, false, false));
+            if all_erased && constructed {
+                entry.0 = true;
+            } else if !all_erased {
+                if constructed || is_base {
+                    entry.2 = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+        by_decl
+            .into_iter()
+            .filter_map(|(decl, (has_inst_erased, has_uninst_concrete, has_live_concrete))| {
+                (has_inst_erased && has_uninst_concrete && !has_live_concrete).then_some(decl)
+            })
+            .collect()
     }
 
     /// `C<A, B>` in a type position.

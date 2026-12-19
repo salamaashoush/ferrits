@@ -47,9 +47,9 @@ TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops)
 void tsi_array_reserve(TsArray *a, int64_t want);
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops);
-void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, int64_t));
-void *ts_map_query(TsMap *m, void *key, int64_t operation,
-                   void *(*fallback)(void *, void *, int64_t));
+void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, void *, int64_t));
+void *ts_map_query(TsMap *m, void *key, void *val, int64_t operation,
+                   void *(*fallback)(void *, void *, void *, int64_t));
 int32_t ts_map_matches(TsMap *m, int32_t key_kind,
                        const TsElemOps *kops, const TsElemOps *vops);
 int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops);
@@ -66,6 +66,8 @@ void *ts_map_get_proto(TsMap *m);
 int32_t ts_map_proto_has(TsMap *m, TsString *name);
 int32_t tsi_map_proto_has_sym(TsMap *m, void *sym);
 void ts_map_adopt_values(TsMap *m, const TsElemOps *vops);
+void ts_map_adopt_kind(TsMap *m, int32_t key_kind,
+                       const TsElemOps *kops, const TsElemOps *vops);
 // The slot a key already has, or NULL. Unlike `insert` it neither adds an
 // entry nor releases the value that is there, which is what a caller that
 // wants to combine the two rather than replace one needs.

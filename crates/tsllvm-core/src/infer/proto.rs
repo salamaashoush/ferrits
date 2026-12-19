@@ -22,6 +22,8 @@ use super::*;
 use super::decl::{blank_class, discover_js_fields_in_bodies, field_name, method_receiver};
 use oxc_ast::AstKind;
 
+type HelperProtoParent = (SymbolId, FileId, NodeId, NodeId, NodeId);
+
 /// Whether `left` is a CommonJS export write (`module.exports = ...`,
 /// `module.exports.<prop> = ...`, or `exports.<prop> = ...`) where `module` /
 /// `exports` is not lexically shadowed.
@@ -322,7 +324,7 @@ impl<'a> Infer<'a> {
                             };
                             let Some(init) = d.init.as_ref() else { continue };
                             let proto_init = crate::infer::cast_inner(init);
-                            if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_parent(proto_init.node_id()) {
+                            if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_info(proto_init.node_id()).0 {
                                 let parent_class = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
                                 self.local_proto_parents.insert(class_decl.node_id(), parent_class.clone());
                                 if let Some(cname) = self.class_value(&m.object) {
@@ -536,7 +538,8 @@ impl<'a> Infer<'a> {
                     self.a.classes[instance].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect()
                 }
                 None => {
-                    if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_parent(init) {
+                    let (helper_parent, helper_keys) = self.helper_proto_info(init);
+                    if let Some((psym, pfile, pdecl, pbinding, pinit)) = helper_parent {
                         let parent_class = match protos.iter().find(|(s, ..)| *s == Some(psym)) {
                             Some((_, existing, ..)) => existing.clone(),
                             None => {
@@ -552,6 +555,11 @@ impl<'a> Infer<'a> {
                         }
                     }
                     let mut slots = self.checked_properties(binding, Span::default());
+                    for k in helper_keys {
+                        if !slots.iter().any(|(n, _)| *n == k) {
+                            slots.push((k, Ty::Unknown));
+                        }
+                    }
                     let def_call = {
                         let unit = self.graph.unit(self.file);
                         unit.local_node_id(init).and_then(|local| {
@@ -1112,6 +1120,7 @@ impl<'a> Infer<'a> {
                 info.proto.retain(|f| f.name != acc.name);
                 info.getters.insert(acc.name.clone(), sig);
             }
+            self.invalidate_flattened(cname);
             self.a.class_mixins.entry(cname.to_string()).or_default().push(MixinMember {
                 file: acc.file,
                 name: acc.name.clone(),
@@ -1163,6 +1172,7 @@ impl<'a> Infer<'a> {
                 info.proto.retain(|f| f.name != acc.name);
                 info.setters.insert(acc.name.clone(), sig);
             }
+            self.invalidate_flattened(cname);
             self.a.class_mixins.entry(cname.to_string()).or_default().push(MixinMember {
                 file: acc.file,
                 name: acc.name.clone(),
@@ -1314,79 +1324,143 @@ impl<'a> Infer<'a> {
     /// `makePrimitiveProto(...)` returning `{ ...EffectProto, ... } as any`)
     /// or calling `Object.create(Parent)`, return that parent prototype's
     /// `(sym, file, declarator, binding, init)`.
-    fn helper_proto_parent(&self, init: NodeId) -> Option<(SymbolId, FileId, NodeId, NodeId, NodeId)> {
+    fn helper_proto_info(&mut self, init: NodeId) -> (Option<HelperProtoParent>, Vec<String>) {
+        let saved = self.file;
+        let mut parent = None;
+        let mut keys = Vec::new();
         let unit = self.graph.unit(self.file);
-        let local = unit.local_node_id(init)?;
-        let AstKind::CallExpression(call) = unit.semantic.nodes().kind(local) else {
-            return None;
-        };
-        let (fn_file, ret_expr): (FileId, &'a Expression<'a>) = match call.callee.without_parentheses() {
+        if let Some(local) = unit.local_node_id(init) {
+            match unit.semantic.nodes().kind(local) {
+                AstKind::CallExpression(call) => {
+                    self.collect_helper_proto_call(call, 0, &mut parent, &mut keys);
+                }
+                AstKind::ObjectExpression(obj) => {
+                    for prop in &obj.properties {
+                        if let ObjectPropertyKind::SpreadProperty(sp) = prop
+                            && let Expression::CallExpression(call) = crate::infer::cast_inner(&sp.argument)
+                        {
+                            self.collect_helper_proto_call(call, 0, &mut parent, &mut keys);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.file = saved;
+        (parent, keys)
+    }
+
+    fn collect_helper_proto_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        depth: u8,
+        parent: &mut Option<HelperProtoParent>,
+        keys: &mut Vec<String>,
+    ) {
+        if depth >= 4 {
+            return;
+        }
+        let Some((fn_file, ret_expr)) = (match call.callee.without_parentheses() {
             Expression::Identifier(id) => {
                 if let Some(g) = self.generic_fns[self.file as usize].get(id.name.as_str()) {
                     let expr = match g.decl {
-                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
-                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
-                        _ => return None,
+                        GenericSyntax::Fn(f) => f.body.as_deref().and_then(single_return_expr),
+                        GenericSyntax::Arrow(a) => arrow_return_expr(a),
+                        _ => None,
                     };
-                    (g.file, expr)
+                    expr.map(|e| (g.file, e))
                 } else {
-                    let sym = self.a.aliased(self.sym_of(id)?);
-                    self.resolve_fn_return_expr(sym)?
+                    self.sym_of(id)
+                        .map(|s| self.a.aliased(s))
+                        .and_then(|sym| self.resolve_fn_return_expr(sym))
                 }
             }
             Expression::StaticMemberExpression(m) => {
-                let Expression::Identifier(ns) = m.object.without_parentheses() else {
-                    return None;
-                };
-                let dep_file = self.namespace_file(ns)?;
-                let export = self.exports[dep_file as usize].get(m.property.name.as_str())?;
-                if let Some(g) = &export.generic_fn {
-                    let expr = match g.decl {
-                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
-                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
-                        _ => return None,
-                    };
-                    (g.file, expr)
+                if let Expression::Identifier(ns) = m.object.without_parentheses()
+                    && let Some(dep_file) = self.namespace_file(ns)
+                    && let Some(export) = self.exports[dep_file as usize].get(m.property.name.as_str())
+                {
+                    if let Some(g) = &export.generic_fn {
+                        let expr = match g.decl {
+                            GenericSyntax::Fn(f) => f.body.as_deref().and_then(single_return_expr),
+                            GenericSyntax::Arrow(a) => arrow_return_expr(a),
+                            _ => None,
+                        };
+                        expr.map(|e| (g.file, e))
+                    } else {
+                        export
+                            .var
+                            .map(|s| self.a.aliased(s))
+                            .and_then(|sym| self.resolve_fn_return_expr(sym))
+                    }
                 } else {
-                    let sym = export.var?;
-                    self.resolve_fn_return_expr(self.a.aliased(sym))?
+                    None
                 }
             }
-            _ => return None,
+            _ => None,
+        }) else {
+            return;
         };
+        let prev_file = self.file;
+        self.file = fn_file;
         let inner = crate::infer::cast_inner(ret_expr);
         let spread_id = match inner {
-            Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| {
-                let ObjectPropertyKind::SpreadProperty(sp) = p else { return None };
-                match crate::infer::cast_inner(&sp.argument) {
-                    Expression::Identifier(id) => Some(id),
-                    _ => None,
+            Expression::ObjectExpression(o) => {
+                for p in &o.properties {
+                    if let ObjectPropertyKind::ObjectProperty(pr) = p
+                        && let Some(k) = self.key_name(&pr.key)
+                        && !keys.contains(&k)
+                    {
+                        keys.push(k);
+                    }
                 }
-            })?,
+                let direct_spread = o.properties.iter().find_map(|p| {
+                    let ObjectPropertyKind::SpreadProperty(sp) = p else { return None };
+                    match crate::infer::cast_inner(&sp.argument) {
+                        Expression::Identifier(id) => Some(id.as_ref()),
+                        _ => None,
+                    }
+                });
+                if direct_spread.is_none() {
+                    for p in &o.properties {
+                        if let ObjectPropertyKind::SpreadProperty(sp) = p
+                            && let Expression::CallExpression(nested) = crate::infer::cast_inner(&sp.argument)
+                        {
+                            self.collect_helper_proto_call(nested, depth + 1, parent, keys);
+                        }
+                    }
+                }
+                direct_spread
+            }
             Expression::CallExpression(c) => {
                 if let Some((p, _)) = create_argument(c) {
-                    p
+                    Some(p)
                 } else if is_object_assign(c)
                     && let Some(first) = c.arguments.first().and_then(|a| a.as_expression())
                     && let Expression::CallExpression(inner_c) = first.without_parentheses()
                     && let Some((p, _)) = create_argument(inner_c)
                 {
-                    p
+                    Some(p)
                 } else {
-                    return None;
+                    self.collect_helper_proto_call(c, depth + 1, parent, keys);
+                    None
                 }
             }
-            _ => return None,
+            _ => None,
         };
-        let fn_unit = self.graph.unit(fn_file);
-        let local_sym = fn_unit
-            .semantic
-            .scoping()
-            .get_reference(spread_id.reference_id.get()?)
-            .symbol_id()?;
-        let spread_sym = self.a.aliased(SymbolId::from_usize(fn_unit.sym_base + local_sym.index()));
-        let (pfile, pdecl, pbinding, pinit) = self.module_const(spread_sym)?;
-        Some((spread_sym, pfile, pdecl, pbinding, pinit))
+        if parent.is_none()
+            && let Some(spread_id) = spread_id
+            && let Some(ref_id) = spread_id.reference_id.get()
+        {
+            let fn_unit = self.graph.unit(fn_file);
+            if let Some(local_sym) = fn_unit.semantic.scoping().get_reference(ref_id).symbol_id() {
+                let spread_sym = self.a.aliased(SymbolId::from_usize(fn_unit.sym_base + local_sym.index()));
+                if let Some((pfile, pdecl, pbinding, pinit)) = self.module_const(spread_sym) {
+                    *parent = Some((spread_sym, pfile, pdecl, pbinding, pinit));
+                }
+            }
+        }
+        self.file = prev_file;
     }
 
     fn resolve_fn_return_expr(&self, sym: SymbolId) -> Option<(FileId, &'a Expression<'a>)> {
@@ -3552,6 +3626,7 @@ impl<'a> Infer<'a> {
                         .entry(cname.clone())
                         .or_default()
                         .extend(added_names);
+                    self.invalidate_flattened(&cname);
                 }
                 self.file = save_file;
             }

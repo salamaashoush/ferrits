@@ -4154,6 +4154,10 @@ impl TypeRelation<'_> {
                 seen.sums.pop();
                 ok
             }
+            // A function field with a `this` parameter shifts every subsequent
+            // argument register by one relative to a plain function, so the two
+            // never share a shape slot without an adapter or witness.
+            (Ty::Fn(a), Ty::Fn(b)) => a.this_param.is_some() == b.this_param.is_some(),
             (
                 Ty::Shape(_)
                 | Ty::Iface(_)

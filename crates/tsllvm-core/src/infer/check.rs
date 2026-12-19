@@ -436,13 +436,13 @@ impl<'a> Infer<'a> {
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
         self.inferring_member = prev_inferring;
-        if sig.receiver.is_some() {
-            self.this_sym.pop();
-        }
         if let Some(class) = self.callable_return_origin(body) {
             self.a.callable_returns.insert(name.to_string(), class);
         } else {
             self.a.callable_returns.remove(name);
+        }
+        if sig.receiver.is_some() {
+            self.this_sym.pop();
         }
         self.in_async = prev_async;
         self.cur_fn = prev;
@@ -7523,6 +7523,12 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(s) = self.binding_sym(id) {
+                if decl.kind == VariableDeclarationKind::Const
+                    && let Some(init) = d.init.as_ref()
+                    && let Some(origin) = self.callable_origin(init)
+                {
+                    self.a.callable_values.insert(s, origin);
+                }
                 // A name bound to an `Intl` construction carries which one, so
                 // a `resolvedOptions()` reached on it finds the options that
                 // were written. Only a `const`: a name that can be reassigned

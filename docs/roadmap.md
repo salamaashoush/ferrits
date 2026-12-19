@@ -32,10 +32,10 @@ Web APIs                      433         7          29       28          0     
 node modules and globals     2587        60         170       11        153      154   3135
 tsllvm: modules              2591       892           0        0          0        0   3483
 
-wasm32-wasip1               3444 of 3805 built members compile, 361 refused by name, 0 failed
+wasm32-wasip1               3447 of 3805 built members compile, 358 refused by name, 0 failed
 wasm32-wasip2               3755 of 3805 built members compile, 50 refused by name, 0 failed
 wasm32-wasip3               3755 of 3805 built members compile, 50 refused by name, 0 failed
-wasm32-wasip1-threads       3467 of 3805 built members compile, 338 refused by name, 0 failed
+wasm32-wasip1-threads       3470 of 3805 built members compile, 335 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built

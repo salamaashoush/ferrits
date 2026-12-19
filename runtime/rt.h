@@ -1072,10 +1072,15 @@ void *ts_closure_identity(void *p);
 int32_t ts_is_js_object(void *v);
 void ts_method_this_set(void *callee, void *recv);
 void *ts_method_this_take(void *callee);
+void *ts_prop_get_this(void);
 void ts_method_this_clear(void);
 void tsi_method_this_clear(void);
 int32_t ts_class_is(void *value, void *entry);
 void *ts_class_base(void *value);
+void *ts_class_find_home(void *value, void *entry);
+typedef void *(*TsStaticPropGet)(void *home, void *recv, TsString *name);
+typedef int64_t (*TsStaticPropHas)(void *home, TsString *name);
+void ts_function_set_statics(void *value, TsStaticPropGet get, TsStaticPropHas has);
 void tsi_function_properties_finish(void);
 // State a runtime file keeps per thread and allocates on first use, let go of
 // when a worker's thread ends. A file registers its finisher from that first

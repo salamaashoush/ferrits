@@ -6387,9 +6387,9 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
                 ) = &stmt.kind
                     && fresh_array.get(*src as usize).copied() == Some(true)
                     && def_count.get(*src as usize).copied() == Some(1)
-                    && body.locals.get(*src as usize).is_some_and(|ld| !ld.cell)
+                    && body.locals.get(*src as usize).is_some_and(|ld| !ld.cell && !ld.boxed)
                     && def_count.get(*d as usize).copied() == Some(1)
-                    && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell)
+                    && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell && !ld.boxed)
                     && let Some(slot) = fresh_array.get_mut(*d as usize)
                     && !*slot
                 {
@@ -6406,7 +6406,7 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
         let i = base as usize;
         def_count.get(i).copied() == Some(1)
             && fresh_array.get(i).copied() == Some(true)
-            && body.locals.get(i).is_some_and(|d| !d.cell)
+            && body.locals.get(i).is_some_and(|d| !d.cell && !d.boxed)
     };
     let is_adapted = |body: &Body, base: LocalId| -> Option<Ty> {
         if non_view(body, base) {
@@ -6417,7 +6417,8 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
     };
     let local_of = |op: &Operand| -> Option<LocalId> {
         match op {
-            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => Some(*l),
+            Operand::Copy(Place::Local(l) | Place::Cell(l))
+            | Operand::Move(Place::Local(l) | Place::Cell(l)) => Some(*l),
             _ => None,
         }
     };
@@ -6519,13 +6520,18 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
                 if let Place::Local(l) = to {
                     owned.push(*l);
                 }
+                let arr_place = if body.locals.get(*base as usize).is_some_and(|d| d.boxed) {
+                    Place::Cell(*base)
+                } else {
+                    Place::Local(*base)
+                };
                 new_stmts.push(Stmt {
                     span,
                     kind: StmtKind::Assign(
                         to.clone(),
                         RValue::Call {
                             func: Callee::Runtime("ts_array_view_get"),
-                            args: vec![Operand::Copy(Place::Local(*base)), (**index).clone()],
+                            args: vec![Operand::Copy(arr_place), (**index).clone()],
                         },
                     ),
                 });
@@ -6544,11 +6550,16 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
                         Operand::Copy(Place::Local(tmp))
                     }
                 };
+                let arr_place = if body.locals.get(base as usize).is_some_and(|d| d.boxed) {
+                    Place::Cell(base)
+                } else {
+                    Place::Local(base)
+                };
                 new_stmts.push(Stmt {
                     span,
                     kind: StmtKind::Eval(RValue::Call {
                         func: Callee::Runtime("ts_array_view_set"),
-                        args: vec![Operand::Copy(Place::Local(base)), *index, val_op],
+                        args: vec![Operand::Copy(arr_place), *index, val_op],
                     }),
                 });
                 continue;

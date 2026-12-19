@@ -18,6 +18,19 @@ struct Spread<'s> {
     at: usize,
 }
 
+/// Planned required-property probe for one interface view during `unknown -> sum`
+/// dispatch (`DictViews`, `FnPropsView`, and `UnknownViews`).
+struct ViewProbePlan {
+    view: u32,
+    req_fields: Vec<(String, Option<Ty>)>,
+    min_own_keys: usize,
+}
+
+fn is_obj_proto_name(name: &str) -> bool {
+    name == "constructor"
+        || crate::api::all().any(|m| m.surface == "Object.prototype" && m.name == name)
+}
+
 
 /// What `Builder::addend_kind` answers: which addition an `unknown` takes
 /// part in.
@@ -1269,10 +1282,20 @@ impl<'a> Builder<'a> {
         if info.instance_proto.is_some() {
             return false;
         }
+        let class_ty = Ty::Class(class.to_string());
         self.a.shapes[shape as usize].fields.iter().all(|f| {
             info.field(&f.name).is_some()
-                || (!info.methods.contains_key(&f.name) && !info.getters.contains_key(&f.name) && self.a.proto_slot(class, &f.name).is_none()
-                    && info.base.as_deref().is_none_or(|b| !self.a.classes.get(b).is_some_and(|bi| bi.methods.contains_key(&f.name) || bi.getters.contains_key(&f.name))))
+                || (!info.methods.contains_key(&f.name)
+                    && self.a.bound_method(&class_ty, &f.name).is_none()
+                    && !info.getters.contains_key(&f.name)
+                    && self.a.proto_slot(class, &f.name).is_none()
+                    && info.base.as_deref().is_none_or(|b| {
+                        !self
+                            .a
+                            .classes
+                            .get(b)
+                            .is_some_and(|bi| bi.methods.contains_key(&f.name) || bi.getters.contains_key(&f.name))
+                    }))
         })
     }
 
@@ -1425,17 +1448,14 @@ impl<'a> Builder<'a> {
         if include_instances {
             let mut shape_ids: Vec<i64> = Vec::new();
             let mut class_entries: Vec<(i64, Ty)> = Vec::new();
-            for (i, ty) in self.described_ids_slice().iter().enumerate() {
-                if !self.desc_allowed(ty) {
-                    continue;
-                }
+            for (id, ty) in self.live_described_ids() {
                 match ty {
-                    Ty::Shape(_) => shape_ids.push(i as i64),
-                    Ty::Class(_) => class_entries.push((i as i64, ty.clone())),
+                    Ty::Shape(_) => shape_ids.push(id),
+                    Ty::Class(_) => class_entries.push((id, ty.clone())),
                     _ => {}
                 }
             }
-            if !shape_ids.is_empty() || !class_entries.is_empty() || !self.fresh_descs.is_empty() {
+            if !shape_ids.is_empty() || !class_entries.is_empty() {
                 let default = self.fresh();
                 let tag = self.into_temp(RValue::SumTag(input.clone()), Ty::Num, Repr::Int);
                 let boxed_tag = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
@@ -1446,17 +1466,8 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: both, then: read, else_: default });
                 self.start(read);
                 let id = self.into_temp(RValue::DescId(input.clone()), Ty::Num, Repr::Int);
-                // What only the builder boxes has an id the emitter assigns,
-                // so it is asked for by name past the end of the known ones.
-                let fresh: Vec<Ty> = self
-                    .fresh_descs
-                    .iter()
-                    .filter(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)))
-                    .cloned()
-                    .collect();
-                let fresh_shapes = fresh.iter().any(|t| matches!(t, Ty::Shape(_)));
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                let shape_bb = if !shape_ids.is_empty() || fresh_shapes {
+                let shape_bb = if !shape_ids.is_empty() {
                     let bb = self.fresh();
                     for did in shape_ids {
                         arms.push((Const::Int(did), bb));
@@ -1471,40 +1482,7 @@ impl<'a> Builder<'a> {
                     arms.push((Const::Int(did), bb));
                     class_plan.push((bb, layout));
                 }
-                let switch_default = if fresh.is_empty() { default } else { self.fresh() };
-                self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: switch_default });
-                if !fresh.is_empty() {
-                    self.start(switch_default);
-                    let desc_len = self.described_ids_slice().len() as i64;
-                    let is_fresh = self.into_temp(
-                        RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
-                        Ty::Bool,
-                        Repr::Int,
-                    );
-                    let ask = self.fresh();
-                    self.terminate(Term::If { cond: is_fresh, then: ask, else_: default });
-                    self.start(ask);
-                    let tag = self.desc_tag(&Ty::Unknown);
-                    for ty in fresh {
-                        let is = self.into_temp(
-                            RValue::DescIs { value: input.clone(), ask: crate::mir::DescAsk::Exact(ty.clone()), tag },
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        let target = match &ty {
-                            Ty::Shape(_) => shape_bb.expect("a fresh shape has the shape arm"),
-                            _ => {
-                                let bb = self.fresh();
-                                class_plan.push((bb, ty.clone()));
-                                bb
-                            }
-                        };
-                        let next = self.fresh();
-                        self.terminate(Term::If { cond: is, then: target, else_: next });
-                        self.start(next);
-                    }
-                    self.terminate(Term::Goto(default));
-                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default });
                 if let Some(bb) = shape_bb {
                     self.start(bb);
                     let made = self.dict_new(&Ty::Unknown, record.clone());
@@ -2365,6 +2343,46 @@ impl<'a> Builder<'a> {
         let by_record = |b: &Self, t: &Ty| {
             matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(b.a, c).is_none() && b.reads_by_record(c, shape))
         };
+        let can_subsume = |base: &str, c: &str| -> bool {
+            if base == c {
+                return true;
+            }
+            if !self.a.descends(c, base) {
+                return false;
+            }
+            if crate::infer::class_rest_slot(self.a, base).is_some()
+                || crate::infer::class_rest_slot(self.a, c).is_some()
+                || self.a.classes.get(base).is_some_and(|bi| bi.instance_proto.is_some())
+                || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+            {
+                return false;
+            }
+            let Some(sh) = dst_sh.as_ref() else { return false };
+            let (Some(bi), Some(ci)) = (self.a.classes.get(base), self.a.classes.get(c)) else {
+                return false;
+            };
+            let base_ty = Ty::Class(base.to_string());
+            let c_ty = Ty::Class(c.to_string());
+            sh.fields.iter().all(|f| {
+                let b_proto = self.a.proto_slot(base, &f.name).map(|(owner, _)| owner);
+                let c_proto = self.a.proto_slot(c, &f.name).map(|(owner, _)| owner);
+                if b_proto != c_proto {
+                    return false;
+                }
+                if ci.field(&f.name).is_some() && bi.field(&f.name).is_none() {
+                    return false;
+                }
+                if ci.getters.contains_key(&f.name) && !bi.getters.contains_key(&f.name) {
+                    return false;
+                }
+                if self.a.bound_method(&c_ty, &f.name).is_some()
+                    && self.a.bound_method(&base_ty, &f.name).is_none()
+                {
+                    return false;
+                }
+                true
+            })
+        };
         let mut from: Vec<Ty> = Vec::new();
         for (_, t) in self.all_described_ids() {
             if !self.desc_allowed(t) {
@@ -2373,22 +2391,32 @@ impl<'a> Builder<'a> {
             if !(matches!(t, Ty::Class(_)) || (matches!(t, Ty::Fn(_)) && !functions)) || by_record(self, t) {
                 continue;
             }
-            if !self.reads_into(t, shape) {
+            if !self.reads_into(t, shape) || !self.discriminants_agree(t, &Ty::Shape(shape)) {
                 continue;
             }
             if let Ty::Class(c) = t
-                && from.iter().any(|prev| {
-                    matches!(prev, Ty::Class(base) if base == c || self.a.descends(c, base))
-                })
+                && from.iter().any(|prev| matches!(prev, Ty::Class(base) if can_subsume(base, c)))
             {
                 continue;
             }
             from.push(t.clone());
         }
+        let class_depth = |t: &Ty| -> usize {
+            let Ty::Class(c) = t else { return 0 };
+            let mut n = 0;
+            let mut at = self.a.classes.get(c).and_then(|ci| ci.base.as_deref());
+            while let Some(base) = at {
+                n += 1;
+                at = self.a.classes.get(base).and_then(|ci| ci.base.as_deref());
+            }
+            n
+        };
+        from.sort_by_key(|t| std::cmp::Reverse(class_depth(t)));
         let from_has_ancestor = |c: &str| {
             from.iter()
-                .any(|f| matches!(f, Ty::Class(base) if base == c || self.a.descends(c, base)))
+                .any(|f| matches!(f, Ty::Class(base) if can_subsume(base, c)))
         };
+        let mut widened_shape_ids: Vec<i64> = Vec::new();
         let mut direct_shape_arms: Vec<(i64, u32)> = Vec::new();
         let mut direct_class_arms: Vec<(i64, String)> = Vec::new();
         let mut from_desc_ids: Vec<i64> = Vec::new();
@@ -2400,7 +2428,9 @@ impl<'a> Builder<'a> {
             }
             match ty {
                 Ty::Shape(i) if *i != shape && !self.a.same_shape_layout(*i, shape) => {
-                    if direct_dst_ok
+                    if self.a.widened.get(&shape).is_some_and(|w| w.contains(i)) {
+                        widened_shape_ids.push(did);
+                    } else if direct_dst_ok
                         && direct_shape_arms.len() < MAX_DIRECT_SHAPE_ARMS
                         && self.can_direct_copy_shape(*i, shape, dst_keeps_rest, dst_has_log)
                     {
@@ -2412,7 +2442,10 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Ty::Class(c)
-                    if by_record(self, ty) && self.reads_into(ty, shape) && !from_has_ancestor(c) =>
+                    if by_record(self, ty)
+                        && self.reads_into(ty, shape)
+                        && self.discriminants_agree(ty, &Ty::Shape(shape))
+                        && !from_has_ancestor(c) =>
                 {
                     if direct_desc_ok && self.can_direct_class_read(c, shape) {
                         from_desc_ids.push(did);
@@ -2425,10 +2458,15 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        let widened_bb = (!widened_shape_ids.is_empty()).then(|| self.fresh());
         let from_desc_bb = (!from_desc_ids.is_empty()).then(|| self.fresh());
         let mut direct_shape_plan: Vec<(u32, BlockId)> = Vec::new();
         let mut direct_class_plan: Vec<(String, BlockId)> = Vec::new();
-        if !direct_shape_arms.is_empty() || !direct_class_arms.is_empty() || from_desc_bb.is_some() {
+        if widened_bb.is_some()
+            || !direct_shape_arms.is_empty()
+            || !direct_class_arms.is_empty()
+            || from_desc_bb.is_some()
+        {
             let tag = self.into_temp(RValue::SumTag(cur.clone()), Ty::Num, Repr::Int);
             let boxed_tag = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
             let is_desc = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed_tag), Ty::Bool, Repr::Int);
@@ -2449,8 +2487,16 @@ impl<'a> Builder<'a> {
             self.start(read_desc);
             let id = self.into_temp(RValue::DescId(cur.clone()), Ty::Num, Repr::Int);
             let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(
-                direct_shape_arms.len() + direct_class_arms.len() + from_desc_ids.len(),
+                widened_shape_ids.len()
+                    + direct_shape_arms.len()
+                    + direct_class_arms.len()
+                    + from_desc_ids.len(),
             );
+            if let Some(bb) = widened_bb {
+                for did in widened_shape_ids {
+                    arms.push((Const::Int(did), bb));
+                }
+            }
             for (did, src) in direct_shape_arms {
                 let bb = self.fresh();
                 arms.push((Const::Int(did), bb));
@@ -2540,6 +2586,12 @@ impl<'a> Builder<'a> {
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
+        if let Some(bb) = widened_bb {
+            self.start(bb);
+            let (rv, got, repr) = self.convert_unguarded(RValue::Use(cur.clone()), Ty::Unknown, Repr::F64, want, Repr::F64);
+            let held = self.materialise(rv, got, repr);
+            self.terminate(Term::Return(Some(held)));
+        }
         if let Some(dst_sh) = dst_sh.as_ref() {
             for (src, arm_bb) in direct_shape_plan {
                 self.start(arm_bb);
@@ -2955,6 +3007,538 @@ impl<'a> Builder<'a> {
         self.unknown_as_sum_inline(value, want, wr)
     }
 
+    fn view_req_fields(&self, view: u32, include_num_lit: bool) -> Vec<(String, Option<Ty>)> {
+        let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
+        for f in &self.a.shapes[view as usize].fields {
+            if f.optional || f.ty.is_opt() {
+                continue;
+            }
+            let name = match crate::infer::accessor_half(&f.name) {
+                Some((_, prop)) => prop,
+                None => f.name.as_str(),
+            };
+            if name.starts_with("@@") {
+                continue;
+            }
+            let lit = match f.ty.inner() {
+                Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
+                Ty::NumSet(nums) if include_num_lit && nums.len() == 1 => Some(f.ty.inner().clone()),
+                _ => None,
+            };
+            if let Some((_, existing_lit)) = req_fields.iter_mut().find(|(n, _)| n == name) {
+                if existing_lit.is_none() {
+                    *existing_lit = lit;
+                }
+            } else {
+                req_fields.push((name.to_string(), lit));
+            }
+        }
+        // Check literal discriminant fields (e.g. `_tag: "Success"` / `"Failure"`)
+        // first, then rare brand/internal keys (`~`, `_`, `$`, `/`), then longer
+        // non-prototype keys, and `Object.prototype` keys last.
+        req_fields.sort_by_key(|(name, lit)| {
+            let tier = if lit.is_some() {
+                0u8
+            } else if is_obj_proto_name(name) {
+                3u8
+            } else if name.starts_with('~')
+                || name.starts_with('_')
+                || name.starts_with('$')
+                || name.contains('/')
+            {
+                1u8
+            } else {
+                2u8
+            };
+            (tier, std::cmp::Reverse(name.len()))
+        });
+        req_fields
+    }
+
+    fn str_lit_for<'b>(req_fields: &'b [(String, Option<Ty>)], field: &str) -> Option<&'b str> {
+        req_fields.iter().find_map(|(n, lit)| {
+            if n == field
+                && let Some(Ty::StrLit(s)) = lit
+            {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Find the longest contiguous run starting at `start` of at least 3 views
+    /// sharing a required string-literal discriminant field (e.g. `_tag`),
+    /// preferring more distinct literal values on ties.
+    fn find_str_disc_run(plans: &[ViewProbePlan], start: usize) -> Option<(String, usize)> {
+        if plans.len().saturating_sub(start) < 3 {
+            return None;
+        }
+        let mut best: Option<(String, usize, usize)> = None;
+        for (name, lit) in &plans[start].req_fields {
+            if !matches!(lit, Some(Ty::StrLit(_))) {
+                continue;
+            }
+            let mut end = start;
+            let mut distinct: HashSet<&str> = HashSet::default();
+            while end < plans.len() {
+                let Some(val) = Self::str_lit_for(&plans[end].req_fields, name) else {
+                    break;
+                };
+                distinct.insert(val);
+                end += 1;
+            }
+            if end - start >= 3 {
+                let score = (end, distinct.len());
+                if best.as_ref().is_none_or(|(_, b_end, b_dist)| score > (*b_end, *b_dist)) {
+                    best = Some((name.clone(), end, distinct.len()));
+                }
+            }
+        }
+        best.map(|(name, end, _)| (name, end))
+    }
+
+    fn emit_unknown_lit_check(&mut self, val: Operand, lit_ty: &Ty, miss: BlockId) {
+        match lit_ty {
+            Ty::StrLit(expected) => {
+                if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
+                    let is_s_bb = self.fresh();
+                    self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: miss });
+                    self.start(is_s_bb);
+                    let (s_rv, _, _) = self.convert_unguarded(
+                        RValue::Use(val),
+                        Ty::Unknown,
+                        Repr::F64,
+                        &Ty::Str,
+                        Repr::F64,
+                    );
+                    let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+                    let exp = Operand::Const(Const::Str(self.intern(expected)));
+                    let eq_rv = self.rt_call("ts_str_eq", vec![s_op, exp], Ty::Bool, Repr::Int);
+                    let eq = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
+                    let ok_bb = self.fresh();
+                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                    self.start(ok_bb);
+                }
+            }
+            Ty::BoolLit(expected) => {
+                if let Some(is_bool) = self.narrow_test(&val, &Ty::Unknown, &Ty::Bool) {
+                    let is_b_bb = self.fresh();
+                    self.terminate(Term::If { cond: is_bool, then: is_b_bb, else_: miss });
+                    self.start(is_b_bb);
+                    let (b_rv, _, _) = self.convert_unguarded(
+                        RValue::Use(val),
+                        Ty::Unknown,
+                        Repr::F64,
+                        &Ty::Bool,
+                        Repr::Int,
+                    );
+                    let b_op = self.materialise(b_rv, Ty::Bool, Repr::Int);
+                    let eq = self.into_temp(
+                        RValue::Binary(BinOp::Eq, b_op, Operand::Const(Const::Bool(*expected))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let ok_bb = self.fresh();
+                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                    self.start(ok_bb);
+                }
+            }
+            Ty::NumSet(nums) if nums.len() == 1 => {
+                if let Some(is_num) = self.narrow_test(&val, &Ty::Unknown, &Ty::Num) {
+                    let is_n_bb = self.fresh();
+                    self.terminate(Term::If { cond: is_num, then: is_n_bb, else_: miss });
+                    self.start(is_n_bb);
+                    let (n_rv, _, _) = self.convert_unguarded(
+                        RValue::Use(val),
+                        Ty::Unknown,
+                        Repr::F64,
+                        &Ty::Num,
+                        Repr::F64,
+                    );
+                    let n_op = self.materialise(n_rv, Ty::Num, Repr::F64);
+                    let eq = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Eq,
+                            n_op,
+                            Operand::Const(Const::F64((nums[0] as f64).to_bits())),
+                        ),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let ok_bb = self.fresh();
+                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
+                    self.start(ok_bb);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatch a `Ty::Str` discriminant value across distinct tag entries,
+    /// switching on UTF-16 length first when entries span at least two lengths.
+    /// Every `on_hit` closure must terminate its current block; all misses jump
+    /// directly to `miss_bb`.
+    fn switch_str_discriminant<T>(
+        &mut self,
+        key: &Operand,
+        entries: Vec<(String, T)>,
+        miss_bb: BlockId,
+        mut on_hit: impl FnMut(&mut Self, T) -> R<()>,
+    ) -> R<()> {
+        if entries.is_empty() {
+            self.terminate(Term::Goto(miss_bb));
+            return Ok(());
+        }
+        let mut buckets: std::collections::BTreeMap<i64, Vec<(String, T)>> =
+            std::collections::BTreeMap::new();
+        for (name, value) in entries {
+            let len = name.encode_utf16().count() as i64;
+            buckets.entry(len).or_default().push((name, value));
+        }
+        if buckets.len() >= 2 {
+            let len_rv = self.rt_call("ts_str_u16_len", vec![key.clone()], Ty::Num, Repr::Int);
+            let key_len = self.into_temp(len_rv, Ty::Num, Repr::Int);
+            let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(buckets.len());
+            let mut groups: Vec<(BlockId, Vec<(String, T)>)> = Vec::with_capacity(buckets.len());
+            for (len, group) in buckets {
+                let len_bb = self.fresh();
+                arms.push((Const::Int(len), len_bb));
+                groups.push((len_bb, group));
+            }
+            self.terminate(Term::Switch { scrutinee: key_len, arms, default: miss_bb });
+            for (len_bb, group) in groups {
+                self.start(len_bb);
+                let last_idx = group.len() - 1;
+                for (idx, (name, value)) in group.into_iter().enumerate() {
+                    let exp = Operand::Const(Const::Str(self.intern(&name)));
+                    let eq_rv = self.rt_call("ts_str_eq", vec![key.clone(), exp], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
+                    let hit = self.fresh();
+                    let on_miss = if idx == last_idx { miss_bb } else { self.fresh() };
+                    self.terminate(Term::If { cond, then: hit, else_: on_miss });
+                    self.start(hit);
+                    on_hit(self, value)?;
+                    if idx != last_idx {
+                        self.start(on_miss);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let flat: Vec<(String, T)> = buckets.into_values().flatten().collect();
+        let last_idx = flat.len() - 1;
+        for (idx, (name, value)) in flat.into_iter().enumerate() {
+            let exp = Operand::Const(Const::Str(self.intern(&name)));
+            let eq_rv = self.rt_call("ts_str_eq", vec![key.clone(), exp], Ty::Bool, Repr::Int);
+            let cond = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
+            let hit = self.fresh();
+            let on_miss = if idx == last_idx { miss_bb } else { self.fresh() };
+            self.terminate(Term::If { cond, then: hit, else_: on_miss });
+            self.start(hit);
+            on_hit(self, value)?;
+            if idx != last_idx {
+                self.start(on_miss);
+            }
+        }
+        Ok(())
+    }
+
+    /// Probe a `Ty::Unknown` holding a `Ty::Described` value against `views` in
+    /// priority order, grouping contiguous runs that share a string-literal
+    /// discriminant (e.g. `_tag`) into one O(1) discriminant switch. Jumps to
+    /// `boxed_view_witness` on match or `miss_bb` on miss; returns whether any
+    /// path reached `miss_bb`.
+    fn emit_unknown_views_probe(
+        &mut self,
+        value: &Operand,
+        views: &[u32],
+        miss_bb: BlockId,
+        boxed_view_witness: &mut Vec<(u32, BlockId)>,
+    ) -> R<bool> {
+        let plans: Vec<ViewProbePlan> = views
+            .iter()
+            .map(|&view| ViewProbePlan {
+                view,
+                req_fields: self.view_req_fields(view, true),
+                min_own_keys: 0,
+            })
+            .collect();
+        let mut has_fn: Option<String> = None;
+        let get_has_fn = |b: &mut Self, cache: &mut Option<String>| -> R<String> {
+            if let Some(name) = cache {
+                return Ok(name.clone());
+            }
+            let name = b.property_has_getter(&Ty::Unknown, true)?;
+            *cache = Some(name.clone());
+            Ok(name)
+        };
+        let witness_bb = |b: &mut Self, list: &mut Vec<(u32, BlockId)>, view: u32| -> BlockId {
+            if let Some((_, bb)) = list.iter().find(|&&(v, _)| v == view) {
+                return *bb;
+            }
+            let bb = b.fresh();
+            list.push((view, bb));
+            bb
+        };
+
+        let mut i = 0;
+        let mut miss_used = false;
+        while i < plans.len() {
+            if let Some((disc_field, run_end)) = Self::find_str_disc_run(&plans, i) {
+                let is_last = run_end == plans.len();
+                let after_run = if is_last {
+                    miss_used = true;
+                    miss_bb
+                } else {
+                    self.fresh()
+                };
+                let hf = get_has_fn(self, &mut has_fn)?;
+                let disc_key = Operand::Const(Const::Str(self.intern(&disc_field)));
+                let has_raw = self.user_call(
+                    hf.clone(),
+                    vec![value.clone(), disc_key.clone(), Operand::Const(Const::Int(1))],
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let has_raw = self.into_temp(has_raw, Ty::Num, Repr::Int);
+                let has = self.into_temp(
+                    RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let read_bb = self.fresh();
+                self.terminate(Term::If { cond: has, then: read_bb, else_: after_run });
+                self.start(read_bb);
+                let val = self.described_property_get(value, &Ty::Unknown, disc_key)?;
+                if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
+                    let is_s_bb = self.fresh();
+                    self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: after_run });
+                    self.start(is_s_bb);
+                    let (s_rv, _, _) = self.convert_unguarded(
+                        RValue::Use(val),
+                        Ty::Unknown,
+                        Repr::F64,
+                        &Ty::Str,
+                        Repr::F64,
+                    );
+                    let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+                    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+                    let mut group_idx: HashMap<String, usize> = HashMap::default();
+                    for (idx, plan) in plans.iter().enumerate().take(run_end).skip(i) {
+                        let tag = Self::str_lit_for(&plan.req_fields, &disc_field)
+                            .expect("run member carries string discriminant")
+                            .to_string();
+                        let slot = *group_idx.entry(tag.clone()).or_insert_with(|| {
+                            let s = groups.len();
+                            groups.push((tag, Vec::new()));
+                            s
+                        });
+                        groups[slot].1.push(idx);
+                    }
+                    self.switch_str_discriminant(&s_op, groups, after_run, |b, bucket| {
+                        let mut bucket_closed = false;
+                        for (b_pos, &pidx) in bucket.iter().enumerate() {
+                            let plan = &plans[pidx];
+                            let target_bb = witness_bb(b, boxed_view_witness, plan.view);
+                            let remaining: Vec<&(String, Option<Ty>)> = plan
+                                .req_fields
+                                .iter()
+                                .filter(|(n, _)| *n != disc_field)
+                                .collect();
+                            if remaining.is_empty() {
+                                b.terminate(Term::Goto(target_bb));
+                                bucket_closed = true;
+                                break;
+                            }
+                            let next_in_bucket = if b_pos + 1 == bucket.len() {
+                                after_run
+                            } else {
+                                b.fresh()
+                            };
+                            for (name, lit) in remaining {
+                                let key = Operand::Const(Const::Str(b.intern(name)));
+                                let has_raw = b.user_call(
+                                    hf.clone(),
+                                    vec![value.clone(), key.clone(), Operand::Const(Const::Int(1))],
+                                    Ty::Num,
+                                    Repr::Int,
+                                );
+                                let has_raw = b.into_temp(has_raw, Ty::Num, Repr::Int);
+                                let has = b.into_temp(
+                                    RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
+                                    Ty::Bool,
+                                    Repr::Int,
+                                );
+                                let next_check = b.fresh();
+                                b.terminate(Term::If { cond: has, then: next_check, else_: next_in_bucket });
+                                b.start(next_check);
+                                if let Some(lit_ty) = lit {
+                                    let fval = b.described_property_get(value, &Ty::Unknown, key)?;
+                                    b.emit_unknown_lit_check(fval, lit_ty, next_in_bucket);
+                                }
+                            }
+                            b.terminate(Term::Goto(target_bb));
+                            if b_pos + 1 != bucket.len() {
+                                b.start(next_in_bucket);
+                            } else {
+                                bucket_closed = true;
+                            }
+                        }
+                        if !bucket_closed {
+                            b.terminate(Term::Goto(after_run));
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    self.terminate(Term::Goto(after_run));
+                }
+                i = run_end;
+                if is_last {
+                    return Ok(miss_used);
+                }
+                self.start(after_run);
+                continue;
+            }
+
+            let plan = &plans[i];
+            let target_bb = witness_bb(self, boxed_view_witness, plan.view);
+            if plan.req_fields.is_empty() {
+                self.terminate(Term::Goto(target_bb));
+                return Ok(miss_used);
+            }
+            let is_last = i + 1 == plans.len();
+            let miss = if is_last {
+                miss_used = true;
+                miss_bb
+            } else {
+                self.fresh()
+            };
+            let hf = get_has_fn(self, &mut has_fn)?;
+            for (name, lit) in &plan.req_fields {
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                let has_raw = self.user_call(
+                    hf.clone(),
+                    vec![value.clone(), key.clone(), Operand::Const(Const::Int(1))],
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let has_raw = self.into_temp(has_raw, Ty::Num, Repr::Int);
+                let has = self.into_temp(
+                    RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let next_check = self.fresh();
+                self.terminate(Term::If { cond: has, then: next_check, else_: miss });
+                self.start(next_check);
+                if let Some(lit_ty) = lit {
+                    let val = self.described_property_get(value, &Ty::Unknown, key)?;
+                    self.emit_unknown_lit_check(val, lit_ty, miss);
+                }
+            }
+            self.terminate(Term::Goto(target_bb));
+            i += 1;
+            if is_last {
+                return Ok(miss_used);
+            }
+            self.start(miss);
+        }
+        miss_used = true;
+        self.terminate(Term::Goto(miss_bb));
+        Ok(miss_used)
+    }
+
+    /// Disambiguate a function-with-properties (`ts_fn_has_properties == true`)
+    /// across multiple interface views when the full required-field probe
+    /// missed (e.g. due to phantom type-only brand fields such as Effect
+    /// `Schema`'s `~type.constructor.default`). Checks only distinguishing
+    /// literal fields across `views` and falls back to `first_view`.
+    fn emit_fn_props_distinguishing_probe(
+        &mut self,
+        value: &Operand,
+        views: &[u32],
+        first_view: u32,
+        boxed_view_witness: &mut Vec<(u32, BlockId)>,
+    ) -> R<()> {
+        let witness_bb = |b: &mut Self, list: &mut Vec<(u32, BlockId)>, view: u32| -> BlockId {
+            if let Some((_, bb)) = list.iter().find(|&&(v, _)| v == view) {
+                return *bb;
+            }
+            let bb = b.fresh();
+            list.push((view, bb));
+            bb
+        };
+        let fallback_bb = witness_bb(self, boxed_view_witness, first_view);
+        let plans: Vec<(u32, Vec<(String, Ty)>)> = views
+            .iter()
+            .map(|&v| {
+                let lits = self
+                    .view_req_fields(v, true)
+                    .into_iter()
+                    .filter_map(|(n, lit)| lit.map(|l| (n, l)))
+                    .collect();
+                (v, lits)
+            })
+            .collect();
+        // Find a literal-valued field whose literal value distinguishes views
+        // (at least two distinct literal values across `views`).
+        let mut field_vals: Vec<(String, Vec<(u32, Ty)>)> = Vec::new();
+        for (v, lits) in &plans {
+            for (name, lit) in lits {
+                if let Some((_, entries)) = field_vals.iter_mut().find(|(n, _)| n == name) {
+                    entries.push((*v, lit.clone()));
+                } else {
+                    field_vals.push((name.clone(), vec![(*v, lit.clone())]));
+                }
+            }
+        }
+        let mut distinguishing: Vec<(String, Vec<(u32, Ty)>)> = field_vals
+            .into_iter()
+            .filter(|(_, entries)| {
+                let Some((_, first)) = entries.first() else { return false };
+                entries.iter().any(|(_, t)| t != first)
+            })
+            .collect();
+        // Prefer fields that cover more views and have more distinct values.
+        distinguishing.sort_by_key(|(name, entries)| {
+            let distinct: HashSet<&Ty> = entries.iter().map(|(_, t)| t).collect();
+            std::cmp::Reverse((entries.len(), distinct.len(), !name.starts_with('~')))
+        });
+        let Some((disc_field, entries)) = distinguishing.into_iter().next() else {
+            self.terminate(Term::Goto(fallback_bb));
+            return Ok(());
+        };
+        let hf = self.property_has_getter(&Ty::Unknown, true)?;
+        let key = Operand::Const(Const::Str(self.intern(&disc_field)));
+        let has_raw = self.user_call(
+            hf,
+            vec![value.clone(), key.clone(), Operand::Const(Const::Int(1))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let has_raw = self.into_temp(has_raw, Ty::Num, Repr::Int);
+        let has = self.into_temp(
+            RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let read_bb = self.fresh();
+        self.terminate(Term::If { cond: has, then: read_bb, else_: fallback_bb });
+        self.start(read_bb);
+        let fval = self.described_property_get(value, &Ty::Unknown, key)?;
+        for (idx, (v, lit_ty)) in entries.iter().enumerate() {
+            let next_bb = if idx + 1 == entries.len() { fallback_bb } else { self.fresh() };
+            let target_bb = witness_bb(self, boxed_view_witness, *v);
+            self.emit_unknown_lit_check(fval.clone(), lit_ty, next_bb);
+            self.terminate(Term::Goto(target_bb));
+            if idx + 1 != entries.len() {
+                self.start(next_bb);
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::build) fn build_unknown_as_sum_body(&mut self, name: &str, sum: u32) -> R<Body> {
         let mut opt_bits: u8 = 0;
         let mut wr = Repr::F64;
@@ -3022,7 +3606,7 @@ impl<'a> Builder<'a> {
             BoxedLayout(Option<usize>, Vec<u32>),
             FnDataLayout(u32),
             FnPropsView(Vec<u32>, Option<Box<ViewTarget>>),
-            ProtoClass(Vec<usize>, Vec<u32>, Option<Box<DescTarget>>),
+            UnknownViews(Vec<u32>, Option<Box<DescTarget>>),
             View(ViewTarget),
         }
 
@@ -3254,6 +3838,7 @@ impl<'a> Builder<'a> {
             self.a
                 .described
                 .iter()
+                .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
                 .filter(|t| {
                     self.desc_allowed(t)
                         && match t {
@@ -3270,7 +3855,7 @@ impl<'a> Builder<'a> {
                     let mut matched: Vec<u32> = layouts
                         .iter()
                         .copied()
-                        .filter(|&i| self.reads_into(t, i))
+                        .filter(|&i| self.reads_into(t, i) && self.discriminants_agree(t, &Ty::Shape(i)))
                         .collect();
                     if matched.is_empty() {
                         return None;
@@ -3556,15 +4141,24 @@ impl<'a> Builder<'a> {
                 // interface with required fields. Ties keep `BoxedLayout` first.
                 let boxed_match = boxed
                     .iter()
-                    .position(|(cand, _)| match cand {
-                        Ty::Class(c) => matches!(
-                            dty,
-                            Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
-                        ),
-                        other => other == dty,
+                    .position(|(cand, _)| cand == dty)
+                    .map(|cidx| (cidx, boxed[cidx].1.clone()))
+                    .or_else(|| {
+                        let Ty::Class(k) = dty else { return None };
+                        boxed.iter().enumerate().find_map(|(cidx, (cand, matched))| {
+                            let Ty::Class(c) = cand else { return None };
+                            if !crate::infer::Infer::derives_from(self.a, k, c) {
+                                return None;
+                            }
+                            let filtered: Vec<u32> = matched
+                                .iter()
+                                .copied()
+                                .filter(|&i| self.discriminants_agree(dty, &Ty::Shape(i)))
+                                .collect();
+                            (!filtered.is_empty()).then_some((cidx, filtered))
+                        })
                     })
-                    .map(|cidx| {
-                        let matched_layouts = boxed[cidx].1.clone();
+                    .map(|(cidx, matched_layouts)| {
                         let best_spec = shape_specificity(matched_layouts[0]);
                         let key_cidx = (!has_record_slot).then_some(cidx);
                         (DescTarget::BoxedLayout(key_cidx, matched_layouts), best_spec)
@@ -3587,40 +4181,35 @@ impl<'a> Builder<'a> {
                         resolve_view(dty).map(|(vt, _)| Box::new(vt)),
                     ));
                 }
-                // Phase 7a: prototype-bearing classes probed at runtime against views.
+                // Phase 7a: prototype-bearing classes probed at runtime against views
+                // through a shared `UnknownViews` probe (keyed only on `views` +
+                // optional fallback) rather than per-class `P × V` probes and tables.
                 if !proto_classes.is_empty()
                     && let Ty::Class(k) = dty
-                {
-                    let matching_protos: Vec<usize> = proto_classes
+                    && proto_classes
                         .iter()
-                        .enumerate()
-                        .filter(|(_, cls)| crate::infer::Infer::derives_from(self.a, k, cls))
-                        .map(|(i, _)| i)
-                        .collect();
-                    if !matching_protos.is_empty() {
-                        if let Some((boxed_target, boxed_spec)) = boxed_match {
-                            let better_views: Vec<u32> = sorted_views
-                                .iter()
-                                .copied()
-                                .filter(|&v| {
-                                    shape_specificity(v) > boxed_spec && checkable_req_count(v) > 0
-                                })
-                                .collect();
-                            if !better_views.is_empty() {
-                                return Some(DescTarget::ProtoClass(
-                                    matching_protos,
-                                    better_views,
-                                    Some(Box::new(boxed_target)),
-                                ));
-                            }
-                            return Some(boxed_target);
+                        .any(|cls| crate::infer::Infer::derives_from(self.a, k, cls))
+                {
+                    if let Some((boxed_target, boxed_spec)) = boxed_match {
+                        let better_views: Vec<u32> = sorted_views
+                            .iter()
+                            .copied()
+                            .filter(|&v| {
+                                shape_specificity(v) > boxed_spec && checkable_req_count(v) > 0
+                            })
+                            .collect();
+                        if !better_views.is_empty() {
+                            return Some(DescTarget::UnknownViews(
+                                better_views,
+                                Some(Box::new(boxed_target)),
+                            ));
                         }
-                        return Some(DescTarget::ProtoClass(
-                            matching_protos,
-                            sorted_views.clone(),
-                            resolve_view(dty).map(|(vt, _)| Box::new(DescTarget::View(vt))),
-                        ));
+                        return Some(boxed_target);
                     }
+                    return Some(DescTarget::UnknownViews(
+                        sorted_views.clone(),
+                        resolve_view(dty).map(|(vt, _)| Box::new(DescTarget::View(vt))),
+                    ));
                 }
                 // Phase 7b: compare `BoxedLayout` and interface view candidate.
                 let view_match = resolve_view(dty);
@@ -3777,66 +4366,17 @@ impl<'a> Builder<'a> {
                     let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
                     let raw = self.sum_get(&Ty::Unknown, &dict_ty, value.clone());
                     let dict = self.into_temp(raw, dict_ty.clone(), Repr::F64);
-                    let is_obj_proto = |name: &str| -> bool {
-                        name == "constructor"
-                            || crate::api::all()
-                                .any(|m| m.surface == "Object.prototype" && m.name == name)
-                    };
-                    type DictViewPlan = (u32, Vec<(String, Option<Ty>)>, usize);
-                    let mut view_plans: Vec<DictViewPlan> =
-                        Vec::with_capacity(views.len());
-                    for &view in &views {
-                        let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
-                        for f in &self.a.shapes[view as usize].fields {
-                            if f.optional || f.ty.is_opt() {
-                                continue;
-                            }
-                            let name = match crate::infer::accessor_half(&f.name) {
-                                Some((_, prop)) => prop,
-                                None => f.name.as_str(),
-                            };
-                            if name.starts_with("@@") {
-                                continue;
-                            }
-                            let lit = match f.ty.inner() {
-                                Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
-                                _ => None,
-                            };
-                            if let Some((_, existing_lit)) =
-                                req_fields.iter_mut().find(|(n, _)| n == name)
-                            {
-                                if existing_lit.is_none() {
-                                    *existing_lit = lit;
-                                }
-                            } else {
-                                req_fields.push((name.to_string(), lit));
-                            }
-                        }
-                        let min_own_keys =
-                            req_fields.iter().filter(|(n, _)| !is_obj_proto(n)).count();
-                        // Check literal discriminant fields (e.g. `_tag: "Success"` / `"Failure"`)
-                        // first, then rare brand/internal keys (`~`, `_`, `$`, `/`), then longer
-                        // non-prototype keys, and `Object.prototype` keys last.
-                        req_fields.sort_by_key(|(name, lit)| {
-                            let tier = if lit.is_some() {
-                                0u8
-                            } else if is_obj_proto(name) {
-                                3u8
-                            } else if name.starts_with('~')
-                                || name.starts_with('_')
-                                || name.starts_with('$')
-                                || name.contains('/')
-                            {
-                                1u8
-                            } else {
-                                2u8
-                            };
-                            (tier, std::cmp::Reverse(name.len()))
-                        });
-                        view_plans.push((view, req_fields, min_own_keys));
-                    }
+                    let view_plans: Vec<ViewProbePlan> = views
+                        .iter()
+                        .map(|&view| {
+                            let req_fields = self.view_req_fields(view, false);
+                            let min_own_keys =
+                                req_fields.iter().filter(|(n, _)| !is_obj_proto_name(n)).count();
+                            ViewProbePlan { view, req_fields, min_own_keys }
+                        })
+                        .collect();
                     let global_min_keys =
-                        view_plans.iter().map(|(_, _, k)| *k).min().unwrap_or(0);
+                        view_plans.iter().map(|p| p.min_own_keys).min().unwrap_or(0);
                     let proven_min = if global_min_keys >= 2 {
                         let can_any = self.rt_call(
                             "ts_map_can_match_keys",
@@ -3864,25 +4404,182 @@ impl<'a> Builder<'a> {
                     } else {
                         0
                     };
+                    let mut i = 0;
                     let mut closed_dict = false;
-                    for (view, req_fields, min_own_keys) in view_plans {
-                        let iface = Ty::Iface(view);
-                        if req_fields.is_empty() {
-                            let (rv, _, _) =
-                                self.witness(RValue::Use(dict), dict_ty, Repr::F64, view, &iface, Repr::F64);
+                    while i < view_plans.len() {
+                        if let Some((disc_field, run_end)) = Self::find_str_disc_run(&view_plans, i) {
+                            let is_last = run_end == view_plans.len();
+                            let after_run = if is_last { miss_target } else { self.fresh() };
+                            let disc_key = Operand::Const(Const::Str(self.intern(&disc_field)));
+                            let has_rv =
+                                self.object_has_property(dict.clone(), &dict_ty, disc_key.clone(), true)?;
+                            let has = self.into_temp(has_rv, Ty::Bool, Repr::Int);
+                            let read_bb = self.fresh();
+                            self.terminate(Term::If { cond: has, then: read_bb, else_: after_run });
+                            self.start(read_bb);
+                            let val_rv = self.record_value(dict.clone(), disc_key);
+                            let val = self.into_temp(val_rv, Ty::Unknown, Repr::F64);
+                            if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
+                                let is_s_bb = self.fresh();
+                                self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: after_run });
+                                self.start(is_s_bb);
+                                let (s_rv, _, _) = self.convert_unguarded(
+                                    RValue::Use(val),
+                                    Ty::Unknown,
+                                    Repr::F64,
+                                    &Ty::Str,
+                                    Repr::F64,
+                                );
+                                let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
+                                let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+                                let mut group_idx: HashMap<String, usize> = HashMap::default();
+                                for (idx, plan) in view_plans.iter().enumerate().take(run_end).skip(i) {
+                                    let tag = Self::str_lit_for(&plan.req_fields, &disc_field)
+                                        .expect("run member carries string discriminant")
+                                        .to_string();
+                                    let slot = *group_idx.entry(tag.clone()).or_insert_with(|| {
+                                        let s = groups.len();
+                                        groups.push((tag, Vec::new()));
+                                        s
+                                    });
+                                    groups[slot].1.push(idx);
+                                }
+                                self.switch_str_discriminant(&s_op, groups, after_run, |b, bucket| {
+                                    let mut bucket_closed = false;
+                                    for (b_pos, &pidx) in bucket.iter().enumerate() {
+                                        let plan = &view_plans[pidx];
+                                        let iface = Ty::Iface(plan.view);
+                                        let remaining: Vec<&(String, Option<Ty>)> = plan
+                                            .req_fields
+                                            .iter()
+                                            .filter(|(n, _)| *n != disc_field)
+                                            .collect();
+                                        let needs_min =
+                                            plan.min_own_keys >= 2 && plan.min_own_keys > proven_min;
+                                        if remaining.is_empty() && !needs_min {
+                                            let (rv, _, _) = b.witness(
+                                                RValue::Use(dict.clone()),
+                                                dict_ty.clone(),
+                                                Repr::F64,
+                                                plan.view,
+                                                &iface,
+                                                Repr::F64,
+                                            );
+                                            let (rv, _, _) = b.convert(rv, iface, Repr::F64, want, wr);
+                                            b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                            b.terminate(Term::Goto(join));
+                                            bucket_closed = true;
+                                            break;
+                                        }
+                                        let next_in_bucket = if b_pos + 1 == bucket.len() {
+                                            after_run
+                                        } else {
+                                            b.fresh()
+                                        };
+                                        if needs_min {
+                                            let can = b.rt_call(
+                                                "ts_map_can_match_keys",
+                                                vec![
+                                                    dict.clone(),
+                                                    Operand::Const(Const::Int(plan.min_own_keys as i64)),
+                                                ],
+                                                Ty::Num,
+                                                Repr::Int,
+                                            );
+                                            let can = b.into_temp(can, Ty::Num, Repr::Int);
+                                            let can_bool = b.into_temp(
+                                                RValue::Binary(BinOp::Ne, can, Operand::Const(Const::Int(0))),
+                                                Ty::Bool,
+                                                Repr::Int,
+                                            );
+                                            let next_check = b.fresh();
+                                            b.terminate(Term::If {
+                                                cond: can_bool,
+                                                then: next_check,
+                                                else_: next_in_bucket,
+                                            });
+                                            b.start(next_check);
+                                        }
+                                        for (name, lit) in remaining {
+                                            let key = Operand::Const(Const::Str(b.intern(name)));
+                                            let has_rv = b.object_has_property(
+                                                dict.clone(),
+                                                &dict_ty,
+                                                key.clone(),
+                                                true,
+                                            )?;
+                                            let has = b.into_temp(has_rv, Ty::Bool, Repr::Int);
+                                            let next_check = b.fresh();
+                                            b.terminate(Term::If {
+                                                cond: has,
+                                                then: next_check,
+                                                else_: next_in_bucket,
+                                            });
+                                            b.start(next_check);
+                                            if let Some(lit_ty) = lit {
+                                                let val_rv = b.record_value(dict.clone(), key);
+                                                let val = b.into_temp(val_rv, Ty::Unknown, Repr::F64);
+                                                b.emit_unknown_lit_check(val, lit_ty, next_in_bucket);
+                                            }
+                                        }
+                                        let (rv, _, _) = b.witness(
+                                            RValue::Use(dict.clone()),
+                                            dict_ty.clone(),
+                                            Repr::F64,
+                                            plan.view,
+                                            &iface,
+                                            Repr::F64,
+                                        );
+                                        let (rv, _, _) = b.convert(rv, iface, Repr::F64, want, wr);
+                                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                        b.terminate(Term::Goto(join));
+                                        if b_pos + 1 != bucket.len() {
+                                            b.start(next_in_bucket);
+                                        } else {
+                                            bucket_closed = true;
+                                        }
+                                    }
+                                    if !bucket_closed {
+                                        b.terminate(Term::Goto(after_run));
+                                    }
+                                    Ok(())
+                                })?;
+                            } else {
+                                self.terminate(Term::Goto(after_run));
+                            }
+                            i = run_end;
+                            if is_last {
+                                closed_dict = true;
+                                break;
+                            }
+                            self.start(after_run);
+                            continue;
+                        }
+                        let plan = &view_plans[i];
+                        let iface = Ty::Iface(plan.view);
+                        if plan.req_fields.is_empty() {
+                            let (rv, _, _) = self.witness(
+                                RValue::Use(dict.clone()),
+                                dict_ty.clone(),
+                                Repr::F64,
+                                plan.view,
+                                &iface,
+                                Repr::F64,
+                            );
                             let (rv, _, _) = self.convert(rv, iface, Repr::F64, want, wr);
                             self.emit(StmtKind::Assign(Place::Local(out), rv));
                             self.terminate(Term::Goto(join));
                             closed_dict = true;
                             break;
                         }
-                        let miss = self.fresh();
-                        if min_own_keys >= 2 && min_own_keys > proven_min {
+                        let is_last = i + 1 == view_plans.len();
+                        let miss = if is_last { miss_target } else { self.fresh() };
+                        if plan.min_own_keys >= 2 && plan.min_own_keys > proven_min {
                             let can = self.rt_call(
                                 "ts_map_can_match_keys",
                                 vec![
                                     dict.clone(),
-                                    Operand::Const(Const::Int(min_own_keys as i64)),
+                                    Operand::Const(Const::Int(plan.min_own_keys as i64)),
                                 ],
                                 Ty::Num,
                                 Repr::Int,
@@ -3901,7 +4598,7 @@ impl<'a> Builder<'a> {
                             });
                             self.start(next_check);
                         }
-                        for (name, lit) in &req_fields {
+                        for (name, lit) in &plan.req_fields {
                             let key = Operand::Const(Const::Str(self.intern(name)));
                             let has_rv = self.object_has_property(dict.clone(), &dict_ty, key.clone(), true)?;
                             let has = self.into_temp(has_rv, Ty::Bool, Repr::Int);
@@ -3911,60 +4608,25 @@ impl<'a> Builder<'a> {
                             if let Some(lit_ty) = lit {
                                 let val_rv = self.record_value(dict.clone(), key);
                                 let val = self.into_temp(val_rv, Ty::Unknown, Repr::F64);
-                                match lit_ty {
-                                    Ty::StrLit(expected) => {
-                                        if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
-                                            let is_s_bb = self.fresh();
-                                            self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: miss });
-                                            self.start(is_s_bb);
-                                            let (s_rv, _, _) = self.convert_unguarded(
-                                                RValue::Use(val),
-                                                Ty::Unknown,
-                                                Repr::F64,
-                                                &Ty::Str,
-                                                Repr::F64,
-                                            );
-                                            let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
-                                            let exp = Operand::Const(Const::Str(self.intern(expected)));
-                                            let eq_rv = self.rt_call("ts_str_eq", vec![s_op, exp], Ty::Bool, Repr::Int);
-                                            let eq = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
-                                            let ok_bb = self.fresh();
-                                            self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                            self.start(ok_bb);
-                                        }
-                                    }
-                                    Ty::BoolLit(expected) => {
-                                        if let Some(is_bool) = self.narrow_test(&val, &Ty::Unknown, &Ty::Bool) {
-                                            let is_b_bb = self.fresh();
-                                            self.terminate(Term::If { cond: is_bool, then: is_b_bb, else_: miss });
-                                            self.start(is_b_bb);
-                                            let (b_rv, _, _) = self.convert_unguarded(
-                                                RValue::Use(val),
-                                                Ty::Unknown,
-                                                Repr::F64,
-                                                &Ty::Bool,
-                                                Repr::Int,
-                                            );
-                                            let b_op = self.materialise(b_rv, Ty::Bool, Repr::Int);
-                                            let eq = self.into_temp(
-                                                RValue::Binary(BinOp::Eq, b_op, Operand::Const(Const::Bool(*expected))),
-                                                Ty::Bool,
-                                                Repr::Int,
-                                            );
-                                            let ok_bb = self.fresh();
-                                            self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                            self.start(ok_bb);
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                                self.emit_unknown_lit_check(val, lit_ty, miss);
                             }
                         }
-                        let (rv, _, _) =
-                            self.witness(RValue::Use(dict.clone()), dict_ty.clone(), Repr::F64, view, &iface, Repr::F64);
+                        let (rv, _, _) = self.witness(
+                            RValue::Use(dict.clone()),
+                            dict_ty.clone(),
+                            Repr::F64,
+                            plan.view,
+                            &iface,
+                            Repr::F64,
+                        );
                         let (rv, _, _) = self.convert(rv, iface, Repr::F64, want, wr);
                         self.emit(StmtKind::Assign(Place::Local(out), rv));
                         self.terminate(Term::Goto(join));
+                        i += 1;
+                        if is_last {
+                            closed_dict = true;
+                            break;
+                        }
                         self.start(miss);
                     }
                     if !closed_dict {
@@ -4232,7 +4894,11 @@ impl<'a> Builder<'a> {
                 }
             }
 
-            let mut fn_props_witness: Vec<(u32, BlockId)> = Vec::new();
+            struct SharedProbe {
+                views: Vec<u32>,
+                callers: Vec<(BlockId, BlockId)>,
+            }
+            let mut boxed_view_witness: Vec<(u32, BlockId)> = Vec::new();
             let witness_bb_for = |b: &mut Self, list: &mut Vec<(u32, BlockId)>, view: u32| -> BlockId {
                 if let Some((_, bb)) = list.iter().find(|&&(v, _)| v == view) {
                     return *bb;
@@ -4241,10 +4907,24 @@ impl<'a> Builder<'a> {
                 list.push((view, bb));
                 bb
             };
+            let mut shared_probe_idx: HashMap<Vec<u32>, usize> = HashMap::default();
+            let mut shared_probes: Vec<SharedProbe> = Vec::new();
+            let register_probe = |idx_map: &mut HashMap<Vec<u32>, usize>,
+                                  list: &mut Vec<SharedProbe>,
+                                  views: Vec<u32>,
+                                  entry_bb: BlockId,
+                                  else_bb: BlockId| {
+                let slot = *idx_map.entry(views.clone()).or_insert_with(|| {
+                    let s = list.len();
+                    list.push(SharedProbe { views, callers: Vec::new() });
+                    s
+                });
+                list[slot].callers.push((entry_bb, else_bb));
+            };
             while let Some((arm_bb, target)) = target_plan.pop_front() {
-                self.start(arm_bb);
                 match target {
                     DescTarget::FnExact(ord_idx) => {
+                        self.start(arm_bb);
                         let member = ordered[ord_idx].inner();
                         let got = self.tagged_member_read(&Ty::Unknown, member, value.clone(), wr);
                         let (rv, _, _) = self.convert(RValue::Use(got), member.clone(), wr, want, wr);
@@ -4252,6 +4932,7 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Goto(join));
                     }
                     DescTarget::FnSameArity(ord_idx) => {
+                        self.start(arm_bb);
                         let member = &ordered[ord_idx];
                         let (rv, got, repr) =
                             self.convert_unguarded(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, member, wr);
@@ -4260,6 +4941,7 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Goto(join));
                     }
                     DescTarget::Ordered(ord_idx) => {
+                        self.start(arm_bb);
                         let member = &ordered[ord_idx];
                         let held = if member.is_num() {
                             Repr::F64
@@ -4275,16 +4957,19 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Goto(join));
                     }
                     DescTarget::BoxedLayout(key_cidx, matched_layouts) => {
+                        self.start(arm_bb);
                         let cand = key_cidx.map(|cidx| &boxed[cidx].0);
                         emit_layout_arm(self, value, cand, &matched_layouts, out, want, wr, join)?;
                     }
                     DescTarget::FnDataLayout(layout) => {
+                        self.start(arm_bb);
                         let built = self.unknown_shape_as(value, layout)?;
                         let (rv, _, _) = self.convert(RValue::Use(built), self.a.shape_ty(layout), Repr::F64, want, wr);
                         self.emit(StmtKind::Assign(Place::Local(out), rv));
                         self.terminate(Term::Goto(join));
                     }
                     DescTarget::FnPropsView(views, fallback) => {
+                        self.start(arm_bb);
                         let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
                         let raw_rv = RValue::SumGet {
                             value: value.clone(),
@@ -4297,331 +4982,47 @@ impl<'a> Builder<'a> {
                         };
                         let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
                         let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
+                        let no_fallback = fallback.is_none();
                         let else_bb = match fallback {
                             Some(vt) => enqueue(self, &mut target_blocks, &mut target_plan, DescTarget::View(*vt)),
                             None => after_dispatch,
                         };
                         if sorted_views.len() == 1 && let [view] = views.as_slice() {
-                            let yes_bb = witness_bb_for(self, &mut fn_props_witness, *view);
+                            let yes_bb = witness_bb_for(self, &mut boxed_view_witness, *view);
                             self.terminate(Term::If { cond: has_props, then: yes_bb, else_: else_bb });
                         } else {
                             let yes_bb = self.fresh();
                             self.terminate(Term::If { cond: has_props, then: yes_bb, else_: else_bb });
-                            self.start(yes_bb);
-                            let is_obj_proto = |name: &str| -> bool {
-                                name == "constructor"
-                                    || crate::api::all()
-                                        .any(|m| m.surface == "Object.prototype" && m.name == name)
-                            };
-                            let mut closed_all = false;
-                            for &view in &views {
-                                let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
-                                for f in &self.a.shapes[view as usize].fields {
-                                    if f.optional || f.ty.is_opt() {
-                                        continue;
-                                    }
-                                    let name = match crate::infer::accessor_half(&f.name) {
-                                        Some((_, prop)) => prop,
-                                        None => f.name.as_str(),
-                                    };
-                                    if name.starts_with("@@") {
-                                        continue;
-                                    }
-                                    let lit = match f.ty.inner() {
-                                        Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
-                                        Ty::NumSet(nums) if nums.len() == 1 => Some(f.ty.inner().clone()),
-                                        _ => None,
-                                    };
-                                    if let Some((_, existing_lit)) =
-                                        req_fields.iter_mut().find(|(n, _)| n == name)
-                                    {
-                                        if existing_lit.is_none() {
-                                            *existing_lit = lit;
-                                        }
-                                    } else {
-                                        req_fields.push((name.to_string(), lit));
-                                    }
-                                }
-                                req_fields.sort_by_key(|(name, lit)| {
-                                    let tier = if lit.is_some() {
-                                        0u8
-                                    } else if is_obj_proto(name) {
-                                        3u8
-                                    } else if name.starts_with('~')
-                                        || name.starts_with('_')
-                                        || name.starts_with('$')
-                                        || name.contains('/')
-                                    {
-                                        1u8
-                                    } else {
-                                        2u8
-                                    };
-                                    (tier, std::cmp::Reverse(name.len()))
-                                });
-                                let target_bb = witness_bb_for(self, &mut fn_props_witness, view);
-                                if req_fields.is_empty() {
-                                    self.terminate(Term::Goto(target_bb));
-                                    closed_all = true;
-                                    break;
-                                }
-                                let miss = self.fresh();
-                                let has_fn = self.property_has_getter(&Ty::Unknown, true)?;
-                                for (name, lit) in &req_fields {
-                                    let key = Operand::Const(Const::Str(self.intern(name)));
-                                    let has_raw = self.user_call(
-                                        has_fn.clone(),
-                                        vec![value.clone(), key.clone(), Operand::Const(Const::Int(1))],
-                                        Ty::Num,
-                                        Repr::Int,
-                                    );
-                                    let has_raw = self.into_temp(has_raw, Ty::Num, Repr::Int);
-                                    let has = self.into_temp(
-                                        RValue::Binary(BinOp::Ne, has_raw, Operand::Const(Const::Int(0))),
-                                        Ty::Bool,
-                                        Repr::Int,
-                                    );
-                                    let next_check = self.fresh();
-                                    self.terminate(Term::If { cond: has, then: next_check, else_: miss });
-                                    self.start(next_check);
-                                    if let Some(lit_ty) = lit {
-                                        let val = self.described_property_get(value, &Ty::Unknown, key)?;
-                                        match lit_ty {
-                                            Ty::StrLit(expected) => {
-                                                if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
-                                                    let is_s_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: miss });
-                                                    self.start(is_s_bb);
-                                                    let (s_rv, _, _) = self.convert_unguarded(
-                                                        RValue::Use(val),
-                                                        Ty::Unknown,
-                                                        Repr::F64,
-                                                        &Ty::Str,
-                                                        Repr::F64,
-                                                    );
-                                                    let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
-                                                    let exp = Operand::Const(Const::Str(self.intern(expected)));
-                                                    let eq_rv =
-                                                        self.rt_call("ts_str_eq", vec![s_op, exp], Ty::Bool, Repr::Int);
-                                                    let eq = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
-                                                    let ok_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                                    self.start(ok_bb);
-                                                }
-                                            }
-                                            Ty::BoolLit(expected) => {
-                                                if let Some(is_bool) = self.narrow_test(&val, &Ty::Unknown, &Ty::Bool) {
-                                                    let is_b_bb = self.fresh();
-                                                    self.terminate(Term::If {
-                                                        cond: is_bool,
-                                                        then: is_b_bb,
-                                                        else_: miss,
-                                                    });
-                                                    self.start(is_b_bb);
-                                                    let (b_rv, _, _) = self.convert_unguarded(
-                                                        RValue::Use(val),
-                                                        Ty::Unknown,
-                                                        Repr::F64,
-                                                        &Ty::Bool,
-                                                        Repr::Int,
-                                                    );
-                                                    let b_op = self.materialise(b_rv, Ty::Bool, Repr::Int);
-                                                    let eq = self.into_temp(
-                                                        RValue::Binary(
-                                                            BinOp::Eq,
-                                                            b_op,
-                                                            Operand::Const(Const::Bool(*expected)),
-                                                        ),
-                                                        Ty::Bool,
-                                                        Repr::Int,
-                                                    );
-                                                    let ok_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                                    self.start(ok_bb);
-                                                }
-                                            }
-                                            Ty::NumSet(nums) if nums.len() == 1 => {
-                                                if let Some(is_num) = self.narrow_test(&val, &Ty::Unknown, &Ty::Num) {
-                                                    let is_n_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: is_num, then: is_n_bb, else_: miss });
-                                                    self.start(is_n_bb);
-                                                    let (n_rv, _, _) = self.convert_unguarded(
-                                                        RValue::Use(val),
-                                                        Ty::Unknown,
-                                                        Repr::F64,
-                                                        &Ty::Num,
-                                                        Repr::F64,
-                                                    );
-                                                    let n_op = self.materialise(n_rv, Ty::Num, Repr::F64);
-                                                    let eq = self.into_temp(
-                                                        RValue::Binary(
-                                                            BinOp::Eq,
-                                                            n_op,
-                                                            Operand::Const(Const::F64((nums[0] as f64).to_bits())),
-                                                        ),
-                                                        Ty::Bool,
-                                                        Repr::Int,
-                                                    );
-                                                    let ok_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                                    self.start(ok_bb);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                self.terminate(Term::Goto(target_bb));
-                                self.start(miss);
-                            }
-                            if !closed_all {
-                                self.terminate(Term::Goto(else_bb));
+                            if no_fallback && let Some(&first_view) = views.first() {
+                                let probe_miss_bb = self.fresh();
+                                register_probe(
+                                    &mut shared_probe_idx,
+                                    &mut shared_probes,
+                                    views.clone(),
+                                    yes_bb,
+                                    probe_miss_bb,
+                                );
+                                self.start(probe_miss_bb);
+                                self.emit_fn_props_distinguishing_probe(
+                                    value,
+                                    &views,
+                                    first_view,
+                                    &mut boxed_view_witness,
+                                )?;
+                            } else {
+                                register_probe(&mut shared_probe_idx, &mut shared_probes, views, yes_bb, else_bb);
                             }
                         }
                     }
-                    DescTarget::ProtoClass(proto_indices, views, fallback) => {
+                    DescTarget::UnknownViews(views, fallback) => {
                         let else_bb = match fallback {
                             Some(fb) => enqueue(self, &mut target_blocks, &mut target_plan, *fb),
                             None => after_dispatch,
                         };
-                        let mut closed_all = false;
-                        for pidx in proto_indices {
-                            let cls = &proto_classes[pidx];
-                            let cty = Ty::Class(cls.clone());
-                            let raw = RValue::SumGet {
-                                value: value.clone(),
-                                ty: cty.clone(),
-                                slot: crate::ty::SumSlot::Desc,
-                            };
-                            let obj = self.into_temp(raw, cty.clone(), Repr::F64);
-                            let mut closed_cls = false;
-                            for &view in &views {
-                                let mut req_fields: Vec<(String, Option<Ty>)> = self.a.shapes[view as usize]
-                                    .fields
-                                    .iter()
-                                    .filter(|f| !f.optional && !f.ty.is_opt())
-                                    .filter_map(|f| {
-                                        let name = match crate::infer::accessor_half(&f.name) {
-                                            Some((_, prop)) => prop,
-                                            None => f.name.as_str(),
-                                        };
-                                        if name.starts_with("@@") {
-                                            return None;
-                                        }
-                                        let lit = match f.ty.inner() {
-                                            Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
-                                            _ => None,
-                                        };
-                                        Some((name.to_string(), lit))
-                                    })
-                                    .collect();
-                                req_fields.sort_by_key(|(_, lit)| lit.is_none());
-                                let iface = Ty::Iface(view);
-                                if req_fields.is_empty() {
-                                    let (rv, _, _) =
-                                        self.witness(RValue::Use(obj), cty, Repr::F64, view, &iface, Repr::F64);
-                                    let (rv, _, _) = self.convert(rv, iface, Repr::F64, want, wr);
-                                    self.emit(StmtKind::Assign(Place::Local(out), rv));
-                                    self.terminate(Term::Goto(join));
-                                    closed_cls = true;
-                                    break;
-                                }
-                                let miss = self.fresh();
-                                for (name, lit) in &req_fields {
-                                    let key = Operand::Const(Const::Str(self.intern(name)));
-                                    let has_rv = self.object_has_property(obj.clone(), &cty, key.clone(), true)?;
-                                    let has = self.into_temp(has_rv, Ty::Bool, Repr::Int);
-                                    let next_check = self.fresh();
-                                    self.terminate(Term::If { cond: has, then: next_check, else_: miss });
-                                    self.start(next_check);
-                                    if let Some(lit_ty) = lit {
-                                        let val = match self.named_field_value(&obj, &cty, name, Span::default())? {
-                                            Some((rv, t, r)) => {
-                                                let (urv, ut, ur) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                                                self.materialise(urv, ut, ur)
-                                            }
-                                            None => self.class_instance_proto_get(&obj, cls, key)?,
-                                        };
-                                        match lit_ty {
-                                            Ty::StrLit(expected) => {
-                                                if let Some(is_str) = self.narrow_test(&val, &Ty::Unknown, &Ty::Str) {
-                                                    let is_s_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: is_str, then: is_s_bb, else_: miss });
-                                                    self.start(is_s_bb);
-                                                    let (s_rv, _, _) = self.convert_unguarded(
-                                                        RValue::Use(val),
-                                                        Ty::Unknown,
-                                                        Repr::F64,
-                                                        &Ty::Str,
-                                                        Repr::F64,
-                                                    );
-                                                    let s_op = self.materialise(s_rv, Ty::Str, Repr::F64);
-                                                    let exp = Operand::Const(Const::Str(self.intern(expected)));
-                                                    let eq_rv =
-                                                        self.rt_call("ts_str_eq", vec![s_op, exp], Ty::Bool, Repr::Int);
-                                                    let eq = self.into_temp(eq_rv, Ty::Bool, Repr::Int);
-                                                    let ok_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                                    self.start(ok_bb);
-                                                }
-                                            }
-                                            Ty::BoolLit(expected) => {
-                                                if let Some(is_bool) = self.narrow_test(&val, &Ty::Unknown, &Ty::Bool) {
-                                                    let is_b_bb = self.fresh();
-                                                    self.terminate(Term::If {
-                                                        cond: is_bool,
-                                                        then: is_b_bb,
-                                                        else_: miss,
-                                                    });
-                                                    self.start(is_b_bb);
-                                                    let (b_rv, _, _) = self.convert_unguarded(
-                                                        RValue::Use(val),
-                                                        Ty::Unknown,
-                                                        Repr::F64,
-                                                        &Ty::Bool,
-                                                        Repr::Int,
-                                                    );
-                                                    let b_op = self.materialise(b_rv, Ty::Bool, Repr::Int);
-                                                    let eq = self.into_temp(
-                                                        RValue::Binary(
-                                                            BinOp::Eq,
-                                                            b_op,
-                                                            Operand::Const(Const::Bool(*expected)),
-                                                        ),
-                                                        Ty::Bool,
-                                                        Repr::Int,
-                                                    );
-                                                    let ok_bb = self.fresh();
-                                                    self.terminate(Term::If { cond: eq, then: ok_bb, else_: miss });
-                                                    self.start(ok_bb);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                let (rv, _, _) = self.witness(
-                                    RValue::Use(obj.clone()),
-                                    cty.clone(),
-                                    Repr::F64,
-                                    view,
-                                    &iface,
-                                    Repr::F64,
-                                );
-                                let (rv, _, _) = self.convert(rv, iface, Repr::F64, want, wr);
-                                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                                self.terminate(Term::Goto(join));
-                                self.start(miss);
-                            }
-                            if closed_cls {
-                                closed_all = true;
-                                break;
-                            }
-                        }
-                        if !closed_all {
-                            self.terminate(Term::Goto(else_bb));
-                        }
+                        register_probe(&mut shared_probe_idx, &mut shared_probes, views, arm_bb, else_bb);
                     }
                     DescTarget::View(ViewTarget::Boxed(view)) => {
+                        self.start(arm_bb);
                         let iface = Ty::Iface(view);
                         let (rv, _, _) =
                             self.witness(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, view, &iface, Repr::F64);
@@ -4630,6 +5031,7 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Goto(join));
                     }
                     DescTarget::View(ViewTarget::Typed(cidx)) => {
+                        self.start(arm_bb);
                         let (cand, view, _) = &view_candidates[cidx];
                         let iface = Ty::Iface(*view);
                         let raw = RValue::SumGet {
@@ -4646,7 +5048,65 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            for (view, yes_bb) in fn_props_witness {
+            for SharedProbe { views, callers } in shared_probes {
+                let mut unique_elses: Vec<BlockId> = Vec::new();
+                for &(_, else_bb) in &callers {
+                    if !unique_elses.contains(&else_bb) {
+                        unique_elses.push(else_bb);
+                    }
+                }
+                if callers.len() == 1 {
+                    let (entry_bb, else_bb) = callers[0];
+                    self.start(entry_bb);
+                    self.emit_unknown_views_probe(value, &views, else_bb, &mut boxed_view_witness)?;
+                } else if unique_elses.len() == 1 {
+                    let else_bb = unique_elses[0];
+                    let probe_bb = self.fresh();
+                    for (entry_bb, _) in callers {
+                        self.start(entry_bb);
+                        self.terminate(Term::Goto(probe_bb));
+                    }
+                    self.start(probe_bb);
+                    self.emit_unknown_views_probe(value, &views, else_bb, &mut boxed_view_witness)?;
+                } else {
+                    let probe_bb = self.fresh();
+                    let miss_bb = self.fresh();
+                    let miss_local = self.temp(Ty::Num, Repr::Int);
+                    for (entry_bb, else_bb) in callers {
+                        let slot = unique_elses
+                            .iter()
+                            .position(|&b| b == else_bb)
+                            .expect("fallback block registered") as i64;
+                        self.start(entry_bb);
+                        self.emit(StmtKind::Assign(
+                            Place::Local(miss_local),
+                            RValue::Use(Operand::Const(Const::Int(slot))),
+                        ));
+                        self.terminate(Term::Goto(probe_bb));
+                    }
+                    self.start(probe_bb);
+                    let miss_used =
+                        self.emit_unknown_views_probe(value, &views, miss_bb, &mut boxed_view_witness)?;
+                    self.start(miss_bb);
+                    if miss_used {
+                        let (&last_else, rest_elses) =
+                            unique_elses.split_last().expect("multiple unique fallbacks");
+                        let arms: Vec<(Const, BlockId)> = rest_elses
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &bb)| (Const::Int(idx as i64), bb))
+                            .collect();
+                        self.terminate(Term::Switch {
+                            scrutinee: Operand::Copy(Place::Local(miss_local)),
+                            arms,
+                            default: last_else,
+                        });
+                    } else {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+            }
+            for (view, yes_bb) in boxed_view_witness {
                 self.start(yes_bb);
                 let iface = Ty::Iface(view);
                 let (rv, _, _) =
@@ -5730,6 +6190,7 @@ impl<'a> Builder<'a> {
                             && self.a.proto_slot(cls, &f.name).is_none()
                             && !ci.getters.contains_key(&f.name)
                             && !ci.methods.contains_key(&f.name)
+                            && self.a.bound_method(from, &f.name).is_none()
                     })
             }),
             Ty::Fn(sig) => layout.fields.iter().all(|f| {
@@ -5859,11 +6320,39 @@ impl<'a> Builder<'a> {
                         Ok((b.rest_value(object, *i, key)?, Ty::Unknown, Repr::F64))
                     }
                     // A method is a property of the instance too, the one
-                    // its prototype holds.
-                    Ty::Class(cls) if b.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(&field.name)) => {
+                    // its prototype holds. Adapt directly to `field.ty` when
+                    // the target slot holds a function so methods whose exact
+                    // `Ty::Fn` was never boxed into `unknown` don't miss
+                    // `unbox_function`.
+                    Ty::Class(cls) if b.a.bound_method(&from, &field.name).is_some() => {
                         let span = b.span;
-                        let (rv, t, r) = b.class_method_value(cls, &field.name, object.clone(), &Ty::Unknown, Repr::F64, span, MethodThis::Object)?;
-                        Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
+                        if matches!(field.ty.inner(), Ty::Fn(_)) {
+                            let (rv, t, r) = b.class_method_value(
+                                cls,
+                                &field.name,
+                                object.clone(),
+                                &field.ty,
+                                field.repr,
+                                span,
+                                MethodThis::Object,
+                            )?;
+                            Ok((b.materialise(rv, t.clone(), r), t, r))
+                        } else {
+                            let (rv, t, r) = b.class_method_value(
+                                cls,
+                                &field.name,
+                                object.clone(),
+                                &Ty::Unknown,
+                                Repr::F64,
+                                span,
+                                MethodThis::Object,
+                            )?;
+                            Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
+                        }
+                    }
+                    Ty::Class(cls) if crate::infer::class_rest_slot(b.a, cls).is_some() => {
+                        let key = Operand::Const(Const::Str(b.intern(&field.name)));
+                        Ok((b.class_rest_get(object, cls, key)?, Ty::Unknown, Repr::F64))
                     }
                     // A view asks the value behind it, which may hold it.
                     Ty::Iface(view) => {
@@ -5893,9 +6382,11 @@ impl<'a> Builder<'a> {
         let has = |name: &str| match from {
             Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| {
                 ci.instance_proto.is_some()
+                    || crate::infer::class_rest_slot(self.a, c).is_some()
                     || ci.field(name).is_some()
                     || ci.getters.contains_key(name)
                     || self.a.proto_slot(c, name).is_some()
+                    || self.a.bound_method(from, name).is_some()
             }),
             Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).is_some_and(|sh| {
                 sh.field(name).is_some() || sh.accessor(true, name).is_some()
@@ -6547,11 +7038,15 @@ impl<'a> Builder<'a> {
                     }
                     order_from = Some((base, si));
                 }
+                let later = self.written_after(o, at_prop, &shape);
                 let mut carried: Vec<(u32, u32)> = Vec::new();
                 for (j, f) in sshape.fields.iter().enumerate() {
                     let Some(at) = shape.fields.iter().position(|g| g.name == f.name) else {
                         continue;
                     };
+                    if later[at] {
+                        continue;
+                    }
                     carried.push((j as u32, at as u32));
                     let want = shape.fields[at].clone();
                     let prev = values[at].clone();
@@ -6563,7 +7058,7 @@ impl<'a> Builder<'a> {
                 // is one the source may still hold, past its own type.
                 if keeps && self.may_hold_rest(si) {
                     for (at, want) in shape.fields.iter().enumerate() {
-                        if sshape.field(&want.name).is_some() {
+                        if later[at] || sshape.field(&want.name).is_some() {
                             continue;
                         }
                         let (held, has) = self.spread_undeclared(&src, si, want, values[at].clone())?;
@@ -7330,7 +7825,8 @@ impl<'a> Builder<'a> {
                 p.kind == PropertyKind::Init && !p.method && !p.computed
                     && self.key_name(&p.key).is_some_and(|name| {
                         shape.field(&name).is_some_and(|(_, f)| {
-                            !shape.ordered || f.may_be_absent() || source.field(&name).is_some_and(|(_, g)| !g.may_be_absent())
+                            (!shape.ordered || f.may_be_absent() || source.field(&name).is_some_and(|(_, g)| !g.may_be_absent()))
+                                && source.field(&name).is_none_or(|(_, g)| g.ty == f.ty && g.repr == f.repr)
                         })
                     })
             }

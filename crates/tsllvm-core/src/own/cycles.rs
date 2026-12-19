@@ -6646,7 +6646,18 @@ pub fn analyse(
             Some(i) => {
                 id.insert(o.clone(), i);
             }
-            None => rest.push(o.clone()),
+            None => {
+                // When post-DCE `LayoutMap` compaction ran, every live shape,
+                // tuple, and class carries a compacted `layout_id`; any layout
+                // owner absent from `layouts` is provably dead and must not
+                // enter `Cyclic::table` or `@tsi_trace_fields`.
+                if layouts.is_some()
+                    && matches!(o, FieldOwner::Shape(_) | FieldOwner::Tuple(_) | FieldOwner::Class(_))
+                {
+                    continue;
+                }
+                rest.push(o.clone());
+            }
         }
     }
     // Sorted, so the numbers do not depend on hash iteration and

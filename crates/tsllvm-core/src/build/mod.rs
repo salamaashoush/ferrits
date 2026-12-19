@@ -641,6 +641,7 @@ pub struct Builder<'a> {
     /// thunk emitted for it.
     pub fn_thunks: std::collections::BTreeSet<String>,
     property_getters: HashMap<(Ty, Option<bool>), String>,
+    class_static_hooks: HashMap<String, (String, String)>,
     /// The function that makes a name of the global object read as a record
     /// of each value type, `ts_global_record`'s.
     global_resolvers: HashMap<Ty, String>,
@@ -713,7 +714,6 @@ pub struct Builder<'a> {
     shared_vt_undef_getters: HashMap<Ty, String>,
     shared_vt_setters: HashMap<(Ty, String, Ty, u8), String>,
     shared_vt_prop_reads: HashMap<(Ty, String), String>,
-    shared_vt_has_named: HashMap<(Ty, String, bool), String>,
     shared_vt_present: HashMap<(Ty, String), String>,
     shared_vt_delete: HashMap<(Ty, String), String>,
     shared_vt_index_writes: HashMap<Ty, String>,

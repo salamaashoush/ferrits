@@ -166,10 +166,28 @@ impl<'a> Builder<'a> {
         let closure = RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::Ordinary };
         // ECMA-262 ClassDefinitionEvaluation: a subclass constructor inherits
         // static properties and prototype-chain members from its superclass
-        // constructor (`Object.setPrototypeOf(Sub, Super)`).
-        if let Some((base, base_ty)) = base_info {
+        // constructor (`Object.setPrototypeOf(Sub, Super)`), and a class
+        // constructor exposes its own declared static fields, getters, and
+        // methods for dynamic property lookup and subclass inheritance.
+        let static_hooks = self.class_static_prop_hooks(class, span)?;
+        if base_info.is_some() || static_hooks.is_some() {
             let ctor = self.into_temp(closure, ctor_ty.clone(), Repr::F64);
-            self.set_function_prototype(ctor.clone(), base, &base_ty)?;
+            if let Some((base, base_ty)) = base_info {
+                self.set_function_prototype(ctor.clone(), base, &base_ty)?;
+            }
+            if let Some((sget, shas)) = static_hooks {
+                let call = self.rt_call(
+                    "ts_function_set_statics",
+                    vec![
+                        ctor.clone(),
+                        Operand::Const(Const::FnRef(sget)),
+                        Operand::Const(Const::FnRef(shas)),
+                    ],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+            }
             return Ok((RValue::Use(ctor), ctor_ty, Repr::F64));
         }
         Ok((closure, ctor_ty, Repr::F64))
@@ -187,6 +205,24 @@ impl<'a> Builder<'a> {
             self.record_fn_meta(&func, &js_name, info.ctor_length as u32, super::FnKind::Class, base_name.as_deref());
             let env_shape = self.class_environment(class);
             self.constructor_entry(class, &info, &sig, env_shape);
+        } else if self.constructor_thunks.insert(class.to_string()) {
+            // Never return an undefined symbol if a caller references a class
+            // whose metadata was pruned or never materialized in this round.
+            let saved = self.swap_out();
+            self.body = Body::new(func.clone(), (Ty::Unknown, Repr::F64));
+            let env = self.body.new_local(Ty::Undef, Repr::F64, Some("env".into()));
+            self.body.params.push(env);
+            let count = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+            self.body.params.push(count);
+            self.body.argc = Some(count);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.swap_in(saved);
+            self.extra.push(built);
         }
         func
     }
@@ -210,39 +246,45 @@ impl<'a> Builder<'a> {
             self.body.argc = Some(count);
             let entry = self.fresh();
             self.start_entry(entry);
-            let input = super::lambda::AdapterInput { sig, taken: &params, count };
-            let ctor_sig = crate::ty::FnTy::with_rest(
-                info.ctor.clone().unwrap_or_default(),
-                Ty::Class(class.to_string()),
-                info.ctor_min,
-                info.ctor_rest,
-            );
-            let args = self.adapter_arguments(&input, &ctor_sig, &info.ctor_repr);
-            let obj = self.into_temp(RValue::New {
-                class: class.to_string(), args: if info.has_ctor { Vec::new() } else { args.clone() },
-                on_stack: false, ctor: !info.has_ctor,
-            }, sig.ret.clone(), Repr::F64);
-            if let (Some(local), Some(shape)) = (&local, env_shape) {
-                let ctor = self.into_temp(RValue::Load(Place::Field {
-                    base: env, index: 0, owner: FieldOwner::Env(shape),
-                }), Ty::Fn(Arc::new(sig.clone())), Repr::F64);
-                let (index, _) = info.field(&local.constructor_field).unwrap();
-                self.emit(StmtKind::Assign(Place::Field {
-                    base: obj.local().unwrap(), index: index as u32,
-                    owner: FieldOwner::Class(class.to_string()),
-                }, RValue::Use(ctor)));
-                self.bind_base_constructors(class, obj.local().unwrap(), env, shape);
-            }
-            if info.has_ctor {
-                let mut given = vec![obj.clone()];
-                given.extend(args);
-                if info.ctor_takes_argc() {
-                    given.push(Operand::Copy(Place::Local(count)));
+            if self.a.unbuilt_classes.contains(class) {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+            } else {
+                let input = super::lambda::AdapterInput { sig, taken: &params, count };
+                let ctor_sig = crate::ty::FnTy::with_rest(
+                    info.ctor.clone().unwrap_or_default(),
+                    Ty::Class(class.to_string()),
+                    info.ctor_min,
+                    info.ctor_rest,
+                );
+                let args = self.adapter_arguments(&input, &ctor_sig, &info.ctor_repr);
+                let obj = self.into_temp(RValue::New {
+                    class: class.to_string(), args: if info.has_ctor { Vec::new() } else { args.clone() },
+                    on_stack: false, ctor: !info.has_ctor,
+                }, sig.ret.clone(), Repr::F64);
+                if let (Some(local), Some(shape)) = (&local, env_shape) {
+                    let ctor = self.into_temp(RValue::Load(Place::Field {
+                        base: env, index: 0, owner: FieldOwner::Env(shape),
+                    }), Ty::Fn(Arc::new(sig.clone())), Repr::F64);
+                    let (index, _) = info.field(&local.constructor_field).unwrap();
+                    self.emit(StmtKind::Assign(Place::Field {
+                        base: obj.local().unwrap(), index: index as u32,
+                        owner: FieldOwner::Class(class.to_string()),
+                    }, RValue::Use(ctor)));
+                    self.bind_base_constructors(class, obj.local().unwrap(), env, shape);
                 }
-                let call = self.call_with(Callee::Static(format!("ts.{class}.ctor")), given, Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(call));
+                if info.has_ctor {
+                    let mut given = vec![obj.clone()];
+                    given.extend(args);
+                    if info.ctor_takes_argc() {
+                        given.push(Operand::Copy(Place::Local(count)));
+                    }
+                    let call = self.call_with(Callee::Static(format!("ts.{class}.ctor")), given, Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                self.terminate(Term::Return(Some(obj)));
             }
-            self.terminate(Term::Return(Some(obj)));
             let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.swap_in(saved);
             self.extra.push(built);
@@ -2291,6 +2333,30 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(call));
             }
             return Ok((RValue::Use(obj), ty, Repr::F64));
+        }
+        // A top-level class extending a local/factory class closure carries
+        // definition-time base constructor links in `g.constructor.<cname>`.
+        // Route `new C(...)` through its constructor closure so `ts.<C>.construct`
+        // populates `#constructor$<C>` and `bind_base_constructors` before
+        // running `ts.<C>.ctor`.
+        if self.a.class_closures.get(&cname).is_some_and(|local| local.global) {
+            let sig = info.constructor_type();
+            let (ctor_rv, ctor_ty, ctor_repr) = self.constructor_value(&cname, n.span)?;
+            let ctor = self.materialise(ctor_rv, ctor_ty.clone(), ctor_repr);
+            let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
+            let ctor = self.snapshot(ctor, &ctor_ty, ctor_repr, impure);
+            let reprs = vec![Repr::F64; sig.params.len()];
+            let packed = self.lower_arguments(&n.arguments, n.span, &sig.params, &reprs, sig.rest)?;
+            let mut args = packed.values;
+            self.pad_closure_args(&mut args, &sig.params);
+            let rv = self.closure_call_n(
+                Callee::Closure(ctor),
+                args,
+                packed.count,
+                sig.ret.clone(),
+                Repr::F64,
+            );
+            return Ok((rv, sig.ret, Repr::F64));
         }
         let args = self.ctor_arguments(&info, n)?;
         // Where the object lives is `own::storage`'s to decide, once the whole

@@ -4704,6 +4704,7 @@ fn fold_const_array_pushes_step(body: &mut Body) -> bool {
 
         for &slot in &slot_set {
             body.locals[slot as usize].boxed = false;
+            body.locals[slot as usize].borrowed = false;
             body.locals[slot as usize].borrows = None;
         }
 
@@ -5213,6 +5214,7 @@ fn forward_closure_envs_and_const_arrays(body: &mut Body) -> bool {
             *rv = new_rv;
         }
         if clear_borrows {
+            body.locals[dst as usize].borrowed = false;
             body.locals[dst as usize].borrows = None;
         }
     }
@@ -5223,6 +5225,7 @@ fn forward_closure_envs_and_const_arrays(body: &mut Body) -> bool {
             .stmts
             .push(Stmt::new(StmtKind::Assign(Place::Local(dst), new_rv), span));
         body.blocks[bb as usize].term = Term::Goto(ret);
+        body.locals[dst as usize].borrowed = false;
         body.locals[dst as usize].borrows = None;
     }
     if rewrote_term {
@@ -6080,6 +6083,7 @@ fn unroll_const_array_loops_step(body: &mut Body) -> bool {
                         };
                         if let Some(new_rv) = replacement {
                             *rv = new_rv;
+                            body.locals[dst as usize].borrowed = false;
                             body.locals[dst as usize].borrows = None;
                         } else if let RValue::Load(Place::Index { index, .. }) = rv {
                             **index = Operand::Const(Const::Int(j as i64));
@@ -6638,6 +6642,7 @@ fn fold_known_sum_switches(body: &mut Body) -> bool {
             *rv = new_rv;
         }
         if clear_borrows {
+            body.locals[dst as usize].borrowed = false;
             body.locals[dst as usize].borrows = None;
         }
     }

@@ -13181,9 +13181,48 @@ impl<'a> Infer<'a> {
             return Ty::Error;
         }
         let node = (self.scope, class.node_id());
-        let key = self.a.local_class_nodes.get(&node).cloned().unwrap_or_else(|| {
+        let existing = self.a.local_class_nodes.get(&node).cloned();
+        let key = existing.clone().unwrap_or_else(|| {
             format!("local.{}.{}.{}", self.file, self.scope, class.node_id().index())
         });
+        // Once `resolve_hierarchy` has finalized class layouts and subclass
+        // prefixes, revisiting an already-defined local class during
+        // `infer_params` / `typecheck` must not wipe `classes[key]` with
+        // `blank_class` (which strips mixin fields and shifts inherited
+        // `#constructor$` slots relative to subclasses like `SchemaError`).
+        if existing.is_some()
+            && self.hierarchy_resolved
+            && self.flattened.contains(&key)
+            && self.a.classes.contains_key(&key)
+            && self.a.class_closures.contains_key(&key)
+        {
+            if let Some(proto_parent) = self.local_proto_parents.get(&class.node_id()).cloned() {
+                if self.a.proto_parents.insert(key.clone(), proto_parent.clone()).as_deref()
+                    != Some(proto_parent.as_str())
+                {
+                    self.forget_members(&key);
+                }
+                let target_idx = self
+                    .graph
+                    .unit(self.file)
+                    .local_node_id(class.node_id())
+                    .and_then(|local| self.enclosing_target_shape(local, false));
+                self.align_proto_variance_brands(&key, &proto_parent, target_idx);
+            }
+            let ty = Ty::Fn(Arc::new(self.a.classes[&key].constructor_type()));
+            if let Some(sym) = class.id.as_ref().and_then(|id| self.binding_sym(id)) {
+                self.a.local_class_symbols.insert((self.scope, sym), key.clone());
+                self.set_var_ty(sym, ty.clone());
+            }
+            self.settle_static_receivers(&key);
+            if self.initializers_ready {
+                self.infer_members_of_class(&key);
+            }
+            let previous = self.cur_class.clone();
+            self.tc_class_body(class, &key);
+            self.cur_class = previous;
+            return ty;
+        }
         if self.a.local_class_nodes.insert(node, key.clone()).is_none() {
             self.a.class_order.push(key.clone());
             self.a.class_instances.push(ClassInstance {
@@ -13279,7 +13318,7 @@ impl<'a> Infer<'a> {
             }
         }
         self.register_class_closure(&key, captures, binding, false);
-        self.flattened.remove(&key);
+        self.invalidate_flattened(&key);
         self.flatten_class(&key, &mut Vec::new());
         let ty = Ty::Fn(Arc::new(self.a.classes[&key].constructor_type()));
         let field_name = self.a.class_closures[&key].constructor_field.clone();
@@ -14327,7 +14366,7 @@ impl<'a> Infer<'a> {
             }
             if !refused {
                 if let Some(base) = base {
-                    self.flattened.remove(&key);
+                    self.invalidate_flattened(&key);
                     self.set_base(&key, &base);
                     self.apply_base_extras(&key);
                     if evaluated && !class.declare {
@@ -15675,6 +15714,22 @@ impl<'a> Infer<'a> {
                 value.this_param = receiver;
                 ci.fields[at].ty = Ty::Fn(Arc::new(value)).opt_with(Nullish::UNDEF);
             }
+        }
+    }
+
+    /// Remove `root` and every class deriving from it from `self.flattened` so
+    /// subclasses re-flatten against updated base fields and preserve exact
+    /// prefix layout agreement.
+    pub(super) fn invalidate_flattened(&mut self, root: &str) {
+        self.flattened.remove(root);
+        let derived: Vec<String> = self
+            .flattened
+            .iter()
+            .filter(|c| Infer::derives_from(&self.a, c, root))
+            .cloned()
+            .collect();
+        for c in derived {
+            self.flattened.remove(&c);
         }
     }
 

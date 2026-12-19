@@ -2785,6 +2785,31 @@ impl<'a> Builder<'a> {
                 return self.convert(iv, it, ir, to, wr);
             }
         }
+        // A typed `Map<K, V>` or `Set<T>` read across a wider view (e.g.
+        // `MutableHashMap<unknown, unknown>.backing: Map<unknown, unknown>`)
+        // converts via `convert` (installing `ts_map_set_query`) rather than
+        // trapping in `stop_asserting`.
+        if matches!(
+            (from.inner(), to.inner()),
+            (Ty::Map(..), Ty::Map(..)) | (Ty::Set(_), Ty::Set(_))
+        ) {
+            return self.convert(rv, from, Repr::F64, to, wr);
+        }
+        // A class with a dynamic rest slot (`Data.Class` / `Schema.Class`)
+        // crossing into a structural interface view reads dynamic fields
+        // through its witness table.
+        if let (Ty::Class(c), Ty::Iface(_)) = (from.inner(), to.inner())
+            && crate::infer::class_rest_slot(self.a, c).is_some()
+        {
+            return self.convert(rv, from, Repr::F64, to, wr);
+        }
+        // A non-native class crossing into a `Record<string, V>` (`Ty::Dict`)
+        // converts via `convert` (copying enumerable fields and rest).
+        if let (Ty::Class(c), Ty::Dict(_)) = (from.inner(), to.inner())
+            && crate::infer::Infer::native_of(self.a, c).is_none()
+        {
+            return self.convert(rv, from, Repr::F64, to, wr);
+        }
         // Two types with no value in common, which an assertion through
         // `unknown` puts either side of one signature: `(x: number) => R`
         // read as `(x: string) => R`. Nothing converts one into the other,
@@ -3091,9 +3116,14 @@ impl<'a> Builder<'a> {
             _ => unreachable!("a checked rest is a tuple or array: {want:?}"),
         };
         let elem_repr = self.elem_r(&elem);
+        let array_ty = if matches!(want.inner(), Ty::Unknown | Ty::Any) {
+            Ty::Array(Arc::new(elem.clone()))
+        } else {
+            want.clone()
+        };
         let array = self.into_temp(RValue::Array {
             elem: elem.clone(), elem_repr, items: Vec::new(), on_stack: false
-        }, want.clone(), Repr::F64);
+        }, array_ty, Repr::F64);
         // Fixed slots and a tuple rest have statically known positions. A
         // count test avoids adding omitted optional arguments to the array.
         let fixed_end = if input.sig.unbounded_rest() { input.fixed() }
@@ -3189,7 +3219,15 @@ impl<'a> Builder<'a> {
         });
         let mut taken = Vec::new();
         for (i, t) in dst.params.iter().enumerate() {
-            let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("p{i}")));
+            let param_ty = if dst.rest
+                && i + 1 == dst.params.len()
+                && matches!(t.inner(), Ty::Unknown | Ty::Any)
+            {
+                Ty::Array(Arc::new(Ty::Unknown))
+            } else {
+                t.clone()
+            };
+            let l = self.body.new_local(param_ty, Repr::F64, Some(format!("p{i}")));
             self.body.params.push(l);
             taken.push(l);
         }
@@ -3609,6 +3647,30 @@ impl<'a> Builder<'a> {
                 let set_t = self.rt_call(
                     "ts_method_this_set",
                     vec![callee.clone(), boxed_this],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(set_t));
+                self.terminate(Term::Goto(skip));
+                self.start(skip);
+                stashed_this = true;
+            } else if dt == Ty::Undef
+                && let Some(dst_this) = dst.this_param.as_deref()
+                && *dst_this.inner() == Ty::Unknown
+            {
+                let raw = Operand::Copy(Place::Local(l));
+                let tag = self.into_temp(RValue::SumTag(raw.clone()), Ty::Num, Repr::Int);
+                let is_tagged = self.into_temp(
+                    RValue::Binary(BinOp::Ne, tag, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (skip, present) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_tagged, then: present, else_: skip });
+                self.start(present);
+                let set_t = self.rt_call(
+                    "ts_method_this_set",
+                    vec![callee.clone(), raw],
                     Ty::Void,
                     Repr::Int,
                 );

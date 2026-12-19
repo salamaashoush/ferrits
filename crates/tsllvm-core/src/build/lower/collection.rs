@@ -19,14 +19,58 @@ impl<'a> Builder<'a> {
         self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
         let receiver = self.body.new_local(collection.clone(), Repr::F64, None);
         let key = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let val = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let operation = self.body.new_local(Ty::Num, Repr::Int, None);
-        self.body.params.extend([receiver, key, operation]);
+        self.body.params.extend([receiver, key, val, operation]);
         let entry = self.fresh();
         self.start_entry(entry);
         let receiver = Operand::Copy(Place::Local(receiver));
         let key = Operand::Copy(Place::Local(key));
+        let val = Operand::Copy(Place::Local(val));
         let operation = Operand::Copy(Place::Local(operation));
         {
+            let setting = self.into_temp(
+                RValue::Binary(BinOp::Eq, operation.clone(), Operand::Const(Const::Int(3))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let set_bb = self.fresh();
+            let query_bb = self.fresh();
+            self.terminate(Term::If { cond: setting, then: set_bb, else_: query_bb });
+            self.start(set_bb);
+            if key_ty == Ty::Never || (value_ty != Ty::Void && value_ty == Ty::Never) {
+                let trap = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(trap));
+                self.terminate(Term::Unreachable);
+            } else {
+                // If narrowing `unknown` into `key_ty` or `value_ty` is refused
+                // (e.g. a map of complex shapes/views widened to `Map<unknown, unknown>`
+                // where callers only read `.size`/`.get`/`.delete`), trap only on the
+                // erased `.set()` branch rather than poisoning the entire query helper
+                // and turning the owning witness getter into `vt.refuse`.
+                let before = self.refusals.len();
+                let (krv, kt, kr) = self.convert(RValue::Use(key.clone()), Ty::Unknown, Repr::F64, &key_ty, Repr::F64);
+                let k = self.materialise(krv, kt, kr);
+                let mkey = self.map_key(k, &key_ty);
+                let mval = if value_ty == Ty::Void {
+                    None
+                } else {
+                    let (vrv, vt, vr) = self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &value_ty, Repr::F64);
+                    Some(self.materialise(vrv, vt, vr))
+                };
+                if self.refusals.len() > before {
+                    self.refusals.truncate(before);
+                    self.refused = None;
+                    let trap = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(trap));
+                    self.terminate(Term::Unreachable);
+                } else {
+                    self.map_store(receiver.clone(), mkey, mval);
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
+            }
+            self.start(query_bb);
+            let before_q = self.refusals.len();
             if let Some(cond) = self.narrow_test(&key, &Ty::Unknown, &key_ty) {
                 let hit = self.fresh();
                 let miss = self.fresh();
@@ -49,37 +93,54 @@ impl<'a> Builder<'a> {
             let (rv, ty, repr) = self.convert(RValue::Use(key), Ty::Unknown, Repr::F64, &key_ty, Repr::F64);
             let key = self.materialise(rv, ty, repr);
             let key = self.map_key(key, &key_ty);
-            let deleting = self.into_temp(RValue::Binary(BinOp::Eq, operation.clone(),
-                Operand::Const(Const::Int(2))), Ty::Bool, Repr::Int);
-            let delete = self.fresh();
-            let read = self.fresh();
-            self.terminate(Term::If { cond: deleting, then: delete, else_: read });
-            self.start(delete);
-            let deleted = self.collection_lookup("delete", receiver.clone(), key.clone(),
-                &value_ty, (&Ty::Bool, Repr::Int));
-            let (rv, ty, repr) = self.convert(deleted, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
-            let value = self.materialise(rv, ty, repr);
-            self.terminate(Term::Return(Some(value)));
-            self.start(read);
-            if value_ty != Ty::Void {
-                let get = self.into_temp(RValue::Binary(BinOp::Eq, operation,
-                    Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
-                let value = self.fresh();
-                let has = self.fresh();
-                self.terminate(Term::If { cond: get, then: value, else_: has });
-                self.start(value);
-                let held = value_ty.clone().opt();
-                let rv = self.collection_lookup("get", receiver.clone(), key.clone(),
-                    &value_ty, (&held, Repr::F64));
-                let (rv, ty, repr) = self.convert(rv, held, Repr::F64, &Ty::Unknown, Repr::F64);
+            if self.refusals.len() > before_q {
+                self.refusals.truncate(before_q);
+                self.refused = None;
+                let trap = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(trap));
+                self.terminate(Term::Unreachable);
+            } else {
+                let deleting = self.into_temp(RValue::Binary(BinOp::Eq, operation.clone(),
+                    Operand::Const(Const::Int(2))), Ty::Bool, Repr::Int);
+                let delete = self.fresh();
+                let read = self.fresh();
+                self.terminate(Term::If { cond: deleting, then: delete, else_: read });
+                self.start(delete);
+                let deleted = self.collection_lookup("delete", receiver.clone(), key.clone(),
+                    &value_ty, (&Ty::Bool, Repr::Int));
+                let (rv, ty, repr) = self.convert(deleted, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
                 let value = self.materialise(rv, ty, repr);
                 self.terminate(Term::Return(Some(value)));
-                self.start(has);
+                self.start(read);
+                if value_ty != Ty::Void {
+                    let get = self.into_temp(RValue::Binary(BinOp::Eq, operation,
+                        Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let value = self.fresh();
+                    let has = self.fresh();
+                    self.terminate(Term::If { cond: get, then: value, else_: has });
+                    self.start(value);
+                    let held = value_ty.clone().opt();
+                    let rv = self.collection_lookup("get", receiver.clone(), key.clone(),
+                        &value_ty, (&held, Repr::F64));
+                    let before_r = self.refusals.len();
+                    let (rv, ty, repr) = self.convert(rv, held, Repr::F64, &Ty::Unknown, Repr::F64);
+                    if self.refusals.len() > before_r {
+                        self.refusals.truncate(before_r);
+                        self.refused = None;
+                        let trap = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(trap));
+                        self.terminate(Term::Unreachable);
+                    } else {
+                        let value = self.materialise(rv, ty, repr);
+                        self.terminate(Term::Return(Some(value)));
+                    }
+                    self.start(has);
+                }
+                let rv = self.collection_lookup("has", receiver, key, &value_ty, (&Ty::Bool, Repr::Int));
+                let (rv, ty, repr) = self.convert(rv, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
+                let value = self.materialise(rv, ty, repr);
+                self.terminate(Term::Return(Some(value)));
             }
-            let rv = self.collection_lookup("has", receiver, key, &value_ty, (&Ty::Bool, Repr::Int));
-            let (rv, ty, repr) = self.convert(rv, Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
-            let value = self.materialise(rv, ty, repr);
-            self.terminate(Term::Return(Some(value)));
         }
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
@@ -1131,7 +1192,7 @@ impl<'a> Builder<'a> {
             let key = self.materialise(rv, bt, br);
             let fallback = self.collection_query(base)?;
             let operation = match prop { "get" => 0, "has" => 1, _ => 2 };
-            let rv = self.rt_call("ts_map_query", vec![recv, key,
+            let rv = self.rt_call("ts_map_query", vec![recv, key, Operand::Const(Const::Undef),
                 Operand::Const(Const::Int(operation)), Operand::Const(Const::FnRef(fallback))],
                 Ty::Unknown, Repr::F64);
             let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);
@@ -1139,6 +1200,67 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        }
+        if dynamic && matches!(prop, "set" | "add") {
+            let Some(arg0) = passed.first() else {
+                return err(self.file, span, format!("`{prop}` needs a key"));
+            };
+            let (key, kt, kr) = self.passed(arg0)?;
+            let val = if is_set {
+                None
+            } else {
+                let Some(arg1) = passed.get(1) else {
+                    return err(self.file, span, "`set` needs a value");
+                };
+                Some(self.passed(arg1)?)
+            };
+            let (krv, bkt, bkr) = self.convert(RValue::Use(key), kt, kr, &Ty::Unknown, Repr::F64);
+            let key_u = self.materialise(krv, bkt, bkr);
+            let val_u = match val {
+                Some((v, vt, vr)) => {
+                    let (vrv, bvt, bvr) = self.convert(RValue::Use(v), vt, vr, &Ty::Unknown, Repr::F64);
+                    Some(self.materialise(vrv, bvt, bvr))
+                }
+                None => None,
+            };
+            let matches = self.rt_call(
+                "ts_map_matches",
+                vec![
+                    recv.clone(),
+                    Operand::Const(Const::Int(2)),
+                    elem_ops_operand(&kty),
+                    elem_ops_operand(if is_set { &Ty::Void } else { &vty }),
+                ],
+                Ty::Bool,
+                Repr::Int,
+            );
+            let matches = self.materialise(matches, Ty::Bool, Repr::Int);
+            let direct = self.fresh();
+            let adapt = self.fresh();
+            let join = self.fresh();
+            self.terminate(Term::If { cond: matches, then: direct, else_: adapt });
+            self.start(direct);
+            let mkey = self.map_key(key_u.clone(), &kty);
+            self.map_store(recv.clone(), mkey, val_u.clone());
+            self.terminate(Term::Goto(join));
+            self.start(adapt);
+            let fallback = self.collection_query(base)?;
+            let call = self.rt_call(
+                "ts_map_query",
+                vec![
+                    recv.clone(),
+                    key_u,
+                    val_u.unwrap_or(Operand::Const(Const::Undef)),
+                    Operand::Const(Const::Int(3)),
+                    Operand::Const(Const::FnRef(fallback)),
+                ],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let _ = self.materialise(call, Ty::Unknown, Repr::F64);
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok(self.convert(RValue::Use(recv), base.clone(), Repr::F64, &ty, repr));
         }
 
         let Some(arg0) = passed.first() else {

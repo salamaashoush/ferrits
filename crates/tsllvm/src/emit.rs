@@ -1416,18 +1416,19 @@ impl<'a> Emitter<'a> {
         // vtable pointer in field zero, which is why every field index the MIR
         // names is shifted by one for those classes and not for the rest.
         for (i, sh) in self.a.shapes.iter().enumerate() {
+            let sid = i as u32;
             let mut fields: Vec<&str> = sh.fields.iter().map(|f| f.ty.ll_held(f.repr)).collect();
             // The presence word, after the fields so no index the MIR names
             // moves. `tracks_presence` says which layouts have one and why.
-            let words = crate::infer::shape_presence_words(self.a, i as u32);
+            let words = crate::infer::shape_presence_words(self.a, sid);
             fields.extend(std::iter::repeat_n("i32", words as usize));
-            if crate::infer::shape_order_slot(self.a, i as u32).is_some() {
+            if crate::infer::shape_order_slot(self.a, sid).is_some() {
                 fields.push("i32");
             }
-            if let Some((_, words)) = crate::infer::shape_log(self.a, i as u32) {
+            if let Some((_, words)) = crate::infer::shape_log(self.a, sid) {
                 fields.extend(std::iter::repeat_n("i32", words as usize));
             }
-            if crate::infer::shape_rest_slot(self.a, i as u32).is_some() {
+            if crate::infer::shape_rest_slot(self.a, sid).is_some() {
                 fields.push("ptr");
             }
             let _ = writeln!(m, "%S.{i} = type {{ {} }}", fields.join(", "));

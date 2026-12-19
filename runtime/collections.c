@@ -1123,6 +1123,19 @@ enum { K_F64 = 0, K_STR = 1, K_PTR = 2, K_BOOL = 3, K_I64 = 4 };
 // element's spelling is ASCII and fits `TS_NUM_BUF`, so the bound is
 // arithmetic and the buffer keeps whatever it does not use.
 TsString *ts_array_join(TsArray *a, TsString *sep, int32_t kind) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    int64_t len = ts_array_view_len(a);
+    if (len == 0) return ts_str_new_lit("");
+    TsArray *tmp = ts_array_new(a->elem_size, len, a->eops);
+    tmp->len = len;
+    for (int64_t i = 0; i < len; i++) {
+      void *val = ts_array_view_get(a, i);
+      ts_store_ptr(tmp->data + i * tmp->elem_size, val);
+    }
+    TsString *out = ts_array_join(tmp, sep, kind);
+    ts_array_drop(tmp);
+    return out;
+  }
   if (a->len == 0) return ts_str_new_lit("");
   const char *sd = ts_str_flatten(sep);
   int64_t gaps = a->len - 1;
@@ -1864,6 +1877,7 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 #define TS_MAP_INLINE_SYMS 2
 #define TS_MAP_VF_VIEW 1u
 #define TS_MAP_VF_NO_INLINE 2u
+#define TS_MAP_VF_GLOBAL 8u
 static uint32_t map_no_index[1];
 
 
@@ -1898,7 +1912,7 @@ typedef struct TsMap {
   const TsElemOps *vops;
   TsPropertyGet property_get;
   union {
-    void *(*query)(void *, void *, int64_t);
+    void *(*query)(void *, void *, void *, int64_t);
     const TsMapViewOps *view_ops;
   };
   // Lazily allocated side table for symbol-keyed properties on records once
@@ -2469,6 +2483,28 @@ void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
   if (m->symbols) ts_map_adopt_values(m->symbols, vops);
 }
 
+// An empty untyped table (`new Map()` / `new Set()`, allocated as
+// `TS_MAP_KEY_OBJ` with `unknown` element ops) adopting the key kind and
+// element ops of the typed collection it is first narrowed into. Preserves
+// pointer identity (`===`) and keeps `TS_MAP_VF_NO_INLINE` intact since
+// compact headers have no `inline_entries` tail.
+void ts_map_adopt_kind(TsMap *m, int32_t key_kind,
+                       const TsElemOps *kops, const TsElemOps *vops) {
+  if (!m) return;
+  if (m->key_kind == (uint8_t)key_kind && m->kops == kops && m->vops == vops) return;
+  if (m->view_flags & TS_MAP_VF_VIEW) return;
+  if (m->len == 0 && m->used == 0 && m->inline_sym_len == 0
+      && (!m->symbols || m->symbols->len == 0)
+      && m->key_kind == TS_MAP_KEY_OBJ
+      && (m->kops == tsi_unknown_ops || m->kops == NULL)
+      && (m->vops == tsi_unknown_ops || m->vops == NULL)) {
+    m->key_kind = (uint8_t)key_kind;
+    m->kops = kops;
+    m->vops = vops;
+    m->query = NULL;
+  }
+}
+
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
   // The entries are bounded by `used` and every field below is assigned, so
@@ -2788,6 +2824,7 @@ TsMap *ts_global_record(TsPropertyGet resolve, const TsElemOps *vops) {
   }
   TsMap *m = ts_map_new(TS_MAP_KEY_STR, &ts_elem_str, vops);
   tsi_map_persist(m);
+  m->view_flags |= (uint16_t)TS_MAP_VF_GLOBAL;
   m->property_get = resolve;
   global_records[global_record_count].resolve = resolve;
   global_records[global_record_count].map = m;
@@ -3901,16 +3938,16 @@ void ts_map_set_property_get(TsMap *m, TsPropertyGet get) {
   if (!m->property_get) m->property_get = get;
 }
 
-void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, int64_t)) {
+void ts_map_set_query(TsMap *m, void *(*query)(void *, void *, void *, int64_t)) {
   if (!m) return;
   map_ensure_materialized(m);
   if (!m->query) m->query = query;
 }
 
-void *ts_map_query(TsMap *m, void *key, int64_t operation,
-                   void *(*fallback)(void *, void *, int64_t)) {
+void *ts_map_query(TsMap *m, void *key, void *val, int64_t operation,
+                   void *(*fallback)(void *, void *, void *, int64_t)) {
   map_ensure_materialized(m);
-  return (m->query ? m->query : fallback)(m, key, operation);
+  return (m->query ? m->query : fallback)(m, key, val, operation);
 }
 
 int32_t ts_map_matches(TsMap *m, int32_t key_kind,
@@ -4143,7 +4180,7 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
     const TsMapViewOps *ops = m->view_ops;
     return (ops && ops->get_str) ? ops->get_str(m->proto, name) : NULL;
   }
-  if (m->property_get) {
+  if (m->property_get && !(m->view_flags & TS_MAP_VF_GLOBAL)) {
     tsi_last_prop_rest_map = (void *)(uintptr_t)1;
     return m->property_get(m, name, 1);
   }
@@ -4151,7 +4188,8 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
                        ? ts_map_slot_str(m, name)
                        : ts_map_slot(m, 0, name);
   if (slot) {
-    if (tsi_last_prop_rest_map == NULL) tsi_last_prop_rest_map = m;
+    if (tsi_last_prop_rest_map == NULL && !(m->view_flags & TS_MAP_VF_GLOBAL))
+      tsi_last_prop_rest_map = m;
     else tsi_last_prop_rest_map = (void *)(uintptr_t)1;
     return map_slot_to_unknown_fast(m, slot);
   }
@@ -4289,7 +4327,7 @@ void *ts_map_get_str_unknown(TsMap *m, TsString *key) {
       return ts_map_property_get(m, key, 1);
     return NULL;
   }
-  if (__builtin_expect(m->property_get != NULL, 0)) {
+  if (__builtin_expect(m->property_get != NULL && !(m->view_flags & TS_MAP_VF_GLOBAL), 0)) {
     return m->property_get(m, key, 1);
   }
   MapEntry *entry = __builtin_expect(m->index == map_no_index, 1)
@@ -4304,7 +4342,8 @@ void *ts_map_get_str_unknown(TsMap *m, TsString *key) {
       return cell;
     }
   }
-  if (__builtin_expect(m->proto != NULL, 0)) return ts_map_property_get(m, key, 1);
+  if (__builtin_expect(m->property_get != NULL || m->proto != NULL, 0))
+    return ts_map_property_get(m, key, 1);
   return NULL;
 }
 
@@ -4449,7 +4488,7 @@ int tsi_map_entry(const TsMap *m, int64_t i, double *kn, void **ks, void **val) 
 
 TsMap *tsi_map_like(const TsMap *m) {
   TsMap *result = ts_map_new(m->key_kind, m->kops, m->vops);
-  result->property_get = m->property_get;
+  result->property_get = (m->view_flags & TS_MAP_VF_GLOBAL) ? NULL : m->property_get;
   result->query = (m->view_flags & TS_MAP_VF_VIEW) ? NULL : m->query;
   return result;
 }
@@ -4491,7 +4530,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->index_cap = m->index_cap;
   d->kops = m->kops;
   d->vops = m->vops;
-  d->property_get = m->property_get;
+  d->property_get = (m->view_flags & TS_MAP_VF_GLOBAL) ? NULL : m->property_get;
   d->query = m->query;
   d->symbols = NULL;
   d->proto = NULL;
@@ -6202,7 +6241,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
 // read out as the `unknown` it is.
 TsArray *ts_record_values_unknown(TsMap *m) {
   map_ensure_materialized(m);
-  if (m->property_get && !ts_map_values_boxable(m)) {
+  if (m->property_get && !(m->view_flags & TS_MAP_VF_GLOBAL) && !ts_map_values_boxable(m)) {
     TsArray *keys = ts_record_keys(m);
     TsArray *out = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
     for (int64_t i = 0; i < keys->len; i++) {

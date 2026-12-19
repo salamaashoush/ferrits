@@ -18,6 +18,102 @@ enum UnionCallable {
     Field(Arc<crate::ty::FnTy>, bool),
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum MissingArgKind {
+    F64(u64),
+    Bool,
+    Ptr,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct FnExtraMeta {
+    this_param: Option<Ty>,
+    min_args: usize,
+    any: bool,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct UnknownCallKey {
+    this_param: Option<Ty>,
+    this_fn_meta: Option<FnExtraMeta>,
+    pos_params: Vec<(Ty, Option<FnExtraMeta>)>,
+    missing_params: Vec<(bool, MissingArgKind)>,
+    ret: Ty,
+}
+
+fn norm_unknown_call_ty(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Any => Ty::Unknown,
+        Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+        Ty::NumSet(_) => Ty::Num,
+        Ty::BoolLit(_) => Ty::Bool,
+        Ty::Opt(inner, n) => norm_unknown_call_ty(inner).opt_with(*n),
+        Ty::Array(elem) => Ty::Array(Arc::new(norm_unknown_call_ty(elem))),
+        Ty::Dict(val) => Ty::Dict(Arc::new(norm_unknown_call_ty(val))),
+        _ => ty.clone(),
+    }
+}
+
+fn fn_extra_meta(ty: &Ty) -> Option<FnExtraMeta> {
+    match ty.inner() {
+        Ty::Fn(sig) => Some(FnExtraMeta {
+            this_param: sig.this_param.as_deref().cloned(),
+            min_args: sig.min_args,
+            any: sig.any,
+        }),
+        Ty::Array(elem) => fn_extra_meta(elem),
+        Ty::Dict(val) => fn_extra_meta(val),
+        _ => None,
+    }
+}
+
+fn unknown_call_key(sig: &crate::ty::FnTy, n_pos: usize, js_nullable: bool) -> UnknownCallKey {
+    let (this_param, this_fn_meta) = match sig.this_param.as_deref() {
+        None => (None, None),
+        Some(tp) if matches!(tp.inner(), Ty::Any | Ty::Unknown) => (Some(Ty::Unknown), None),
+        Some(tp) => (Some(norm_unknown_call_ty(tp)), fn_extra_meta(tp)),
+    };
+    let pos_params = sig
+        .params
+        .iter()
+        .take(n_pos)
+        .map(|want| (norm_unknown_call_ty(want), fn_extra_meta(want)))
+        .collect();
+    let missing_params = sig
+        .params
+        .iter()
+        .enumerate()
+        .skip(n_pos)
+        .map(|(i, want)| {
+            let required = i < sig.min_args && !want.is_opt();
+            let check_missing = required
+                && !matches!(want.inner(), Ty::Unknown | Ty::Void | Ty::Undef)
+                && !(js_nullable && want.is_ptr());
+            let kind = match want {
+                Ty::Num | Ty::NumSet(_) => MissingArgKind::F64(0),
+                Ty::Bool | Ty::BoolLit(_) => MissingArgKind::Bool,
+                Ty::Opt(inner, n) if inner.is_num() => {
+                    MissingArgKind::F64(crate::ty::opt_num_absent(*n))
+                }
+                _ => MissingArgKind::Ptr,
+            };
+            (check_missing, kind)
+        })
+        .collect();
+    let ret = if matches!(sig.ret, Ty::Void | Ty::Never) {
+        Ty::Void
+    } else {
+        norm_unknown_call_ty(&sig.ret)
+    };
+    UnknownCallKey {
+        this_param,
+        this_fn_meta,
+        pos_params,
+        missing_params,
+        ret,
+    }
+}
+
 /// A call's argument slots, filled in source order. Tuple spreads contribute
 /// fixed slots; array spreads append to the rest array at the point they are
 /// evaluated. Calls and constructors use this same packing state.
@@ -68,12 +164,19 @@ impl<'s> ArgumentPack<'s> {
     fn expected(&self, b: &Builder<'_>) -> Option<(Ty, Repr)> { self.type_at(b, self.index) }
 
     fn type_at(&self, b: &Builder<'_>, index: usize) -> Option<(Ty, Repr)> {
+        // An `OpenTuple` rest parameter (`[first: P, ...values: P[], f: Fn]`)
+        // is stored at runtime as `o.array` (`Ty::Array(elem)`), so every rest
+        // slot must convert into the array's element storage type rather than
+        // its narrower check-time `head[i]` type.
+        if index >= self.fixed
+            && let Some(Ty::Array(elem)) = self.rest
+        {
+            return Some(((**elem).clone(), b.elem_r(elem)));
+        }
         let args = crate::ty::ArgumentTypes { params: self.params, min_args: 0, rest: self.rest.is_some() };
         let ty = args.argument_type(index)?;
         let repr = if index < self.fixed {
             self.reprs.get(index).copied().unwrap_or(Repr::F64)
-        } else if matches!(self.rest, Some(Ty::Array(_))) {
-            b.elem_r(ty)
         } else { Repr::F64 };
         Some((ty.clone(), repr))
     }
@@ -7508,23 +7611,47 @@ impl<'a> Builder<'a> {
         self.body.params.extend(arg_locals.iter().copied());
         let entry = self.fresh();
         self.start_entry(entry);
-        let built = (|| -> R<()> {
-            let fn_val = Operand::Copy(Place::Local(fn_l));
-            let this_arg = Operand::Copy(Place::Local(this_l));
+        let fn_val = Operand::Copy(Place::Local(fn_l));
+        let this_arg = Operand::Copy(Place::Local(this_l));
             let pos_args: Vec<Operand> = arg_locals.iter().map(|&l| Operand::Copy(Place::Local(l))).collect();
             let fb_blk = self.fresh();
-            self.desc_switch(
-                &fn_val,
-                None,
-                fb_blk,
-                |b, t| matches!(t, Ty::Fn(sig) if b.is_direct_pos_fn(sig)),
-                |b, object, holder| {
-                    let Ty::Fn(sig) = holder else { return Ok(()) };
-                    b.emit_direct_closure_call_pos(object, sig, &this_arg, None, &pos_args);
-                    Ok(())
-                },
-            )?;
-            self.terminate(Term::Goto(fb_blk));
+            let matched: Vec<(i64, Ty)> = self
+                .live_described_ids()
+                .filter(|(_, ty)| matches!(ty, Ty::Fn(sig) if self.is_direct_pos_fn(sig)))
+                .map(|(i, ty)| (i, ty.clone()))
+                .collect();
+            if matched.is_empty() {
+                self.terminate(Term::Goto(fb_blk));
+            } else {
+                // Share one call arm across all described `Ty::Fn` signatures that
+                // lower to identical direct-closure call MIR at this `(n_pos, js_nullable)`.
+                let id = self.into_temp(RValue::DescId(fn_val.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(matched.len());
+                let mut group_blocks: HashMap<UnknownCallKey, BlockId> = HashMap::default();
+                let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+                for (id_val, ty) in matched {
+                    let Ty::Fn(sig) = &ty else { continue };
+                    let key = unknown_call_key(sig, n_pos, js_nullable);
+                    let arm_bb = *group_blocks.entry(key).or_insert_with(|| {
+                        let bb = self.fresh();
+                        plan.push((bb, ty));
+                        bb
+                    });
+                    arms.push((Const::Int(id_val), arm_bb));
+                }
+                self.terminate(Term::Switch { scrutinee: id, arms, default: fb_blk });
+                for (arm_bb, ty) in plan {
+                    self.start(arm_bb);
+                    let raw = RValue::SumGet {
+                        value: fn_val.clone(),
+                        ty: ty.clone(),
+                        slot: crate::ty::SumSlot::Desc,
+                    };
+                    let object = self.into_temp(raw, ty.clone(), Repr::F64);
+                    let Ty::Fn(sig) = &ty else { unreachable!("matched fn desc") };
+                    self.emit_direct_closure_call_pos(object, sig, &this_arg, None, &pos_args);
+                }
+            }
             self.start(fb_blk);
             let f = Arc::new(crate::ty::FnTy::any_fn_with_this());
             let (fn_rv, fn_t, fn_r) = self.unbox_function(fn_val, &Ty::Unknown, &f, Repr::F64);
@@ -7542,14 +7669,11 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             let (rv, _, _) = self.convert(rv, f.ret.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
-            let out = self.materialise(rv, Ty::Unknown, Repr::F64);
-            self.terminate(Term::Return(Some(out)));
-            Ok(())
-        })();
+        let out = self.materialise(rv, Ty::Unknown, Repr::F64);
+        self.terminate(Term::Return(Some(out)));
         self.js_nullable_narrow = prev_js;
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
-        built?;
         Ok(body)
     }
 

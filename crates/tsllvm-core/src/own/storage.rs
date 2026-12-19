@@ -6397,6 +6397,7 @@ struct ElideBodyOut {
     unwraps: HashSet<String>,
     slots: HashMap<String, SlotSpecKey>,
     missed_directs: HashSet<(String, String)>,
+    recast_pairs: HashSet<(u32, u32)>,
 }
 
 struct ElideThreadOut {
@@ -6404,6 +6405,7 @@ struct ElideThreadOut {
     slots: HashMap<String, SlotSpecKey>,
     missed_bodies: Vec<usize>,
     missed_directs: HashSet<(String, String)>,
+    recast_pairs: HashSet<(u32, u32)>,
 }
 
 /// Elide redundant witness wrappers, views, recasts, and `ts.unbox.view.*` calls.
@@ -6413,10 +6415,20 @@ struct ElideThreadOut {
 /// `RValue::Recast`, folds reverse `ts_iface_value` / `SumNew(Desc)` ->
 /// `ts.unbox.view.K` round-trips, and elides `RValue::IfaceNew` +
 /// `ts_iface_value` and `ts.unbox.view.K` + `Callee::Bound` pairs.
+#[cfg(test)]
 fn elide_iface_value(
     bodies: &mut Vec<Body>,
     a: &Analysis,
     witnesses: &mut std::collections::BTreeMap<String, WitnessTable>,
+) {
+    elide_iface_value_with_recasts(bodies, a, witnesses, None);
+}
+
+fn elide_iface_value_with_recasts(
+    bodies: &mut Vec<Body>,
+    a: &Analysis,
+    witnesses: &mut std::collections::BTreeMap<String, WitnessTable>,
+    recasts: Option<&mut crate::mir::Recasts>,
 ) {
     use crate::ty::Ty;
 
@@ -6634,6 +6646,8 @@ fn elide_iface_value(
     let mut missed_bodies: Vec<usize> = Vec::new();
     let mut missed_directs: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
+    let mut needed_recasts: std::collections::BTreeSet<(u32, u32)> =
+        std::collections::BTreeSet::new();
     {
         let ctx = ElideCtx {
             desc_slot,
@@ -6666,10 +6680,12 @@ fn elide_iface_value(
                             let mut local_missed_bodies: Vec<usize> = Vec::new();
                             let mut local_missed_directs: HashSet<(String, String)> =
                                 HashSet::default();
+                            let mut local_recasts: HashSet<(u32, u32)> = HashSet::default();
                             for (off, body) in chunk.iter_mut().enumerate() {
                                 let out = elide_iface_value_body(body, ctx_ref);
                                 local_unwraps.extend(out.unwraps);
                                 local_slots.extend(out.slots);
+                                local_recasts.extend(out.recast_pairs);
                                 if !out.missed_directs.is_empty() {
                                     local_missed_bodies.push(base_idx + off);
                                     local_missed_directs.extend(out.missed_directs);
@@ -6680,6 +6696,7 @@ fn elide_iface_value(
                                 slots: local_slots,
                                 missed_bodies: local_missed_bodies,
                                 missed_directs: local_missed_directs,
+                                recast_pairs: local_recasts,
                             }
                         })
                     })
@@ -6694,12 +6711,14 @@ fn elide_iface_value(
                 needed_slots.extend(out.slots);
                 missed_bodies.extend(out.missed_bodies);
                 missed_directs.extend(out.missed_directs);
+                needed_recasts.extend(out.recast_pairs);
             }
         } else {
             for (bi, body) in bodies.iter_mut().enumerate() {
                 let out = elide_iface_value_body(body, &ctx);
                 needed_unwraps.extend(out.unwraps);
                 needed_slots.extend(out.slots);
+                needed_recasts.extend(out.recast_pairs);
                 if !out.missed_directs.is_empty() {
                     missed_bodies.push(bi);
                     missed_directs.extend(out.missed_directs);
@@ -6760,6 +6779,7 @@ fn elide_iface_value(
             let out = elide_iface_value_body(&mut bodies[bi], &ctx);
             needed_unwraps.extend(out.unwraps);
             needed_slots.extend(out.slots);
+            needed_recasts.extend(out.recast_pairs);
             if !out.missed_directs.is_empty() {
                 missed_bodies.push(bi);
                 missed_directs.extend(out.missed_directs);
@@ -6809,6 +6829,28 @@ fn elide_iface_value(
                 &entry_sigs,
             );
             bodies.push(synthesized);
+        }
+    }
+
+    // Any `RValue::Recast { from, to }` synthesized by folding `ts_iface_value`
+    // -> `ts.unbox.view.K` must be reflected in `recasts` so subsequent
+    // reachability/pruning passes keep `to`'s witness tables alive for every
+    // live receiver flowing from `from`.
+    if let Some(recasts) = recasts {
+        for (from, to) in needed_recasts {
+            let entry = recasts.entry((from, to)).or_insert_with(|| (Vec::new(), String::new()));
+            let existing: HashSet<(String, String)> = entry.0.iter().cloned().collect();
+            for (src_sym, src_table) in witnesses.iter() {
+                if src_table.view != Some(from) || matches!(src_table.receiver.inner(), Ty::Iface(_)) {
+                    continue;
+                }
+                if let Some(dst_sym) = direct_witness_index.get(&(to, src_table.receiver.clone())) {
+                    let pair = (src_sym.clone(), dst_sym.clone());
+                    if !existing.contains(&pair) {
+                        entry.0.push(pair);
+                    }
+                }
+            }
         }
     }
 }
@@ -7748,8 +7790,9 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
     let mut needed_unwraps: HashSet<String> = HashSet::default();
     let mut needed_slots: HashMap<String, SlotSpecKey> = HashMap::default();
     let mut missed_directs: HashSet<(String, String)> = HashSet::default();
+    let mut recast_pairs: HashSet<(u32, u32)> = HashSet::default();
     if unbox_views.contains_key(body.name.trim_start_matches('@')) {
-        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs };
+        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs, recast_pairs };
     }
 
     let mut iface_new_count = 0usize;
@@ -7807,7 +7850,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
         && !has_unbox_call
         && (iface_new_count == 0 || (iface_new_count < 2 && !has_iface_value))
     {
-        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs };
+        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs, recast_pairs };
     }
 
     let (def_count, is_param, mut def_pos) = compute_effective_defs(body);
@@ -7919,7 +7962,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
         && iface_defs.is_empty()
         && !(iface_new_count > 0 && has_iface_value)
     {
-        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs };
+        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs, recast_pairs };
     }
 
     let mut prune_candidates: HashSet<LocalId> = HashSet::default();
@@ -8436,6 +8479,9 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                                         }
                                     }
                                 }
+                                if let RValue::Recast { from, to, .. } = &new_rv {
+                                    recast_pairs.insert((*from, *to));
+                                }
                                 *rv = new_rv;
                                 any_collapsed = true;
                                 prune_candidates.extend(inv);
@@ -8499,6 +8545,9 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
                                     _ => {}
                                 }
                             }
+                        }
+                        if let RValue::Recast { from, to, .. } = &new_rv {
+                            recast_pairs.insert((*from, *to));
                         }
                         blk.stmts.push(Stmt::new(StmtKind::Assign(place, new_rv), blk.span));
                     }
@@ -8996,7 +9045,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
     }
 
     let any_guarded_recast = if has_unbox_call && has_iface_value && !body.small {
-        guard_cross_view_unbox_calls(body, ctx, &mut prune_candidates)
+        guard_cross_view_unbox_calls(body, ctx, &mut prune_candidates, &mut recast_pairs)
     } else {
         false
     };
@@ -9008,7 +9057,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
     };
 
     if !had_single_changes && !any_guarded_recast && !any_multi_arm {
-        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs };
+        return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs, recast_pairs };
     }
 
     // Fixed-point dead-code cleanup of any now-unused copy chain,
@@ -9051,7 +9100,7 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
         }
     }
 
-    ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs }
+    ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs, recast_pairs }
 }
 
 /// Guarded fast-path specialization for remaining cross-view
@@ -9069,6 +9118,7 @@ fn guard_cross_view_unbox_calls(
     body: &mut Body,
     ctx: &ElideCtx<'_>,
     prune_candidates: &mut HashSet<LocalId>,
+    recast_pairs: &mut HashSet<(u32, u32)>,
 ) -> bool {
     use crate::ty::{Repr, Ty};
 
@@ -9428,6 +9478,7 @@ fn guard_cross_view_unbox_calls(
         let span = body.blocks[pg.bb_idx].span;
         let hit_bb = body.new_block();
         body.blocks[hit_bb as usize].span = span;
+        recast_pairs.insert((pg.src_view, pg.dst_view));
         body.blocks[hit_bb as usize].stmts.push(Stmt::new(
             StmtKind::Assign(
                 Place::Local(pg.dst),
@@ -9508,6 +9559,7 @@ fn guard_cross_view_unbox_calls(
 
         let hit_bb = body.new_block();
         body.blocks[hit_bb as usize].span = span;
+        recast_pairs.insert((pg.src_view, pg.dst_view));
         body.blocks[hit_bb as usize].stmts.push(Stmt::new(
             StmtKind::Assign(
                 Place::Local(pg.dst),
@@ -15085,11 +15137,12 @@ pub fn run(
     bodies: &mut Vec<Body>,
     a: &Analysis,
     witnesses: &mut std::collections::BTreeMap<String, WitnessTable>,
+    recasts: &mut crate::mir::Recasts,
 ) {
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let t0 = std::time::Instant::now();
     unfold_trivial_convert_trampolines(bodies);
-    elide_iface_value(bodies, a, witnesses);
+    elide_iface_value_with_recasts(bodies, a, witnesses, Some(recasts));
     elide_unbox_fn_calls(bodies, a, witnesses);
     fuse_unbox_fn_calls(bodies);
     elide_tag_only_unknown_sum(bodies);
@@ -17684,7 +17737,8 @@ mod tests {
 
         let analysis = Analysis::default();
         let mut bodies = vec![lam, caller];
-        run(&mut bodies, &analysis, &mut witnesses);
+        let mut recasts = crate::mir::Recasts::new();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
 
         // In Phase 2, `IfaceNew { unwrapped: false }` is a 16-byte `TS_OBJ_DESC`
         // fallback and is never promoted to `on_stack: true`.

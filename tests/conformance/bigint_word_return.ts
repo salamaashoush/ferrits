@@ -37,6 +37,7 @@ const values = [
 ];
 const functions: ((value: bigint) => bigint)[] = [signedWord, unsignedWord];
 
+let dynamicSigned = width > 0;
 for (const value of values) {
   const signed = BigInt.asIntN(64, value);
   const unsigned = BigInt.asUintN(64, value);
@@ -45,6 +46,8 @@ for (const value of values) {
   strictEqual(BigInt.asIntN(64, signedWord(value) + unsignedWord(value)), BigInt.asIntN(64, signed + unsigned));
   strictEqual(mixedWord(value, true), signed);
   strictEqual(mixedWord(value, false), unsigned);
+  strictEqual(mixedWord(value, dynamicSigned), dynamicSigned ? signed : unsigned);
+  dynamicSigned = !dynamicSigned;
   strictEqual(identity(value), value);
   for (let i = 0; i < functions.length; i++) {
     strictEqual(functions[i]!(value), i === 0 ? signed : unsigned);

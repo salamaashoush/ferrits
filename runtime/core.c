@@ -1546,6 +1546,8 @@ typedef struct {
   const TsElemOps *ops;
   TsPropertyGet get;
   TsPropertyHas has;
+  TsStaticPropGet static_get;
+  TsStaticPropHas static_has;
   int32_t prototype_set;
   int32_t has_proto_val;
   TsString *proto_key;
@@ -2837,16 +2839,47 @@ static inline int fn_prop_result_borrowable(void *result) {
 
 void *ts_function_property_get(void *value, TsString *name, int64_t argc);
 
+static _Thread_local void *tsi_prop_get_this = NULL;
+static _Thread_local int tsi_prop_get_ran_getter = 0;
+
+void *ts_prop_get_this(void) {
+  tsi_prop_get_ran_getter = 1;
+  TsClosureRef *root = (TsClosureRef *)tsi_prop_get_this;
+  if (!root) return NULL;
+  tsi_prop_get_this = NULL;
+  int32_t d = root->sig_desc >= 0 ? root->sig_desc : root->prototype_desc;
+  if (d >= 0) {
+    ts_obj_dup(root);
+    return tsi_unknown_desc(root, (int64_t)d);
+  }
+  return NULL;
+}
+
+static inline void *fn_prop_call_get(
+    TsClosureRef *root, TsPropertyGet get, void *target, TsString *name,
+    int *ran_getter) {
+  void *prev_this = tsi_prop_get_this;
+  int prev_getter = tsi_prop_get_ran_getter;
+  tsi_prop_get_this = (void *)root;
+  tsi_prop_get_ran_getter = 0;
+  void *res = get(target, name, 1);
+  if (ran_getter) *ran_getter = tsi_prop_get_ran_getter;
+  tsi_prop_get_this = prev_this;
+  tsi_prop_get_ran_getter = prev_getter;
+  return res;
+}
+
 __attribute__((noinline, cold)) static void *fn_prop_get_slow(
     TsClosureRef *root, ObjectProperties *root_props, TsString *name,
     int single_thread, uint64_t epoch) {
   if (__builtin_expect(root_props != NULL && !root_props->own_non_empty
+                       && root_props->static_has == NULL
                        && root->prototype_desc == -1
                        && root_props->get != NULL
                        && root_props->get != ts_function_property_get
                        && root_props->get != ts_map_property_get
                        && !plain_is_plain(root_props->value, root_props->ops), 0)) {
-    return root_props->get(root_props->value, name, 1);
+    return fn_prop_call_get(root, root_props->get, root_props->value, name, NULL);
   }
   if (root_props != NULL && name != NULL) {
     if (__builtin_expect(root_props->has_proto_val && name == root_props->proto_key, 0)) {
@@ -2888,7 +2921,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
           }
           e->epoch = 0;
         } else if (slot == -2) {
-          return e->get(e->target, name, 1);
+          return fn_prop_call_get(root, e->get, e->target, name, NULL);
         }
       }
     }
@@ -2924,6 +2957,12 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
           return property;
         }
       }
+      if (props->static_has != NULL) {
+        all_empty_no_ctor = 0;
+        if (name != NULL && props->static_has(closure, name) != 0) {
+          return props->static_get(closure, root, name);
+        }
+      }
     }
     if (function_property_initialize(closure, name)) {
       props = closure->properties;
@@ -2938,7 +2977,8 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
     }
     if (!props || !props->get) return NULL;
     tsi_last_prop_rest_map = NULL;
-    void *result = props->get(props->value, name, 1);
+    int ran_getter = 0;
+    void *result = fn_prop_call_get(root, props->get, props->value, name, &ran_getter);
     void *rest_map = tsi_last_prop_rest_map;
     tsi_last_prop_rest_map = NULL;
     if (single_thread && root_props && name
@@ -2946,7 +2986,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
       uint64_t cur_epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
       if (cur_epoch == epoch) {
         int cached = 0;
-        if (props->get == ts_map_property_get && props->value != NULL) {
+        if (!ran_getter && props->get == ts_map_property_get && props->value != NULL) {
           TsMap *leaf = (TsMap *)props->value;
           if ((ts_map_matches(leaf, 1, &ts_elem_str, tsi_unknown_ops)
                || ts_map_matches(leaf, 1, NULL, tsi_unknown_ops))
@@ -2968,7 +3008,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
               }
             }
           }
-        } else if (props->get != ts_map_property_get
+        } else if (!ran_getter && props->get != ts_map_property_get
                    && plain_is_immutable(props->value, props->ops)) {
           if (result == NULL) {
             if (props->has != NULL && props->has(props->value, name, 1) == 0) {
@@ -2979,14 +3019,14 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
             fn_prop_ic_store(root_props, name, result, tsi_unknown_ops, NULL, NULL, -3, epoch);
             cached = 1;
           }
-        } else if (props->get != ts_map_property_get
+        } else if (!ran_getter && props->get != ts_map_property_get
                    && rest_map != NULL && rest_map != (void *)(uintptr_t)1
                    && plain_is_plain(props->value, props->ops)
                    && result != NULL && fn_prop_result_borrowable(result)) {
           tsi_map_mark_proto_cached(rest_map);
           fn_prop_ic_store(root_props, name, result, tsi_unknown_ops, NULL, NULL, -3, epoch);
           cached = 1;
-        } else if (all_empty_no_ctor && props->get != ts_map_property_get
+        } else if (!ran_getter && all_empty_no_ctor && props->get != ts_map_property_get
                    && !plain_is_plain(props->value, props->ops)) {
           root_props->leaf_target = props->value;
           root_props->leaf_get = props->get;
@@ -3057,10 +3097,10 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
         return fn_prop_ic_map_get(root, root_props, e, name, epoch);
       }
       if (slot == -4) return NULL;
-      if (slot == -2) return e->get(e->target, name, 1);
+      if (slot == -2) return fn_prop_call_get(root, e->get, e->target, name, NULL);
     }
     if (__builtin_expect(root_props->leaf_epoch == epoch && root_props->leaf_get != NULL, 0)) {
-      return root_props->leaf_get(root_props->leaf_target, name, 1);
+      return fn_prop_call_get(root, root_props->leaf_get, root_props->leaf_target, name, NULL);
     }
     return fn_prop_get_slow(root, root_props, name, 1, epoch);
   }
@@ -3118,6 +3158,7 @@ int32_t ts_function_property_has(void *value, TsString *name) {
       return 1;
   }
   ObjectProperties *props = closure->properties;
+  if (props && props->static_has && props->static_has(closure, name) != 0) return 1;
   if (!props || !props->own_non_empty) return 0;
   if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
     const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
@@ -3133,6 +3174,7 @@ int32_t ts_function_property_query(void *value, TsString *name) {
   if (__builtin_expect(root_props != NULL && name != NULL, 1)) {
     const int not_builtin_fn_prop = name->len != 4 && name->len != 6 && name->len != 9;
     if (__builtin_expect(not_builtin_fn_prop && !root_props->own_non_empty
+                         && root_props->static_has == NULL
                          && root_props->get != NULL
                          && root_props->get != ts_function_property_get
                          && !plain_is_plain(root_props->value, root_props->ops), 0)) {
@@ -3184,6 +3226,30 @@ int32_t ts_function_property_query(void *value, TsString *name) {
 int32_t ts_fn_has_properties(void *value) {
   TsClosureRef *closure = function_property_receiver(value);
   return closure && closure->properties != NULL ? 1 : 0;
+}
+
+void *ts_class_find_home(void *value, void *entry) {
+  if (!value || value == tsi_null) return value;
+  TsClosureRef *c = ts_closure_identity(value);
+  while (c != NULL) {
+    if (c->code == entry) return c;
+    ObjectProperties *props = c->properties;
+    if (props != NULL && props->get == ts_function_property_get && props->value != NULL) {
+      c = ts_closure_identity(props->value);
+      continue;
+    }
+    break;
+  }
+  return ts_closure_identity(value);
+}
+
+void ts_function_set_statics(void *value, TsStaticPropGet get, TsStaticPropHas has) {
+  TsClosureRef *closure = function_property_receiver(value);
+  function_property_map(closure, tsi_unknown_ops);
+  ObjectProperties *props = closure->properties;
+  props->static_get = get;
+  props->static_has = has;
+  fn_proto_bump_epoch();
 }
 
 void ts_function_property_set_prototype(void *value, void *parent,

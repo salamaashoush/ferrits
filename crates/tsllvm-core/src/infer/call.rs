@@ -8548,9 +8548,14 @@ impl<'a> Infer<'a> {
                     let sig = self.a.classes[cls].methods[prop].clone();
                     let at = ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest };
                     if !has_spread {
+                        let class_cast_arity = if is_any && at.maximum_count().is_some_and(|max| max > 0 && n_args > max) {
+                            Some(n_args)
+                        } else {
+                            cur_cast_arity
+                        };
                         let arity_ok = n_args >= at.required_count()
                             && at.maximum_count().is_none_or(|max| {
-                                n_args <= max || cur_cast_arity.is_some_and(|cast| n_args <= cast)
+                                n_args <= max || class_cast_arity.is_some_and(|cast| n_args <= cast)
                             });
                         if !arity_ok {
                             (false, None, Vec::new())
@@ -8568,7 +8573,7 @@ impl<'a> Infer<'a> {
                         } else {
                             let quiet = std::mem::replace(&mut self.quiet, true);
                             let prev_arity = self.cast_arity;
-                            self.cast_arity = cur_cast_arity;
+                            self.cast_arity = class_cast_arity;
                             let before = self.quiet_errors;
                             let what = format!("`{cls}.{prop}`");
                             let t = self.tc_sig_call(c, &sig, &what);
@@ -8691,7 +8696,14 @@ impl<'a> Infer<'a> {
             && !(self.quiet && last_typed_was_fitting)
         {
             let prev_arity = self.cast_arity;
-            self.cast_arity = cur_cast_arity;
+            self.cast_arity = if is_any
+                && matches!(fitting, Ty::Class(_))
+                && cur_cast_arity.is_none()
+            {
+                Some(n_args)
+            } else {
+                cur_cast_arity
+            };
             self.tc_described_arm(c, m, prop, &fitting);
             self.cast_arity = prev_arity;
         }
