@@ -2281,7 +2281,8 @@ static const TsFnMeta *fn_meta(void *f) {
 // function's row carries how many arguments the `bind` supplied in place of a
 // length, and everything else about it is read off this.
 static void *fn_bound_target(void *f) {
-  return *(void **)((TsClosureRef *)ts_closure_identity(f))->env;
+  TsClosureRef *c = ts_closure_identity(f);
+  return c->edrop == ts_closure_drop ? c->env : *(void **)c->env;
 }
 
 // The kind of what a function finally calls, through any number of `bind`s.

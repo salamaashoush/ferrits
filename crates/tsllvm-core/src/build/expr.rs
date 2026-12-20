@@ -1831,7 +1831,20 @@ impl<'a> Builder<'a> {
                 })
         {
             let value = self.materialise(rv, ty.clone(), repr);
-            let res = if from != Ty::Never && self.is_ptr_array_elem(&to) {
+            let is_c_runtime_elem = |t: &Ty| -> bool {
+                match t.inner() {
+                    Ty::TypedArray(_) | Ty::DataView | Ty::ArrayBuffer | Ty::Tuple(_) => true,
+                    Ty::Sum(u) => self.a.sums[*u as usize].members.iter().any(|m| {
+                        matches!(m.inner(), Ty::TypedArray(_) | Ty::DataView | Ty::ArrayBuffer | Ty::Tuple(_))
+                    }),
+                    _ => false,
+                }
+            };
+            let use_view = from != Ty::Never
+                && self.is_ptr_array_elem(&to)
+                && !is_c_runtime_elem(&from)
+                && !is_c_runtime_elem(&to);
+            let res = if use_view {
                 self.array_view(&value, &from, &to)
             } else {
                 self.array_convert(&value, &from, &to)
@@ -2525,7 +2538,9 @@ impl<'a> Builder<'a> {
                 // and a `"--help"` becomes the `string` the type declares.
                 if let Some(m) = self.tagged_member_for(&w, &g) {
                     let Some((slot, tag)) = self.a.slot_of(&w, &m) else {
-                        return (rv, ty, repr);
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
                     };
                     // The described member is not a type of its own, so there
                     // is nothing to convert to: the value goes into the box as
@@ -2666,7 +2681,9 @@ impl<'a> Builder<'a> {
                      cannot store it there; the two are assignable through a rule the \
                      builder does not share with the checker"
                 ));
-                return (rv, ty, repr);
+                let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
             }
             // Narrowing out of one. A tag test has already decided which member
             // is in the cell, so this is the load that reads it; where none
@@ -4040,8 +4057,6 @@ impl<'a> Builder<'a> {
                     && ty.ll_repr(repr) != "ptr"
                     && !matches!(ty.inner(), Ty::BigInt)
                     && !matches!(want.inner(), Ty::BigInt)
-                    && (matches!(want, Ty::Undef | Ty::Null | Ty::Never)
-                        || self.graph.units.iter().any(|u| u.program.source_type.is_javascript()))
                 {
                     if !matches!(rv, RValue::Use(_)) {
                         let _ = self.materialise(rv, ty, repr);

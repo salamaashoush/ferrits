@@ -2261,9 +2261,7 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Return(Some(result)));
                 }
                 Ty::Dict(value) => {
-                    if matches!(value.inner(), Ty::Unknown | Ty::Any)
-                        || (crate::ty::describable(value) && crate::rt::any_kind(value.inner(), false) != 9)
-                    {
+                    if matches!(value.inner(), Ty::Unknown | Ty::Any) {
                         let rv = self.record_value(receiver, key);
                         let result = self.materialise(rv, Ty::Unknown, Repr::F64);
                         self.terminate(Term::Return(Some(result)));

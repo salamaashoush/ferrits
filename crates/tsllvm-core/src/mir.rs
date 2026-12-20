@@ -5732,7 +5732,7 @@ pub fn ask_widened_arrays(body: &mut Body) {
     for b in 0..body.blocks.len() {
         for (si, stmt) in body.blocks[b].stmts.iter_mut().enumerate() {
             let StmtKind::Assign(to, RValue::Load(Place::Index { base, index })) = &stmt.kind else { continue };
-            if !matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown) {
+            if !matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if matches!(**e, Ty::Unknown | Ty::Any)) {
                 continue;
             }
             let base_l = *base;

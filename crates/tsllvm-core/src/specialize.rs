@@ -3666,6 +3666,36 @@ pub fn run_with_budget(
     let first_new = bodies.len();
     bodies.extend(new_bodies);
 
+    // Case B/C closure specialization may change a factory's returned closure
+    // from `H` to a shrunk-env `H.spec.N`; revert any pre-existing
+    // `Callee::Lambda { func: H, .. }` back to `Callee::Closure` so the
+    // following whole-program devirtualization pass re-binds each call site to
+    // its actual specialized target (or leaves polymorphic sites indirect).
+    if !per_base_case_b.is_empty() {
+        let reset_callee = |func: &mut Callee| {
+            if let Callee::Lambda { func: target, closure } = func
+                && per_base_case_b.contains_key(target.trim_start_matches('@'))
+            {
+                let op = closure.clone();
+                *func = Callee::Closure(op);
+            }
+        };
+        for body in bodies.iter_mut() {
+            for blk in &mut body.blocks {
+                for st in &mut blk.stmts {
+                    match &mut st.kind {
+                        StmtKind::Assign(_, RValue::Call { func, .. })
+                        | StmtKind::Eval(RValue::Call { func, .. }) => reset_callee(func),
+                        _ => {}
+                    }
+                }
+                if let Term::Call { func, .. } = &mut blk.term {
+                    reset_callee(func);
+                }
+            }
+        }
+    }
+
     // Second-stage Case A specialization over newly created `vt.m.*.spec.*`
     // clones (e.g., `vt.m.27.spec.0` forwarding constant `argc = 2` to `vt.m.30`).
     if first_new < bodies.len() && total_clones < max_clones {

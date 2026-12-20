@@ -1450,7 +1450,7 @@ impl<'a> Builder<'a> {
     /// what it is handed or stops (`mir::ask_widened_arrays` reads it).
     pub(in crate::build) fn widened_array(&self, base: LocalId) -> bool {
         self.a.arrays_widened.load(std::sync::atomic::Ordering::Relaxed)
-            && matches!(self.body.locals[base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
+            && matches!(self.body.locals[base as usize].ty.inner(), Ty::Array(e) if matches!(**e, Ty::Unknown | Ty::Any))
     }
 
     /// A write into the slots of an `unknown[]` that only a container of
@@ -1464,7 +1464,7 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn push_array(&mut self, array: &Operand, value: Operand, elem: &Ty, repr: Repr) {
-        if *elem == Ty::Unknown && array.local().is_some_and(|base| self.widened_array(base)) {
+        if matches!(elem, Ty::Unknown | Ty::Any) && array.local().is_some_and(|base| self.widened_array(base)) {
             let push = self.rt_call("ts_array_push_unknown", vec![array.clone(), value], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(push));
             return;

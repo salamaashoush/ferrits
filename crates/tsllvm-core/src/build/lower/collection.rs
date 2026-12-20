@@ -1461,6 +1461,7 @@ impl<'a> Builder<'a> {
         let boxed = self.materialise(rv, bt, br);
         let fallback = self.collection_query(base)?;
         let rv = self.rt_call("ts_map_query", vec![recv, boxed,
+            Operand::Const(Const::Undef),
             Operand::Const(Const::Int(0)), Operand::Const(Const::FnRef(fallback))],
             Ty::Unknown, Repr::F64);
         let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr);

@@ -1313,9 +1313,9 @@ impl<'a> Builder<'a> {
             return Ok(name.clone());
         }
         let name = if compact {
-            format!("ts.json.layout.{shape}.c")
+            format!("ts.json.wlayout.{shape}.c")
         } else {
-            format!("ts.json.layout.{shape}")
+            format!("ts.json.wlayout.{shape}")
         };
         self.json_layout_writers.insert(key, name.clone());
         if self.defer_witnesses {

@@ -5410,7 +5410,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(done_bb));
 
         self.start(store_bb);
-        if *from == Ty::Unknown && self.widened_array(backing) {
+        if matches!(from, Ty::Unknown | Ty::Any) && self.widened_array(backing) {
             let call = self.rt_call("ts_array_store_unknown", vec![back_op, idx_op, conv], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
             self.terminate(Term::Goto(done_bb));
