@@ -1,6 +1,6 @@
 // A connection served by listeners that capture the socket they are on.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/net_events.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/net_events.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes, and this is the

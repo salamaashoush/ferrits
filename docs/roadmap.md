@@ -12,7 +12,7 @@ member is built, which is why none of the numbers in this file is typed.
 
 The plan is all of node's API, strict TypeScript compiled whole-program,
 ECMAScript through the 2027 edition, and the Web platform's APIs, with this
-project's own additions under the `tsllvm:` prefix. Against that plan, the
+project's own additions under the `ferrits:` prefix. Against that plan, the
 compiler answers today as follows.
 
 Cumulative ECMAScript support reopens historical language exclusions, including
@@ -24,13 +24,13 @@ ES2027 is tracked against a pinned draft until publication.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
+compiler ferrits 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    845        23          16        7          0       61    952
 Web APIs                      433         7          29       28          0       87    584
 node modules and globals     2587        60         170       11        153      154   3135
-tsllvm: modules              2591       892           0        0          0        0   3483
+ferrits: modules             2591       892           0        0          0        0   3483
 
 wasm32-wasip1               3447 of 3805 built members compile, 358 refused by name, 0 failed
 wasm32-wasip2               3755 of 3805 built members compile, 50 refused by name, 0 failed
@@ -107,55 +107,55 @@ node:wasi                      3 of 5 built
 node:worker_threads           22 of 37 built
 node:zlib                    315 of 358 built
 
-tsllvm:audio                  37 of 37 built
-tsllvm:audio/raw             107 of 107 built
-tsllvm:build                   2 of 2 built
-tsllvm:canvas                 19 of 19 built
-tsllvm:canvas/raw             87 of 87 built
-tsllvm:dom                   131 of 131 built
-tsllvm:dom/raw              1660 of 2551 built
-tsllvm:geometry                8 of 8 built
-tsllvm:hardware/bluetooth      8 of 8 built
-tsllvm:hardware/hid            6 of 6 built
-tsllvm:hardware/midi           9 of 9 built
-tsllvm:hardware/raw           35 of 35 built
-tsllvm:hardware/serial         4 of 4 built
-tsllvm:hardware/usb           10 of 10 built
-tsllvm:internal/fd             7 of 7 built
-tsllvm:internal/http2_session     2 of 2 built
-tsllvm:internal/http_parser     3 of 3 built
-tsllvm:internal/pipe_wrap      2 of 2 built
-tsllvm:internal/process_wrap     2 of 2 built
-tsllvm:internal/quic           2 of 2 built
-tsllvm:internal/tcp_wrap       1 of 1 built
-tsllvm:internal/tls_wrap       2 of 2 built
-tsllvm:internal/uv             6 of 6 built
-tsllvm:internal/ws_upgrade     2 of 2 built
-tsllvm:loop                    2 of 2 built
-tsllvm:math                    1 of 1 built
-tsllvm:math/batch              3 of 3 built
-tsllvm:math/colors            27 of 27 built
-tsllvm:math/fixed              1 of 1 built
-tsllvm:math/geometry           8 of 8 built
-tsllvm:math/integer            9 of 9 built
-tsllvm:math/linear            13 of 13 built
-tsllvm:media                   1 of 1 built
-tsllvm:media/stream            6 of 6 built
-tsllvm:parallel               16 of 16 built
-tsllvm:pty                     7 of 7 built
-tsllvm:sql                    20 of 21 built
-tsllvm:threads                 2 of 2 built
-tsllvm:tui                    37 of 37 built
-tsllvm:tui/editor             12 of 12 built
-tsllvm:tui/widgets            60 of 60 built
-tsllvm:webcodecs              12 of 12 built
-tsllvm:webcodecs/raw          34 of 34 built
-tsllvm:webgpu                 42 of 42 built
-tsllvm:webgpu/browser          2 of 2 built
-tsllvm:webgpu/raw             91 of 91 built
-tsllvm:window                  2 of 2 built
-tsllvm:window/gamepad          5 of 5 built
-tsllvm:window/raw             26 of 26 built
+ferrits:audio                 37 of 37 built
+ferrits:audio/raw            107 of 107 built
+ferrits:build                  2 of 2 built
+ferrits:canvas                19 of 19 built
+ferrits:canvas/raw            87 of 87 built
+ferrits:dom                  131 of 131 built
+ferrits:dom/raw             1660 of 2551 built
+ferrits:geometry               8 of 8 built
+ferrits:hardware/bluetooth     8 of 8 built
+ferrits:hardware/hid           6 of 6 built
+ferrits:hardware/midi          9 of 9 built
+ferrits:hardware/raw          35 of 35 built
+ferrits:hardware/serial        4 of 4 built
+ferrits:hardware/usb          10 of 10 built
+ferrits:internal/fd            7 of 7 built
+ferrits:internal/http2_session     2 of 2 built
+ferrits:internal/http_parser     3 of 3 built
+ferrits:internal/pipe_wrap     2 of 2 built
+ferrits:internal/process_wrap     2 of 2 built
+ferrits:internal/quic          2 of 2 built
+ferrits:internal/tcp_wrap      1 of 1 built
+ferrits:internal/tls_wrap      2 of 2 built
+ferrits:internal/uv            6 of 6 built
+ferrits:internal/ws_upgrade     2 of 2 built
+ferrits:loop                   2 of 2 built
+ferrits:math                   1 of 1 built
+ferrits:math/batch             3 of 3 built
+ferrits:math/colors           27 of 27 built
+ferrits:math/fixed             1 of 1 built
+ferrits:math/geometry          8 of 8 built
+ferrits:math/integer           9 of 9 built
+ferrits:math/linear           13 of 13 built
+ferrits:media                  1 of 1 built
+ferrits:media/stream           6 of 6 built
+ferrits:parallel              16 of 16 built
+ferrits:pty                    7 of 7 built
+ferrits:sql                   20 of 21 built
+ferrits:threads                2 of 2 built
+ferrits:tui                   37 of 37 built
+ferrits:tui/editor            12 of 12 built
+ferrits:tui/widgets           60 of 60 built
+ferrits:webcodecs             12 of 12 built
+ferrits:webcodecs/raw         34 of 34 built
+ferrits:webgpu                42 of 42 built
+ferrits:webgpu/browser         2 of 2 built
+ferrits:webgpu/raw            91 of 91 built
+ferrits:window                 2 of 2 built
+ferrits:window/gamepad         5 of 5 built
+ferrits:window/raw            26 of 26 built
 ```
 
 Six verdicts, and every one but the first is a compile error naming the
@@ -173,8 +173,8 @@ What no probe can see is a member the compiler accepts and gets wrong; that is
 `just conformance`'s question, and why a member built for the first time needs
 a fixture beside it.
 
-Two readings of the table are worth stating. The `tsllvm:` rows are read off
-the API table and the packages under `lib/@tsllvm/` rather than probed, node
+Two readings of the table are worth stating. The `ferrits:` rows are read off
+the API table and the packages under `lib/@ferrits/` rather than probed, node
 having no oracle for them; `just abi` is what holds those lowerings to helpers
 that exist. And a node module's count includes every constant and every
 internal-looking export node lists, so `node:zlib`'s 358 are mostly the
@@ -190,12 +190,12 @@ refuses by name what WASI preview 1 has no syscall for: sockets and
 everything over them, processes, threads, signals and a terminal.
 `--target wasm32-wasip2` and `wasm32-wasip3` are components with
 `wasi:sockets`, so `node:net`, `node:http`, `fetch`, `WebSocket` and
-`tsllvm:sql` come back and what is refused is processes, threads and the
+`ferrits:sql` come back and what is refused is processes, threads and the
 terminal; `wasm32-wasip1-threads` is preview 1 with a shared memory, so
-`node:worker_threads` and `tsllvm:parallel` come back there.
-`wasm32-browser` is preview 1 hosted by a page, where `tsllvm:raylib` comes
+`node:worker_threads` and `ferrits:parallel` come back there.
+`wasm32-browser` is preview 1 hosted by a page, where `ferrits:raylib` comes
 back over WebGL 2 with its audio over a worklet, `fetch` is the page's
-own, `tsllvm:dom` is the page's document over one handle type, and what
+own, `ferrits:dom` is the page's document over one handle type, and what
 is refused is the sockets, processes and the terminal
 ([design/wasm.md](design/wasm.md)). In the other direction a module's
 own imports are bound to the files its import names resolve to, which is
@@ -273,7 +273,7 @@ a design document.
   ([design/ffi.md](design/ffi.md)), and Node-API addons linked while compiling
   ([design/napi.md](design/napi.md)).
 - `node:worker_threads` as pthreads ([design/threads.md](design/threads.md)),
-  and `node:test` and `node:assert` with `tsllvm test`
+  and `node:test` and `node:assert` with `ferrits test`
   ([design/test-runner.md](design/test-runner.md)).
 - `node:readline`, `node:querystring`, `node:string_decoder`,
   `node:async_hooks`, `node:diagnostics_channel`, `node:perf_hooks`,
@@ -292,7 +292,7 @@ replaces outright.
 The two rows that shape most of what is left are a general `EventEmitter` and
 node's own stream classes. `new EventEmitter()` is declared and not built,
 because every emitter here has a closed set of names whose listener signatures
-are resolved at compile time from `crates/tsllvm/src/api/event.rs`, and a user
+are resolved at compile time from `crates/ferrits/src/api/event.rs`, and a user
 class extending one has an open set with no signature for any of them. The
 shape that would work is declaring the events in the type, as `@types/node` has
 since node 20. `stream.Readable` and `Writable` have their event surfaces built
@@ -302,16 +302,16 @@ program writes (`cb(null, value)` beside `this.push(value); cb()`) has no
 single lowering yet. Express and Fastify stop on exactly those two after the
 six modules they wanted were built ([design/http.md](design/http.md)).
 
-## tsllvm:
+## ferrits:
 
 Node has none of these, so each carries the prefix and nothing resolves the
-bare name. `tsllvm:parallel` is seventeen members whose callbacks are lifted
+bare name. `ferrits:parallel` is seventeen members whose callbacks are lifted
 into thread entry points while compiling ([design/threads.md](design/threads.md)).
-`tsllvm:raylib` is raylib, rlgl and raygui bound whole, 843 entry points generated
+`ferrits:raylib` is raylib, rlgl and raygui bound whole, 843 entry points generated
 from the headers, in three layers ([design/raylib.md](design/raylib.md)).
-`tsllvm:tui` is a terminal user interface with ratatui's widgets in TypeScript
-over a vendored cell buffer, and `tsllvm:pty` the pseudoterminal a terminal
-pane needs ([design/tui.md](design/tui.md)). `tsllvm:sql` is postgres over the
+`ferrits:tui` is a terminal user interface with ratatui's widgets in TypeScript
+over a vendored cell buffer, and `ferrits:pty` the pseudoterminal a terminal
+pane needs ([design/tui.md](design/tui.md)). `ferrits:sql` is postgres over the
 project's own socket, pipelined and checked while compiling
 ([design/postgres.md](design/postgres.md)). The 28 declared rows are raylib
 entry points refused with a reason each, `SQLConnection.begin`, and the
@@ -366,7 +366,7 @@ Each is a compile error naming itself today.
     `fs.watch` on the promise half, `dns.resolveCaa` and `resolveNaptr`, the 49 Node-API functions
     that refuse by name, `SQLConnection.begin`, postgres arrays as arrays,
     colour quantisation and bracketed paste in the terminal, the compute
-    shaders and a Wayland backend in `tsllvm:raylib`.
+    shaders and a Wayland backend in `ferrits:raylib`.
 
 Currently refused in the language. An open object model, meaning
 prototype writes to builtins, `Object.setPrototypeOf` and `Proxy`, costed at

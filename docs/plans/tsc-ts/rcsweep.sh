@@ -1,10 +1,10 @@
 #!/bin/sh
-# rcsweep.sh <tsllvm> <out>: every conformance fixture under --rc-check,
+# rcsweep.sh <ferrits> <out>: every conformance fixture under --rc-check,
 # compared with node; writes the ones that crash or differ to <out>.
 C=$1; OUT=$2
 D=$(cd "$(dirname "$0")" && pwd)
 W=${TSC_TS_WORK:-$HOME/.cache/tsc-ts-perf}; mkdir -p "$W"
-REPO=${TSLLVM_REPO:-$HOME/Workspace/tsllvm}
+REPO=${FERRITS_REPO:-$HOME/Workspace/ferrits}
 SRC=${TSC_TS_SRC:-$HOME/Workspace/vendor/tsc-ts/packages/tsc-ts}
 SCRIPTC=${TSC_SCRIPTC:-$W/tsc-scriptc}
 export TSC_TS_LIB_DIR=${TSC_TS_LIB_DIR:-$HOME/Workspace/vendor/typescript-go/internal/bundled/libs}

@@ -71,7 +71,7 @@ fn script_output(ctx: &Ctx, cmd: &mut std::process::Command, timeout: Duration) 
 
 pub fn abi(ctx: &Ctx) -> Vec<Check> {
     let _ = ctx;
-    vec![Check::new(ABI, "the runtime's C surface against what declares it", |_| match tsllvm::abi::check() {
+    vec![Check::new(ABI, "the runtime's C surface against what declares it", |_| match ferrits::abi::check() {
         Ok(a) => Outcome::Pass(format!(
             "{} helpers, {} layouts, {} records and {} events agree with the table, and {} members agree with them",
             a.helpers, a.layouts, a.records, a.events, a.members
@@ -168,7 +168,7 @@ pub fn linux(ctx: &Ctx) -> Vec<Check> {
             doc.push_str(&relative(inc));
         }
         doc.push('\n');
-        let _ = write!(doc, "meta\t{}", tsllvm::runtime::units::ICU_DATA_UNIT);
+        let _ = write!(doc, "meta\t{}", ferrits::runtime::units::ICU_DATA_UNIT);
         for d in super::runtime::TEST_DEFINES {
             doc.push('\t');
             doc.push_str(d);
@@ -176,7 +176,7 @@ pub fn linux(ctx: &Ctx) -> Vec<Check> {
         doc.push('\n');
         // nasm's own sources first, which the container builds the assembler
         // the `asm` units need from, as the compiler does on this side.
-        for u in tsllvm::runtime::nasm::units() {
+        for u in ferrits::runtime::nasm::units() {
             let _ = write!(doc, "nasm\t{}", u.name);
             for f in &u.flags {
                 doc.push('\t');
@@ -198,7 +198,7 @@ pub fn linux(ctx: &Ctx) -> Vec<Check> {
             return Outcome::Fail(format!("writing {}: {e}", path.display()));
         }
         let mut cmd = command(ctx.root.join("runtime/tests/linux/run.sh"));
-        cmd.current_dir(&ctx.root).env("TSLLVM_PLAN", &path);
+        cmd.current_dir(&ctx.root).env("FERRITS_PLAN", &path);
         let out = script_output(ctx, &mut cmd, Duration::from_secs(1800));
         match out {
             Outcome::Pass(note) if note.contains("skipped") => Outcome::Skip(note),

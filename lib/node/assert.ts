@@ -1,4 +1,4 @@
-// `node:assert` overlay over `tsllvm:internal/assert`.
+// `node:assert` overlay over `ferrits:internal/assert`.
 // Adds `AssertionError` and `Assert` classes while keeping all direct
 // `assert.*` calls on the compiler's typed lowering.
 

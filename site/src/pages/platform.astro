@@ -1,0 +1,1225 @@
+---
+import { Code } from 'astro:components';
+import Base from '../layouts/Base.astro';
+import Chart from '../components/Chart.astro';
+import { REPO, url } from '../site';
+
+const animometer = [
+  { label: 'C + Dawn', value: 5.74, display: '5.74 ms (baseline)' },
+  { label: 'ferrits (WebGPU)', value: 5.75, display: '5.75 ms (+0.1%)', us: true },
+  { label: 'Chrome (WebGPU)', value: 6.17, display: '6.17 ms (+7.4%)' },
+];
+
+const skiaCanvas = [
+  { label: 'C++ Skia Graphite', value: 100.0, display: '1.00× baseline' },
+  { label: 'ferrits (Canvas 2D)', value: 104.4, display: '1.044× (+4.4%)', us: true },
+];
+
+const box2dBench = [
+  { label: 'ferrits (@ferrits/box2d)', value: 14.05, display: '14.05 ms', us: true },
+  { label: 'Direct C (Box2D v3.3.0)', value: 15.12, display: '15.12 ms' },
+];
+
+const box3dBench = [
+  { label: 'ferrits (@ferrits/box3d)', value: 7.91, display: '7.91 ms', us: true },
+  { label: 'Direct C (Box3D v0.2.0)', value: 8.07, display: '8.07 ms' },
+];
+
+const webgpuRenderCode = `import { gpu, GPUTextureUsage, GPUBufferUsage, GPUMapMode } from "ferrits:webgpu";
+
+const adapter = await gpu.requestAdapter();
+const device = await adapter!.requestDevice();
+
+const shader = device.createShaderModule({
+  code: \`
+    @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+      let pos = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+      return vec4f(pos[i], 0.0, 1.0);
+    }
+    @fragment fn fragment() -> @location(0) vec4f {
+      return vec4f(0.0, 1.0, 0.0, 1.0);
+    }
+  \`,
+});
+
+const pipeline = device.createRenderPipeline({
+  layout: "auto",
+  vertex: { module: shader },
+  fragment: { module: shader, targets: [{ format: "rgba8unorm" }] },
+});
+
+// Pre-record draw calls into a reusable Dawn GPURenderBundle
+const bundleEncoder = device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] });
+bundleEncoder.setPipeline(pipeline);
+bundleEncoder.draw(3);
+const bundle = bundleEncoder.finish({ label: "triangle bundle" });
+
+const target = device.createTexture({
+  size: [256, 256],
+  format: "rgba8unorm",
+  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+});
+const encoder = device.createCommandEncoder();
+const pass = encoder.beginRenderPass({
+  colorAttachments: [{ view: target.createView(), loadOp: "clear", storeOp: "store" }],
+});
+pass.executeBundles([bundle]);
+pass.end();
+device.queue.submit([encoder.finish()]);`;
+
+const audioCodecsCode = `// Web Audio: biquad filter automation matched to Chrome's SIMD render lanes
+const ctx = new OfflineAudioContext(1, 2048, 22050);
+const noise = ctx.createBuffer(1, 2048, 22050);
+const src = new AudioBufferSourceNode(ctx, { buffer: noise });
+const filter = new BiquadFilterNode(ctx, { type: "peaking", frequency: 1000, Q: 2, gain: 12 });
+filter.frequency.setValueAtTime(200, 0);
+filter.frequency.exponentialRampToValueAtTime(8000, 0.09);
+src.connect(filter).connect(ctx.destination);
+src.start();
+const outBuffer = await ctx.startRendering();
+
+// WebCodecs: VP9 / AV1 / H.264 video encoding with libyuv pixel conversion
+const encoder = new VideoEncoder({
+  output: (chunk: EncodedVideoChunk) => {
+    const bytes = new Uint8Array(chunk.byteLength);
+    chunk.copyTo(bytes);
+  },
+  error: (err: DOMException) => { throw err; },
+});
+encoder.configure({ codec: "vp09.00.10.08", width: 640, height: 360 });
+const frame = new VideoFrame(new Uint8Array(640 * 360 * 4), {
+  format: "RGBA",
+  codedWidth: 640,
+  codedHeight: 360,
+  timestamp: 0,
+});
+encoder.encode(frame, { keyFrame: true });
+frame.close();
+await encoder.flush();`;
+
+const hardwareCode = `import {
+  createSerialLoopback,
+  MIDIStreamParser,
+  parseHIDReportDescriptor,
+  BluetoothUUID,
+} from "ferrits:hardware";
+
+// 1. WebSerial over ReadableStream / WritableStream with arbitrary Linux TCSETS2 baud
+const [txPort, rxPort] = createSerialLoopback();
+await txPort.open({ baudRate: 250000, dataBits: 8, stopBits: 1, parity: "none" });
+await rxPort.open({ baudRate: 250000, dataBits: 8, stopBits: 1, parity: "none" });
+await rxPort.setSignals({ dataTerminalReady: true, requestToSend: true });
+const signals = await rxPort.getSignals();
+
+// 2. WebMIDI: Running Status + interleaved Real-Time clock + SysEx
+const midi = await navigator.requestMIDIAccess({ sysex: true });
+const parser = new MIDIStreamParser();
+parser.feed(new Uint8Array([0x90, 0x3c, 0xf8, 0x64, 0x40, 0x50]), true, (pkt) => {
+  console.log("status", pkt[0]!.toString(16));
+});
+
+// 3. WebHID, WebUSB & Web Bluetooth directly from OS drivers
+const hidDevices = await navigator.hid.getDevices();
+const usbDevices = await navigator.usb.getDevices();
+const btAvailable = await navigator.bluetooth.getAvailability();
+const hrUuid = BluetoothUUID.canonicalUUID(0x180d);`;
+
+const ferritsTomlCode = `# packages/box3d/ferrits.toml — compiled directly into your binary under FatLTO
+[[native]]
+name = "box3d-shim"
+links = "box3d"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+includes = ["c", "vendor/include", "vendor/src"]
+abi-headers = ["c/box3d_abi.h"]   # compile-time ABI verification
+c-std = "gnu17"
+unwind = true
+
+[[native]]
+name = "box3d-vendor"
+sources = ["vendor/src/*.c"]
+includes = ["vendor/include", "vendor/src"]
+c-std = "gnu17"
+cflags = ["-w"]`;
+
+const arenaBuildCode = `# 1. Compile authoritative 60 Hz Box3D server + native Raylib 3D client
+ferrits build --release --rc-check examples/arena3d/server.ts -o arena3d_server
+ferrits build --release --rc-check examples/arena3d/client.ts -o arena3d_client
+
+# 2. Compile the exact same Box3D + LZ4 + stb_image stack for browsers
+ferrits build --release --target wasm32-browser \\
+  examples/arena3d/browser_client.ts -o dist/arena3d.wasm
+
+# 3. Inspect resolved native C/C++ manifests & ABI headers per target
+ferrits config examples/arena3d/client.ts
+ferrits config --target=wasm32-browser examples/arena3d/browser_client.ts`;
+
+const HARDWARE_APIS = [
+  {
+    coord: 'HW-01',
+    name: 'WebSerial',
+    entry: 'navigator.serial',
+    backend: 'POSIX TTY · TCSETS2 / BOTHER',
+    detail:
+      'Full ReadableStream/WritableStream I/O, DTR/RTS/CTS flow signals, non-POSIX baud rates (e.g. 250,000 baud), locked-stream close() guards, and PTY loopback fixtures.',
+  },
+  {
+    coord: 'HW-02',
+    name: 'WebMIDI',
+    entry: 'navigator.requestMIDIAccess',
+    backend: 'ALSA / CoreMIDI · MIDIStreamParser',
+    detail:
+      'Full Running Status reconstruction, immediate interleaved Real-Time clock (0xF8) dispatch, SysEx framing, and strict W3C MIDIOutput.send validation.',
+  },
+  {
+    coord: 'HW-03',
+    name: 'WebHID',
+    entry: 'navigator.hid',
+    backend: 'Native HID · Descriptor Stack',
+    detail:
+      'Device enumeration plus a full HID Report Descriptor parser supporting nested collections and Push/Pop global item stacks for custom peripherals.',
+  },
+  {
+    coord: 'HW-04',
+    name: 'WebUSB',
+    entry: 'navigator.usb',
+    backend: 'libusb · Direct Descriptors',
+    detail:
+      'Native USB device enumeration exposing configurations, interfaces, and endpoint descriptors without Chrome origin-policy friction.',
+  },
+  {
+    coord: 'HW-05',
+    name: 'Web Bluetooth',
+    entry: 'navigator.bluetooth',
+    backend: 'BlueZ GATT · BluetoothUUID',
+    detail:
+      'Adapter availability, GATT services, characteristics, and descriptors with complete BluetoothUUID canonical name-to-128-bit resolution.',
+  },
+];
+
+const PACKAGES = [
+  {
+    name: '@ferrits/raylib',
+    upstream: 'raylib 6.1-dev + raygui 5.0',
+    targets: 'Linux · macOS · wasm32-browser',
+    abi: 'c/gfx_abi.h',
+    desc: '2D/3D OpenGL 3.3 / WebGL2 graphics, audio, input, and immediate-mode GUI built over SDL3 window ownership on desktop and browser host glue on WASM.',
+  },
+  {
+    name: '@ferrits/box2d',
+    upstream: 'Box2D v3.3.0',
+    targets: 'Linux · macOS · WASI · Browser',
+    abi: 'c/box2d_abi.h',
+    desc: '2D rigid-body physics with RC-managed World lifetime, unboxed i53 generational body handles, and zero-allocation Float32Array out-slices (14.05 ms vs Direct C 15.12 ms).',
+  },
+  {
+    name: '@ferrits/box3d',
+    upstream: 'Box3D v0.2.0',
+    targets: 'Linux · macOS · WASI · Browser',
+    abi: 'c/box3d_abi.h',
+    desc: '3D rigid-body physics following the same RC World3D + i53 handle + Float32Array transform architecture (7.91 ms vs Direct C 8.07 ms).',
+  },
+  {
+    name: '@ferrits/lz4',
+    upstream: 'LZ4 v1.10.0',
+    targets: 'Linux · macOS · WASI · Browser',
+    abi: 'native/lz4_shim.h',
+    desc: 'Freestanding pure-C11 block and length-prefixed framed compression with zero OS syscalls and slice-to-slice compressInto / decompressInto hot paths.',
+  },
+  {
+    name: '@ferrits/stb_image',
+    upstream: 'stb_image v2.34 · write v1.19 · resize2 v2.51',
+    targets: 'Linux · macOS · WASI · Browser',
+    abi: 'native/stb_image_shim.h',
+    desc: 'Zero-OS-dependency in-memory PNG/JPEG/BMP/TGA decode, encode, and RGBA resizing with static symbol isolation to coexist cleanly with @ferrits/raylib.',
+  },
+  {
+    name: '@ferrits/math & ferrits:window',
+    upstream: 'SDL3 Windowing + W3C Gamepad API',
+    targets: 'Linux · macOS · wasm32-browser',
+    abi: 'Shared window / gamepad ABI',
+    desc: 'Vector, matrix, quaternion, and color utilities paired with SDL3 windowing and Chrome-matched navigator.getGamepads() 4-slot standard controller mapping.',
+  },
+];
+---
+
+<Base
+  title="Platform & Game Dev"
+  description="Native Dawn WebGPU, Skia Graphite Canvas 2D, Chrome-parity Web Audio & WebCodecs, native Web Hardware (Serial, MIDI, HID, USB, Bluetooth), and FatLTO Game Dev & Physics packages."
+  wide
+  flush
+>
+  <!-- Page Header -->
+  <section class="pf-hero">
+    <div class="wrap-wide">
+      <div class="pf-hero-grid">
+        <div>
+          <p class="pf-coord">PLATFORM &amp; GAME DEV KIT // NATIVE + WASM32-BROWSER</p>
+          <h1>GPU, Audio, Hardware &amp; 3D Physics — compiled straight to silicon.</h1>
+        </div>
+        <div class="pf-hero-copy">
+          <p class="lede">
+            <code>ferrits</code> is not just a server runtime. The same ahead-of-time LLVM compiler that drives HTTP
+            servers also compiles standard WebGPU, Canvas 2D, Web Audio, WebCodecs, Web Hardware, and FatLTO-inlined C
+            physics &amp; rendering engines into standalone native binaries and browser WASM modules.
+          </p>
+          <nav class="pf-jump" aria-label="Platform sections">
+            <a href="#webgpu">01 WebGPU &amp; Canvas</a>
+            <a href="#audio-media">02 Audio &amp; Codecs</a>
+            <a href="#hardware">03 Web Hardware</a>
+            <a href="#gamedev">04 Game &amp; Physics</a>
+            <a href="#arena3d">05 Arena3D</a>
+          </nav>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 01 // WEBGPU & CANVAS 2D -->
+  <section class="pf-sec" id="webgpu">
+    <div class="wrap-wide">
+      <div class="pf-sec-head">
+        <div>
+          <p class="pf-coord">01 // WEBGPU &amp; CANVAS 2D</p>
+          <h2>Dawn WebGPU + Skia Graphite on one shared <code>WGPUDevice</code>.</h2>
+        </div>
+        <p>
+          Instead of marshaling draw calls across a browser IPC boundary, <code>ferrits:webgpu</code> binds directly to
+          native Dawn and shares the exact same <code>WGPUDevice</code> with Skia Graphite Canvas 2D. Write WGSL compute
+          shaders, pre-recorded render bundles, and 2D overlays once — run natively at C speed or target the browser.
+        </p>
+      </div>
+
+      <div class="pf-chart-grid">
+        <div class="pf-box">
+          <Chart
+            items={animometer}
+            caption="WebGPU Animometer · 20k triangles (render bundles)"
+            badge="+0.1% of C+Dawn"
+            axis="6.17 ms"
+            lower
+            how="Direct Dawn C++ ABI encoding vs Chrome WebGPU on the same GPU. Lower is better."
+          />
+        </div>
+        <div class="pf-box">
+          <Chart
+            items={skiaCanvas}
+            caption="Canvas 2D · Skia Graphite (shared WGPUDevice)"
+            badge="+4.4% of C++ Skia"
+            axis="1.044×"
+            lower
+            how="Relative frame time against hand-written C++ Skia Graphite sharing the same Dawn device."
+          />
+        </div>
+      </div>
+
+      <div class="pf-split">
+        <div class="pf-code-panel">
+          <div class="pf-code-bar">
+            <span>render_bundle.ts</span>
+            <span>ferrits:webgpu · W3C WebGPU spec</span>
+          </div>
+          <Code
+            code={webgpuRenderCode}
+            lang="ts"
+            themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+            defaultColor={false}
+          />
+        </div>
+        <div class="pf-spec-stack">
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">SHARED GPU CONTEXT</span>
+            <h3>Zero-copy 2D + 3D + Video composition</h3>
+            <p>
+              Skia Graphite Canvas 2D renders onto the same Dawn <code>WGPUDevice</code> as your WGSL pipelines and
+              WebCodecs <code>VideoFrame</code> textures — eliminating CPU readback stalls when mixing HUDs, vector
+              paths, and 3D scenes.
+            </p>
+          </div>
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">FULL SPEC COVERAGE</span>
+            <h3>Compute, Indirect Dispatch &amp; Validation Scopes</h3>
+            <p>
+              Supports <code>GPURenderBundle</code>, <code>dispatchWorkgroupsIndirect</code>, occlusion and timestamp
+              <code>GPUQuerySet</code>, error scopes (<code>GPUValidationError</code>), detached-buffer checks, and
+              deterministic Perceus cleanup on <code>destroy()</code>.
+            </p>
+          </div>
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">PORTABLE SURFACE</span>
+            <h3>Same TypeScript natively and on the Web</h3>
+            <p>
+              Standard WebGPU globals (<code>GPUBufferUsage</code>, <code>GPUTextureUsage</code>,
+              <code>GPUMapMode</code>) and <code>ferrits:webgpu</code> share one API surface so shaders and engines
+              move seamlessly between desktop executables and browsers.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 02 // WEB AUDIO & WEBCODECS -->
+  <section class="pf-sec pf-band" id="audio-media">
+    <div class="wrap-wide">
+      <div class="pf-sec-head">
+        <div>
+          <p class="pf-coord">02 // WEB AUDIO &amp; WEBCODECS</p>
+          <h2>Chrome-parity audio DSP and hardware-grade video codecs.</h2>
+        </div>
+        <p>
+          Node.js has neither Web Audio nor WebCodecs, so <code>ferrits</code> holds both to Chrome Stable itself. Every
+          fixture in <code>tests/audio/</code> and <code>tests/media/</code> runs natively under <code>--rc-check</code>
+          and in headless Chrome, comparing rendered samples and encoded chunks line by line.
+        </p>
+      </div>
+
+      <div class="pf-two-grid">
+        <div class="pf-spec-card">
+          <div class="pf-card-head">
+            <span class="pf-cell-k">ENGINE 01 // WEB AUDIO</span>
+            <span class="pf-pill">≤ 1e-6 vs Chrome</span>
+          </div>
+          <h3>Chromium-matched Audio Node Graph</h3>
+          <p>
+            Ports Chrome's SSE 4-lane <code>AudioParam</code> automation timelines, subnormal flush-to-zero render
+            quanta, fdlibm exponential ramps, and band-limited PFFFT periodic waves.
+          </p>
+          <div class="pf-kv-grid">
+            <div><strong>Exact match</strong><span>BiquadFilterNode, IIRFilterNode, events &amp; exceptions</span></div>
+            <div><strong>1e-7 – 1e-6</strong><span>Oscillators, Delay, Compressor, WaveShaper, Panner &amp; HRTF</span></div>
+            <div><strong>decodeAudioData</strong><span>WAV, FLAC (dr_flac), MP3 (dr_mp3), Vorbis, Chromium libopus</span></div>
+            <div><strong>Worklets</strong><span>AudioWorkletProcessor, MessagePort &amp; OfflineAudioContext</span></div>
+          </div>
+        </div>
+
+        <div class="pf-spec-card">
+          <div class="pf-card-head">
+            <span class="pf-cell-k">ENGINE 02 // WEBCODECS &amp; MEDIA</span>
+            <span class="pf-pill">Bit-exact decoders</span>
+          </div>
+          <h3>VP9, AV1, H.264, Opus &amp; SIMD Pixel Pipelines</h3>
+          <p>
+            Implements Chrome's <code>DecoderTemplate</code> task queues, WebIDL dictionary validation, and color-space
+            tone mapping over the exact codec libraries Chrome ships.
+          </p>
+          <div class="pf-kv-grid">
+            <div><strong>VP8 / VP9</strong><span>libvpx decode &amp; real-time tiled encode (8-bit &amp; 10-bit profiles)</span></div>
+            <div><strong>AV1</strong><span>dav1d multi-threaded decode &amp; libaom tiled encode</span></div>
+            <div><strong>H.264 (AVC)</strong><span>Hardware VA-API decode &amp; OpenH264 real-time encode</span></div>
+            <div><strong>Audio &amp; YUV</strong><span>Chromium-pinned libopus + libyuv AVX2/NEON/SVE conversion</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="pf-code-panel" style="margin-top: 1.5rem;">
+        <div class="pf-code-bar">
+          <span>dsp_and_codecs.ts</span>
+          <span>OfflineAudioContext · BiquadFilterNode · VideoEncoder · VideoFrame</span>
+        </div>
+        <Code
+          code={audioCodecsCode}
+          lang="ts"
+          themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+          defaultColor={false}
+        />
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 // WEB HARDWARE -->
+  <section class="pf-sec" id="hardware">
+    <div class="wrap-wide">
+      <div class="pf-sec-head">
+        <div>
+          <p class="pf-coord">03 // WEB HARDWARE (NATIVE)</p>
+          <h2>Talk to real hardware with standard W3C APIs — no browser required.</h2>
+        </div>
+        <p>
+          WebSerial, WebMIDI, WebHID, WebUSB, and Web Bluetooth compile directly against native OS drivers. Build CLI
+          flashers, MIDI sequencers, robotic controllers, and BLE telemetry daemons as tiny native executables with the
+          exact <code>navigator.*</code> APIs you already know.
+        </p>
+      </div>
+
+      <div class="pf-hw-grid">
+        {
+          HARDWARE_APIS.map((hw) => (
+            <div class="pf-hw-cell">
+              <span class="pf-cell-k">{hw.coord} // {hw.backend}</span>
+              <h3>{hw.name}</h3>
+              <code class="pf-hw-entry">{hw.entry}</code>
+              <p>{hw.detail}</p>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="pf-code-panel" style="margin-top: 1.5rem;">
+        <div class="pf-code-bar">
+          <span>hardware_bridge.ts</span>
+          <span>ferrits:hardware · navigator.serial / midi / hid / usb / bluetooth</span>
+        </div>
+        <Code
+          code={hardwareCode}
+          lang="ts"
+          themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+          defaultColor={false}
+        />
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 // GAME DEV & PHYSICS KIT -->
+  <section class="pf-sec pf-band" id="gamedev">
+    <div class="wrap-wide">
+      <div class="pf-sec-head">
+        <div>
+          <p class="pf-coord">04 // GAME DEV &amp; PHYSICS KIT</p>
+          <h2>C physics &amp; graphics libraries inlined directly across FatLTO.</h2>
+        </div>
+        <p>
+          Every native package pairs vendored C sources, a declarative <code>[[native]]</code> manifest in
+          <code>ferrits.toml</code>, compile-time <code>abi-headers</code> verification, and a typed TypeScript surface
+          that compiles into one LLVM unit with deterministic Perceus RC ownership — zero FFI trampolines and zero GC
+          pauses.
+        </p>
+      </div>
+
+      <div class="pf-chart-grid">
+        <div class="pf-box">
+          <Chart
+            items={box2dBench}
+            caption="@ferrits/box2d · 2D rigid-body benchmark"
+            badge="7.1% faster than C"
+            axis="15.12 ms"
+            lower
+            how="Unboxed i53 handles + Float32Array out-slices + whole-program FatLTO vs separately compiled Direct C."
+          />
+        </div>
+        <div class="pf-box">
+          <Chart
+            items={box3dBench}
+            caption="@ferrits/box3d · 3D rigid-body benchmark"
+            badge="2.0% faster than C"
+            axis="8.07 ms"
+            lower
+            how="Zero-allocation getTransformInto / getPositionInto + FatLTO inlining across the C shim boundary."
+          />
+        </div>
+      </div>
+
+      <div class="pf-pkg-grid">
+        {
+          PACKAGES.map((pkg) => (
+            <div class="pf-pkg-cell">
+              <div class="pf-pkg-top">
+                <strong>{pkg.name}</strong>
+                <span>{pkg.targets}</span>
+              </div>
+              <div class="pf-pkg-up">{pkg.upstream} · ABI: <code>{pkg.abi}</code></div>
+              <p>{pkg.desc}</p>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="pf-split" style="margin-top: 1.5rem;">
+        <div class="pf-code-panel">
+          <div class="pf-code-bar">
+            <span>packages/box3d/ferrits.toml</span>
+            <span>Declarative native manifest · FatLTO + ABI check</span>
+          </div>
+          <Code
+            code={ferritsTomlCode}
+            lang="toml"
+            themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+            defaultColor={false}
+          />
+        </div>
+        <div class="pf-spec-stack">
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">WHY IT BEATS SEPARATE C</span>
+            <h3>Cross-language LLVM FatLTO inlining</h3>
+            <p>
+              Under <code>--release</code>, your TypeScript IR and the package's C bitcode merge into a single LLVM LTO
+              module. Thin wrappers vanish completely, letting LLVM optimize across game loops and physics steps as one
+              function.
+            </p>
+          </div>
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">ZERO RUNTIME OVERHEAD</span>
+            <h3>Compile-time ABI verification &amp; Perceus RC</h3>
+            <p>
+              <code>abi-headers</code> verifies every <code>ferrits:native</code> signature against the C header at
+              compile time. Generational <code>i53</code> handles stay unboxed in registers, and Perceus RC deterministically
+              frees physics worlds without a garbage collector.
+            </p>
+          </div>
+          <div class="pf-spec-cell">
+            <span class="pf-cell-k">INPUT &amp; WINDOWING</span>
+            <h3>SDL3 desktop + W3C Gamepad API</h3>
+            <p>
+              <code>ferrits:window</code> provides native SDL3 window ownership, high-DPI scaling, pointer lock, and
+              Chrome-matched <code>navigator.getGamepads()</code> 4-slot standard controller mappings on desktop and
+              browser targets alike.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05 // ARENA3D: ONE CODEBASE, NATIVE + BROWSER -->
+  <section class="pf-sec" id="arena3d">
+    <div class="wrap-wide">
+      <div class="pf-sec-head">
+        <div>
+          <p class="pf-coord">05 // ARENA3D: ONE CODEBASE, NATIVE + BROWSER</p>
+          <h2>A 60 Hz 3D multiplayer physics arena, compiled to native and WASM.</h2>
+        </div>
+        <p>
+          <code>examples/arena3d/</code> proves the entire stack works together under real multiplayer load: shared
+          TypeScript protocol, simulation, and software rendering code compiled into a native 60 Hz server, a desktop
+          SDL3/OpenGL 3D client, and a <code>wasm32-browser</code> client.
+        </p>
+      </div>
+
+      <div class="pf-arch">
+        <div class="pf-arch-shared">
+          <div class="pf-arch-label">SHARED TYPESCRIPT CORE // COMPILED FOR EVERY TARGET</div>
+          <div class="pf-arch-shared-grid">
+            <div class="pf-arch-item">
+              <strong>sim.ts</strong>
+              <span><code>@ferrits/box3d</code> 24×24m arena, 36 dynamic crates, shockwave knock-offs, zero-alloc <code>getTransformInto</code></span>
+            </div>
+            <div class="pf-arch-item">
+              <strong>protocol.ts</strong>
+              <span>Binary framing (<code>MSG_WELCOME</code>, <code>MSG_INPUT</code>, <code>MSG_SNAPSHOT</code>, 9-byte RTT ping) + <code>@ferrits/lz4</code> frames</span>
+            </div>
+            <div class="pf-arch-item">
+              <strong>minimap.ts</strong>
+              <span>Pure-TS 128×128 top-down &amp; 256×192 isometric renderers + <code>@ferrits/stb_image</code> PNG export &amp; 64×64 resize</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="pf-arch-targets">
+          <div class="pf-arch-target">
+            <span class="pf-cell-k">TARGET 01 // AUTHORITATIVE SERVER</span>
+            <h3><code>server.ts</code> &rarr; Native ELF / Mach-O</h3>
+            <ul>
+              <li>60 Hz authoritative <code>ArenaWorld</code> physics simulation</li>
+              <li><code>WebSocketServer</code> single-frame room publish (<code>wss.publish("arena", pkt)</code>)</li>
+              <li>LZ4-compressed 7-float transform snapshots + scoreboard state</li>
+              <li>Verified zero RC leaks under <code>--release --rc-check</code></li>
+            </ul>
+          </div>
+
+          <div class="pf-arch-target">
+            <span class="pf-cell-k">TARGET 02 // DESKTOP 3D CLIENT</span>
+            <h3><code>client.ts</code> &rarr; SDL3 + OpenGL 3.3</h3>
+            <ul>
+              <li>Interactive <code>@ferrits/raylib</code> 3D renderer + orbit camera</li>
+              <li>Smooth position <code>lerp</code> &amp; shortest-arc quaternion <code>nlerp</code></li>
+              <li>Live RTT &amp; scoreboard HUD + on-demand PNG minimap export (<code>M</code>)</li>
+              <li>Automated <code>--headless</code> multiplayer E2E regression mode</li>
+            </ul>
+          </div>
+
+          <div class="pf-arch-target">
+            <span class="pf-cell-k">TARGET 03 // BROWSER CLIENT</span>
+            <h3><code>browser_client.ts</code> &rarr; <code>wasm32-browser</code></h3>
+            <ul>
+              <li>Same <code>@ferrits/box3d</code>, <code>@ferrits/lz4</code> &amp; <code>@ferrits/stb_image</code> compiled to <code>.wasm</code></li>
+              <li><code>ferrits:dom</code> canvas/WebGL2 viewport + browser <code>WebSocket</code></li>
+              <li>Runs headlessly in Chrome via <code>ferrits run --target wasm32-browser</code></li>
+              <li>Emits standalone static <code>.wasm</code> + <code>ferrits.js</code> + <code>.html</code></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="pf-code-panel" style="margin-top: 1.5rem;">
+        <div class="pf-code-bar">
+          <span>Build &amp; inspect examples/arena3d/</span>
+          <span>Native ELF/Mach-O + wasm32-browser</span>
+        </div>
+        <Code
+          code={arenaBuildCode}
+          lang="bash"
+          themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+          defaultColor={false}
+        />
+      </div>
+
+      <div class="pf-foot-cta">
+        <div>
+          <strong>Ready to inspect the full surface or raw numbers?</strong>
+          <span>Every package manifest, E2E test, and Chrome-parity fixture lives in the repository.</span>
+        </div>
+        <div class="pf-foot-actions">
+          <a class="pf-btn-primary" href={url('/benchmarks/')}>See all benchmarks &rarr;</a>
+          <a class="pf-btn-ghost" href={url('/compatibility/')}>Verified API ledger</a>
+          <a class="pf-btn-ghost" href={`${REPO}/tree/main/examples/arena3d`}>Arena3D source</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</Base>
+
+<style>
+  .pf-hero {
+    padding: 4.5rem 0 3.25rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .pf-hero-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 1.5rem 3rem;
+    align-items: end;
+  }
+
+  .pf-coord {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 0.75rem;
+  }
+
+  .pf-hero h1 {
+    margin: 0;
+    font-size: clamp(2.1rem, 1.45rem + 2.5vw, 3.4rem);
+    letter-spacing: -0.038em;
+    line-height: 1.06;
+  }
+
+  .pf-hero-copy .lede {
+    margin: 0 0 1.35rem;
+    font-size: 1.02rem;
+    line-height: 1.62;
+    color: var(--ink-2);
+  }
+
+  .pf-jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+
+  .pf-jump a {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 650;
+    color: var(--ink-2);
+    background: var(--raised);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    padding: 0.36rem 0.7rem;
+    transition: border-color 0.14s var(--ease), color 0.14s var(--ease), background 0.14s var(--ease);
+  }
+
+  .pf-jump a:hover {
+    text-decoration: none;
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-tint);
+  }
+
+  /* Sections */
+  .pf-sec {
+    padding: 4.5rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .pf-band {
+    background: var(--surface);
+  }
+
+  .pf-sec-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    gap: 1rem 3rem;
+    align-items: end;
+    margin-bottom: 2rem;
+  }
+
+  .pf-sec-head h2 {
+    margin: 0;
+    font-size: clamp(1.6rem, 1.2rem + 1.5vw, 2.3rem);
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+  }
+
+  .pf-sec-head p:last-child {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: 0.96rem;
+    line-height: 1.6;
+  }
+
+  /* Charts in Precision Foundry shared hairline frames */
+  .pf-chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+    margin-bottom: 1.5rem;
+  }
+
+  .pf-box {
+    background: var(--raised);
+    padding: 1.45rem 1.55rem;
+  }
+
+  /* Code + Spec Split */
+  .pf-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .pf-code-panel {
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--sunken);
+    min-width: 0;
+  }
+
+  .pf-split .pf-code-panel {
+    border: 0;
+    border-radius: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pf-code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.6rem 1rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .pf-code-bar span:first-child {
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .pf-code-bar span:last-child {
+    color: var(--ink-3);
+  }
+
+  .pf-code-panel :global(pre) {
+    border: 0;
+    border-radius: 0;
+    margin: 0;
+    padding: 1.05rem 1.2rem;
+    font-size: 0.8rem;
+    line-height: 1.56;
+    background: transparent !important;
+  }
+
+  .pf-spec-stack {
+    display: grid;
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+  }
+
+  .pf-spec-cell {
+    background: var(--raised);
+    padding: 1.25rem 1.35rem;
+  }
+
+  .pf-cell-k {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--steel, var(--v-no-module));
+    margin-bottom: 0.4rem;
+  }
+
+  .pf-spec-cell h3,
+  .pf-spec-card h3,
+  .pf-hw-cell h3,
+  .pf-arch-target h3 {
+    margin: 0 0 0.45rem;
+    font-size: 1.04rem;
+    color: var(--ink);
+  }
+
+  .pf-spec-cell p,
+  .pf-spec-card p,
+  .pf-hw-cell p,
+  .pf-pkg-cell p {
+    margin: 0;
+    font-size: 0.88rem;
+    line-height: 1.56;
+    color: var(--ink-2);
+  }
+
+  /* Two-column Audio & Codecs Cards */
+  .pf-two-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .pf-spec-card {
+    background: var(--raised);
+    padding: 1.45rem 1.55rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .pf-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .pf-card-head .pf-cell-k {
+    margin: 0;
+  }
+
+  .pf-pill {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 700;
+    color: var(--v-built);
+    background: var(--v-built-bg);
+    border: 1px solid color-mix(in srgb, var(--v-built) 30%, transparent);
+    border-radius: 2px;
+    padding: 0.16rem 0.5rem;
+  }
+
+  .pf-kv-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: auto;
+  }
+
+  .pf-kv-grid > div {
+    background: var(--surface);
+    padding: 0.7rem 0.8rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .pf-kv-grid strong {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--ink);
+  }
+
+  .pf-kv-grid span {
+    font-size: 0.79rem;
+    line-height: 1.42;
+    color: var(--ink-2);
+  }
+
+  /* 5-cell Web Hardware Grid */
+  .pf-hw-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .pf-hw-cell {
+    background: var(--raised);
+    padding: 1.25rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .pf-hw-entry {
+    align-self: flex-start;
+    font-size: 0.72rem;
+    border-radius: 2px;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+
+  /* 6-Package Catalog Grid */
+  .pf-pkg-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .pf-pkg-cell {
+    background: var(--raised);
+    padding: 1.3rem 1.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .pf-pkg-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+
+  .pf-pkg-top strong {
+    font-family: var(--font-mono);
+    font-size: 0.92rem;
+    color: var(--ink);
+  }
+
+  .pf-pkg-top span {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--v-built);
+  }
+
+  .pf-pkg-up {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    color: var(--ink-3);
+    padding-bottom: 0.45rem;
+    border-bottom: 1px solid var(--line);
+  }
+
+  /* Arena3D Architecture Blueprint */
+  .pf-arch {
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--line-strong);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .pf-arch-shared {
+    background: var(--surface);
+  }
+
+  .pf-arch-label {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--accent);
+    padding: 0.65rem 1.25rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--sunken);
+  }
+
+  .pf-arch-shared-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+  }
+
+  .pf-arch-item {
+    background: var(--raised);
+    padding: 1.05rem 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .pf-arch-item strong {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    color: var(--ink);
+  }
+
+  .pf-arch-item span {
+    font-size: 0.84rem;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+
+  .pf-arch-targets {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+  }
+
+  .pf-arch-target {
+    background: var(--raised);
+    padding: 1.35rem 1.35rem;
+  }
+
+  .pf-arch-target ul {
+    margin: 0.7rem 0 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .pf-arch-target li {
+    position: relative;
+    padding-left: 0.95rem;
+    margin: 0;
+    font-size: 0.85rem;
+    line-height: 1.48;
+    color: var(--ink-2);
+  }
+
+  .pf-arch-target li::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0.52em;
+    width: 5px;
+    height: 5px;
+    background: var(--accent);
+    border-radius: 1px;
+  }
+
+  /* Bottom CTA Bar */
+  .pf-foot-cta {
+    margin-top: 2rem;
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    background: var(--surface);
+    padding: 1.35rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 1rem 2rem;
+  }
+
+  .pf-foot-cta > div:first-child {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .pf-foot-cta strong {
+    font-size: 1.02rem;
+    color: var(--ink);
+  }
+
+  .pf-foot-cta span {
+    font-size: 0.86rem;
+    color: var(--ink-2);
+  }
+
+  .pf-foot-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  .pf-btn-primary,
+  .pf-btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 0.58rem 0.95rem;
+    border-radius: 3px;
+    border: 1px solid transparent;
+    transition: background 0.14s var(--ease), border-color 0.14s var(--ease);
+  }
+
+  .pf-btn-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .pf-btn-primary:hover {
+    text-decoration: none;
+    background: var(--accent-hi);
+  }
+
+  .pf-btn-ghost {
+    background: var(--raised);
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  .pf-btn-ghost:hover {
+    text-decoration: none;
+    border-color: var(--accent);
+  }
+
+  @media (max-width: 1180px) {
+    .pf-hw-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .pf-pkg-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 960px) {
+    .pf-hero-grid,
+    .pf-sec-head,
+    .pf-chart-grid,
+    .pf-split,
+    .pf-two-grid,
+    .pf-arch-shared-grid,
+    .pf-arch-targets {
+      grid-template-columns: 1fr;
+    }
+    .pf-spec-stack {
+      grid-template-rows: auto;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .pf-hw-grid,
+    .pf-pkg-grid,
+    .pf-kv-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

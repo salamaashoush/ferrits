@@ -4,13 +4,13 @@
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 W=${TSC_TS_WORK:-$HOME/.cache/tsc-ts-perf}; mkdir -p "$W"
-REPO=${TSLLVM_REPO:-$HOME/Workspace/tsllvm}
+REPO=${FERRITS_REPO:-$HOME/Workspace/ferrits}
 SRC=${TSC_TS_SRC:-$HOME/Workspace/vendor/tsc-ts/packages/tsc-ts}
 SCRIPTC=${TSC_SCRIPTC:-$W/tsc-scriptc}
 export TSC_TS_LIB_DIR=${TSC_TS_LIB_DIR:-$HOME/Workspace/vendor/typescript-go/internal/bundled/libs}
-cd "$REPO" && CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_TARGET_DIR=target/prof cargo build --release -p tsllvm
+cd "$REPO" && CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_TARGET_DIR=target/prof cargo build --release -p ferrits
 cd "$SRC"
-TSLLVM_NO_INSTALL=1 "$REPO/target/prof/release/tsllvm" build --release --cflag -g src/main.ts -o "$W/tsc-sym.new" > "$W/sym-build.log" 2>&1 || { tail -20 "$W/sym-build.log"; exit 1; }
+FERRITS_NO_INSTALL=1 "$REPO/target/prof/release/ferrits" build --release --cflag -g src/main.ts -o "$W/tsc-sym.new" > "$W/sym-build.log" 2>&1 || { tail -20 "$W/sym-build.log"; exit 1; }
 mv "$W/tsc-sym.new" "$W/tsc-sym"
 "$D/bench.sh" -p . --noEmit
 perf record -F 4000 -o "$W/perfp.data" "$W/tsc-sym" -p . --noEmit > /dev/null 2>&1

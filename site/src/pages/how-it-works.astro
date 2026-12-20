@@ -1,166 +1,205 @@
 ---
 import Base from '../layouts/Base.astro';
-import Pipeline from '../components/Pipeline.astro';
+import InteractivePipeline from '../components/InteractivePipeline.astro';
 import Chart from '../components/Chart.astro';
 import { DEEP_DIVES } from '../lib/docs';
 
 const shipped = [
-  { label: 'tsllvm', value: 39552, display: '39 KB', us: true },
+  { label: 'ferrits', value: 39552, display: '39 KB', us: true },
   { label: 'bun', value: 80761957, display: '80.8 MB' },
   { label: 'node', value: 224291852, display: '224.3 MB' },
+];
+
+const groups = [
+  { code: 'A', key: 'compiler', title: 'Compiler & Type System', items: DEEP_DIVES.filter((d) => d.area === 'compiler') },
+  { code: 'B', key: 'runtime', title: 'Runtime, Networking & Standard Library', items: DEEP_DIVES.filter((d) => d.area === 'runtime') },
+  { code: 'C', key: 'platform', title: 'Native Packages, WebAssembly, GPU & Tooling', items: DEEP_DIVES.filter((d) => d.area === 'platform') },
 ];
 ---
 
 <Base
   title="How it works"
-  description="The pipeline from a TypeScript file to a native binary: oxc, a two-pass analyser, a mid-level representation with reference counting placed by liveness, then LLVM."
+  description="The four-stage ferrits pipeline: oxc loader, ported tsc checker, closed-world layout inference, Perceus-counted MIR, and direct LLVM code generation."
   wide
   flush
 >
   <section class="page-head">
-    <p class="eyebrow">How it works</p>
+    <p class="eyebrow">01 // Pipeline</p>
     <h1>Source in, an executable out, and nothing in between at run time.</h1>
     <p class="lede">
-      The shape is rustc's: source to a typed analysis, to a mid-level representation, to LLVM IR, to an object. An
-      intermediate representation is not an intermediate machine, and none of it survives to run time.
+      The architecture mirrors <code>rustc</code>: parse once with <code>oxc</code>, check with ported <code>tsc</code>
+      rules, infer static layouts, lower to Perceus-counted MIR, and emit straight to LLVM IR. None of it survives to
+      run time.
     </p>
   </section>
 
-  <div class="pipe-wrap"><Pipeline /></div>
+  <div class="pipe-wrap">
+    <InteractivePipeline />
+  </div>
 
   <div class="band">
     <div class="wrap-wide">
-      <div class="hero-grid" style="align-items:center">
+      <div class="deploy-grid">
         <div>
-          <p class="eyebrow">What ships</p>
+          <p class="eyebrow">02 // Deployment</p>
           <h2>The binary is the whole deployment</h2>
-          <p class="lede" style="font-size:1.02rem">
-            One statically linked executable with the C runtime inside it. There is no engine to install beside it and
-            no runtime for a container image to carry, which is the difference between a 39 KB artifact and a 224 MB
-            one.
+          <p class="lede" style="font-size:1.02rem;margin-top:0.85rem">
+            One statically linked executable with only the modular C sysroot slices your program reaches. No engine to
+            install, no runtime layer for a container image to carry — 39 KB instead of 224 MB.
           </p>
-          <p class="muted" style="font-size:.88rem">
-            <code>console.log("hello")</code> built <code>--release</code>. For the other two the figure is the
-            installed engine, which the program then needs on the machine.
+          <p class="muted" style="font-size:0.86rem;margin-top:0.9rem">
+            <code>console.log("hello")</code> built <code>--release</code>. For Bun and Node the figure is the
+            installed engine the program requires on the machine.
           </p>
         </div>
-        <div class="card reveal" style="padding:1.7rem">
-          <Chart items={shipped} caption="What has to be on the machine" lower />
+        <div class="hcard reveal">
+          <Chart items={shipped} caption="What has to be on the machine" badge="5,600× smaller" lower />
         </div>
       </div>
     </div>
   </div>
 
-  <div class="stage-grid">
-    <article class="stage reveal">
-      <div class="idx">01</div>
-      <h3>One program, one module</h3>
+  <section class="stages-wrap">
+    <div class="section-head">
+      <p class="eyebrow">03 // Four stages</p>
+      <h2>One owner for every question</h2>
       <p>
-        A program is as many files as its imports reach, and all of them become one module. The escape analysis, the
-        representation fixpoint and the devirtualisation each need every call site in front of them, so a second file
-        is more statements rather than another object to link.
+        Each stage owns a single boundary — file loading, <code>tsc</code> typing, closed-world memory layout, and
+        LLVM machine code emission — with zero duplicate rule implementations.
       </p>
-      <p class="kicker">A <code>.wasm</code> file becomes LLVM functions beside the TypeScript.</p>
-    </article>
-    <article class="stage reveal">
-      <div class="idx">02</div>
-      <h3>The analysis decides the layout</h3>
-      <p>
-        Every <code>number</code> becomes an <code>i64</code> or a double. Every class and object shape becomes fixed
-        offsets, interned once. Every value that does not escape its frame becomes stack space rather than an
-        allocation.
-      </p>
-      <p class="kicker">Bounds checks a loop makes redundant are never emitted, so it vectorises.</p>
-    </article>
-    <article class="stage reveal">
-      <div class="idx">03</div>
-      <h3>Counting placed by liveness</h3>
-      <p>
-        A retain where a value is stored and a release at its last read, in the shape Koka and Lean use, with borrowing
-        wherever the container or the caller already holds the reference. There is no collector and no pause.
-      </p>
-      <p class="kicker">A throw releases what the frames it unwinds were holding.</p>
-    </article>
-    <article class="stage reveal">
-      <div class="idx">04</div>
-      <h3>A C runtime, and one table</h3>
-      <p>
-        Strings, arrays, an event loop, a threadpool, sockets, HTTP/1.1 and HTTP/2, TLS, sqlite, postgres and ICU.
-        Every method, static and module is one declaration carrying its signature and how it compiles.
-      </p>
-      <p class="kicker">The checker and the code generator read that one declaration, so they cannot disagree.</p>
-    </article>
-  </div>
+    </div>
+
+    <div class="stage-grid">
+      <article class="stage reveal">
+        <div class="stage-top">
+          <span class="idx">01</span>
+          <span class="stage-tag">oxc + crates/checker</span>
+        </div>
+        <h3>Load &amp; Check: full <code>tsc</code> rules</h3>
+        <p>
+          Every file your entry point imports is parsed once with <code>oxc</code> into one unified graph and checked by
+          <code>crates/checker</code> — porting <code>tsc</code>'s inference, narrowing, relations, call resolution, and
+          declaration merging directly inside the compiler.
+        </p>
+        <p class="kicker">A <code>.wasm</code> import lowers into LLVM functions right beside your TypeScript.</p>
+      </article>
+      <article class="stage reveal">
+        <div class="stage-top">
+          <span class="idx">02</span>
+          <span class="stage-tag">closed-world infer</span>
+        </div>
+        <h3>Infer: closed-world static layouts</h3>
+        <p>
+          Every <code>number</code> resolves via fixpoint to <code>i64</code> or <code>f64</code>. Every class and object
+          shape gets fixed struct offsets interned once per program. Values that do not escape their frame stay on the
+          stack.
+        </p>
+        <p class="kicker">Bounds checks proven redundant by loop shape are omitted so LLVM vectorises.</p>
+      </article>
+      <article class="stage reveal">
+        <div class="stage-top">
+          <span class="idx">03</span>
+          <span class="stage-tag">Perceus MIR</span>
+        </div>
+        <h3>MIR: Perceus counting by liveness</h3>
+        <p>
+          A retain only where ownership transfers and a release at the exact last read, with borrowing wherever a caller
+          or container already anchors the value. Zero tracing collector, zero stop-the-world pauses.
+        </p>
+        <p class="kicker">Table-driven unwinding frees every live frame slot when an exception throws.</p>
+      </article>
+      <article class="stage reveal">
+        <div class="stage-top">
+          <span class="idx">04</span>
+          <span class="stage-tag">LLVM O3 + FatLTO</span>
+        </div>
+        <h3>LLVM, modular sysroot &amp; native packages</h3>
+        <p>
+          Direct <code>LLVMBuilderRef</code> emission with O3 + FatLTO, linked against a TypeScript-first standard
+          library (<code>lib/</code>), a minimal Tier-1 C core, and any declarative <code>ferrits.toml</code> C/C++
+          packages you import.
+        </p>
+        <p class="kicker">One API table drives both typing and lowering, verified by <code>just abi</code>.</p>
+      </article>
+    </div>
+  </section>
 
   <div class="band">
     <div class="wrap-wide">
       <div class="section-head">
-        <p class="eyebrow">What is built</p>
-        <h2>Twenty-seven areas, each with its own design decided and measured</h2>
+        <p class="eyebrow">04 // Subsystems</p>
+        <h2>{DEEP_DIVES.length} engineered subsystems, each measured</h2>
         <p>
-          A compiler is not one idea. Each of these is a part of the machine with its own trade-offs settled, from how
-          a throw finds its landing pad to how a SELECT gets its row laid out while compiling.
+          A native compiler is not a single trick. Every subsystem below has its own design document under
+          <code>docs/design/</code>, carrying its architectural decisions, measurements, and invariants.
         </p>
       </div>
-      <ul class="areas">
-        {
-          DEEP_DIVES.map((d) => (
-            <li>
-              <h3>{d.title}</h3>
-              <p>{d.blurb}</p>
-            </li>
-          ))
-        }
-      </ul>
+      {
+        groups.map((g) => (
+          <div class="area-group">
+            <div class="area-bar">
+              <h3 class="area-heading">
+                <span class="area-code">{g.code}</span>
+                {g.title}
+              </h3>
+              <span class="area-count">{g.items.length} docs</span>
+            </div>
+            <ul class="areas">
+              {g.items.map((d, idx) => (
+                <li>
+                  <div class="area-head">
+                    <span class="area-idx">{String(idx + 1).padStart(2, '0')}</span>
+                    <h4>{d.title}</h4>
+                  </div>
+                  <p>{d.blurb}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
     </div>
   </div>
 
   <style>
-    /* The page is flush so the bands can run edge to edge; each section
-       centres itself at the same width the bands' contents do. */
-    .self-wrap {
-      width: min(100% - 2.5rem, var(--max-wide));
-      margin-inline: auto;
-    }
     .page-head,
     .pipe-wrap,
-    .stage-grid {
+    .stages-wrap {
       width: min(100% - 2.5rem, var(--max-wide));
       margin-inline: auto;
     }
     .page-head {
-      padding-block: 1rem 2.5rem;
+      padding-block: 2.25rem 2rem;
     }
-    .areas {
+    .deploy-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
-      gap: 1.6rem 2.25rem;
-      list-style: none;
-      padding: 0;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+      gap: clamp(1.75rem, 4vw, 3.25rem);
+      align-items: center;
+    }
+    @media (max-width: 900px) {
+      .deploy-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .deploy-grid h2 {
       margin: 0;
     }
-    .areas li {
-      margin: 0;
-      border-top: 1px solid var(--line-strong);
-      padding-top: 0.85rem;
+    .hcard {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      background: var(--raised);
+      padding: 1.5rem 1.6rem;
+      box-shadow: none;
     }
-    .areas h3 {
-      margin: 0 0 0.3rem;
-      font-size: 0.95rem;
-      letter-spacing: -0.015em;
-    }
-    .areas p {
-      margin: 0;
-      font-size: 0.84rem;
-      color: var(--ink-3);
-      line-height: 1.55;
-    }
-    /* Two by two, so the fourth stage is not an orphan on a row of its own. */
     .stage-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 1.1rem;
-      margin-block: 1rem 0;
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      overflow: hidden;
     }
     @media (max-width: 860px) {
       .stage-grid {
@@ -169,41 +208,131 @@ const shipped = [
     }
     .stage {
       position: relative;
-      border: 1px solid var(--line);
-      border-radius: var(--r-lg);
       background: var(--raised);
-      padding: 1.6rem 1.75rem 1.5rem;
+      padding: 1.65rem 1.75rem 1.55rem;
       display: flex;
       flex-direction: column;
+    }
+    .stage-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
     }
     .stage .idx {
       font-family: var(--font-mono);
       font-size: 0.72rem;
       font-weight: 700;
-      letter-spacing: 0.1em;
+      letter-spacing: 0.08em;
       color: var(--accent);
       background: var(--accent-tint);
-      border-radius: 999px;
-      width: 2.15rem;
-      height: 2.15rem;
-      display: grid;
-      place-items: center;
-      margin-bottom: 1rem;
+      border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+      border-radius: var(--r-sm, 2px);
+      padding: 0.22rem 0.55rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .stage-tag {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      color: var(--ink-3);
+      letter-spacing: 0.04em;
     }
     .stage h3 {
       margin: 0 0 0.6rem;
-      font-size: 1.2rem;
+      font-size: 1.15rem;
     }
     .stage p {
       color: var(--ink-2);
-      margin: 0;
-      font-size: 0.95rem;
+      margin: 0 0 1.1rem;
+      font-size: 0.93rem;
+      line-height: 1.6;
     }
     .stage .kicker {
-      margin-top: auto;
+      margin: auto 0 0;
       padding-top: 1rem;
+      border-top: 1px solid var(--line);
       color: var(--ink-3);
-      font-size: 0.85rem;
+      font-size: 0.82rem;
+    }
+    .area-group + .area-group {
+      margin-top: 2.75rem;
+    }
+    .area-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 0.65rem;
+      margin-bottom: 1.1rem;
+      border-bottom: 1px solid var(--line-strong);
+    }
+    .area-heading {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--ink);
+      margin: 0;
+    }
+    .area-code {
+      color: var(--accent);
+      background: var(--accent-tint);
+      border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+      border-radius: var(--r-sm, 2px);
+      padding: 0.08rem 0.4rem;
+      font-size: 0.68rem;
+    }
+    .area-count {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+    .areas {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(17.5rem, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line);
+      border-radius: var(--r, 4px);
+      overflow: hidden;
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+    .areas li {
+      margin: 0;
+      background: var(--raised);
+      padding: 1rem 1.1rem;
+    }
+    .area-head {
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+      margin-bottom: 0.35rem;
+    }
+    .area-idx {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 700;
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+    .areas h4 {
+      margin: 0;
+      font-size: 0.92rem;
+      letter-spacing: -0.012em;
+    }
+    .areas p {
+      margin: 0;
+      font-size: 0.82rem;
+      color: var(--ink-3);
+      line-height: 1.52;
     }
   </style>
 </Base>

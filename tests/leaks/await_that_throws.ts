@@ -1,6 +1,6 @@
 // What a coroutine still holds when an `await` throws.
 //
-//   ./target/release/tsllvm --stats tests/leaks/await_that_throws.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/await_that_throws.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

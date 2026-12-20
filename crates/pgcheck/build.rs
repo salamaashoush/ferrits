@@ -45,9 +45,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed=pgcheck.c");
     println!("cargo:rerun-if-changed=vendor/libpg_query");
-    println!("cargo:rerun-if-env-changed=TSLLVM_CLANG");
+    println!("cargo:rerun-if-env-changed=FERRITS_CLANG");
 
-    let cc = std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into());
+    let cc = std::env::var("FERRITS_CLANG").unwrap_or_else(|_| "clang".into());
     let includes = [
         root.to_path_buf(),
         root.join("src/include"),

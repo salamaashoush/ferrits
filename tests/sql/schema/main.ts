@@ -1,14 +1,14 @@
 // A postgres program with no `CREATE TABLE` in it at all, which is what one
 // normally looks like: the server is older than the source and was made by
-// somebody else. Before `tsllvm.toml` such a program got nothing from the
+// somebody else. Before `ferrits.toml` such a program got nothing from the
 // compile-time checking, the catalogue being built out of the source's own
 // `CREATE TABLE` and there being none.
 //
 //   docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust \
 //     -e POSTGRES_DB=probe -p 55433:5432 postgres:17-alpine
 //   psql postgres://postgres@127.0.0.1:55433/probe -f tests/sql/schema/schema.sql
-//   ./target/release/tsllvm run tests/sql/schema/main.ts
-import { SQL } from "tsllvm:sql";
+//   ./target/release/ferrits run tests/sql/schema/main.ts
+import { SQL } from "ferrits:sql";
 
 const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe");
 

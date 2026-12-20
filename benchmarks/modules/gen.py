@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates one module graph twice: as .ts for tsllvm and as .mjs for node.
+"""Generates one module graph twice: as .ts for ferrits and as .mjs for node.
 
 Same file count, same import edges, same statement count per file. The .mjs
 half is the .ts half with the types removed, so what the two loaders are being

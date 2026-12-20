@@ -60,9 +60,9 @@ measurements that decided them.
 - [design/concurrency.md](design/concurrency.md): async as state machines,
   generators, the loop's ordering rules, cancellation.
 - [design/threads.md](design/threads.md): workers as pthreads, what crosses a
-  port and how, shared memory, and `tsllvm:parallel`.
+  port and how, shared memory, and `ferrits:parallel`.
 - [design/conditional-compilation.md](design/conditional-compilation.md): target facts,
-  application features and source selection through `Tsllvm.build`.
+  application features and source selection through `Ferrits.build`.
 - [design/modules.md](design/modules.md): resolution, declaration files,
   `.json`, cycles, install on a miss, what a module graph costs.
 - [design/io.md](design/io.md): the event loop, files, sockets, the HTTP
@@ -79,25 +79,25 @@ measurements that decided them.
   through declaration merging.
 - [design/sqlite.md](design/sqlite.md): `node:sqlite`, and SQL checked while
   compiling against the program's own schema.
-- [design/postgres.md](design/postgres.md): `tsllvm:sql`, postgres over the
+- [design/postgres.md](design/postgres.md): `ferrits:sql`, postgres over the
   project's own socket, pipelined and checked while compiling.
 - [design/ffi.md](design/ffi.md): `node:ffi`, a foreign call as an LLVM call.
 - [design/napi.md](design/napi.md): Node-API addons linked while compiling.
 - [design/native-packages.md](design/native-packages.md): declarative `[native]`
-  packages in `tsllvm.toml`, `tsllvm:native` bindings, ABI verification, and
+  packages in `ferrits.toml`, `ferrits:native` bindings, ABI verification, and
   FatLTO performance.
 - [design/test-runner.md](design/test-runner.md): `node:test`, `node:assert`
-  and `tsllvm test`.
-- [design/cli.md](design/cli.md): the command line, `tsllvm.toml`, the cache,
+  and `ferrits test`.
+- [design/cli.md](design/cli.md): the command line, `ferrits.toml`, the cache,
   build speed, cross-compilation.
 - [design/intl.md](design/intl.md): `Intl` over ICU4C, sliced per program.
 - [design/temporal.md](design/temporal.md): Temporal as a library behind a
   global, and the time zone database.
-- [design/raylib.md](design/raylib.md): `tsllvm:raylib`, raylib bound whole from its
+- [design/raylib.md](design/raylib.md): `ferrits:raylib`, raylib bound whole from its
   headers.
 - [design/windowing.md](design/windowing.md): shared SDL window ownership,
   event routing and renderer lifetimes.
-- [design/tui.md](design/tui.md): `tsllvm:tui`, a terminal user interface in
+- [design/tui.md](design/tui.md): `ferrits:tui`, a terminal user interface in
   three layers.
 - [design/wasm.md](design/wasm.md): WebAssembly compiled to LLVM, and
   `node:wasi`.

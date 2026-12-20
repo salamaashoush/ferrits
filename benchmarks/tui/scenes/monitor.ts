@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface and node has
+// not-in-conformance: `ferrits:tui` is this compiler's own surface and node has
 // no such module. `golden.sh` is the gate for this file.
 //
 // The system monitor's frame, from the canned machine in
@@ -10,7 +10,7 @@
 // Four clicks are replayed against the areas the first frame left on the `Ui`,
 // which is the whole of what mouse support amounts to above the C: a position,
 // the arithmetic the widget drew with, and an index.
-import { Event, Terminal } from "tsllvm:tui/widgets";
+import { Event, Terminal } from "ferrits:tui/widgets";
 import { click, columnCentre, draw, headerRow, key, Ui }
   from "../../../examples/tui/dashboard.ts";
 import { sample } from "../../../examples/tui/sample.ts";

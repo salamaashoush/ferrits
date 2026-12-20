@@ -3,8 +3,8 @@
 // connected node:dgram UDP + net.BlockList + BroadcastChannel + URLPattern +
 // URL.createObjectURL + WebSocket constants + WebCrypto SHA-256.
 
-import { gpu, GPUBufferUsage, GPUMapMode } from "tsllvm:webgpu";
-import { OffscreenCanvas, Path2D } from "tsllvm:canvas";
+import { gpu, GPUBufferUsage, GPUMapMode } from "ferrits:webgpu";
+import { OffscreenCanvas, Path2D } from "ferrits:canvas";
 import * as dgram from "node:dgram";
 import * as net from "node:net";
 

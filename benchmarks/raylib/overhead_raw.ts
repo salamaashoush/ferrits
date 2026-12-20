@@ -1,14 +1,14 @@
 // The same frame as `overhead_shaped.ts`, written against raylib's own names
 // and raylib's own loop, which is what the shaped layer is measured against.
 //
-//     tsllvm build --release benchmarks/raylib/overhead_raw.ts
+//     ferrits build --release benchmarks/raylib/overhead_raw.ts
 //     ./overhead_raw               every kind of draw
 //     ./overhead_raw tex           one kind: tex, circle, rect or text
 //     ./overhead_raw empty         the loop alone
 
-import { initWindow, closeWindow, windowShouldClose, beginDrawing, endDrawing, clearBackground, pumpLoop, genImageChecked, loadTextureFromImage, drawTextureV, drawCircleV, drawRectangleRec, getFontDefault, drawTextEx } from "@tsllvm/raylib/raylib";
-import { Vector2, Rectangle } from "@tsllvm/math/linear";
-import { Color, RAYWHITE, RED, BLACK, WHITE } from "@tsllvm/math/colors";
+import { initWindow, closeWindow, windowShouldClose, beginDrawing, endDrawing, clearBackground, pumpLoop, genImageChecked, loadTextureFromImage, drawTextureV, drawCircleV, drawRectangleRec, getFontDefault, drawTextEx } from "@ferrits/raylib/raylib";
+import { Vector2, Rectangle } from "@ferrits/math/linear";
+import { Color, RAYWHITE, RED, BLACK, WHITE } from "@ferrits/math/colors";
 
 const kind = process.argv[2] ?? "all";
 const frames = kind === "empty" ? 2000 : 100;

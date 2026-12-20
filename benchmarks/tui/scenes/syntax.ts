@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The tokeniser, and the runs it paints. What this pins is the classification
 // -- which is a thing you can look at and still not check, because a keyword
@@ -14,8 +14,8 @@
 import {
   Color, Constraint, Highlighter, Json, Layout, Markdown, Rect, Rust, Style,
   Surface, Terminal, Tokens, TypeScript, defaultTheme, languageOf, paint, scan,
-} from "tsllvm:tui/widgets";
-import type { Language } from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
+import type { Language } from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const out = process.stdout;
@@ -55,7 +55,7 @@ out.write(`by name: ${languageOf("a.ts")?.name} ${languageOf("a.rs")?.name} ${la
 // every wide glyph on the line off by one.
 const CODE = [
   "// a header comment",
-  "import { Rope } from \"tsllvm:tui/widgets\";",
+  "import { Rope } from \"ferrits:tui/widgets\";",
   "",
   "export class Editor {",
   "  #buffer: TextBuffer;",

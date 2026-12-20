@@ -3,7 +3,7 @@
 // A suite is a node with children and a test is a node with a body, so one
 // walk runs both and the hooks belong to whichever node declared them. That is
 // the whole data structure, and it is why this surface is TypeScript rather
-// than a line of `crates/tsllvm/src/api/` per method: a tree of closures compiled with the
+// than a line of `crates/ferrits/src/api/` per method: a tree of closures compiled with the
 // program that wrote them is monomorphic classes over reference counting, with
 // no call boundary in the middle of an assertion.
 

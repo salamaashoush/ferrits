@@ -1,4 +1,4 @@
-# Working on tsllvm
+# Working on ferrits
 
 `AGENTS.md` is what the compiler is and how its pieces fit. This file is how
 work on it is done: the rules a session follows, the measurement traps that
@@ -155,7 +155,7 @@ commit needs (`--release` programs), `just <group>` runs one group and
   `tail`'s exit status, not the gate's. Never edit source while a gate's cargo
   build could see half-made edits; while one runs, iterate with
   `CARGO_TARGET_DIR=<elsewhere> cargo build --release`, since the gate always
-  runs `target/release/tsllvm`.
+  runs `target/release/ferrits`.
 - **Never `pkill -f "just ready"` or `pgrep -f` with a pattern that matches
   your own command line.** Other worktrees run gates too. Kill the pid you
   recorded.
@@ -178,9 +178,9 @@ commit needs (`--release` programs), `just <group>` runs one group and
   directory behind, and the next run fails on `EEXIST`; remove the debris
   before reading the failure.
 - Environment groups skip rather than fail without their inputs: `canvas` and
-  `webgpu` need `TSLLVM_DAWN_LIBRARY` and `TSLLVM_SKIA_LIBRARY`
+  `webgpu` need `FERRITS_DAWN_LIBRARY` and `FERRITS_SKIA_LIBRARY`
   (`docs/design/canvas.md` has the shim's build line), the threaded wasm
-  checks need `TSLLVM_WASMTIME_THREADS` naming a wasmtime between 37 and 44,
+  checks need `FERRITS_WASMTIME_THREADS` naming a wasmtime between 37 and 44,
   and `media/decode_h264` needs a working hardware decoder.
 
 ## Build and measurement traps
@@ -188,8 +188,8 @@ commit needs (`--release` programs), `just <group>` runs one group and
 - **`runtime/*.c` and `lib/**/*.ts` are packed into the compiler binary.**
   After editing either, `cargo build --release` before anything else, or you
   measure the old C or compile the stale TypeScript unpacked under
-  `~/.cache/tsllvm/runtime/<hash>/lib/`, with errors naming that path.
-- **Measure at `--release`.** A plain `tsllvm build` is `-O1`; every recorded
+  `~/.cache/ferrits/runtime/<hash>/lib/`, with errors naming that path.
+- **Measure at `--release`.** A plain `ferrits build` is `-O1`; every recorded
   number is `-O3`. An `-O1` build read against a recorded number looks like a
   lost vectorisation and a 2x regression.
 - **Cycles and instructions, not wall clock**: `perf stat -e
@@ -215,15 +215,15 @@ commit needs (`--release` programs), `just <group>` runs one group and
   `!invariant.load` on a slot that holds null until its one store is UB, and
   LICM cannot see `invariant.start` on a constant address. Hoist in the MIR
   (`rc::hoist_stable_loads`).
-- **A `tsllvm.toml` in any parent of the entry applies.** A stray
+- **A `ferrits.toml` in any parent of the entry applies.** A stray
   `cflags = ["-g"]` once made every measured binary ten times larger.
 - **ETXTBSY**: a child forked by any thread inherits every open descriptor
   until it execs, so write a binary to a staging path and `rename` it in.
 - **A vendored unit's defines go in two builds**: `src/main.rs` and
   `runtime/tests/run.sh`. Without them the linker blames
   `libtsruntime.a: file format not recognized` rather than the missing symbol.
-- **The cache is bounded** (`crates/tsllvm/src/cache.rs`: archives 8 GB,
-  runtime trees 32). `tsllvm clean` is the answer to a full disk, and any new
+- **The cache is bounded** (`crates/ferrits/src/cache.rs`: archives 8 GB,
+  runtime trees 32). `ferrits clean` is the answer to a full disk, and any new
   cache directory needs a size or count bound, not only an age.
 - **Editing through a heredoc**: a `\` at a line end inside a
   `python3 - <<'EOF'` string is Python's own continuation and never reaches
@@ -250,7 +250,7 @@ under `~/Workspace` on the Linux machine; clone the same commits on another.
 
 | Program | Where | Commit | Measured by |
 |---|---|---|---|
-| upm | `vendor/upm` (github.com/unjs/upm) | `5efd6ba` (v1.4.0) | `tsllvm check src/upm.ts`, distinct `file:line` errors; then a run against node |
+| upm | `vendor/upm` (github.com/unjs/upm) | `5efd6ba` (v1.4.0) | `ferrits check src/upm.ts`, distinct `file:line` errors; then a run against node |
 | Effect | `vendor/effect` | `effect@4.0.5` (`7f524e25c`) | `just refusals tests/corpus/effect/*.ts` |
 | Hono | `vendor/hono`, entry `vendor/hono-app/hello.ts` beside a `tsconfig.json` of `strict` alone, Hono's own setting | `e2740d5` | `just refusals` |
 | clap-ts | `clap-ts` (github.com/salamaashoush/clap-ts) | `3a779ed` | `examples/todo.ts`, output against bun |
@@ -260,13 +260,13 @@ under `~/Workspace` on the Linux machine; clone the same commits on another.
 | typescript-go | `vendor/typescript-go` | `89d5d5b2` | the rules `crates/checker` ports; its `internal/bundled/libs` feeds tsc-ts |
 
 `just refusals <entry>...` counts what the compiler says first;
-`cargo gate refusals --through` (or `TSLLVM_NO_CHECKPOINT=1`) reads past a
-declaration refusal into the bodies. The census sets `TSLLVM_NO_INSTALL`,
-because a plain `tsllvm check` on a tree with an unresolved bare import runs
+`cargo gate refusals --through` (or `FERRITS_NO_CHECKPOINT=1`) reads past a
+declaration refusal into the bodies. The census sets `FERRITS_NO_INSTALL`,
+because a plain `ferrits check` on a tree with an unresolved bare import runs
 that tree's package manager and edits its lockfile. For upm:
 
-    cd ~/Workspace/vendor/upm && TSLLVM_NO_CHECKPOINT=1 TSLLVM_MAX_ERRORS=100000 TSLLVM_NO_INSTALL=1 \
-      <tsllvm> check src/upm.ts 2>&1 | grep -E '^[^ ].*: error:' \
+    cd ~/Workspace/vendor/upm && FERRITS_NO_CHECKPOINT=1 FERRITS_MAX_ERRORS=100000 FERRITS_NO_INSTALL=1 \
+      <ferrits> check src/upm.ts 2>&1 | grep -E '^[^ ].*: error:' \
       | sed -E 's/^([^:]+:[0-9]+):[0-9]+:/\1:/' | sort -u > upm-<tag>.txt
 
 Compare two tags with `comm`. A scratch copy of upm (its sources plus a
@@ -289,13 +289,13 @@ The Linux workstation is Arch (Omarchy, Hyprland, 4K). What it carries that a
 gate or a measurement reaches for:
 
 - **Chrome oracle**: `just chrome` fetches Chrome for Testing Stable into
-  `~/.cache/tsllvm-chrome/<version>/`; `TSLLVM_CHROME` overrides. The harness
+  `~/.cache/ferrits-chrome/<version>/`; `FERRITS_CHROME` overrides. The harness
   runs `--headless=new --disable-gpu`, so H.264 decodes through FFmpeg, HEVC is
   unsupported and nothing decodes in hardware. A headed window with the GPU on
   is an approved oracle for hardware-only formats. Never a distribution's
   Chromium, which links system codecs. `decodeAudioData`'s resampler changes
   between versions 152, 154 and 155.
-- **Firefox**: `TSLLVM_BROWSER=firefox` with `TSLLVM_FIREFOX` or a tarball
+- **Firefox**: `FERRITS_BROWSER=firefox` with `FERRITS_FIREFOX` or a tarball
   under `~/.local/share/firefox-*`; Safari has no headless mode and cannot be
   run on Linux.
 - **wasm**: wasi-sdk 34 (`WASI_SDK_PATH` or `~/.local/share/wasi-sdk-*`), never

@@ -12,7 +12,7 @@ and is [intl.md](intl.md)'s.
 
 ## A global backed by a library
 
-`GLOBAL_SOURCES` in `crates/tsllvm/src/api/libs.rs` maps the name to the file:
+`GLOBAL_SOURCES` in `crates/ferrits/src/api/libs.rs` maps the name to the file:
 `("Temporal", "lib/global/temporal/index.ts")`. Three things follow from that
 one row. The loader adds the dependency: after a file is parsed,
 `globals_used` reads oxc's unresolved references, and a file that names
@@ -24,14 +24,14 @@ resolve a namespace through its symbol, an unresolved global has no symbol, so
 all three go through one `namespace_file` helper on each of the checker's and
 the builder's sides. And the library is the surface while the table is what
 is decided and not built: `namespace_of` asks the module first and a name it
-does not export falls through to `crates/tsllvm/src/api/`, which is how a
+does not export falls through to `crates/ferrits/src/api/`, which is how a
 `Todo` contract is kept by a library instead of a lowering. The fall-through is
 at the namespace level and does not reach an instance member, so a class the
 library exports carries its whole surface or the ledger counts the rest as
 undeclared.
 
 There is no importable spelling, deliberately. `Temporal` is ECMAScript's
-global rather than a surface this project invented, so a `tsllvm:temporal`
+global rather than a surface this project invented, so a `ferrits:temporal`
 would be a second name for the thing node has one of, under a prefix that means
 "this project's own". The dependency is filed under `global:Temporal`, which is
 not a specifier. A program that binds the name shadows the global, as for every
@@ -41,7 +41,7 @@ A member of the surface may live on another one. `Date.prototype.toTemporalInsta
 answers a `Temporal.Instant`, which no table row can spell, so
 `lib/global/temporal/extend.ts` carries the declaration and the body through
 the same declaration merging [extend.md](extend.md) gives a program, and
-`GLOBAL_LIBRARY_MEMBERS` in `crates/tsllvm/src/api/mod.rs` carries the module
+`GLOBAL_LIBRARY_MEMBERS` in `crates/ferrits/src/api/mod.rs` carries the module
 into a file that names `toTemporalInstant` and never names `Temporal`. The four
 `Stats` instants are the same mechanism, and they read `atimeNs` and its
 siblings rather than the doubles, which are short about four hundred
@@ -191,7 +191,7 @@ sides. Node's Temporal is temporal_rs, Rust behind a C++ boundary; bun's is
 JavaScriptCore's own C++ with an `Int128` inside each instant; this is
 TypeScript this compiler compiled, with the instant a `bigint`.
 
-| loop | tsllvm | bun | node |
+| loop | ferrits | bun | node |
 | --- | --- | --- | --- |
 | whole benchmark | 134 ms | 179 ms | 733 ms |
 | `toTemporalInstant` | 3 ms | 8 ms | 54 ms |

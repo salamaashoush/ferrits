@@ -21,7 +21,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-pipeline-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-pipeline-"));
 const src = join(base, "src.bin");
 writeFileSync(src, Buffer.alloc(200000, 5));
 const out = join(base, "out.bin");

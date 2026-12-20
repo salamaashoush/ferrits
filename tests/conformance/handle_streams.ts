@@ -20,7 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-handle-streams-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-handle-streams-"));
 const src = join(base, "src.bin");
 writeFileSync(src, Buffer.alloc(200000, 3));
 

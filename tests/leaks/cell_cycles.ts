@@ -1,7 +1,7 @@
 // A cycle that passes through a captured variable something assigns to,
 // made and dropped every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/cell_cycles.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/cell_cycles.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. A variable a

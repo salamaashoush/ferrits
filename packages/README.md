@@ -2,7 +2,7 @@
 
 First-class native packages bundled in this repository. Each package pairs
 vendored C sources, a declarative `[native]` / `[[native]]` manifest in
-`tsllvm.toml`, compile-time ABI-verified `tsllvm:native` declarations, and an
+`ferrits.toml`, compile-time ABI-verified `ferrits:native` declarations, and an
 idiomatic TypeScript API that compiles directly into the binary under FatLTO
 with deterministic Perceus RC ownership.
 
@@ -13,23 +13,23 @@ For architecture, manifest keys, ABI verification, and authoring guidelines, see
 
 | Package | Upstream & Version | License | Targets | `abi-headers` | Entry points (`exports`) |
 |-|-|-|-|-|-|
-| [`@tsllvm/raylib`](raylib/) | raylib `6.1-dev` + raygui `5.0` (SDL3 / OpenGL 3.3 / WebGL2) | zlib/libpng | Linux, macOS, `wasm32-browser` (`wasi` refused via `unsupported`) | `c/gfx_abi.h` | `.` (`./index.ts`), `./raylib` (`./raylib.ts`), `./loop` (`./loop.ts`), `./gui` (`./gui.ts`) |
-| [`@tsllvm/box2d`](box2d/) | Box2D `v3.3.0` | MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `c/box2d_abi.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
-| [`@tsllvm/box3d`](box3d/) | Box3D `v0.2.0` | MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `c/box3d_abi.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
-| [`@tsllvm/lz4`](lz4/) | LZ4 `v1.10.0` | BSD-2-Clause | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `native/lz4_shim.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
-| [`@tsllvm/stb_image`](stb_image/) | `nothings/stb` (`stb_image` `v2.34`, `stb_image_write` `v1.19`, `stb_image_resize2` `v2.51`) | Public Domain / MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `native/stb_image_shim.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
+| [`@ferrits/raylib`](raylib/) | raylib `6.1-dev` + raygui `5.0` (SDL3 / OpenGL 3.3 / WebGL2) | zlib/libpng | Linux, macOS, `wasm32-browser` (`wasi` refused via `unsupported`) | `c/gfx_abi.h` | `.` (`./index.ts`), `./raylib` (`./raylib.ts`), `./loop` (`./loop.ts`), `./gui` (`./gui.ts`) |
+| [`@ferrits/box2d`](box2d/) | Box2D `v3.3.0` | MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `c/box2d_abi.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
+| [`@ferrits/box3d`](box3d/) | Box3D `v0.2.0` | MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `c/box3d_abi.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
+| [`@ferrits/lz4`](lz4/) | LZ4 `v1.10.0` | BSD-2-Clause | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `native/lz4_shim.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
+| [`@ferrits/stb_image`](stb_image/) | `nothings/stb` (`stb_image` `v2.34`, `stb_image_write` `v1.19`, `stb_image_resize2` `v2.51`) | Public Domain / MIT | Linux, macOS, `wasm32-wasip1`, `wasm32-browser` | `native/stb_image_shim.h` | `.` (`./src/index.ts`), `./raw` (`./src/raw.d.ts`) |
 
 ## Quick Usage
 
-### `@tsllvm/raylib`
+### `@ferrits/raylib`
 
 2D/3D graphics, windowing, audio, input, and immediate-mode GUI (`raygui`).
 Uses `capabilities = ["window"]` (SDL3) on desktop and `browser/raylib-host.js`
 on `wasm32-browser`.
 
 ```ts
-import { window, draw, frame, input, Key } from "@tsllvm/raylib";
-import { RED, RAYWHITE } from "@tsllvm/math/colors";
+import { window, draw, frame, input, Key } from "@ferrits/raylib";
+import { RED, RAYWHITE } from "@ferrits/math/colors";
 
 window.open(900, 560, "hello");
 let at = window.centre;
@@ -40,13 +40,13 @@ await frame((dt) => {
 });
 ```
 
-### `@tsllvm/box2d`
+### `@ferrits/box2d`
 
 2D rigid-body physics (Box2D v3.3.0) with RC-managed `World` lifetime, unboxed
 `i53` generational body handles, and zero-allocation `Float32Array` out-slices.
 
 ```ts
-import { World, BodyType } from "@tsllvm/box2d";
+import { World, BodyType } from "@ferrits/box2d";
 
 const world = new World({ gravity: { x: 0, y: -9.81 } });
 const ground = world.createBody({ type: BodyType.Static, x: 0, y: -1 });
@@ -60,13 +60,13 @@ for (let i = 0; i < 60; i++) world.step(1 / 60, 4);
 box.getPositionInto(pos);
 ```
 
-### `@tsllvm/box3d`
+### `@ferrits/box3d`
 
 3D rigid-body physics (Box3D v0.2.0) following the same RC `World3D` + unboxed
 `i53` handle and `Float32Array` out-slice architecture.
 
 ```ts
-import { World3D, BodyType } from "@tsllvm/box3d";
+import { World3D, BodyType } from "@ferrits/box3d";
 
 const world = new World3D({ gravity: { x: 0, y: -9.81, z: 0 } });
 const floor = world.createBody({ type: BodyType.Static, position: { x: 0, y: -1, z: 0 } });
@@ -80,15 +80,15 @@ for (let i = 0; i < 60; i++) world.step(1 / 60, 4);
 ball.getPositionInto(pos);
 ```
 
-### `@tsllvm/lz4`
+### `@ferrits/lz4`
 
 Ultra-fast lossless block and framed compression (LZ4 v1.10.0) compiled as pure
 C11 (`LZ4_FREESTANDING = "0"`, zero OS syscalls).
 
 ```ts
-import { compressBound, compressInto, decompressInto, compressFrame, decompressFrame } from "@tsllvm/lz4";
+import { compressBound, compressInto, decompressInto, compressFrame, decompressFrame } from "@ferrits/lz4";
 
-const input = new TextEncoder().encode("hello tsllvm ".repeat(128));
+const input = new TextEncoder().encode("hello ferrits ".repeat(128));
 
 // Zero-allocation slice-to-slice hot path
 const compressed = new Uint8Array(compressBound(input.length));
@@ -101,14 +101,14 @@ const frame = compressFrame(input);
 const decoded = decompressFrame(frame);
 ```
 
-### `@tsllvm/stb_image`
+### `@ferrits/stb_image`
 
 Zero-OS-dependency PNG/JPEG/BMP/TGA decode, encode, and RGBA resizing
 (`STBI_NO_STDIO` / `STBI_WRITE_NO_STDIO`, static `stbi_*`/`stbir_*` linkage so
-it coexists cleanly with `@tsllvm/raylib`).
+it coexists cleanly with `@ferrits/raylib`).
 
 ```ts
-import { encodePNG, decodeRGBAInto, resizeRGBAInto } from "@tsllvm/stb_image";
+import { encodePNG, decodeRGBAInto, resizeRGBAInto } from "@ferrits/stb_image";
 
 const rgba = new Uint8Array(4 * 4 * 4);
 rgba.fill(255);
@@ -130,9 +130,9 @@ Inspect the resolved native groups, language standards, link libraries, ABI
 headers, and browser host plugins for any entry point and target:
 
 ```sh
-tsllvm config app.ts
-tsllvm config --target=wasm32-wasip1 app.ts
-tsllvm config --target=wasm32-browser app.ts
+ferrits config app.ts
+ferrits config --target=wasm32-wasip1 app.ts
+ferrits config --target=wasm32-browser app.ts
 ```
 
 Run each package's integration test suite (covering `-O1`, `--release` FatLTO,
@@ -140,18 +140,18 @@ Run each package's integration test suite (covering `-O1`, `--release` FatLTO,
 
 ```sh
 # Native package pipeline, ABI verification, depfile caching, and manifest diagnostics
-cargo test --release -p tsllvm --test native_packages
+cargo test --release -p ferrits --test native_packages
 
-# @tsllvm/raylib (desktop SDL3 window ownership & 3D arena end-to-end + wasm32-browser)
-cargo test --release -p tsllvm --test window_platform
-cargo test --release -p tsllvm --test arena3d_e2e
+# @ferrits/raylib (desktop SDL3 window ownership & 3D arena end-to-end + wasm32-browser)
+cargo test --release -p ferrits --test window_platform
+cargo test --release -p ferrits --test arena3d_e2e
 
-# @tsllvm/box2d and @tsllvm/box3d (native FatLTO, sanitize, combined wasm32-wasip1)
-cargo test --release -p tsllvm --test physics_packages
+# @ferrits/box2d and @ferrits/box3d (native FatLTO, sanitize, combined wasm32-wasip1)
+cargo test --release -p ferrits --test physics_packages
 
-# @tsllvm/lz4 (native FatLTO, --rc-check, --sanitize, wasm32-wasip1)
-cargo test --release -p tsllvm --test lz4_package
+# @ferrits/lz4 (native FatLTO, --rc-check, --sanitize, wasm32-wasip1)
+cargo test --release -p ferrits --test lz4_package
 
-# @tsllvm/stb_image (decode/encode/resize, native FatLTO, --rc-check, --sanitize, wasm32-wasip1)
-cargo test --release -p tsllvm --test stb_image_package
+# @ferrits/stb_image (decode/encode/resize, native FatLTO, --rc-check, --sanitize, wasm32-wasip1)
+cargo test --release -p ferrits --test stb_image_package
 ```

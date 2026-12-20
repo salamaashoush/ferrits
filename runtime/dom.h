@@ -5,7 +5,7 @@
 // generated wrapper per member, which `runtime/browser/genidl.py` writes from
 // the WebIDL beside it along with the imports in `runtime/browser/dom.h` and
 // the page's side of them. Both units are a page's alone: every other target
-// refuses `tsllvm:dom` by name, there being no document anywhere else.
+// refuses `ferrits:dom` by name, there being no document anywhere else.
 #ifndef TS_DOM_H
 #define TS_DOM_H
 
@@ -42,7 +42,7 @@ TsArray *tsi_js_str_array(int32_t len);
 TsArray *tsi_js_value_array(int32_t len);
 
 // A promise the page answered, by the number it holds the page's own under;
-// the page settles it through `tsllvm_dom_settle` with a value of this kind.
+// the page settles it through `ferrits_dom_settle` with a value of this kind.
 enum { TS_JSP_VOID = 0, TS_JSP_STR = 1, TS_JSP_OBJ = 2, TS_JSP_NUM = 3 };
 TsPromise *tsi_js_promise(int32_t id, int32_t kind);
 

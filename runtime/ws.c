@@ -22,7 +22,7 @@
 // binary, which is the shape `ws` has had since version 8 and is the one that
 // is decidable here: the Web standard's `MessageEvent.data` is
 // `string | ArrayBuffer | Blob`, a union this compiler does not have, and
-// `crates/tsllvm/src/api/ws.rs` refuses that half by name rather than answering one of the
+// `crates/ferrits/src/api/ws.rs` refuses that half by name rather than answering one of the
 // three and calling it the other.
 #include "async.h"
 #include "collections.h"
@@ -2035,7 +2035,7 @@ int32_t ts_ws_is_subscribed(TsWs *w, TsString *topic) {
   return ws_topic_at(w, topic) >= 0;
 }
 
-// The listeners, one helper per event, which is what `crates/tsllvm/src/api/event.rs` names.
+// The listeners, one helper per event, which is what `crates/ferrits/src/api/event.rs` names.
 void ts_ws_on_open(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen(&((TsWs *)w)->on_open, cb, (int32_t)mode);
@@ -2549,7 +2549,7 @@ static void ws_server_bind(void *p) {
 // against the table that declares it, and a struct passed by value would be a
 // layout two files agree on by hand. Zero means "what `ws` defaults to" for
 // each of the counts, which is not the same as `ws`'s own zero: there, zero
-// turns a bound off. `crates/tsllvm/src/build/lower/ws.rs` is where that distinction is
+// turns a bound off. `crates/ferrits/src/build/lower/ws.rs` is where that distinction is
 // made, because the compiler can see whether the program wrote one.
 typedef struct WsServerOpts {
   TsString *path;

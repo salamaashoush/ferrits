@@ -1,4 +1,4 @@
-// tsllvm-refuses: expected `Cell$unknown`, found `Cell$string`
+// ferrits-refuses: expected `Cell$unknown`, found `Cell$string`
 class Cell<T> {
   v: T;
   constructor(v: T) {

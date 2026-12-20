@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The tree, over a directory that was never on a disk. `load` is what makes
 // that possible and is the whole of why `Tree` knows nothing about files: a
@@ -11,7 +11,7 @@
 import {
   Block, BorderSet, Color, Constraint, Icons, Layout, Style, Surface, Terminal,
   Tree, TreeNode,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const out = process.stdout;

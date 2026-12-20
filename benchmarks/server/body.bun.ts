@@ -1,5 +1,5 @@
 // The same service under bun, through `Bun.serve`, which is bun's fastest path
-// to it and is the same shape `body.tsllvm.ts` uses.
+// to it and is the same shape `body.ferrits.ts` uses.
 //
 // `Bun` is not in @types/node, so this file is not one `just conformance`
 // type-checks; it is a benchmark fixture and nothing imports it.

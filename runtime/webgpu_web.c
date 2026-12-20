@@ -539,7 +539,7 @@ TsGpuValue *ts_gpu_create_external_texture(TsGpuValue *device, TsGpuValue *view,
   (void)view; (void)label; (void)width; (void)height; (void)color_space;
   (void)gpu_handle(device, TSI_GPU_DEVICE);
   tsi_throw_dom("NotSupportedError",
-      "Use importExternalTexture from tsllvm:webgpu/browser for browser image sources");
+      "Use importExternalTexture from ferrits:webgpu/browser for browser image sources");
 }
 
 void ts_gpu_copy_external_image(TsGpuValue *queue, TsJsValue *source,
@@ -608,7 +608,7 @@ void ts_gpu_on_uncaptured(TsGpuValue *device, void *handler) {
   tsi_js_check(error);
 }
 
-TS_WEB_EXPORT("tsllvm_gpu_uncaptured")
+TS_WEB_EXPORT("ferrits_gpu_uncaptured")
 void tsi_web_gpu_uncaptured(int32_t device, double kind, int32_t length) {
   TsString *message = tsi_js_string(length);
   for (GpuWebHandler *entry = gpu_web_handlers; entry; entry = entry->next) {
@@ -700,7 +700,7 @@ void ts_gpu_set_bind_group(TsGpuValue *encoder, double index, TsGpuValue *group,
 
 /// A device-timeline validation error. A page's WebGPU has no way to raise
 /// one from outside the implementation, and the one caller, a native
-/// `copyExternalImageToTexture` over a `tsllvm:canvas` source, has no source
+/// `copyExternalImageToTexture` over a `ferrits:canvas` source, has no source
 /// a page can hold, so reaching this is a program built for the wrong target.
 _Noreturn void ts_gpu_inject_validation_error(TsGpuValue *value, TsString *message) {
   (void)value;

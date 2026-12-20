@@ -2,7 +2,7 @@
 
 Numeric optimization is paused at this checkpoint, not complete. The next
 objective is the [shared graphics foundation](../../plans/graphics-foundation.md).
-The checkpoint is scoped to tsllvm; Saladin's TypeScript foundation and Rust
+The checkpoint is scoped to ferrits; Saladin's TypeScript foundation and Rust
 comparison examples remain uncommitted in its own repository.
 
 ## What is preserved
@@ -14,7 +14,7 @@ work includes exact BigInt-to-Number conversion and native wide division.
 The compiler does not recognize Saladin or its benchmarks, and the arithmetic
 changes introduce no fast-math flags.
 
-`@tsllvm/math` is the single typed math package: integer algorithms,
+`@ferrits/math` is the single typed math package: integer algorithms,
 fixed-point formats, scalars, vectors, quaternions, matrices, colors, packed
 transforms and geometry. Graphics imports it directly; the old graphics math
 module and compatibility re-exports are gone. This is not a claim that every
@@ -22,7 +22,7 @@ useful math algorithm is implemented or that every library workload beats Rust.
 
 The [private LLVM patch](../../../toolchains/llvm/README.md) preserves division
 loop preheaders and adds exact small-vector integer division/remainder lowering
-with matching costs. It is opt-in through `TSLLVM_CLANG`, not a replacement for
+with matching costs. It is opt-in through `FERRITS_CLANG`, not a replacement for
 the system compiler. Its README records the pinned source, build steps,
 independent arithmetic oracle and remaining upstream test failures.
 

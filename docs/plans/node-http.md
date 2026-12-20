@@ -157,7 +157,7 @@ Next:
 
 - **The builtin emitters are `EventEmitter`s.** `net.Socket`, `http.Server`
   and the others keep their closed event tables in
-  `crates/tsllvm/src/api/event.rs` for speed, and are still assignable to
+  `crates/ferrits/src/api/event.rs` for speed, and are still assignable to
   `EventEmitter`, `instanceof EventEmitter`, and reachable through `emit`,
   `listenerCount`, `eventNames` and `rawListeners`. How a table row and a
   general listener list meet is the design question of this step.
@@ -202,7 +202,7 @@ In order, each step retiring what it replaces so no type has two owners:
   `duplexPair`, the default high-water marks, and `node:stream/promises`.
   The `iter/` streams node 26 added behind a flag are not part of it.
 - The streams the runtime makes, as subclasses over C primitives:
-  `fs.ReadStream` and `fs.WriteStream` over `tsllvm:internal/fd`, zlib's
+  `fs.ReadStream` and `fs.WriteStream` over `ferrits:internal/fd`, zlib's
   `Transform`s over the `ZlibHandle` engine, child process stdio as a
   `Socket` over `runtime/stream_wrap.c`, and `Readable.toWeb` / `fromWeb`.
   Done; `net.Socket` onto the same handle is what is left.
@@ -218,7 +218,7 @@ the same modules and how other ahead-of-time compilers reach their runtime:
   itself and attaches its handle (`handle[owner_symbol] = this`). So
   `node:fs`, `node:zlib` and `node:child_process` become files under
   `lib/node/`, the members they do not change passing through with
-  `export *` from their table, which moves to a `tsllvm:internal/<x>`
+  `export *` from their table, which moves to a `ferrits:internal/<x>`
   specifier the loader resolves only for a file under the embedded `lib/`
   root. That is this compiler's `internalBinding`.
 - The crossing is already free. An `Rt` row is a direct call and the runtime
@@ -246,7 +246,7 @@ the same modules and how other ahead-of-time compilers reach their runtime:
   on next, so the child's streams become sockets without a second class.
 - `net.Socket` as a `Duplex` and `net.Server` as an `EventEmitter`, then
   `http.IncomingMessage`, `ServerResponse`, `ClientRequest` and the servers,
-  then child processes and the rest of `crates/tsllvm/src/api/event.rs`'s
+  then child processes and the rest of `crates/ferrits/src/api/event.rs`'s
   tables.
 
 Decided on 2026-10-27: **one implementation of streams and sockets, and the
@@ -329,7 +329,7 @@ callbacks ran ahead of the poll rather than after it, and a socket's signal
 went through a tick where `Duplex`'s is synchronous (`net_abort_signal.ts`).
 
 Measured the same day on the Linux workstation, `benchmarks/net/run.sh`:
-tsllvm 263 ms, bun 437, node 377. The C event socket ran it in 224 on the same
+ferrits 263 ms, bun 437, node 377. The C event socket ran it in 224 on the same
 machine, with 193 million user instructions against 543: the difference is
 node's per-chunk stream bookkeeping (`afterWrite` and `maybeReadMore` ticks, a
 task and a closure each, `Readable.read`), which is the list above.
@@ -342,7 +342,7 @@ section 5 below.
 
 Landed on 2026-10-30. `lib/node/http.ts` and `lib/node/internal/http/` are
 node's `_http_*.js` files function for function over `net.Socket` and
-`tsllvm:internal/http_parser`, and what they replaced is deleted: the C
+`ferrits:internal/http_parser`, and what they replaced is deleted: the C
 adapter that put `createServer` over `serve`, `ServerResponse`'s accumulator,
 the `req.socket` view in `net.c`, `httpc.c`'s `ClientRequest` and `Agent`, and
 `Ty::HttpServer`, `ServerResponse`, `ClientRequest`, `Agent`, `NetSocket`,

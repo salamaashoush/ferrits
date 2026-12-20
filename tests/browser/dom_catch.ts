@@ -1,4 +1,4 @@
-import { document } from "tsllvm:dom";
+import { document } from "ferrits:dom";
 
 let caught = false;
 let cleaned = false;

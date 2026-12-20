@@ -1,4 +1,4 @@
-// tsllvm-refuses: provides no match for the signature `new (_: never): { v: string }`
+// ferrits-refuses: provides no match for the signature `new (_: never): { v: string }`
 //
 // tsc-rejects: TS2322
 // A literal where a branded type is wanted: the brand is a construct signature

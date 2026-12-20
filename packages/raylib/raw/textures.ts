@@ -5,8 +5,8 @@
 import * as raw from "./native_textures";
 import * as T from "./types";
 
-import { Rectangle, Vector2, Vector3, Vector4 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Rectangle, Vector2, Vector3, Vector4 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { Font, Image, NPatchInfo, RenderTexture, Texture } from "./types";
 
 const W0 = new Float64Array(80);

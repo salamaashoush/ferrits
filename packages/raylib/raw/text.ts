@@ -5,8 +5,8 @@
 import * as raw from "./native_text";
 import * as T from "./types";
 
-import { Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { Font, GlyphInfo, Image, Texture } from "./types";
 
 const RW = new Float64Array(80);

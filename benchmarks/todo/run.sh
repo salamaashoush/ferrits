@@ -50,7 +50,7 @@ LOAD="$work/load"
 cc -O2 -std=c11 benchmarks/server/load.c -o "$LOAD" 2>"$work/lerr" \
   || { echo "could not build benchmarks/server/load.c" >&2; sed -n 1,3p "$work/lerr"; exit 1; }
 
-./target/release/tsllvm --release --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
+./target/release/ferrits --release --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
   > "$work/err" 2>&1 || { echo "compile failed"; sed -n 1p "$work/err"; exit 1; }
 
 # The Rust reference, built here rather than assumed and left out with a word
@@ -64,14 +64,14 @@ else
   echo "axum reference unavailable: $(sed -n 1p "$work/axerr")" >&2
 fi
 
-engines=(tsllvm)
+engines=(ferrits)
 command -v bun >/dev/null && engines+=(bun)
 command -v "$NODE" >/dev/null && engines+=(node)
 [ -n "$AXUM" ] && engines+=(axum)
 
 start() { # <name> -> "pid port"
   case $1 in
-    tsllvm) "$work/todo" 0 > "$work/$1.out" 2>&1 & ;;
+    ferrits) "$work/todo" 0 > "$work/$1.out" 2>&1 & ;;
     bun)    bun benchmarks/todo/server.ts 0 > "$work/$1.out" 2>&1 & ;;
     node)   "$NODE" --no-warnings benchmarks/todo/server.ts 0 > "$work/$1.out" 2>&1 & ;;
     axum)   "$AXUM" 0 > "$work/$1.out" 2>&1 & ;;

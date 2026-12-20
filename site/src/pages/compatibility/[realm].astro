@@ -2,7 +2,8 @@
 import Base from '../../layouts/Base.astro';
 import Group from '../../components/Group.astro';
 import Bar from '../../components/Bar.astro';
-import { data, REALMS, VERDICTS, VERDICT_LABEL, rows, tally, groupBy, pct, type Row } from '../../lib/ledger';
+import { REALMS, VERDICTS, VERDICT_LABEL, rows, tally, groupBy, pct, type Row } from '../../lib/ledger';
+import { url } from '../../site';
 
 export function getStaticPaths() {
   return REALMS.map((r) => ({ params: { realm: r.id } }));
@@ -71,7 +72,9 @@ const jumpable = allGroups.length > 6;
 >
   <section class="compat-head">
     <div class="wrap-wide">
-      <p class="crumb"><a href="/compatibility/">Compatibility</a> / {realm.title}</p>
+      <p class="crumb">
+        <a href={url('/compatibility/')}>Compatibility</a> <span class="sep">//</span> {realm.title}
+      </p>
       <div class="ch-grid">
         <div>
           <h1>{realm.title}</h1>
@@ -91,7 +94,7 @@ const jumpable = allGroups.length > 6;
   <div class="toolbar">
     <div class="wrap-wide toolbar-in">
       <label class="search">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
           ><circle cx="7" cy="7" r="4.5"></circle><path d="M10.5 10.5 14 14" stroke-linecap="round"></path></svg
         >
         <input type="search" placeholder={`Filter ${c.total.toLocaleString()} members`} aria-label="Filter members by name" data-filter />
@@ -106,9 +109,12 @@ const jumpable = allGroups.length > 6;
           ))
         }
       </div>
-      <span class="tool-count" data-count></span>
-      <button class="tool-btn" type="button" data-expand>Expand all</button>
-      <button class="tool-btn" type="button" data-collapse>Collapse all</button>
+      <div class="tool-right">
+        <span class="tool-count" data-count></span>
+        <button class="tool-btn" type="button" data-reset hidden>Reset</button>
+        <button class="tool-btn" type="button" data-expand>Expand all</button>
+        <button class="tool-btn" type="button" data-collapse>Collapse all</button>
+      </div>
     </div>
   </div>
 
@@ -124,8 +130,9 @@ const jumpable = allGroups.length > 6;
     }
 
     {
-      sections.map((s) => (
+      sections.map((s, idx) => (
         <section class="sec">
+          <p class="eyebrow">{String(idx + 1).padStart(2, '0')} // {realm.title}</p>
           <h2>{s.title}</h2>
           {s.note && <p class="note">{s.note}</p>}
           {s.groups.map((g) => (
@@ -143,6 +150,7 @@ const jumpable = allGroups.length > 6;
     const chips = [...document.querySelectorAll<HTMLButtonElement>('.chip')];
     const count = document.querySelector<HTMLElement>('[data-count]')!;
     const empty = document.querySelector<HTMLElement>('[data-empty]')!;
+    const reset = document.querySelector<HTMLButtonElement>('[data-reset]');
     const groups = [...document.querySelectorAll<HTMLDetailsElement>('.group')];
     const sections = [...document.querySelectorAll<HTMLElement>('.sec')];
     const jump = document.querySelector<HTMLElement>('.jump');
@@ -174,6 +182,7 @@ const jumpable = allGroups.length > 6;
       }
       for (const s of sections) s.hidden = ![...s.querySelectorAll('.group')].some((g) => !(g as HTMLElement).hidden);
       if (jump) jump.hidden = filtering;
+      if (reset) reset.hidden = !filtering;
       empty.hidden = shown > 0;
       count.textContent = filtering
         ? `${shown.toLocaleString()} of ${total.toLocaleString()}`
@@ -187,6 +196,12 @@ const jumpable = allGroups.length > 6;
         apply();
       });
     }
+    reset?.addEventListener('click', () => {
+      input.value = '';
+      for (const ch of chips) ch.setAttribute('aria-pressed', 'false');
+      for (const g of groups) g.open = false;
+      apply();
+    });
     document.querySelector('[data-expand]')?.addEventListener('click', () => {
       for (const g of groups) if (!g.hidden) g.open = true;
     });
@@ -201,6 +216,7 @@ const jumpable = allGroups.length > 6;
       }
       if (e.key === 'Escape' && document.activeElement === input) {
         input.value = '';
+        input.blur();
         apply();
       }
     });
@@ -208,9 +224,13 @@ const jumpable = allGroups.length > 6;
   </script>
 
   <style>
+    .crumb .sep {
+      color: var(--accent);
+      margin-inline: 0.25rem;
+    }
     .ch-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 20rem);
+      grid-template-columns: minmax(0, 1fr) minmax(0, 21rem);
       gap: 2rem;
       align-items: end;
     }
@@ -226,11 +246,18 @@ const jumpable = allGroups.length > 6;
     }
     .ch-grid .lede {
       margin: 0;
-      max-width: 34rem;
+      max-width: 36rem;
+    }
+    .ch-score {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      background: var(--raised);
+      padding: 1.15rem 1.25rem;
     }
     .pcbig {
-      font-size: 2.6rem;
-      font-weight: 750;
+      font-family: var(--font-mono);
+      font-size: 2.35rem;
+      font-weight: 760;
       letter-spacing: -0.04em;
       line-height: 1;
       color: var(--accent);
@@ -238,12 +265,74 @@ const jumpable = allGroups.length > 6;
     }
     .pcsub {
       font-family: var(--font-mono);
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       color: var(--ink-3);
       margin: 0.4rem 0 0.7rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .search input {
+      border-radius: var(--r-sm, 2px);
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+    }
+    .search kbd {
+      border-radius: var(--r-sm, 2px);
+    }
+    .chip {
+      border-radius: var(--r-sm, 2px);
+    }
+    .chip::before {
+      border-radius: 1px;
+    }
+    .tool-right {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      margin-left: auto;
+    }
+    .tool-btn {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm, 2px);
+      background: var(--raised);
+      padding: 0.28rem 0.58rem;
+    }
+    .tool-btn:hover {
+      border-color: var(--line-strong);
+      background: var(--surface);
+    }
+    .jump a {
+      border-radius: var(--r-sm, 2px);
     }
     .compat-body {
-      padding-block: 1.5rem 2rem;
+      padding-block: 1.5rem 2.5rem;
+    }
+    .sec {
+      margin-top: 2.5rem;
+    }
+    .sec:first-of-type {
+      margin-top: 1.5rem;
+    }
+    .sec h2 {
+      margin-top: 0;
+      margin-bottom: 0.5rem;
+    }
+    .sec .note {
+      color: var(--ink-2);
+      font-size: 0.9rem;
+      max-width: 52rem;
+      margin-bottom: 1rem;
+    }
+    .empty {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--ink-3);
+      border: 1px dashed var(--line-strong);
+      border-radius: var(--r, 4px);
+      padding: 2rem;
+      text-align: center;
+      margin-top: 2rem;
     }
   </style>
 </Base>

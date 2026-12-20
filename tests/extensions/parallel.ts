@@ -1,4 +1,4 @@
-// `tsllvm:parallel`, whose three primitives answer what the serial loop
+// `ferrits:parallel`, whose three primitives answer what the serial loop
 // answers and get there on every core.
 //
 // This is a construct JavaScript does not have, so it is paired with
@@ -35,7 +35,7 @@ import {
   join,
   scope,
   width,
-} from "tsllvm:parallel";
+} from "ferrits:parallel";
 
 // The pool's shape, settled before it starts. Three threads rather than this
 // machine's count, so the output does not depend on what it is run on, and a

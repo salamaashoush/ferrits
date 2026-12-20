@@ -1,4 +1,4 @@
-import { gpu, GPUBufferUsage, GPUShaderStage, GPUTextureUsage, GPUValidationError } from "tsllvm:webgpu";
+import { gpu, GPUBufferUsage, GPUShaderStage, GPUTextureUsage, GPUValidationError } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

@@ -1,5 +1,5 @@
 // Pure-TypeScript top-down minimap + isometric 3D software RGBA renderer
-// with `@tsllvm/stb_image` PNG encoding and Lanczos/Mitchell RGBA resizing.
+// with `@ferrits/stb_image` PNG encoding and Lanczos/Mitchell RGBA resizing.
 //
 // Zero OS dependencies: compiles and runs identically on native targets
 // (`server.ts`, `client.ts`) AND `--target wasm32-browser` (`browser_client.ts`).
@@ -410,7 +410,7 @@ export function renderIsometricRGBA(
   }
 }
 
-/** Render a `size x size` top-down minimap PNG via `@tsllvm/stb_image`. */
+/** Render a `size x size` top-down minimap PNG via `@ferrits/stb_image`. */
 export function renderMinimapPNG(
   snap: SnapshotBuffer,
   myBodyId = 0,
@@ -422,7 +422,7 @@ export function renderMinimapPNG(
   return encodePNG(rgba, size, size, 4);
 }
 
-/** Render a 256x192 isometric 3D PNG via `@tsllvm/stb_image`. */
+/** Render a 256x192 isometric 3D PNG via `@ferrits/stb_image`. */
 export function renderIsometricPNG(
   snap: SnapshotBuffer,
   myBodyId = 0,
@@ -446,7 +446,7 @@ export interface MinimapExportResult {
 
 /**
  * Render the 128x128 minimap PNG AND downscale it to a 64x64 thumbnail using
- * `@tsllvm/stb_image` (`encodePNG` + `resizeRGBA`).
+ * `@ferrits/stb_image` (`encodePNG` + `resizeRGBA`).
  */
 export function renderMinimapWithThumbnail(
   snap: SnapshotBuffer,

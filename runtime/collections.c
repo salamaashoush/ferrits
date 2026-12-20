@@ -1846,7 +1846,7 @@ enum { MAP_DEAD = 0, MAP_LIVE = 1, MAP_POISONED = 2 };
 // here is a guard missing, and reading the cell as the type would be a wrong
 // load.
 [[noreturn]] __attribute__((cold)) static void map_poisoned_value(void) {
-  fputs("tsllvm: a record's value was read past the check that it holds its type\n", stderr);
+  fputs("ferrits: a record's value was read past the check that it holds its type\n", stderr);
   abort();
 }
 
@@ -2054,7 +2054,7 @@ static void map_drop_kept(MapEntry *e) {
 // byte loop it replaced was five instructions per byte, and a record's lookup
 // cost grew with the length of its keys where an engine's does not.
 //
-// `crates/tsllvm/src/emit.rs::fnv1a` computes the same answer for a literal at compile time,
+// `crates/ferrits/src/emit.rs::fnv1a` computes the same answer for a literal at compile time,
 // so a change here is a change there, and `runtime/tests/hash.c` holds the two
 // against the same vectors.
 //

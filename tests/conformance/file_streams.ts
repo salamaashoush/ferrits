@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-rstream-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-rstream-"));
 const small = join(base, "small.txt");
 writeFileSync(small, "hello stream world");
 

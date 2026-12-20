@@ -2,7 +2,7 @@
 //
 // Loaded only when a program references one of these names as an unresolved
 // global (never loaded by CLI/server programs or when explicitly imported
-// from `tsllvm:dom`). Only runtime globals absent from `lib.dom.d.ts` value
+// from `ferrits:dom`). Only runtime globals absent from `lib.dom.d.ts` value
 // bindings are exported here so `lib.dom.d.ts` interfaces (`WebGLRenderingContext`,
 // `WebGL2RenderingContext`, `HTMLCanvasElement`, `SVGElement`, etc.) remain intact.
 

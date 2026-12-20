@@ -1,4 +1,4 @@
-// tsllvm-refuses: setter cannot be a coroutine
+// ferrits-refuses: setter cannot be a coroutine
 // The write half of the one above, and the half that stays refused. A getter's
 // body may be a coroutine because reading the property is the call that makes
 // the promise and `await x.p` waits for it. An assignment is a statement:

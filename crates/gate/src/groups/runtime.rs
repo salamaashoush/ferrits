@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use tsllvm::runtime::objects::{base_cflags, runtime_objects};
-use tsllvm::runtime::pack::{runtime_dir, vendor_include};
-use tsllvm::runtime::units::runtime_units;
-use tsllvm::toolchain::Toolchain;
+use ferrits::runtime::objects::{base_cflags, runtime_objects};
+use ferrits::runtime::pack::{runtime_dir, vendor_include};
+use ferrits::runtime::units::runtime_units;
+use ferrits::toolchain::Toolchain;
 
 use crate::build;
 use crate::cache::{Key, hash_bytes, hash_file};
@@ -227,7 +227,7 @@ fn compile_unit(ctx: &Ctx, plan: &Plan, u: &Unit, headers: u64) -> Result<PathBu
     let mut cmd = if u.asm {
         // The assembler the compiler builds, from the runtime's root by the
         // unit's name, as the compiler runs it.
-        let mut cmd = command(tsllvm::runtime::nasm::binary());
+        let mut cmd = command(ferrits::runtime::nasm::binary());
         cmd.current_dir(&plan.runtime_dir).args(&u.flags).arg("-o").arg(&out).arg(&u.name);
         cmd
     } else {

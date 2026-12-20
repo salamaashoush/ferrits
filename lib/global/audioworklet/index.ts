@@ -4,7 +4,7 @@
 // A file only a worklet reaches is compiled like a worker's, so what is bound
 // here is bound once per worklet, which is the scope's own: two contexts are
 // two threads and two of everything.
-import * as raw from "tsllvm:audio/raw";
+import * as raw from "ferrits:audio/raw";
 
 export type AutomationRate = "a-rate" | "k-rate";
 type ChannelCountMode = "max" | "clamped-max" | "explicit";

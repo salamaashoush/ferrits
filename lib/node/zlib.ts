@@ -2,7 +2,7 @@
 // engine handle, `Handle`, written into a step at a time, and the
 // one-shot names over the same algorithms.
 //
-// The binding is `tsllvm:internal/zlib`, which is `runtime/zlib.c`. A step
+// The binding is `ferrits:internal/zlib`, which is `runtime/zlib.c`. A step
 // runs on the loop thread and its callback on a later turn of the loop, where
 // node sends the step to the pool and calls back when the pool answers; see
 // the engine there for why. A later turn rather than a tick: a `for await`
@@ -13,7 +13,7 @@
 // over the whole input, on this thread or on the pool's, and answer what the
 // stream would have.
 
-import * as binding from "tsllvm:internal/zlib";
+import * as binding from "ferrits:internal/zlib";
 import { Transform, eos, getHighWaterMark } from "./stream.ts";
 import type { TransformCallback, TransformOptions } from "./stream.ts";
 import { NodeError, NodeRangeError, invalidArgType, outOfRange } from "./internal/errors.ts";
@@ -32,7 +32,7 @@ export {
   zstdCompressSync,
   zstdDecompress,
   zstdDecompressSync,
-} from "tsllvm:internal/zlib";
+} from "ferrits:internal/zlib";
 
 type Callback = (err?: Error | null) => void;
 type Handle = ReturnType<typeof binding.open>;

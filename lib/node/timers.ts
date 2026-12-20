@@ -1,4 +1,4 @@
-// `node:timers`: the table under `tsllvm:internal/timers` plus `promises`.
+// `node:timers`: the table under `ferrits:internal/timers` plus `promises`.
 
 import {
   setTimeout as setTimeoutP,
@@ -7,7 +7,7 @@ import {
   scheduler,
 } from "node:timers/promises";
 
-export * from "tsllvm:internal/timers";
+export * from "ferrits:internal/timers";
 
 export const promises = {
   setTimeout: setTimeoutP,

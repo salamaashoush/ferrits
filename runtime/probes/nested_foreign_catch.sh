@@ -10,7 +10,7 @@
 # Run it on any platform before trusting the answer there.
 set -eu
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-cc=${TSLLVM_CLANG:-clang}
+cc=${FERRITS_CLANG:-clang}
 
 cat > "$work/rt.c" <<'C'
 #include <unwind.h>
@@ -27,7 +27,7 @@ static int current = 0;
 
 void ts_raise(int v) {
   TsExc *e = calloc(1, sizeof *e);
-  e->hdr.exception_class = 0x54534C4C564D0000ULL;   /* "TSLLVM\0\0" */
+  e->hdr.exception_class = 0x54534C4C564D0000ULL;   /* "FERRITS\0\0" */
   e->hdr.exception_cleanup = cleanup;
   e->value = v;
   current = v;

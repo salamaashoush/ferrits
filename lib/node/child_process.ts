@@ -1,7 +1,7 @@
 // `node:child_process`: node's `lib/child_process.js` and
-// `internal/child_process.js` over `tsllvm:internal/process_wrap`, as node's
+// `internal/child_process.js` over `ferrits:internal/process_wrap`, as node's
 // are over `internalBinding("process_wrap")`. The synchronous half is the
-// table's under `tsllvm:internal/child_process`, and every name this file does
+// table's under `ferrits:internal/child_process`, and every name this file does
 // not declare is answered there.
 //
 // A child's piped descriptors are `Socket`s over `stream_wrap` handles, as
@@ -9,13 +9,13 @@
 // is read where the poller says it can be and its input a `Writable` that
 // writes on the spot.
 
-import * as wrap from "tsllvm:internal/process_wrap";
-import * as uv from "tsllvm:internal/uv";
+import * as wrap from "ferrits:internal/process_wrap";
+import * as uv from "ferrits:internal/uv";
 import { EventEmitter } from "./events.ts";
 import { Socket } from "./net.ts";
 import { AbortError, NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue, outOfRange } from "./internal/errors.ts";
 
-export * from "tsllvm:internal/child_process";
+export * from "ferrits:internal/child_process";
 
 type Handle = ReturnType<typeof wrap.open>;
 

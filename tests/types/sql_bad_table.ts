@@ -1,4 +1,4 @@
-// tsllvm-refuses: sqlite: no such table: nosuch
+// ferrits-refuses: sqlite: no such table: nosuch
 // A table the schema does not have, which sqlite finds while this compiles.
 //
 // `tsc` accepts this program and node throws on it, which is the whole reason

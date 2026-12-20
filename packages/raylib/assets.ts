@@ -17,8 +17,8 @@ import * as core from "./raw/core";
 import * as gl from "./raw/gl";
 import * as mdl from "./raw/models";
 import * as T from "./raw/types";
-import { Matrix, Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color, WHITE } from "@tsllvm/math/colors";
+import { Matrix, Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color, WHITE } from "@ferrits/math/colors";
 import { rlGlVersion } from "./raw/consts";
 
 export interface DrawTextureOptions {
@@ -40,7 +40,7 @@ export interface DrawTextureOptions {
 export class Texture {
   /// The struct raylib holds: `id`, `width`, `height`, `mipmaps`, `format`.
   /// Reachable so that anything this class does not wrap can still be reached
-  /// through `tsllvm:raylib/raylib`.
+  /// through `ferrits:raylib/raylib`.
   readonly raw: T.Texture;
 
   constructor(raw: T.Texture) { this.raw = raw; }
@@ -106,7 +106,7 @@ export class Texture {
                           opts.rotation ?? 0, opts.tint ?? WHITE);
   }
 
-  /// Smooth when scaled up. `TextureFilter` in `tsllvm:raylib/raylib` names the
+  /// Smooth when scaled up. `TextureFilter` in `ferrits:raylib/raylib` names the
   /// modes; the point filter is what pixel art wants and is the default.
   filter(mode: number): this { tex.setTextureFilter(this.raw, mode); return this; }
   wrap(mode: number): this { tex.setTextureWrap(this.raw, mode); return this; }
@@ -227,7 +227,7 @@ export class Image {
     tex.imageColorReplace(this.raw, from, to);
     return this;
   }
-  /// Convert to another pixel format. `PixelFormat` in `tsllvm:raylib/raylib`
+  /// Convert to another pixel format. `PixelFormat` in `ferrits:raylib/raylib`
   /// names them; a texture uploaded as RGBA8 is four bytes a pixel and one as
   /// `GRAYSCALE` is one.
   toFormat(format: number): this { tex.imageFormat(this.raw, format); return this; }
@@ -298,7 +298,7 @@ export class Canvas {
   readonly raw: T.RenderTexture;
   constructor(raw: T.RenderTexture) { this.raw = raw; }
 
-  /// `format` is a `PixelFormat` from `tsllvm:raylib/raylib` for the colour
+  /// `format` is a `PixelFormat` from `ferrits:raylib/raylib` for the colour
   /// attachment, RGBA8 when left out; a float format is what an HDR pass or
   /// a shader that accumulates wants.
   static create(width: number, height: number, format?: number): Canvas {

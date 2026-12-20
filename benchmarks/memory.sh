@@ -8,10 +8,10 @@
 #           figure comparable across all three engines. It includes the
 #           engine itself, so read the deltas between rows and not the
 #           absolute values: node and bun carry a JIT and a heap before the
-#           program starts, and tsllvm carries a ~40 KB binary.
+#           program starts, and ferrits carries a ~40 KB binary.
 #
 #   bytes   what the program asked the allocator for, cumulative, and
-#           `live` at exit. Only tsllvm reports these, via `--stats`.
+#           `live` at exit. Only ferrits reports these, via `--stats`.
 #           `live` is the number this project is actually trying to move:
 #           today it equals `bytes` exactly, because the bump allocator
 #           never frees anything. A memory system that works drives `live`
@@ -36,7 +36,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 # macOS reports max RSS in bytes, GNU time in kilobytes.
@@ -61,7 +61,7 @@ for u in ("B","K","M","G"):
 ' "${1:-}"; }
 
 # `bytes` and `live` come from the stats line the runtime prints on exit.
-stat_field() { sed -n 's/.*tsllvm-stats .*'"$1"'=\([0-9]*\).*/\1/p' "$2" | tail -1; }
+stat_field() { sed -n 's/.*ferrits-stats .*'"$1"'=\([0-9]*\).*/\1/p' "$2" | tail -1; }
 
 row() { printf "  %-14s %10s %12s %12s\n" "$1" "$2" "$3" "$4"; }
 
@@ -71,7 +71,7 @@ report() {           # report <label> <ts-exe> <ts-stats-exe> <src> <args...>
   printf "  %-14s %10s %12s %12s\n" engine rss bytes live
 
   "$sexe" "$@" >/dev/null 2>"$work/st"
-  row tsllvm "$(human "$(rss_of "$exe" "$@")")" \
+  row ferrits "$(human "$(rss_of "$exe" "$@")")" \
              "$(human "$(stat_field bytes "$work/st")")" \
              "$(human "$(stat_field live  "$work/st")")"
 

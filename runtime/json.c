@@ -1850,7 +1850,7 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
                              size_t err_cap) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_parse` needs "
-         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
   JsonR r;
   r.base = tsi_bytes(text);
@@ -1894,7 +1894,7 @@ static void *json_src_slice(const char *start, const char *end) {
 TsArray *ts_json_parse_sources(TsString *text) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_parse_sources` needs "
-         "`Flag::UNKNOWN` in `crates/tsllvm-core/src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/ferrits-core/src/rt/json.rs`");
   }
   JsonR r;
   r.base = tsi_bytes(text);
@@ -2553,7 +2553,7 @@ int32_t ts_json_read_open(void *h, TsString *names, int32_t first, int32_t hint)
   JsonR *r = h;
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_read_open` needs "
-         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
   if (first) json_open_push();
   const uint8_t *table = (const uint8_t *)tsi_bytes(names);
@@ -2666,7 +2666,7 @@ void ts_json_read_arr_rest(void *h, int32_t more) {
 void *ts_json_read_unknown(void *h) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_read_unknown` needs "
-         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
   return json_value(h);
 }
@@ -2733,7 +2733,7 @@ int32_t ts_json_unwritten(void *v, bool (*described)(void *w, void *v)) {
 void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
-         "`Flag::UNKNOWN` in `crates/tsllvm/src/rt/json.rs`");
+         "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
   JsonW small[32];
   JsonW *st = small;

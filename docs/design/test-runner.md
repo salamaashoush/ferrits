@@ -1,6 +1,6 @@
 # The test runner
 
-`node:assert`, `node:test` and `tsllvm test` are three parts of one area: the
+`node:assert`, `node:test` and `ferrits test` are three parts of one area: the
 comparisons a test makes, the tree a test file registers, and the command that
 finds the files, compiles them into one binary and runs it. The central decision
 is that a comparison is emitted where the call is, from the two argument types,
@@ -23,9 +23,9 @@ argument types are known at the call, so `strictEqual` on two numbers is one
 `fcmp`, `deepStrictEqual` on a shape is a walk over that shape's fields written
 out at the call, and a pair of types that cannot be compared is a compile error
 naming both. `JSON.stringify` made the same decision first and
-`crates/tsllvm/src/build/lower/json.rs` is the model for the walk;
-`crates/tsllvm/src/build/lower/assert.rs` is the walk itself, and every member in
-`crates/tsllvm/src/api/assert.rs` lowers through it as a `Custom`.
+`crates/ferrits/src/build/lower/json.rs` is the model for the walk;
+`crates/ferrits/src/build/lower/assert.rs` is the walk itself, and every member in
+`crates/ferrits/src/api/assert.rs` lowers through it as a `Custom`.
 
 What that buys beyond speed is reach. An `unknown` here holds six shapes and a
 class instance, and a `Map` or a `Date` is none of them, so a comparison
@@ -125,14 +125,14 @@ aborts it on a timeout or a cancellation, and neither interrupts a body here.
 
 ## Discovery is node's pattern
 
-The files `tsllvm test` finds are the ones node's own default pattern finds,
+The files `ferrits test` finds are the ones node's own default pattern finds,
 read off `lib/internal/test_runner/utils.js` rather than invented, so a project
 that runs under both finds the same files: `*.test.ts`, `*-test.ts`,
 `*_test.ts`, `test-*.ts`, `test.ts`, and anything under a directory called
 `test`. The walk skips `node_modules`, which is node's own exclusion, and
 `.git`, `target`, `dist`, `build` and `.cache`, because a compiled test found in
 build output is a second copy of one that already ran. A path named outright
-is run whatever it is called. `crates/tsllvm/src/testrun.rs` is the discovery,
+is run whatever it is called. `crates/ferrits/src/testrun.rs` is the discovery,
 the generated entry and the run.
 
 The JavaScript half of node's pattern is matched too and then refused by
@@ -144,7 +144,7 @@ run is the one outcome a runner may not have.
 Node spawns a process per test file and pays for an engine in each of them.
 Bun does not spawn. This does neither: every discovered file is compiled into
 one binary, and that binary is run once per shard with the files divided
-between the shards. The entry `tsllvm test` generates imports one wrapper per
+between the shards. The entry `ferrits test` generates imports one wrapper per
 file, and each wrapper imports its test file and then calls `__file(path)`.
 An `import` is hoisted, so a wrapper's own body runs after the file it imported
 has finished registering, which is exactly when the names of what it
@@ -186,7 +186,7 @@ twenty spawns to save nothing. `default_shards` reads the last run's total
 off the same timings: below ten milliseconds the run is one process, above it
 one shard per ten milliseconds up to one per core and never more than there
 are files. One file is one shard, which is also what makes
-`tsllvm test one.test.ts` behave exactly as running it does. A single shard
+`ferrits test one.test.ts` behave exactly as running it does. A single shard
 also streams its lines as they are written rather than buffering them for a
 stitch that has nothing to join, so a long suite shows its progress; it still
 goes through the child protocol rather than being handed the terminal, because
@@ -292,7 +292,7 @@ and recorded in `README.md`'s "Running tests":
 ```
 node --test          111 ms
 bun test              14 ms
-tsllvm test            3 ms      warm; the first build is 302 ms
+ferrits test            3 ms      warm; the first build is 302 ms
 ```
 
 Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
@@ -303,7 +303,7 @@ Eight files that each wait 60 ms, from the same source:
 ```
 one shard, in order   484 ms
 node --test           134 ms
-tsllvm test            64 ms      the eight overlap, so it costs about one
+ferrits test            64 ms      the eight overlap, so it costs about one
 ```
 
 ## What is refused, and why
@@ -330,7 +330,7 @@ argument types at each call, and a member added at run time has no call site
 for one to be emitted at.
 
 **`run()` takes files, and a file has to be compiled in before the binary
-starts.** The list is chosen by `tsllvm test <paths>`, at compile time. A
+starts.** The list is chosen by `ferrits test <paths>`, at compile time. A
 programmatic runner over the tree already registered would be buildable and
 would not be node's, whose whole point is the file list.
 

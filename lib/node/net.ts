@@ -1,5 +1,5 @@
 // `node:net`: node's `lib/net.js` and `internal/stream_base_commons.js` over
-// `tsllvm:internal/tcp_wrap` and `pipe_wrap`, as node's are over
+// `ferrits:internal/tcp_wrap` and `pipe_wrap`, as node's are over
 // `internalBinding("tcp_wrap")` and `internalBinding("pipe_wrap")`.
 //
 // A `Socket` is a `Duplex` over a stream handle. The handle calls back into
@@ -12,10 +12,10 @@
 // A child's piped descriptors are these sockets too, over handles opened on
 // the descriptor, as node's are `net.Socket`s over `Pipe`s.
 
-import * as uv from "tsllvm:internal/uv";
-import * as pipe from "tsllvm:internal/pipe_wrap";
-import * as tcp from "tsllvm:internal/tcp_wrap";
-import { canonical, isIP, isIPv4, isIPv6 } from "tsllvm:internal/net";
+import * as uv from "ferrits:internal/uv";
+import * as pipe from "ferrits:internal/pipe_wrap";
+import * as tcp from "ferrits:internal/tcp_wrap";
+import { canonical, isIP, isIPv4, isIPv6 } from "ferrits:internal/net";
 import * as dns from "node:dns";
 import { EventEmitter } from "./events.ts";
 import { Duplex, _finishPushReadBuffer, _pushReadBuffer, getDefaultHighWaterMark } from "./stream.ts";

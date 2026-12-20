@@ -30,7 +30,7 @@ RUNS=${RUNS:-5}
 N=100000
 PORT=${PGPORT:-55433}
 IMAGE=${PGIMAGE:-postgres:17-alpine}
-NAME=tsllvm-bench-pg
+NAME=ferrits-bench-pg
 work=$(mktemp -d)
 cleanup() { rm -rf "$work"; [ -n "${PGKEEP:-}" ] || docker rm -f "$NAME" >/dev/null 2>&1; }
 trap cleanup EXIT
@@ -60,11 +60,11 @@ INSERT INTO t (id, name, v) SELECT g, 'row-' || g, g * 1.5 FROM generate_series(
 ANALYZE t;
 SQL
 
-cc=${TSLLVM_CLANG:-clang}
+cc=${FERRITS_CLANG:-clang}
 $cc -O2 -w benchmarks/postgres/floor.c -o "$work/floor" || exit 1
 HAVE_PQ=0
 if $cc -O2 -w benchmarks/postgres/pq.c -o "$work/pq" -lpq 2>/dev/null; then HAVE_PQ=1; fi
-./target/release/tsllvm --release benchmarks/postgres/bench.ts -o "$work/a" || exit 1
+./target/release/ferrits --release benchmarks/postgres/bench.ts -o "$work/a" || exit 1
 
 med() {
   python3 -c "import sys;v=sorted(int(x) for x in sys.argv[1:] if x.isdigit());print(v[len(v)//2] if v else '-')" "$@"
@@ -100,5 +100,5 @@ printf "%-10s %11s %10s %10s %10s %10s   %s\n" engine "select all" "point get" "
 printf "%-10s %11s %10s %10s %10s %10s\n" "" "ns/row" "us/row" "us/row" "us/row" "us/row"
 column floor "$work/floor"
 [ "$HAVE_PQ" = 1 ] && column libpq "$work/pq"
-column tsllvm "$work/a"
+column ferrits "$work/a"
 command -v bun >/dev/null && column bun bun benchmarks/postgres/bench.bun.ts

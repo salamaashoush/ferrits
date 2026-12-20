@@ -3,7 +3,7 @@
 // change of size, RGB converted under the matrix and range of the colour space
 // the caller decided the result is in, ten bits written as ten, and a high bit
 // depth frame scaled at sixteen before it is brought down to eight. The
-// formats are numbered as `lib/@tsllvm/webcodecs/video_frame.ts` numbers them.
+// formats are numbered as `lib/@ferrits/webcodecs/video_frame.ts` numbers them.
 
 #include "rt.h"
 #include "arraybuffer.h"

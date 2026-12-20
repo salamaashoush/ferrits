@@ -589,7 +589,7 @@ static _Thread_local int32_t loop_claimed;
 __attribute__((constructor)) static void loop_claim_main(void) { loop_claimed = 1; }
 void tsi_loop_claim(void) { loop_claimed = 1; }
 [[noreturn]] static void loop_unclaimed(void) {
-  fputs("tsllvm: the event loop was reached from a thread that does not own one\n", stderr);
+  fputs("ferrits: the event loop was reached from a thread that does not own one\n", stderr);
   abort();
 }
 static inline TsLoop *cur_loop(void) {
@@ -929,7 +929,7 @@ void tsi_promise_settle_array(TsPromise *p, TsArray *a) {
 // A number is not counted, so the promise needs no operations for it. What it
 // does need is the representation: a promise carries a `number` as the bits of
 // a double, whether or not the code awaiting it holds numbers as integers, and
-// `crates/tsllvm/build.rs` unpacks it that way at every await.
+// `crates/ferrits/build.rs` unpacks it that way at every await.
 TsPromise *tsi_promise_for_num(void) { return ts_promise_new_of(&ts_elem_f64); }
 
 void tsi_promise_settle_num(TsPromise *p, double v) {
@@ -1072,7 +1072,7 @@ static void finish_task(TsTask *t) {
 // current context when it is made and installs it when it is entered, and a
 // timer and a microtask do the same. That is the whole mechanism: there is no
 // hook list, no async id and no resource tree, and the three of those are
-// refused by name in `crates/tsllvm/src/api/async_hooks.rs` rather than approximated.
+// refused by name in `crates/ferrits/src/api/async_hooks.rs` rather than approximated.
 
 // The storage object itself. It holds nothing: a store lives in the context
 // frames, not here, and what this is for is identity. Two `AsyncLocalStorage`
@@ -1151,7 +1151,7 @@ void tsi_als_restore(TsAlsFrame *was) { cur_loop()->als_cur = was; }
 // `als.run(store, fn)`: the binding is pushed, the body runs, and the binding
 // is popped whether the body returned or threw. The compiler emits the pop
 // twice for that reason, on the ordinary edge and on the landing pad, which is
-// what `crates/tsllvm/src/build/lower/async_hooks.rs` is.
+// what `crates/ferrits/src/build/lower/async_hooks.rs` is.
 //
 // The frame takes its own reference to the store rather than the caller's,
 // which is what `ts_map_insert` does with a key and for the same reason: the
@@ -1704,7 +1704,7 @@ static int web_nested_wait(TsLoop *lp) {
 // and the block is the module's to allocate because a page may not
 // allocate in the module's memory. Zero where there is none, which the
 // page reads as a wait it cannot take rather than a stack it can share.
-TS_WEB_EXPORT("tsllvm_stack_alloc") uint32_t tsi_web_stack_alloc(uint32_t size) {
+TS_WEB_EXPORT("ferrits_stack_alloc") uint32_t tsi_web_stack_alloc(uint32_t size) {
   return (uint32_t)(uintptr_t)malloc((size_t)size);
 }
 #endif
@@ -2807,7 +2807,7 @@ void ts_run_loop(void) {
 // something of its own to do, which the page turns into a `setTimeout`:
 // zero with a task still queued, the milliseconds to the earliest timer, or
 // -1 with nothing at all, which is what node exits on once the page holds
-// nothing either. The export the page calls is `tsllvm_turn`, which the
+// nothing either. The export the page calls is `ferrits_turn`, which the
 // emitter writes around this with the catch-all `main` has, so a callback
 // that throws is reported the way node reports it rather than surfacing in
 // the page as a `WebAssembly.Exception`.

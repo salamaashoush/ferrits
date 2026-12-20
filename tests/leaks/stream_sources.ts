@@ -1,7 +1,7 @@
 // A stream waiting on its source, and a stream that failed, built and dropped
 // once a turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/stream_sources.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/stream_sources.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. Each shape here

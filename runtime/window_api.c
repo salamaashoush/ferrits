@@ -462,7 +462,7 @@ static TsRecWindowEvent *read_event(WindowClient *client) {
   return out;
 }
 
-TS_WEB_EXPORT("tsllvm_window_ready") void tsi_web_window_ready(void) {
+TS_WEB_EXPORT("ferrits_window_ready") void tsi_web_window_ready(void) {
   if (source) tsi_loop_source_schedule(source, 0);
 }
 #endif
@@ -1017,13 +1017,13 @@ TsPromise *ts_window_mode(double id, double operation, int32_t enabled) {
 }
 
 #ifndef TS_BROWSER
-#include "include/tsllvm/window.h"
+#include "include/ferrits/window.h"
 
-tsllvm_window *tsllvm_window_acquire_id(double id) {
-  return (tsllvm_window *)(void *)tsi_window_acquire_id(id);
+ferrits_window *ferrits_window_acquire_id(double id) {
+  return (ferrits_window *)(void *)tsi_window_acquire_id(id);
 }
 
-double tsllvm_window_frame_interval(double id) {
+double ferrits_window_frame_interval(double id) {
   return tsi_window_frame_interval(id);
 }
 #endif

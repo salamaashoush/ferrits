@@ -1,6 +1,6 @@
 // What an edit costs on a file, against what it cost before.
 //
-//   tsllvm --release benchmarks/tui/rope.ts -o /tmp/rope && /tmp/rope
+//   ferrits --release benchmarks/tui/rope.ts -o /tmp/rope && /tmp/rope
 //
 // The "before" is not a memory: it is the same `string[][]` document `TextArea`
 // held, written out below so the comparison survives the code it replaced.
@@ -11,8 +11,8 @@
 // every edit that crossed a line end, so it did not care where the edit was and
 // paid for the whole file each time.
 import { performance } from "node:perf_hooks";
-import { graphemes } from "tsllvm:tui";
-import { Rope, TextBuffer } from "tsllvm:tui/widgets";
+import { graphemes } from "ferrits:tui";
+import { Rope, TextBuffer } from "ferrits:tui/widgets";
 
 const N = 50000;
 const EDITS = 2000;

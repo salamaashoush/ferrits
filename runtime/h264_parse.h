@@ -1,8 +1,8 @@
 // Chrome's `H264Parser`, as far as its hardware decoders read it: NAL units
 // out of Annex B, the parameter sets, and slice headers.
 
-#ifndef TSLLVM_H264_PARSE_H
-#define TSLLVM_H264_PARSE_H
+#ifndef FERRITS_H264_PARSE_H
+#define FERRITS_H264_PARSE_H
 
 #include <stdbool.h>
 #include <stddef.h>

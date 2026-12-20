@@ -1,18 +1,11 @@
 ---
-// One shape in two states: the program, drawn as an outline, and the binary
-// it becomes, the same square solid and in the accent. The knockout ring
-// between them is the page background, so the two stay separate on any
-// surface. The first draft was three strokes over a slab, which at 22px in
-// the header read as a hamburger menu.
-//
-// `animate` runs the becoming once: the solid square arrives from under the
-// outline. Reduced motion drops it and leaves the finished mark.
+// The ferrits mark: a machined geometric `F` paired with an ember billet block
+// in a sharp 4px plate, matching public/favicon.svg across light and dark themes.
 interface Props {
   size?: number;
-  animate?: boolean;
   class?: string;
 }
-const { size = 24, animate = false, class: klass = '' } = Astro.props;
+const { size = 24, class: klass = '' } = Astro.props;
 ---
 
 <svg
@@ -21,47 +14,34 @@ const { size = 24, animate = false, class: klass = '' } = Astro.props;
   viewBox="0 0 32 32"
   fill="none"
   aria-hidden="true"
-  class={`mark ${animate ? 'mark-anim' : ''} ${klass}`.trim()}
+  class={`mark ${klass}`.trim()}
 >
-  <rect class="src" x="4.4" y="4.4" width="16.4" height="16.4" rx="4.4" stroke="currentColor" stroke-width="2.5" />
-  <rect class="bin" x="11.6" y="11.6" width="16" height="16" rx="4.4" fill="var(--accent)" stroke="var(--bg)" stroke-width="2.6" />
+  <rect class="plate" x="1" y="1" width="30" height="30" rx="4" />
+  <path class="glyph" d="M8.5 7.5H23.5L21 12H13.5V15H20L17.8 19.2H13.5V24.5H8.5V7.5Z" />
+  <rect class="ember" x="17.2" y="20.8" width="6.3" height="3.7" rx="0.75" />
 </svg>
 
 <style>
   .mark {
     display: block;
-    overflow: visible;
+    flex: none;
   }
-  .mark-anim .bin {
-    transform-origin: 19.6px 19.6px;
-    animation: settle 1.4s var(--ease) both;
-    animation-delay: 0.25s;
+  .plate {
+    fill: var(--ink);
+    stroke: var(--line-strong);
+    stroke-width: 1;
   }
-  .mark-anim .src {
-    animation: dim 1.4s var(--ease) both;
+  .glyph {
+    fill: var(--bg);
   }
-  @keyframes settle {
-    0% {
-      transform: translate(-7.2px, -7.2px) scale(0.94);
-      opacity: 0;
-    }
-    100% {
-      transform: none;
-      opacity: 1;
-    }
+  .ember {
+    fill: var(--accent);
   }
-  @keyframes dim {
-    0% {
-      opacity: 1;
-    }
-    100% {
-      opacity: 0.75;
-    }
+  :root[data-theme='dark'] .plate {
+    fill: #13161e;
+    stroke: #2d3342;
   }
-  @media (prefers-reduced-motion: reduce) {
-    .mark-anim .bin,
-    .mark-anim .src {
-      animation: none;
-    }
+  :root[data-theme='dark'] .glyph {
+    fill: #edebe6;
   }
 </style>

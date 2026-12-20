@@ -5,5 +5,5 @@ set -eu
 cd "$(dirname "$0")/../.."
 cargo build --release --quiet
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-./target/release/tsllvm --release benchmarks/tui/bench.ts -o "$work/bench"
+./target/release/ferrits --release benchmarks/tui/bench.ts -o "$work/bench"
 python3 benchmarks/tui/slope.py "$work/bench"

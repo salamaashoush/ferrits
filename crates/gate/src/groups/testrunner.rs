@@ -1,4 +1,4 @@
-//! `node:test` and `tsllvm test`, held against node running the same files.
+//! `node:test` and `ferrits test`, held against node running the same files.
 //!
 //! A test runner cannot be compared byte for byte: every line carries a
 //! duration and no two runs agree about those. So the comparison is
@@ -83,7 +83,7 @@ fn node_test(ctx: &Ctx, dir: &Path, extra: &[&str]) -> Output {
 
 fn ours(ctx: &Ctx, dir: &Path, extra: &[&str]) -> Output {
     let _one_at_a_time = ctx.program_lock(dir);
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.arg("test").arg(dir).args(extra);
     ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120))
 }

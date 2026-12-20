@@ -34,7 +34,7 @@
 #include <pthread.h>
 
 [[noreturn]] static void out_of_memory() {
-  fputs("tsllvm: out of memory\n", stderr);
+  fputs("ferrits: out of memory\n", stderr);
   abort();
 }
 
@@ -70,7 +70,7 @@ static void make_guard_lock() {
 extern "C" {
 // A pure virtual reached through a vtable, which a correct program never does.
 __attribute__((weak, noreturn)) void __cxa_pure_virtual() {
-  fputs("tsllvm: a pure virtual called inside a C++ library\n", stderr);
+  fputs("ferrits: a pure virtual called inside a C++ library\n", stderr);
   abort();
 }
 __attribute__((weak)) int __cxa_guard_acquire(long long *g) {
@@ -96,7 +96,7 @@ __attribute__((weak)) extern const nothrow_t nothrow{};
 __attribute__((weak)) void ios_base_library_init() {}
 
 [[noreturn]] static void failed(const char *what) {
-  fprintf(stderr, "tsllvm: %s inside a C++ library\n", what ? what : "a failed check");
+  fprintf(stderr, "ferrits: %s inside a C++ library\n", what ? what : "a failed check");
   abort();
 }
 __attribute__((weak, noreturn)) void __throw_length_error(const char *what) { failed(what); }
@@ -110,7 +110,7 @@ __attribute__((weak, noreturn)) void __throw_bad_array_new_length() { out_of_mem
 #endif
 __attribute__((weak, noreturn)) void __glibcxx_assert_fail(const char *file, int line, const char *function,
                                                            const char *condition) noexcept {
-  fprintf(stderr, "tsllvm: %s:%d: %s: assertion '%s' failed inside a C++ library\n", file, line, function,
+  fprintf(stderr, "ferrits: %s:%d: %s: assertion '%s' failed inside a C++ library\n", file, line, function,
           condition);
   abort();
 }
@@ -140,7 +140,7 @@ __attribute__((weak, noreturn)) void __throw_out_of_range_fmt(const char *fmt, .
 // Not reachable: every `std::optional` the SSL layer reads is one the
 // handshake filled on the path that reads it.
 [[noreturn]] void __throw_bad_optional_access() {
-  fputs("tsllvm: an empty optional inside the TLS library\n", stderr);
+  fputs("ferrits: an empty optional inside the TLS library\n", stderr);
   abort();
 }
 }  // namespace std

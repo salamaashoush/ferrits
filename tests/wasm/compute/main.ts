@@ -1,6 +1,6 @@
 // A WebAssembly module, compiled rather than interpreted.
 //
-// The bytes are on disk when `tsllvm build` runs, so the type section says
+// The bytes are on disk when `ferrits build` runs, so the type section says
 // what every export takes and answers and each function becomes an LLVM
 // function of its own. `m.add(1, 2)` is a direct call to native code: nothing
 // of the module survives to run time, and there is no engine to warm up.

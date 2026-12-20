@@ -2,7 +2,7 @@
 // shape a coroutine frame is for. Not part of any suite: it answers correctly,
 // and what would be wrong with it is only visible in the allocator's numbers.
 //
-//   ./target/release/tsllvm --stats tests/leaks/await_in_loop.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/await_in_loop.ts -o /tmp/t
 //   /tmp/t
 //
 // `live=` on the last line is what the program still holds at exit, and it has

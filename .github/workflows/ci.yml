@@ -1,11 +1,7 @@
-# What a push has to pass before anyone looks at it.
+# What every push and pull request has to pass.
 #
-# This is not the whole gate. `just ready` builds every fixture at --release
-# and compares its bytes against node's, runs the sanitisers and the Linux
-# container, and takes minutes on a machine with clang, node, bun and docker
-# all present. What runs here is the part that is cheap and catches the most:
-# the workspace compiles with every clippy lint denied, the unit tests pass,
-# the ABI table agrees with the runtime it names, and the site builds clean.
+# ferrits has ONE compiler backend: embedded LLVM + LLD + a rustc-style
+# modular prebuilt sysroot (zero `clang` needed by end users).
 name: ci
 
 on:
@@ -24,36 +20,102 @@ env:
 
 jobs:
   rust:
-    name: workspace
+    name: workspace & zero-clang toolchain
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      # The compiler emits LLVM IR and hands it to clang, and the runtime is C
-      # compiled with -Werror, so clang is a build dependency and not an
-      # optional extra.
-      - name: Install clang
+      - name: Install LLVM 20 + LLD 20
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 llvm-20-dev liblld-20-dev
+          echo "FERRITS_LLVM_CONFIG=llvm-config-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CXX=clang++-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CLANG=clang-20" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-llvm20
 
       - name: Clippy
-        run: cargo clippy --release --all-targets --workspace
+        run: cargo clippy --release --all-targets --workspace -- -D warnings
 
       - name: Unit tests
-        run: cargo test --workspace --quiet
+        run: cargo test --workspace --lib --quiet
 
-      # `abi` runs in-process and needs no fixtures, so it is the one gate
-      # group that is free here. It is also the one whose failure produces IR
-      # that verifies and then miscompiles.
       - name: The ABI table against the runtime
         run: cargo gate run abi
+
+      - name: Build ferrits + prebuild sysroot & prove zero-clang execution
+        run: |
+          cargo build --release -p ferrits
+          DIST=$(mktemp -d)
+          mkdir -p "$DIST/bin" "$DIST/lib/ferrits"
+          cp target/release/ferrits "$DIST/bin/ferrits"
+          "$DIST/bin/ferrits" --version
+          "$DIST/bin/ferrits" sysroot --build --out "$DIST/lib/ferrits"
+
+          # Prove end-user compilation works with NO clang available on PATH.
+          SMOKE=$(mktemp -d)
+          cat <<'EOF' > "$SMOKE/app.ts"
+          import { DatabaseSync } from "node:sqlite";
+          import { parMap } from "ferrits:parallel";
+
+          const db = new DatabaseSync(":memory:");
+          db.exec("CREATE TABLE t (n INTEGER)");
+          const ins = db.prepare("INSERT INTO t VALUES (?)");
+          for (const r of parMap(new Float64Array([1, 4, 9, 16]), (x) => Math.sqrt(x))) ins.run(r);
+          const rows = db.prepare("SELECT n FROM t ORDER BY n").all() as { n: number }[];
+          console.log(rows.map((r) => r.n).join(","));
+          EOF
+
+          env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent \
+            "$DIST/bin/ferrits" check "$SMOKE/app.ts"
+          env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent \
+            "$DIST/bin/ferrits" build "$SMOKE/app.ts" --release -o "$SMOKE/app"
+          test "$("$SMOKE/app")" = "1,2,3,4"
+          test "$(env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent "$DIST/bin/ferrits" run "$SMOKE/app.ts")" = "1,2,3,4"
+
+  packages:
+    name: native packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 20 + LLD 20
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 llvm-20-dev liblld-20-dev
+          echo "FERRITS_LLVM_CONFIG=llvm-config-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CXX=clang++-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CLANG=clang-20" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-llvm20
+
+      - name: Test native C/C++ packages
+        run: |
+          cargo test --release -p ferrits \
+            --test native_packages \
+            --test physics_packages \
+            --test lz4_package \
+            --test stb_image_package \
+            --test math_package
 
   site:
     name: site
@@ -62,9 +124,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
-      - name: Build
+          bun-version: '1.4.2'
+      - name: Build (zero warnings)
         working-directory: site
         run: |
           bun install --frozen-lockfile
-          bun run build
+          bun run build 2>&1 | tee /tmp/site_build.log
+          if grep -qi warn /tmp/site_build.log; then
+            echo "::error::Astro build emitted warnings"
+            exit 1
+          fi

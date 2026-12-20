@@ -1,6 +1,6 @@
 # WebGPU coverage and ownership
 
-`tsllvm:webgpu` (`@tsllvm/webgpu`) implements the pinned `webgpu.idl` over
+`ferrits:webgpu` (`@ferrits/webgpu`) implements the pinned `webgpu.idl` over
 native Dawn and browser WebGPU bridges: buffers and mapping, textures,
 samplers, shaders and their diagnostics, explicit and automatic layouts, bind
 groups over every resource kind, render and compute pipelines both
@@ -19,7 +19,7 @@ all, and `deno run --unstable-webgpu` on that same file prints the same line
 A page runs the same package over its own `navigator.gpu`:
 [tests/browser/webgpu.ts](../../tests/browser/webgpu.ts) computes, reads back,
 takes an uncaptured error and loses its device in headless Chromium under
-SwiftShader, which the browser group runs with `TSLLVM_WEBGPU_SOFTWARE=1`.
+SwiftShader, which the browser group runs with `FERRITS_WEBGPU_SOFTWARE=1`.
 A software adapter is a real implementation of the surface and not a hardware
 measurement.
 
@@ -155,13 +155,13 @@ the CTS is what would hold the rest.
 
 `importExternalTexture` takes a video, which only a page has, and its handle
 is a `JsValue`, which a native build refuses to name at all, so it is in
-`tsllvm:webgpu/browser` rather than on `GPUDevice`. A native program that
+`ferrits:webgpu/browser` rather than on `GPUDevice`. A native program that
 imports that specifier is told what it reached for; one that imports
-`tsllvm:webgpu` never mentions a document. The page's
+`ferrits:webgpu` never mentions a document. The page's
 `copyExternalImageToTexture` over a page's images is there too.
 
 **`GPUQueue.copyExternalImageToTexture` is on the queue natively**, over
-`tsllvm:canvas`'s `ImageBitmap`, `ImageData` and `OffscreenCanvas`. The
+`ferrits:canvas`'s `ImageBitmap`, `ImageData` and `OffscreenCanvas`. The
 source type is a structural interface each of the three meets, with a
 method that makes the copy: the copy is Skia's, and a program that never
 draws in two dimensions never links it. The queue makes the standard's
@@ -194,7 +194,7 @@ approximately:
 `externalTexture` (`texture_external` in WGSL) are built natively over Dawn's
 `wgpuDeviceCreateExternalTexture` for `VideoFrame`, `OffscreenCanvas`,
 `ImageBitmap`, and `ImageData` (`tests/canvas/external_texture.ts`), while
-`tsllvm:webgpu/browser` provides the browser `JsValue` helpers beside them.
+`ferrits:webgpu/browser` provides the browser `JsValue` helpers beside them.
 Worker-thread WebGPU compute is verified in `tests/webgpu/worker.ts`.
 
 `GPUDevice.lost` settles rather than rejects and carries the reason Dawn
@@ -218,7 +218,7 @@ name is a dependency of the file that leaves it unresolved, so a program that
 never writes `GPUBufferUsage` never links the package. That is the laziness
 Deno pays for at run time, decided while compiling instead.
 
-`tsllvm:webgpu` is the same surface under a specifier, for a program that
+`ferrits:webgpu` is the same surface under a specifier, for a program that
 would rather import than lean on a global, and the two spell one
 implementation: `import { gpu }` and `navigator.gpu` are the same object, not
 copies of it.
@@ -229,7 +229,7 @@ export and the name itself is not a value. These are the other shape. The
 file exports a binding of the global's own name, so the global *is* that
 binding: `GPUBufferUsage.STORAGE` reads a property of an object, `x
 instanceof GPUValidationError` names a class, and `const d: GPUDevice` names
-a type. `bind_globals` in `crates/tsllvm/src/infer/decl.rs` is where the two
+a type. `bind_globals` in `crates/ferrits/src/infer/decl.rs` is where the two
 part company, and it binds the export exactly as an `import` of the name
 would: nothing in the program wrote one, so the reference resolves to no
 symbol of its own and `Analysis::global_values` is where the exporting file's
@@ -237,22 +237,22 @@ is.
 
 `navigator` carries one member, which is `NavigatorGPU`, the mixin the
 specification defines. A page's own `Navigator`, with its user agent and its
-clipboard, is `window.navigator` in `tsllvm:dom` and is a different object;
+clipboard, is `window.navigator` in `ferrits:dom` and is a different object;
 reading anything else off this one is an error naming what was asked for.
 
 ## Backend and ownership
 
 The source boundaries are
-[the TypeScript package](../../lib/@tsllvm/webgpu/index.ts),
+[the TypeScript package](../../lib/@ferrits/webgpu/index.ts),
 [the globals over it](../../lib/global/webgpu/index.ts),
-[compiler API table](../../crates/tsllvm/src/api/webgpu.rs),
+[compiler API table](../../crates/ferrits/src/api/webgpu.rs),
 [shared C contract](../../runtime/webgpu.h),
 [native bridge](../../runtime/webgpu.c),
 [browser bridge](../../runtime/webgpu_web.c), and
-[`Host.gpuImports`](../../runtime/browser/tsllvm.js).
+[`Host.gpuImports`](../../runtime/browser/ferrits.js).
 
 Native objects are counted `GPUValue` handles with per-kind Dawn handles and
-strong parent references. The loader opens `TSLLVM_DAWN_LIBRARY`, or
+strong parent references. The loader opens `FERRITS_DAWN_LIBRARY`, or
 `libwebgpu_dawn.so`, then resolves the pinned C procedures dynamically. Ordinary
 programs do not acquire a Dawn link dependency. A missing SDK is an explicit
 `NotSupportedError`, not a Null-backend substitute.

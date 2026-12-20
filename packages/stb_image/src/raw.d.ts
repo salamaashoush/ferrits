@@ -1,4 +1,4 @@
-import type { i32, i32_slice, Readonly, u8_slice } from "tsllvm:native";
+import type { i32, i32_slice, Readonly, u8_slice } from "ferrits:native";
 
 /* Header inspection without decoding pixels (nounwind, no_callbacks, nocapture) */
 export declare function stbw_info(

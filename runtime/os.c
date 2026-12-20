@@ -335,7 +335,7 @@ void ts_os_set_priority(double a, double b, int64_t given) {
 // ------------------------------------------------------------------- records
 
 // The fields in layout order, which is alphabetical and is not the order node
-// enumerates them in. `abi-check` holds both halves to `crates/tsllvm/src/api/record.rs`.
+// enumerates them in. `abi-check` holds both halves to `crates/ferrits/src/api/record.rs`.
 typedef struct {
   double idle;
   double irq;

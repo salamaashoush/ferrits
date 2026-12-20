@@ -1,8 +1,8 @@
 # Intl over ICU
 
 `Intl` is ICU4C, bound directly: `runtime/intl.c` is the binding,
-`crates/tsllvm/src/build/lower/intl.rs` turns an option bag into an ICU
-skeleton while compiling, `crates/tsllvm/src/intl.rs` records what a
+`crates/ferrits/src/build/lower/intl.rs` turns an option bag into an ICU
+skeleton while compiling, `crates/ferrits/src/intl.rs` records what a
 construction resolved its options to, and there is no locale table in this
 repository at all. ICU4C is the library node, bun and deno all bundle, so the
 answer is node's by construction rather than by a measurement retaken every
@@ -11,7 +11,7 @@ formatter once for the program and slice the 33 MB data package down to the
 items the program's locales reach, so a program that formats a number in one
 locale carries 21 of ICU's 4,305 items. All ten surfaces ECMA-402 has are
 built, sixty members over twenty-one surfaces in
-`crates/tsllvm/src/api/intl.rs`, with seven declared and not built, all on
+`crates/ferrits/src/api/intl.rs`, with seven declared and not built, all on
 `Intl.Locale`.
 
 ## Why ICU4C, and why not the alternatives
@@ -22,7 +22,7 @@ Read off the binaries on this machine rather than remembered:
 node 26.10.0  143 MB   ICU 78.3, CLDR 48.0, Unicode 17.0, tz 2026c, full data
 bun 1.4.0      77 MB   JavaScriptCore, ICU4C, full data
 deno 2.9.5    104 MB   V8, ICU4C, small data: English only
-tsllvm         36 MB   ICU 78.3 vendored, sliced per program
+ferrits         36 MB   ICU 78.3 vendored, sliced per program
 ```
 
 None of the three links the system's ICU and none uses ICU4X. Deno ships a
@@ -163,7 +163,7 @@ the sanitisers over `tests/conformance/intl*.ts` hold.
 ## The slice
 
 The API table is the surface, so an `Intl.Collator` no program reaches is
-statically visible, and the data is 85% of the weight. `crates/tsllvm/src/icu.rs`
+statically visible, and the data is 85% of the weight. `crates/ferrits/src/icu.rs`
 reads and writes ICU's own package format in Rust rather than shelling out to
 `icupkg`, because a tool that may not be installed would put the machine back
 in the answer; its rules are that tool's own, read out of ICU's

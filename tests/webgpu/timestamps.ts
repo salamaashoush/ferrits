@@ -1,4 +1,4 @@
-import { gpu, GPUBufferUsage, GPUMapMode } from "tsllvm:webgpu";
+import { gpu, GPUBufferUsage, GPUMapMode } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

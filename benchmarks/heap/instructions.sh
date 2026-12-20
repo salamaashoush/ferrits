@@ -32,18 +32,18 @@ count() { # <binary>: millions of instructions, then peak MB
 printf "%-9s %-8s %9s %7s\n" program build "M instr" "peak MB"
 for f in benchmarks/heap/*.ts; do
   name=$(basename "$f" .ts)
-  ./target/release/tsllvm build --release "$f" -o "$work/$name.tsllvm" > /dev/null || continue
-  builds=(tsllvm)
+  ./target/release/ferrits build --release "$f" -o "$work/$name.ferrits" > /dev/null || continue
+  builds=(ferrits)
   if [ -n "${SCRIPTC:-}" ] && "$SCRIPTC" build "$f" -o "$work/$name.scriptc" > /dev/null 2>&1; then
     builds+=(scriptc)
   fi
   if [ -n "${BUN:-}" ] && "$BUN" build --compile --aot "$f" --outfile "$work/$name.bun-aot" > /dev/null 2>&1; then
     builds+=(bun-aot)
   fi
-  want=$("$work/$name.tsllvm")
+  want=$("$work/$name.ferrits")
   for b in "${builds[@]}"; do
     got=$("$work/$name.$b")
-    [ "$got" = "$want" ] || echo "$name: $b printed $got, tsllvm $want" >&2
+    [ "$got" = "$want" ] || echo "$name: $b printed $got, ferrits $want" >&2
     printf "%-9s %-8s %s\n" "$name" "$b" "$(count "$work/$name.$b")"
   done
 done

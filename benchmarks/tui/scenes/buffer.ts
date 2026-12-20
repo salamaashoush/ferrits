@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The document under an editor: the tree of lines, the cursor that moves over
 // it in grapheme clusters, and the undo stack whose unit is a group.
@@ -13,7 +13,7 @@
 import {
   Block, BorderSet, Color, Constraint, Layout, Rope, Style, Surface, Terminal,
   TextArea, TextBuffer,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const out = process.stdout;

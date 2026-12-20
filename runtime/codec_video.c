@@ -30,7 +30,7 @@
 
 enum { CODEC_VP8 = 1, CODEC_VP9 = 2, CODEC_AV1 = 3, CODEC_H264 = 4 };
 
-// `VideoPixelFormat` as `lib/@tsllvm/webcodecs/video_frame.ts` numbers it.
+// `VideoPixelFormat` as `lib/@ferrits/webcodecs/video_frame.ts` numbers it.
 enum { F_I420 = 0, F_I420P10 = 1, F_I420P12 = 2, F_I422 = 6, F_I422P10 = 7, F_I422P12 = 8, F_I444 = 12,
        F_I444P10 = 13, F_I444P12 = 14 };
 

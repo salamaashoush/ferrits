@@ -1,12 +1,12 @@
 # The terminal
 
-`tsllvm:tui` is a terminal user interface library with ratatui's widgets, in
+`ferrits:tui` is a terminal user interface library with ratatui's widgets, in
 three layers whose boundary is the whole design: a vendored C cell buffer that
 owns the bytes, seventeen C helpers over it, and everything else in TypeScript
 compiled with the program that draws. Node has no such surface, so the module
 carries this project's prefix, and the gate that stands in for a comparison
 against node is the escape bytes themselves, recorded on a pseudoterminal.
-`tsllvm:pty`, a pseudoterminal and a child on the far end, arrived with the
+`ferrits:pty`, a pseudoterminal and a child on the far end, arrived with the
 terminal pane and is the second thing here that has to be C.
 
 ## The three layers
@@ -18,12 +18,12 @@ notcurses and tuibox before it was chosen and beat termpaint 11x to 34x on time
 and by six on the bytes a frame emits, which is the number that decides it
 because it is what a session over a network pays; `runtime/vendor/NOTICE` has
 the measurements. `runtime/tui.c` is the `ts_tui_*` helpers and nothing above
-them, each one line of `crates/tsllvm/src/api/tui.rs`, and `runtime/pty.c` is
+them, each one line of `crates/ferrits/src/api/tui.rs`, and `runtime/pty.c` is
 seven `ts_pty_*` helpers over `posix_openpt` and a fork. Everything else is
-`lib/@tsllvm/tui/`: every widget, the layout solver, the text wrapping, the
+`lib/@ferrits/tui/`: every widget, the layout solver, the text wrapping, the
 styles and the event shape, and above them the document, the window tree, the
-tokeniser and the modes. A program imports `tsllvm:tui/widgets` or
-`tsllvm:tui/editor`, the two entry points the package's `exports` names.
+tokeniser and the modes. A program imports `ferrits:tui/widgets` or
+`ferrits:tui/editor`, the two entry points the package's `exports` names.
 
 **The widgets are TypeScript** because a widget tree is monomorphic classes
 with vtables over reference counting, with no collector to pause a frame, and
@@ -82,7 +82,7 @@ would be a C header transcribed into TypeScript. What crosses the boundary is
 
 ## Who owns a keystroke
 
-Nothing in `lib/@tsllvm/tui/` reads an event. There is no dispatcher, no widget
+Nothing in `lib/@ferrits/tui/` reads an event. There is no dispatcher, no widget
 tree to bubble through, and no key that means something before the program
 says so. A control has `onKey(e)` and `onMouse(e, area)`: methods a program
 calls, that answer whether they used the event, and whose every branch is a
@@ -110,11 +110,11 @@ release, wheel, hover), resize and focus.
 
 `examples/tui/vim.ts` is the proof the layer can carry a program: splits, a
 file tree, syntax highlighting, modal editing, a menu bar, a command line and a
-shell in a pane, under `tsllvm:tui/editor`, which is a surface of its own
+shell in a pane, under `ferrits:tui/editor`, which is a surface of its own
 because a program that wants a form should not compile a mode machine into
 itself to get one.
 
-The document is a rope, `lib/@tsllvm/tui/rope.ts`: a balanced tree whose
+The document is a rope, `lib/@ferrits/tui/rope.ts`: a balanced tree whose
 leaves hold a run of lines, so an edit is a walk of the depth and a copy of one
 leaf. `TextArea` held `string[][]` and rebuilt it, which is right for a form
 field and is 212 us a keystroke on fifty thousand lines. `benchmarks/tui/rope.ts`
@@ -151,7 +151,7 @@ from 13.7 ms to 50 us once the highlighter stopped rescanning from line one:
 the frontier of known line states is right above an edit and unknown below it,
 and the buffer is the only thing that knows which row that was.
 
-`vt.ts` is a terminal inside a terminal over `tsllvm:pty`. The parser opens
+`vt.ts` is a terminal inside a terminal over `ferrits:pty`. The parser opens
 nothing, which is what makes it testable: a scene feeding it a fixed string
 records the same frame every time. It is a subset, enough for a shell, `less`,
 `htop` and neovim: the alternate screen, scroll regions, insert and delete of

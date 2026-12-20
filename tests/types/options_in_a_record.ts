@@ -1,4 +1,4 @@
-// tsllvm-refuses: `rmSync` reads its options off an object whose members its type names, and this is a `Record<string, boolean>`
+// ferrits-refuses: `rmSync` reads its options off an object whose members its type names, and this is a `Record<string, boolean>`
 //
 // A record's keys are known as the program runs, and an option is read off
 // the type of the value holding it: which members there are, and whether

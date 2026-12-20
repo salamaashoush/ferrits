@@ -17,7 +17,7 @@ import type { Dirent } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-const base = fs.mkdtempSync(join(tmpdir(), "tsllvm-fs-"));
+const base = fs.mkdtempSync(join(tmpdir(), "ferrits-fs-"));
 console.log(base.startsWith(tmpdir()), fs.statSync(base).isDirectory());
 
 // `recursive` is what separates two behaviours rather than a detail: without

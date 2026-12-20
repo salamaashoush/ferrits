@@ -1,4 +1,4 @@
-// tsllvm-refuses: which is not one type here
+// ferrits-refuses: which is not one type here
 // `keyof` of a tuple. TypeScript answers `number`, every index as a literal,
 // `"length"` and the name of every array method. No type here is all of those,
 // and answering the indices alone would be wrong where it matters: a

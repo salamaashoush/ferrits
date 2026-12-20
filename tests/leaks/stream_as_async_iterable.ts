@@ -1,6 +1,6 @@
 // A stream walked through an `AsyncIterable`, every turn.
 //
-//   ./target/release/tsllvm --stats tests/leaks/stream_as_async_iterable.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/stream_as_async_iterable.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

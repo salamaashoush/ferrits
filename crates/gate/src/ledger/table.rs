@@ -1,4 +1,4 @@
-//! The `tsllvm:` realm, read off the compiler rather than probed.
+//! The `ferrits:` realm, read off the compiler rather than probed.
 //!
 //! Node has no oracle for a surface this project invented, so the surface is
 //! enumerated from the API table the gate already links, and the verdict is
@@ -7,21 +7,21 @@
 //! other lowering is built. `just abi` is what holds those lowerings to
 //! helpers that exist, so the verdict is as good as the table.
 //!
-//! The half of the namespace that is TypeScript under `lib/@tsllvm/` has no
+//! The half of the namespace that is TypeScript under `lib/@ferrits/` has no
 //! table: a package's `exports` names its entry points and each entry point's
 //! `export` declarations are the surface, built by construction since they are
 //! compiled with the program that imports them.
 
 use std::path::Path;
 
-use tsllvm::api::{self, Lower, MODULES, MODULE_CLASSES};
+use ferrits::api::{self, Lower, MODULES, MODULE_CLASSES};
 
 use super::verdicts::Verdict;
 use super::Row;
 
 pub fn rows(root: &Path) -> Vec<Row> {
     let mut out = Vec::new();
-    for module in MODULES.iter().filter(|m| m.starts_with(api::TSLLVM_NS)) {
+    for module in MODULES.iter().filter(|m| m.starts_with(api::FERRITS_NS)) {
         push_surface(&mut out, module, module);
         for (m, classes) in MODULE_CLASSES {
             if m != module {
@@ -50,7 +50,7 @@ fn push_surface(out: &mut Vec<Row>, group: &str, surface: &str) {
             _ => (Verdict::Built, String::new()),
         };
         out.push(Row {
-            realm: "tsllvm",
+            realm: "ferrits",
             group: group.to_string(),
             surface: surface.to_string(),
             targets: std::collections::BTreeMap::new(),
@@ -67,16 +67,16 @@ fn push_surface(out: &mut Vec<Row>, group: &str, surface: &str) {
 }
 
 fn qualified(surface: &str, name: &str) -> String {
-    let bare = surface.strip_prefix(api::TSLLVM_NS).unwrap_or(surface);
+    let bare = surface.strip_prefix(api::FERRITS_NS).unwrap_or(surface);
     format!("{bare}.{name}")
 }
 
-/// The embedded packages' exports, from `lib/@tsllvm/<name>/package.json` and
+/// The embedded packages' exports, from `lib/@ferrits/<name>/package.json` and
 /// the `export` declarations of each entry point.
 fn packages(root: &Path) -> Vec<Row> {
     let mut out = Vec::new();
-    let resolver = tsllvm::loader::resolver(false);
-    let scope = root.join("lib/@tsllvm");
+    let resolver = ferrits::loader::resolver(false);
+    let scope = root.join("lib/@ferrits");
     let Ok(entries) = std::fs::read_dir(&scope) else { return out };
     let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
@@ -88,16 +88,16 @@ fn packages(root: &Path) -> Vec<Row> {
             .into_iter().map(|(subpath, _)| subpath).collect();
         for sub in exports {
             let specifier = if sub == "." {
-                format!("{}{name}", api::TSLLVM_NS)
+                format!("{}{name}", api::FERRITS_NS)
             } else {
-                format!("{}{name}/{}", api::TSLLVM_NS, sub.trim_start_matches("./"))
+                format!("{}{name}/{}", api::FERRITS_NS, sub.trim_start_matches("./"))
             };
             let package = api::libs::package_specifier(&specifier).expect("package namespace");
             let Ok(resolved) = resolver.resolve_file(&manifest, &package) else { continue };
             let Ok(source) = std::fs::read_to_string(resolved.path()) else { continue };
             for (export, kind) in exported_names(&source) {
                 out.push(Row {
-                    realm: "tsllvm",
+                    realm: "ferrits",
                     group: specifier.clone(),
                     surface: specifier.clone(),
                     name: export,
@@ -178,13 +178,13 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tsllvm-ledger-exports-{}-{stamp}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits-ledger-exports-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let scratch = crate::proc::Scratch { dir };
-        let package = scratch.dir.join("lib/@tsllvm/sample");
+        let package = scratch.dir.join("lib/@ferrits/sample");
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("package.json"), format!(
-            r#"{{"name":"@tsllvm/sample","exports":{exports}}}"#,
+            r#"{{"name":"@ferrits/sample","exports":{exports}}}"#,
         )).unwrap();
         for (file, name) in [("native.ts", "native"), ("fallback.ts", "fallback"),
             ("browser.ts", "browser"), ("types.d.ts", "types")]
@@ -201,20 +201,20 @@ mod tests {
 
     #[test]
     fn conditional_exports_follow_manifest_order() {
-        assert_eq!(names(r#"{".":{"default":"./fallback.ts","tsllvm":"./native.ts"}}"#), ["fallback"]);
-        assert_eq!(names(r#"{".":{"tsllvm":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
+        assert_eq!(names(r#"{".":{"default":"./fallback.ts","ferrits":"./native.ts"}}"#), ["fallback"]);
+        assert_eq!(names(r#"{".":{"ferrits":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
     }
 
     #[test]
     fn nested_conditions_and_invalid_array_targets_use_the_code_resolver() {
-        assert_eq!(names(r#"{"browser":"./browser.ts","node":{"tsllvm":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
+        assert_eq!(names(r#"{"browser":"./browser.ts","node":{"ferrits":"./native.ts","default":"./fallback.ts"}}"#), ["native"]);
         assert_eq!(names(r#"{".":["../outside.ts","./native.ts"]}"#), ["native"]);
     }
 
     #[test]
     fn types_are_ignored_and_null_conditions_block_exports() {
         assert_eq!(names(r#"{".":{"types":"./types.d.ts","default":"./fallback.ts"}}"#), ["fallback"]);
-        assert!(names(r#"{".":{"tsllvm":null,"default":"./fallback.ts"}}"#).is_empty());
+        assert!(names(r#"{".":{"ferrits":null,"default":"./fallback.ts"}}"#).is_empty());
         assert!(names(r#"{".":null}"#).is_empty());
     }
 
@@ -226,9 +226,9 @@ mod tests {
             ("/linear", "Matrix"), ("/colors", "Color"), ("/fixed", "FixedFormat"),
             ("/batch", "transformPoints3"), ("/geometry", "Bounds3")]
         {
-            let group = format!("tsllvm:math{subpath}");
+            let group = format!("ferrits:math{subpath}");
             assert!(rows.iter().any(|row| row.group == group && row.name == name), "missing {group}.{name}");
         }
-        assert!(!rows.iter().any(|row| row.group == "tsllvm:raylib/math"));
+        assert!(!rows.iter().any(|row| row.group == "ferrits:raylib/math"));
     }
 }

@@ -1,8 +1,8 @@
 ---
 import '../styles/global.css';
 import Logo from '../components/Logo.astro';
-import { NAV, REPO } from '../site';
-import { data } from '../lib/ledger';
+import { NAV, REPO, url } from '../site';
+import { data, pct } from '../lib/ledger';
 
 interface Props {
   title: string;
@@ -12,8 +12,9 @@ interface Props {
 }
 const { title, description, wide = false, flush = false } = Astro.props;
 const path = Astro.url.pathname;
-const full = title === 'tsllvm' ? 'tsllvm — TypeScript compiled to a native binary' : `${title} · tsllvm`;
+const full = title === 'ferrits' ? 'ferrits — TypeScript compiled to bare metal' : `${title} · ferrits`;
 const wrapClass = wide ? 'wrap-wide' : 'wrap';
+const all = data.counts.all;
 ---
 
 <!doctype html>
@@ -23,21 +24,20 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{full}</title>
     <meta name="description" content={description} />
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href={url('/favicon.svg')} type="image/svg+xml" />
+    <meta name="color-scheme" content="dark light" />
     <meta property="og:title" content={full} />
     <meta property="og:description" content={description} />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <script is:inline>
-      // Before the first paint, so the page never flashes the other theme.
+      // Default to dark mode unless stored === 'light' or system explicitly prefers light.
       (() => {
         const root = document.documentElement;
         const stored = localStorage.getItem('theme');
-        const dark = stored ? stored === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+        const dark = stored ? stored === 'dark' : !matchMedia('(prefers-color-scheme: light)').matches;
         if (dark) root.dataset.theme = 'dark';
-        // Everything that animates in is hidden only under this class, so a
-        // page with no script is the finished page rather than an empty one.
+        else delete root.dataset.theme;
         root.classList.add('js');
       })();
     </script>
@@ -45,15 +45,23 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
   <body>
     <a class="skip" href="#main">Skip to content</a>
 
-    <a class="announce" href="/compatibility/">
-      <span class="tag">Ledger</span>
-      {data.counts.all.total.toLocaleString()} members probed, none typed by hand
-      <span class="arrow">&rarr;</span>
+    <a class="announce" href={url('/compatibility/')}>
+      <span class="tag">VERIFIED LEDGER</span>
+      <span class="sep" aria-hidden="true">&middot;</span>
+      <span class="announce-text">
+        <strong>{all.built.toLocaleString()}</strong> / {all.total.toLocaleString()} members built ({pct(all.built, all.total)})
+        <span class="announce-sub"> &middot; probed by compiling each one</span>
+      </span>
+      <span class="arrow" aria-hidden="true">&rarr;</span>
     </a>
 
     <header class="top" data-top>
       <div class="wrap-wide">
-        <a class="brand" href="/"><Logo size={22} /> tsllvm</a>
+        <a class="brand" href={url('/')}>
+          <Logo size={24} />
+          <span>ferrits</span>
+        </a>
+
         <nav class="nav" aria-label="Site">
           {
             NAV.map((n) => (
@@ -63,28 +71,39 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
             ))
           }
         </nav>
+
         <div class="actions">
-          <a class="icon-btn" href={REPO} aria-label="Source on GitHub">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"
-              ><path
-                d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
-              ></path></svg
-            >
+          <a class="probe-btn" href={url('/#ledger-probe')} aria-label="Probe API compatibility" data-probe-jump data-compat-url={url('/compatibility/')}>
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5"></circle>
+              <path d="M10.5 10.5 14 14" stroke-linecap="square"></path>
+            </svg>
+            <span class="probe-label">Probe</span>
+            <kbd>/</kbd>
           </a>
-          <button class="icon-btn" type="button" aria-label="Toggle dark mode" data-theme-toggle>
-            <svg class="sun" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
-              ><circle cx="8" cy="8" r="3.2"></circle><path
+          <a class="gh-btn" href={REPO} aria-label="Source on GitHub">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path
+                d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+              ></path>
+            </svg>
+            <span>GitHub</span>
+          </a>
+          <button class="icon-btn" type="button" aria-label="Toggle color theme" data-theme-toggle>
+            <svg class="sun" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <circle cx="8" cy="8" r="3.1"></circle>
+              <path
                 d="M8 .9v1.7M8 13.4v1.7M.9 8h1.7M13.4 8h1.7M2.98 2.98l1.2 1.2M11.82 11.82l1.2 1.2M2.98 13.02l1.2-1.2M11.82 4.18l1.2-1.2"
-                stroke-linecap="round"></path></svg
-            >
-            <svg class="moon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"
-              ><path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1Z" stroke-linejoin="round"></path></svg
-            >
+                stroke-linecap="square"></path>
+            </svg>
+            <svg class="moon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1Z" stroke-linejoin="miter"></path>
+            </svg>
           </button>
           <button class="icon-btn menu-toggle" type="button" aria-label="Menu" aria-expanded="false" data-menu>
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"
-              ><path d="M2 4.5h12M2 8h12M2 11.5h12"></path></svg
-            >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" aria-hidden="true">
+              <path d="M2 4.5h12M2 8h12M2 11.5h12"></path>
+            </svg>
           </button>
         </div>
       </div>
@@ -97,41 +116,50 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
     <footer>
       <div class="wrap-wide foot">
         <div>
-          <a class="brand" href="/"><Logo size={22} /> tsllvm</a>
+          <a class="brand" href={url('/')}>
+            <Logo size={24} />
+            <span>ferrits</span>
+          </a>
           <p class="about">
-            TypeScript compiled ahead of time to a native binary through LLVM. No interpreter, no JIT, no garbage
-            collector. What a program cannot compile to is a compile error naming it.
+            TypeScript compiled ahead of time to native machine code and WebAssembly through LLVM. Full <code>tsc</code>
+            type checking, Perceus reference counting, zero GC, and Node 26 behavioral parity.
           </p>
         </div>
         <div>
           <h4>Compatibility</h4>
           <ul>
-            <li><a href="/compatibility/">Every member</a></li>
-            <li><a href="/compatibility/ecmascript/">ECMAScript</a></li>
-            <li><a href="/compatibility/node/">Node</a></li>
-            <li><a href="/compatibility/tsllvm/">tsllvm:</a></li>
+            <li><a href={url('/compatibility/')}>All {all.total.toLocaleString()} members</a></li>
+            <li><a href={url('/compatibility/ecmascript/')}>ECMAScript (ES2027)</a></li>
+            <li><a href={url('/compatibility/web/')}>Web APIs</a></li>
+            <li><a href={url('/compatibility/node/')}>Node.js</a></li>
+            <li><a href={url('/compatibility/ferrits/')}>ferrits: modules</a></li>
           </ul>
         </div>
         <div>
-          <h4>Reading</h4>
+          <h4>Compiler</h4>
           <ul>
-            <li><a href="/how-it-works/">How it works</a></li>
-            <li><a href="/benchmarks/">Benchmarks</a></li>
-            <li><a href="/roadmap/">Roadmap</a></li>
-            <li><a href="/compare/">Against the alternatives</a></li>
+            <li><a href={url('/platform/')}>Platform &amp; Game Dev</a></li>
+            <li><a href={url('/benchmarks/')}>Benchmarks</a></li>
+            <li><a href={url('/how-it-works/')}>How it works</a></li>
+            <li><a href={url('/compare/')}>Compare</a></li>
+            <li><a href={url('/roadmap/')}>Roadmap</a></li>
           </ul>
         </div>
         <div>
-          <h4>Project</h4>
+          <h4>Ecosystem</h4>
           <ul>
-            <li><a href={REPO}>Source</a></li>
-            <li><a href="/compare/">Compare</a></li>
+            <li><a href={REPO}>GitHub repository</a></li>
+            <li><a href={`${REPO}/tree/main/packages`}>Native packages</a></li>
+            <li><a href={`${REPO}/tree/main/docs/design`}>Design notes</a></li>
+            <li><a href={url('/install.sh')}>Install script</a></li>
           </ul>
         </div>
       </div>
-      <div class="wrap-wide" style="margin-top:2rem;font-family:var(--font-mono);font-size:.72rem;color:var(--ink-3)">
-        Compatibility measured against {data.engines.join(' and ')} by compiling a program for every member.
-        No status on this site is typed by a person.
+      <div class="wrap-wide foot-meta">
+        <span>
+          Measured against {data.engines.join(' and ')} by compiling a program for every member. No status on this site is typed by hand.
+        </span>
+        <span class="foot-ver">{data.compiler.version}</span>
       </div>
     </footer>
 
@@ -153,16 +181,50 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
         menu.setAttribute('aria-expanded', String(!open));
       });
 
-      // The header takes its hairline only once the page has moved under it.
       const onScroll = () => {
         if (top) top.dataset.scrolled = String(window.scrollY > 8);
       };
       onScroll();
       window.addEventListener('scroll', onScroll, { passive: true });
 
-      // Anything marked `reveal` fades up once, when it is first seen; the
-      // proportion bars fill to the width they were given at the same moment,
-      // so a bar animates to its measurement rather than decoratively.
+      const probeJump = document.querySelector<HTMLAnchorElement>('[data-probe-jump]');
+      function focusProbe(e?: Event) {
+        const localFilter = document.querySelector<HTMLInputElement>('[data-filter]');
+        if (localFilter) {
+          e?.preventDefault();
+          localFilter.focus();
+          return;
+        }
+        const localProbe = document.querySelector<HTMLInputElement>('#ledger-probe input');
+        if (localProbe) {
+          e?.preventDefault();
+          document.getElementById('ledger-probe')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          localProbe.focus({ preventScroll: true });
+        }
+      }
+      probeJump?.addEventListener('click', (e) => focusProbe(e));
+
+      addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && top?.dataset.open === 'true') {
+          top.dataset.open = 'false';
+          menu?.setAttribute('aria-expanded', 'false');
+          return;
+        }
+        if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+        const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        if (document.querySelector('[data-filter]')) return;
+        const localProbe = document.querySelector<HTMLInputElement>('#ledger-probe input');
+        if (localProbe) {
+          e.preventDefault();
+          document.getElementById('ledger-probe')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          localProbe.focus({ preventScroll: true });
+        } else {
+          e.preventDefault();
+          window.location.href = probeJump?.getAttribute('data-compat-url') ?? '/compatibility/';
+        }
+      });
+
       const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (reduce || !('IntersectionObserver' in window)) {
         root.classList.add('no-motion');
@@ -175,15 +237,13 @@ const wrapClass = wide ? 'wrap-wide' : 'wrap';
               io.unobserve(e.target);
             }
           },
-          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 },
+          { rootMargin: '0px 0px -6% 0px', threshold: 0.04 },
         );
         const watched = document.querySelectorAll('.reveal, .bar, .cmp, .chart');
         for (const el of watched) io.observe(el);
-        // Whatever the observer has not reached within a moment is shown
-        // anyway: a section left blank is worse than one that did not animate.
         setTimeout(() => {
           for (const el of watched) el.classList.add('in');
-        }, 1800);
+        }, 1600);
       }
     </script>
   </body>

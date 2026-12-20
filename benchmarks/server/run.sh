@@ -51,7 +51,7 @@ node_bin() {
 NODE=$(node_bin) || NODE=node
 
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 CONNS=${CONNS:-32}
 SECS=${SECS:-5}
 # Sixteen is TechEmpower's plaintext depth and is what makes the server rather
@@ -114,20 +114,20 @@ peak_rss() { # <pid>
 printf "%-8s %-8s %12s %12s %8s %8s %9s   %s\n" \
   case engine "req/s d=1" "req/s d=$DEPTH" "p50 us" "p99 us" "rss KiB" body
 fail=0
-for src in benchmarks/server/*.tsllvm.ts; do
+for src in benchmarks/server/*.ferrits.ts; do
   [ -e "$src" ] || continue
-  case=$(basename "$src" .tsllvm.ts)
+  case=$(basename "$src" .ferrits.ts)
   # How many bytes of request body this case wants, declared in the file the
   # case is named after so that the client and the server cannot disagree about
   # whether there is one. Zero, and the request is the plaintext GET.
   LOADBODY=$(sed -n 's|^// load-body: *\([0-9]*\).*|\1|p' "$src" | head -1)
   LOADBODY=${LOADBODY:-0}
   expected=""
-  for engine in tsllvm bun node; do
+  for engine in ferrits bun node; do
     file="benchmarks/server/$case.$engine.ts"
     cmd=()
     case $engine in
-      tsllvm)
+      ferrits)
         file="$src"
         $T --unchecked-index "$file" -o "$work/$case" >"$work/cerr" 2>&1 \
           || { printf "%-10s %-8s %12s\n" "$case" "$engine" "COMPILE"; sed -n 1p "$work/cerr"; fail=1; continue; }

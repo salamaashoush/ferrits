@@ -20,7 +20,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -29,7 +29,7 @@ inner() { "$@" 2>/dev/null | grep -oE '^[a-z_0-9]+:[0-9]+' | head -1 | cut -d: -
 runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=("$(inner "$@")"); done; med "${r[@]}"; }
 sum() { "$@" 2>/dev/null | grep -oE '^check:.*' | head -1; }
 
-printf "%-10s %10s %10s %10s   %s\n" case tsllvm bun node checks
+printf "%-10s %10s %10s %10s   %s\n" case ferrits bun node checks
 fail=0
 for f in benchmarks/net/*.ts; do
   b=$(basename "$f" .ts)

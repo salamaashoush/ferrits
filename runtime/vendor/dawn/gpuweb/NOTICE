@@ -13,7 +13,7 @@ and the vendored generated C header. Regenerate from the repository root:
 Add --check to verify generated output without writing. --vendor copies the
 pinned IDL and license into this directory, refusing to replace changed files.
 
-Generated files are runtime/webgpu_enums.h and lib/@tsllvm/webgpu/enums.ts.
+Generated files are runtime/webgpu_enums.h and lib/@ferrits/webgpu/enums.ts.
 Native mappings contain only IDL values validated against both the Dawn schema
 and C header. Unknown string inputs and nonstandard native values throw TypeError.
 GPUCanvasAlphaMode maps to Dawn's CompositeAlphaMode; GPUCanvasToneMappingMode

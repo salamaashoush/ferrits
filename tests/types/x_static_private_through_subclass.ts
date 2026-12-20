@@ -1,4 +1,4 @@
-// tsllvm-refuses: is private to `Base`, and this value may be `Sub`
+// ferrits-refuses: is private to `Base`, and this value may be `Sub`
 // A private static belongs to the class that declares it and to no class
 // below: `Sub.read()` runs with `Sub` as `this`, and node throws a
 // `TypeError` at `this.#n`. Answering the base's would be a value node

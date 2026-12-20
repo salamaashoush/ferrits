@@ -5,7 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-export * from "tsllvm:internal/module";
+export * from "ferrits:internal/module";
 
 export interface EnableCompileCacheOptions {
   directory?: string;

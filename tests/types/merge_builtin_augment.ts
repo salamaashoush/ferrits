@@ -1,4 +1,4 @@
-// tsllvm-refuses: `node:wasi` is a built-in module, and `WASI.frobnicate` is not a member this compiler builds
+// ferrits-refuses: `node:wasi` is a built-in module, and `WASI.frobnicate` is not a member this compiler builds
 //
 // An augmentation of a built-in module adds nothing here: the module has
 // no layout in the program to merge into. What it may do is redeclare a

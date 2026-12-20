@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark Effect 4.2.1 workloads across tsllvm, Bun AOT, Bun, Node, and C."""
+"""Benchmark Effect 4.2.1 workloads across ferrits, Bun AOT, Bun, Node, and C."""
 import json
 import os
 import statistics
@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent.parent
-TSLLVM = REPO / "target" / "release" / "tsllvm"
+FERRITS = REPO / "target" / "release" / "ferrits"
 OUT = Path("/tmp/effect_bench_bins")
 OUT.mkdir(parents=True, exist_ok=True)
 
@@ -88,20 +88,20 @@ def run_measured(cmd, runs=5):
         "rss_mb": round(statistics.median(rss_kb) / 1024.0, 2),
     }
 
-def build_tsllvm(name):
+def build_ferrits(name):
     src = ROOT / f"{name}.ts"
-    dst = OUT / f"tsllvm_{name}"
+    dst = OUT / f"ferrits_{name}"
     cmd = [
         "systemd-run", "--user", "--scope", "-q",
         "-p", "MemoryMax=4G", "-p", "MemorySwapMax=0",
-        str(TSLLVM), "build", "--release", "--lto=thin", "--target-cpu=native",
+        str(FERRITS), "build", "--release", "--lto=thin", "--target-cpu=native",
         "--unchecked-index", str(src), "-o", str(dst)
     ]
     t0 = time.perf_counter()
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     bt = time.perf_counter() - t0
     if r.returncode != 0:
-        raise RuntimeError(f"tsllvm build {name} failed ({bt:.1f}s):\n{r.stderr}")
+        raise RuntimeError(f"ferrits build {name} failed ({bt:.1f}s):\n{r.stderr}")
     return dst, round(bt, 1), round(dst.stat().st_size / 1024.0, 1)
 
 def build_bun_aot(name):
@@ -136,14 +136,14 @@ for name in BENCHES:
     bun_m = run_measured(["bun", "run", src])
     bunaot_bin, bunaot_kb = build_bun_aot(name)
     bunaot_m = run_measured([str(bunaot_bin)])
-    ts_bin, ts_bt, ts_kb = build_tsllvm(name)
+    ts_bin, ts_bt, ts_kb = build_ferrits(name)
     ts_m = run_measured([str(ts_bin)])
-    assert ts_m["result"] == node_m["result"], f"{name} mismatch: tsllvm={ts_m['result']} vs node={node_m['result']}"
+    assert ts_m["result"] == node_m["result"], f"{name} mismatch: ferrits={ts_m['result']} vs node={node_m['result']}"
     c_bin, c_kb = build_c(name)
     c_m = run_measured([str(c_bin)]) if c_bin else None
     row = {
         "name": name,
-        "tsllvm": {**ts_m, "build_s": ts_bt, "bin_kb": ts_kb},
+        "ferrits": {**ts_m, "build_s": ts_bt, "bin_kb": ts_kb},
         "bun_aot": {**bunaot_m, "bin_kb": bunaot_kb},
         "bun": bun_m,
         "node": node_m,
@@ -151,7 +151,7 @@ for name in BENCHES:
     }
     rows.append(row)
     print(
-        f"  tsllvm : compute={ts_m['compute_ms']:7.2f}ms  wall={ts_m['wall_ms']:7.2f}ms  RSS={ts_m['rss_mb']:6.2f}MB  bin={ts_kb:7.1f}KB  (build={ts_bt}s)\n"
+        f"  ferrits : compute={ts_m['compute_ms']:7.2f}ms  wall={ts_m['wall_ms']:7.2f}ms  RSS={ts_m['rss_mb']:6.2f}MB  bin={ts_kb:7.1f}KB  (build={ts_bt}s)\n"
         f"  bunAOT : compute={bunaot_m['compute_ms']:7.2f}ms  wall={bunaot_m['wall_ms']:7.2f}ms  RSS={bunaot_m['rss_mb']:6.2f}MB  bin={bunaot_kb:7.1f}KB\n"
         f"  bun    : compute={bun_m['compute_ms']:7.2f}ms  wall={bun_m['wall_ms']:7.2f}ms  RSS={bun_m['rss_mb']:6.2f}MB\n"
         f"  node   : compute={node_m['compute_ms']:7.2f}ms  wall={node_m['wall_ms']:7.2f}ms  RSS={node_m['rss_mb']:6.2f}MB",

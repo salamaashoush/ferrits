@@ -1,4 +1,4 @@
-// `node:async_hooks` overlay over `tsllvm:internal/async_hooks`.
+// `node:async_hooks` overlay over `ferrits:internal/async_hooks`.
 // `AsyncLocalStorage` and `AsyncResource` stay on the native `runtime/async.c`
 // task-context stack; this overlay adds `asyncWrapProviders`, `createHook`,
 // `executionAsyncId`, `triggerAsyncId`, and `executionAsyncResource`.

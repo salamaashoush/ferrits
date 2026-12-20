@@ -25,9 +25,9 @@ fn main() {
     println!("cargo:rerun-if-changed=../../sqlite_defines.rs");
     println!("cargo:rerun-if-changed=../../runtime/vendor/sqlite/sqlite3.c");
     println!("cargo:rerun-if-changed=../../runtime/vendor/sqlite/sqlite3.h");
-    println!("cargo:rerun-if-env-changed=TSLLVM_CLANG");
+    println!("cargo:rerun-if-env-changed=FERRITS_CLANG");
 
-    let cc = std::env::var("TSLLVM_CLANG").unwrap_or_else(|_| "clang".into());
+    let cc = std::env::var("FERRITS_CLANG").unwrap_or_else(|_| "clang".into());
     let amalgamation = out.join("sqlite3.o");
     if newer(&sqlite.join("sqlite3.c"), &amalgamation)
         || newer(std::path::Path::new("../../sqlite_defines.rs"), &amalgamation)

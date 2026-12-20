@@ -1,6 +1,6 @@
 // WebSockets made and let go of again, which is what a server does per client.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/websocket.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/websocket.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.

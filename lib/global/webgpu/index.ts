@@ -9,7 +9,7 @@
 // Here the laziness is the loader's and it is decided while compiling: this
 // file is a dependency of a program only where one of these names is
 // unresolved in it, so a program that never writes `GPUBufferUsage` never
-// links the package. `tsllvm:webgpu` is the same surface under a specifier,
+// links the package. `ferrits:webgpu` is the same surface under a specifier,
 // for a program that would rather import than lean on a global, and both
 // spell one implementation: the objects are identical, not copies.
 
@@ -55,4 +55,4 @@ export {
   GPUUncapturedErrorEvent,
   GPUValidationError,
   WGSLLanguageFeatures,
-} from "tsllvm:webgpu";
+} from "ferrits:webgpu";

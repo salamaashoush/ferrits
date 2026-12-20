@@ -25,8 +25,8 @@ def digest(path):
 
 def sources():
     paths = [HERE / "workload.ts", HERE / "workload.rs", HERE / "package.json", HERE / "run.py"]
-    paths += sorted((ROOT / "lib/@tsllvm/math").glob("*.ts"))
-    paths.append(ROOT / "lib/@tsllvm/math/package.json")
+    paths += sorted((ROOT / "lib/@ferrits/math").glob("*.ts"))
+    paths.append(ROOT / "lib/@ferrits/math/package.json")
     return {str(path.relative_to(ROOT)): digest(path) for path in paths}
 
 
@@ -59,7 +59,7 @@ def parse(output, case, count, seed, phase):
 
 def command(prepared, engine):
     if engine == "node":
-        return [prepared["node"], "--conditions=tsllvm", HERE / "workload.ts"]
+        return [prepared["node"], "--conditions=ferrits", HERE / "workload.ts"]
     return [prepared["binaries"][engine]["path"]]
 
 
@@ -68,7 +68,7 @@ def check(prepared, out):
     for case in CASES:
         for count, seed in [(1, 0), (7, 1), (1025, 2654435769), (2051, 4294967295)]:
             results = {}
-            for engine in ("rust", "node", "tsllvm"):
+            for engine in ("rust", "node", "ferrits"):
                 output = run([*command(prepared, engine), case, count, seed, "check"], out,
                              f"{case}-{count}-{seed}-{engine}")
                 results[engine], _ = parse(output, case, count, seed, "check")
@@ -76,7 +76,7 @@ def check(prepared, out):
             save(out / "correctness.json", checks)
             if len(set(results.values())) != 1:
                 raise AssertionError(f"{case}, count={count}, seed={seed}: {results}")
-        print(f"{case}: Rust, Node and tsllvm agree bit-for-bit", flush=True)
+        print(f"{case}: Rust, Node and ferrits agree bit-for-bit", flush=True)
 
 
 def prepare(args):
@@ -94,10 +94,10 @@ def prepare(args):
     compiler_digest = digest(compiler)
     run([node, ROOT / "node_modules/typescript/bin/tsc", "--noEmit", "--strict",
          "--noUncheckedIndexedAccess", "--target", "ES2022", "--module", "ESNext",
-         "--moduleResolution", "bundler", "--customConditions", "tsllvm",
+         "--moduleResolution", "bundler", "--customConditions", "ferrits",
          "--allowImportingTsExtensions", "--types", "node", HERE / "workload.ts"], out, "typecheck")
     run([compiler, "build", "--release", "--lto", "fat", "--target-cpu", TARGET_CPU,
-         HERE / "workload.ts", "-o", out / "tsllvm"], out, "build-tsllvm")
+         HERE / "workload.ts", "-o", out / "ferrits"], out, "build-ferrits")
     run([rustc, "--edition=2024", "-Copt-level=3", "-Clto=fat", "-Ccodegen-units=1",
          f"-Ctarget-cpu={TARGET_CPU}", "-Cllvm-args=-fp-contract=off",
          HERE / "workload.rs", "-o", out / "rust"], out, "build-rust")
@@ -108,13 +108,13 @@ def prepare(args):
         "sources": initial_sources,
         "node": node,
         "compiler": {"path": str(compiler), "sha256": compiler_digest},
-        "clang_override": os.environ.get("TSLLVM_CLANG"),
+        "clang_override": os.environ.get("FERRITS_CLANG"),
         "versions": {
             "node": run([node, "--version"], out, "node-version").strip(),
             "rustc": run([rustc, "--version", "--verbose"], out, "rustc-version").strip(),
         },
         "binaries": {engine: {"path": str(out / engine), "sha256": digest(out / engine)}
-                     for engine in ("rust", "tsllvm")},
+                     for engine in ("rust", "ferrits")},
     }
     check(prepared, out)
     if sources() != initial_sources:
@@ -150,11 +150,11 @@ def measure(args, prepared):
               "cpu_affinity": sorted(os.sched_getaffinity(0)),
               "prepared": str(args.artifacts.resolve() / "prepared.json"), "cases": {}}
     for case in args.cases:
-        times = {"rust": [], "tsllvm": []}
+        times = {"rust": [], "ferrits": []}
         expected = None
         samples = []
         for pair in range(WARMUPS + args.samples):
-            order = ("rust", "tsllvm") if pair % 2 == 0 else ("tsllvm", "rust")
+            order = ("rust", "ferrits") if pair % 2 == 0 else ("ferrits", "rust")
             for engine in order:
                 output = run([*command(prepared, engine), case, args.iterations, args.seed, "time"], out,
                              f"{case}-{pair}-{engine}")
@@ -169,22 +169,22 @@ def measure(args, prepared):
                 if pair >= WARMUPS:
                     times[engine].append(elapsed)
         medians = {engine: statistics.median(values) for engine, values in times.items()}
-        accepted = medians["tsllvm"] <= medians["rust"]
+        accepted = medians["ferrits"] <= medians["rust"]
         report["cases"][case] = {"samples_ns": times, "median_ns": medians, "checksum": expected,
-                                 "tsllvm_over_rust": medians["tsllvm"] / medians["rust"],
+                                 "ferrits_over_rust": medians["ferrits"] / medians["rust"],
                                  "accepted": accepted}
         save(out / "performance.json", report)
-        print(f"{case}: Rust {medians['rust']} ns, tsllvm {medians['tsllvm']} ns, "
+        print(f"{case}: Rust {medians['rust']} ns, ferrits {medians['ferrits']} ns, "
               f"{'PASS' if accepted else 'FAIL'}", flush=True)
     if not all(case["accepted"] for case in report["cases"].values()):
-        raise RuntimeError("strict performance acceptance failed: tsllvm median exceeds Rust")
+        raise RuntimeError("strict performance acceptance failed: ferrits median exceeds Rust")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Prepare/check separately from paired, strict math-library timing")
     parser.add_argument("mode", choices=("prepare", "check", "time"))
     parser.add_argument("--artifacts", type=Path)
-    parser.add_argument("--compiler", default=os.environ.get("TSLLVM", str(ROOT / "target/release/tsllvm")))
+    parser.add_argument("--compiler", default=os.environ.get("FERRITS", str(ROOT / "target/release/ferrits")))
     parser.add_argument("--iterations", type=int, default=100000)
     parser.add_argument("--samples", type=int, default=9)
     parser.add_argument("--seed", type=int, default=2654435769)

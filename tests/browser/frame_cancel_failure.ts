@@ -1,5 +1,5 @@
-import { document } from "tsllvm:dom";
-import { Window, type WindowFrame, type WindowEvent } from "tsllvm:window";
+import { document } from "ferrits:dom";
+import { Window, type WindowFrame, type WindowEvent } from "ferrits:window";
 
 const script = document.createElement("script");
 script.textContent = `(() => {

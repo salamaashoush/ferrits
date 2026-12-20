@@ -6,11 +6,11 @@
 // point of the example -- an immediate-mode UI redraws everything every frame,
 // which is usually where the discipline goes, and it does not have to.
 //
-//     tsllvm run examples/raylib/todo.ts
+//     ferrits run examples/raylib/todo.ts
 
-import { window, draw, frame, gui, TextBuffer, input, Key, mouse } from "@tsllvm/raylib";
-import { Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color, RAYWHITE, DARKGRAY, LIGHTGRAY, GRAY, RED, GREEN, SKYBLUE, WHITE, BLACK } from "@tsllvm/math/colors";
+import { window, draw, frame, gui, TextBuffer, input, Key, mouse } from "@ferrits/raylib";
+import { Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color, RAYWHITE, DARKGRAY, LIGHTGRAY, GRAY, RED, GREEN, SKYBLUE, WHITE, BLACK } from "@ferrits/math/colors";
 
 // ------------------------------------------------------------------- model
 

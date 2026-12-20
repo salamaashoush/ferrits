@@ -1,4 +1,4 @@
-// tsllvm-refuses: a program cannot add an export to `node:path`
+// ferrits-refuses: a program cannot add an export to `node:path`
 //
 // The half of module augmentation that adds an export, refused because node
 // and bun refuse it too: clean under `tsc` and then `SyntaxError: The

@@ -22,7 +22,7 @@
 set -u
 cd "$(dirname "$0")/../../.."
 force=0
-[ "${1:-}" = "--force" ] || [ -n "${TSLLVM_LINUX_FORCE:-}" ] && force=1
+[ "${1:-}" = "--force" ] || [ -n "${FERRITS_LINUX_FORCE:-}" ] && force=1
 if [ $force -eq 0 ] && [ "$(uname -s)" = "Linux" ] && ldd --version 2>&1 | grep -qi "gnu libc\|glibc"; then
   echo "linux: skipped, the host is already Linux on glibc (--force to run it anyway)"
   exit 0
@@ -31,7 +31,7 @@ if ! command -v docker >/dev/null; then
   echo "no docker: the Linux half of the gate needs one" >&2
   exit 1
 fi
-BIN=./target/release/tsllvm
+BIN=./target/release/ferrits
 [ -x "$BIN" ] || { echo "build the compiler first" >&2; exit 1; }
 
 # One from each shape the runtime has: strings and arrays, unwinding, closures
@@ -81,14 +81,14 @@ done
 # carries its own flags there, which is what stopped this script keeping a
 # hand-copied set: three units gained a define or an include the copy never
 # did, and each failed here alone.
-[ -n "${TSLLVM_PLAN:-}" ] && [ -f "$TSLLVM_PLAN" ] || {
+[ -n "${FERRITS_PLAN:-}" ] && [ -f "$FERRITS_PLAN" ] || {
   echo "linux: run through \`just linux\`, which writes the unit list this reads" >&2; exit 1; }
-cp "$TSLLVM_PLAN" "$stage/plan.tsv"
+cp "$FERRITS_PLAN" "$stage/plan.tsv"
 grep -q '^unit' "$stage/plan.tsv" || { echo "the plan names no unit" >&2; exit 1; }
 
-docker build -q -t tsllvm-linux runtime/tests/linux >/dev/null || exit 1
+docker build -q -t ferrits-linux runtime/tests/linux >/dev/null || exit 1
 
-docker run --rm -i -v "$PWD:/src:ro" tsllvm-linux bash -s "$CASES" <<'SH'
+docker run --rm -i -v "$PWD:/src:ro" ferrits-linux bash -s "$CASES" <<'SH'
 set -u
 cases="$1"
 cp -r /src/runtime /work/runtime

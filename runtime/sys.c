@@ -102,7 +102,7 @@ typedef struct TsConsole {
 
 static TsConsole global_console;
 // Whichever console a call is running on. A method on an instance sets this
-// for the length of the call and puts it back, so the walk `crates/tsllvm/build.rs` emits
+// for the length of the call and puts it back, so the walk `crates/ferrits/build.rs` emits
 // does not have to thread a receiver through every helper.
 //
 // Resolved rather than optional: `bind` writes the global one here when it is
@@ -1231,7 +1231,7 @@ double ts_perf_time_origin(void) { return start_wall_ms(); }
 // ---------------------------------------------- `eventLoopUtilization`
 //
 // Alphabetical, which is the layout order rather than node's enumeration
-// order. `crates/tsllvm/src/api/record.rs` carries the other one and `abi-check` compares
+// order. `crates/ferrits/src/api/record.rs` carries the other one and `abi-check` compares
 // the two.
 typedef struct {
   double active;
@@ -1775,7 +1775,7 @@ void ts_kill(double pid, void *sig) {
 
 // ------------------------------------------------------------ process records
 
-// Alphabetical, which is the layout order. `crates/tsllvm/src/api/record.rs` carries node's
+// Alphabetical, which is the layout order. `crates/ferrits/src/api/record.rs` carries node's
 // enumeration order, which is not this.
 typedef struct {
   double arrayBuffers;
@@ -2019,8 +2019,8 @@ TsMap *ts_versions(void) {
   cache = ts_map_new(1, NULL, NULL);
   tsi_map_persist(cache);
   static const char *const pairs[][2] = {
-      {"node", TSLLVM_NODE_VERSION},
-      {"tsllvm", TSLLVM_VERSION},
+      {"node", FERRITS_NODE_VERSION},
+      {"ferrits", FERRITS_VERSION},
       {"openssl", TSI_BORINGSSL_VERSION},
       {"zlib", TSI_ZLIBNG_VERSION},
       {"nghttp2", TSI_NGHTTP2_VERSION},
@@ -2035,8 +2035,8 @@ TsMap *ts_versions(void) {
 }
 
 // node's version, as bun and deno answer it: what a package's `engines`
-// range is tested against. This runtime's own is `process.versions.tsllvm`.
-TsString *ts_version(void) { return ts_str_new_lit("v" TSLLVM_NODE_VERSION); }
+// range is tested against. This runtime's own is `process.versions.ferrits`.
+TsString *ts_version(void) { return ts_str_new_lit("v" FERRITS_NODE_VERSION); }
 
 // The same clock read as `process.hrtime`, whole. A `bigint` because 64 bits
 // of nanoseconds is past what a double holds exactly after about a hundred

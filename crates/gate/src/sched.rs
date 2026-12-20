@@ -133,7 +133,7 @@ pub fn run_all(ctx: &Ctx, mut checks: Vec<Check>) -> Vec<Result> {
 /// so did everything else on it. The slots are shared by every gate on the
 /// box: a check waits for a free one, and with two runs at once each gets
 /// half. The lock is the kernel's, so a killed run frees its slots with its
-/// descriptors. `TSLLVM_GATE_SLOTS=0` turns it off.
+/// descriptors. `FERRITS_GATE_SLOTS=0` turns it off.
 struct Slots {
     files: Vec<std::path::PathBuf>,
 }
@@ -148,7 +148,7 @@ pub fn exclusively<T>(ctx: &Ctx, body: impl FnOnce() -> T) -> T {
 
 impl Slots {
     fn open(ctx: &Ctx) -> Slots {
-        let n = match std::env::var("TSLLVM_GATE_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        let n = match std::env::var("FERRITS_GATE_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             Some(n) => n,
             None => std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get),
         };
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn exclusive_measurement_waits_for_workers_and_holds_every_slot() {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("tsllvm-performance-lock-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("ferrits-performance-lock-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let files = vec![root.join("0"), root.join("1")];
         let slots = Slots { files: files.clone() };

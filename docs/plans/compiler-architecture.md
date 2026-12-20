@@ -1,6 +1,6 @@
 # Compiler Architecture & Packaging Plan
 
-Goal: bring `tsllvm` to `rustc`-caliber compiler architecture, packaging, and
+Goal: bring `ferrits` to `rustc`-caliber compiler architecture, packaging, and
 compile-time performance before the next ECMAScript / TypeScript / Node.js
 parity push.
 
@@ -24,8 +24,8 @@ parity push.
 ## Phase 1: Modular Runtime Components & `rustc`-Style Sysroot
 
 ### Problem
-Previously `crates/tsllvm/build.rs` packed ~180 MB of raw C/C++/asm sources
-into a 36 MB `runtime.pack` inside `target/release/tsllvm` (66 MB total), and
+Previously `crates/ferrits/build.rs` packed ~180 MB of raw C/C++/asm sources
+into a 36 MB `runtime.pack` inside `target/release/ferrits` (66 MB total), and
 `runtime/objects.rs` compiled all ~1,000+ units (ICU, libaom, BoringSSL,
 raylib, libvpx, SQLite, dav1d, SDL3, OpenH264, nasm) into a single monolithic
 **272 MB** `libtsruntime.a` per target/flag set.
@@ -47,26 +47,26 @@ Split the runtime into **7 acyclic, demand-linked component archives**:
 ### `rustc`-Style Sysroot Layout
 ```text
 <sysroot>/
-  bin/tsllvm
-  lib/tsllvm/
+  bin/ferrits
+  lib/ferrits/
     src/                        # optional runtime/ + lib/ sources (dev / sanitize fallback)
     data/icudt78l.dat           # shared little-endian ICU data package
     targets/
       <target-triple>/
         lib/
           nolto-<opt>/
-            libtsllvm_core.a
-            libtsllvm_net.a
-            libtsllvm_tls.a
-            libtsllvm_sqlite.a
-            libtsllvm_icu.a
-            libtsllvm_wasm.a
-            libtsllvm_gfx.a
-            libtsllvm_media.a
+            libferrits_core.a
+            libferrits_net.a
+            libferrits_tls.a
+            libferrits_sqlite.a
+            libferrits_icu.a
+            libferrits_wasm.a
+            libferrits_gfx.a
+            libferrits_media.a
           fatlto-<opt>/         # LLVM bitcode archives for --release LTO
-            libtsllvm_<comp>.a
+            libferrits_<comp>.a
           thinlto-<opt>/
-            libtsllvm_<comp>.a
+            libferrits_<comp>.a
 ```
 
 ### Milestones in Phase 1
@@ -74,7 +74,7 @@ Split the runtime into **7 acyclic, demand-linked component archives**:
 2. Filter `BORINGSSL_ASM` by target `(arch, os)` instead of compiling 60+ foreign-OS empty assembly files.
 3. Add `RuntimeComponent` classification + IR/symbol-based demand selection in `runtime/units.rs` & `runtime/objects.rs` so each program builds/links only the component archives it reaches (`core` alone for CLIs/benchmarks/tsc-ts!).
 4. Add in-process archive creation (`llvm::writeArchive` via `crates/llvm-backend`) eliminating external `ar` / `llvm-ar`.
-5. Add `rustc`-style sysroot discovery (`TSLLVM_SYSROOT`, `<exe>/../lib/tsllvm`, `<exe>/sysroot`, `~/.cache/tsllvm/sysroot`) + `tsllvm sysroot` command to prebuild/inspect target sysroot archives (`.o` and LTO `.bc`) and support external-sysroot `build.rs` mode (`TSLLVM_PACK_RUNTIME=0`) for lean ~25 MB shipped binaries.
+5. Add `rustc`-style sysroot discovery (`FERRITS_SYSROOT`, `<exe>/../lib/ferrits`, `<exe>/sysroot`, `~/.cache/ferrits/sysroot`) + `ferrits sysroot` command to prebuild/inspect target sysroot archives (`.o` and LTO `.bc`) and support external-sysroot `build.rs` mode (`FERRITS_PACK_RUNTIME=0`) for lean ~25 MB shipped binaries.
 
 ---
 
@@ -96,25 +96,25 @@ Split the runtime into **7 acyclic, demand-linked component archives**:
 
 ## Phase 4: `rustc`-Style Workspace Crate Split
 
-Break the monolithic `crates/tsllvm` crate into focused workspace crates with
+Break the monolithic `crates/ferrits` crate into focused workspace crates with
 enforced acyclic stage boundaries:
 
 ```text
-  tsllvm-support  (target, cache, config, options, icu, shard, regex) — zero LLVM / AST
+  ferrits-support  (target, cache, config, options, icu, shard, regex) — zero LLVM / AST
         │
         ▼
-  tsllvm-runtime  (runtime/* + runtime.pack build.rs, toolchain, cpu, browser)
+  ferrits-runtime  (runtime/* + runtime.pack build.rs, toolchain, cpu, browser)
         │
         ▼
-  tsllvm-core     (loader, checker, infer, ty, api, rt, mir, build, own, passes, wasm) — zero LLVM
+  ferrits-core     (loader, checker, infer, ty, api, rt, mir, build, own, passes, wasm) — zero LLVM
         │
         ▼
-  tsllvm          (emit, emit_ir, driver, testrun, abi, main) — codegen + driver + CLI
+  ferrits          (emit, emit_ir, driver, testrun, abi, main) — codegen + driver + CLI
 ```
 
 Plus isolated FFI/analysis crates (`llvm-backend`, `checker`, `sqlcheck`,
 `pgcheck`, `gate`), with `unsafe_code = "forbid"` enforced across every compiler
-crate (`tsllvm-support`, `tsllvm-runtime`, `tsllvm-core`, `tsllvm`, `checker`).
+crate (`ferrits-support`, `ferrits-runtime`, `ferrits-core`, `ferrits`, `checker`).
 
 ---
 
@@ -123,8 +123,8 @@ crate (`tsllvm-support`, `tsllvm-runtime`, `tsllvm-core`, `tsllvm`, `checker`).
 - **Phase 1 (Modular runtime & sysroot)**: Split the 272 MB monolithic
   `libtsruntime.a` into 8 demand-linked component archives (`core`, `net`,
   `tls`, `sqlite`, `icu`, `wasm`, `gfx`, `media`) using in-process
-  `llvm::writeArchive` + `rustc`-style sysroot + `tsllvm sysroot` CLI +
-  `TSLLVM_PACK_RUNTIME=0` lean-binary packaging.
+  `llvm::writeArchive` + `rustc`-style sysroot + `ferrits sysroot` CLI +
+  `FERRITS_PACK_RUNTIME=0` lean-binary packaging.
   - `01_startup.ts` empty-cache cold `-O1`: **1.01 s** (`[core]` 2.4 MB);
     cold `--release`: **0.73 s** (14 KB binary); zero-toolchain sysroot hit
     (`PATH=/nonexistent`): **267 ms** (`emit+codegen: 3 ms`, `link: 3 ms`).
@@ -134,7 +134,7 @@ crate (`tsllvm-support`, `tsllvm-runtime`, `tsllvm-core`, `tsllvm`, `checker`).
   Wired in-process `lld::wasm::link`, expanded `emit_ir.rs` with closures,
   environments, cells, `fn_thunks`, bump regions, drop flags, and table-driven
   unwinding, and added deterministic weighted LPT parallel MIR-CGUs.
-  - Verified with `TSLLVM_VERIFY_DIRECT_IR=1` across 3,270/3,271 gate checks
+  - Verified with `FERRITS_VERIFY_DIRECT_IR=1` across 3,270/3,271 gate checks
     (all `abi`, `unit`, `runtime`, `verify`, `ir`, `types`, `leaks`, `rc`
     green).
 - **Phase 3 (Parallel MIR/RC passes & solo mega-function CGUs)**: Added
@@ -146,8 +146,8 @@ crate (`tsllvm-support`, `tsllvm-runtime`, `tsllvm-core`, `tsllvm`, `checker`).
     `121 -> 84 ms` (-31%), `codegen` `4,306 -> 3,836 ms` (max `opt` shard
     `1,373 -> 896 ms`), IR `169.6 -> 163.5 MB`, `-O1` binary `13 -> 12 MB`.
 - **Phase 4 (`rustc`-style workspace split + optimised build scripts)**:
-  Extracted `tsllvm-support`, `tsllvm-runtime` (carrying `runtime.pack` with
-  `pack_key()` hiding the pack hash from `.rmeta`), and `tsllvm-core` (zero
+  Extracted `ferrits-support`, `ferrits-runtime` (carrying `runtime.pack` with
+  `pack_key()` hiding the pack hash from `.rmeta`), and `ferrits-core` (zero
   LLVM dependency), plus `[profile.{dev,release}.build-override] opt-level = 3`.
   - Incremental dev rebuilds: `driver.rs` **15.0 s -> 1.07 s** (14.1x faster),
     `emit_ir.rs` **1.07 s**, `runtime/core.c` **32.3 s -> 11.8 s** (2.7x

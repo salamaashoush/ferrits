@@ -7,7 +7,7 @@ import {
   FocusEvent,
   toDOMEvent,
   type WindowEvent,
-} from "tsllvm:window";
+} from "ferrits:window";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

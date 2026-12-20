@@ -102,7 +102,7 @@ reproducible:
     cargo gate run reproducible
 
 [group("checks")]
-[doc("`node:test` and `tsllvm test`, against node running the same files")]
+[doc("`node:test` and `ferrits test`, against node running the same files")]
 testrunner:
     cargo gate run testrunner
 
@@ -121,7 +121,7 @@ sanitize:
 tsan:
     cargo gate run tsan
 
-# node has no `tsllvm:tui`, so the gate holds the bytes: golden escape
+# node has no `ferrits:tui`, so the gate holds the bytes: golden escape
 # streams per scene, in three builds, plus grapheme widths and every TERM.
 [group("checks")]
 [doc("The terminal: golden escape streams, grapheme widths, every TERM")]
@@ -167,7 +167,7 @@ pg:
 # whether or not anything is drawn where a person can see it. The gate runs
 # the half that needs no screen; this is the whole of it.
 [group("checks")]
-[doc("The pixel gate for `tsllvm:raylib`; opens windows, skips with no display")]
+[doc("The pixel gate for `ferrits:raylib`; opens windows, skips with no display")]
 raylib:
     ./benchmarks/raylib/golden.sh
     ./benchmarks/raylib/golden.sh --rc-check
@@ -178,7 +178,7 @@ raylib:
 [group("checks")]
 [doc("The same runtime, compiled and run on linux in a container")]
 linux:
-    TSLLVM_LINUX_FORCE=1 cargo gate run linux
+    FERRITS_LINUX_FORCE=1 cargo gate run linux
 
 # ---------------------------------------------------------------- measuring
 
@@ -212,9 +212,9 @@ memory:
 soak minutes="2":
     MINUTES={{minutes}} ./benchmarks/todo/soak.sh
 
-# Generated rather than grepped, because `crates/tsllvm/src/api/` is not the
+# Generated rather than grepped, because `crates/ferrits/src/api/` is not the
 # whole surface: every member node and bun have is probed by compiling a
-# program that reaches it, and the `tsllvm:` namespace is read off the table.
+# program that reaches it, and the `ferrits:` namespace is read off the table.
 # Writes `docs/ledger.md`, `site/src/data/ledger.json` and the counts in
 # `docs/roadmap.md`. Every probe is cached under the compiler's hash, so a run
 # against an unchanged compiler is seconds.

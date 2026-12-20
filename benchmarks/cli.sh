@@ -21,7 +21,7 @@ NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 APP=${APP:-examples/cli/wc.ts}
-./target/release/tsllvm build --release "$APP" -o "$work/app" >/dev/null || exit 1
+./target/release/ferrits build --release "$APP" -o "$work/app" >/dev/null || exit 1
 npx --no-install tsc --target es2022 --module esnext --outDir "$work/js" "$APP" 2>/dev/null
 JS="$work/js/$(basename "$APP" .ts).js"
 
@@ -36,7 +36,7 @@ t() { local n=$1; shift
 for input in "$@"; do
   echo "== $input ($(stat -f%z "$input" 2>/dev/null || stat -c%s "$input") bytes)"
   printf "   exec baseline  "; t 15 /usr/bin/true
-  printf "   tsllvm         "; t 7 "$work/app" "$input"
+  printf "   ferrits         "; t 7 "$work/app" "$input"
   command -v bun >/dev/null && { printf "   bun            "; t 7 bun "$APP" "$input"; }
   [ -f "$JS" ] && { printf "   node           "; t 7 "$NODE" "$JS" "$input"; }
 done

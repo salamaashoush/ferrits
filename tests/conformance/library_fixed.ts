@@ -1,5 +1,5 @@
 import { strictEqual } from "node:assert";
-import { FixedFormat, type Rounding } from "../../lib/@tsllvm/math/fixed.ts";
+import { FixedFormat, type Rounding } from "../../lib/@ferrits/math/fixed.ts";
 
 function expectError(action: () => void, syntax = false): void {
   let caught = false;

@@ -1,7 +1,7 @@
 # Math library against Rust
 
 This suite supplements existing benchmarks without changing their acceptance.
-It calls canonical `@tsllvm/math` APIs and compares exact outputs with Node and
+It calls canonical `@ferrits/math` APIs and compares exact outputs with Node and
 equivalent Rust implementations. No external Rust or Python dependencies are needed.
 
 Prepare on an x86-64 host, using the already-built release compiler:
@@ -12,9 +12,9 @@ python3 benchmarks/math/run.py prepare
 
 This type-checks, builds both binaries for x86-64-v2 with fat LTO, and checks
 four count/seed combinations per case. It does not collect timings. Node reads
-the package's TypeScript source through its `tsllvm` export condition, avoiding
-stale generated JavaScript. `TSLLVM` overrides the compiler executable;
-`TSLLVM_CLANG` and `TSLLVM_CACHE_DIR` retain their normal compiler meanings.
+the package's TypeScript source through its `ferrits` export condition, avoiding
+stale generated JavaScript. `FERRITS` overrides the compiler executable;
+`FERRITS_CLANG` and `FERRITS_CACHE_DIR` retain their normal compiler meanings.
 
 After all builds and tests are idle, use the printed artifact directory:
 
@@ -25,7 +25,7 @@ python3 benchmarks/math/run.py time --artifacts target/bench/math/prepared-EXAMP
 Timing never rebuilds. It rejects changed source files or prepared binaries,
 alternates Rust/TypeScript order in each pair, discards two warmup pairs and
 archives every raw sample, command, checksum and process output. Acceptance is
-strictly `median(tsllvm) <= median(Rust)`, with no tolerance or rounded comparison.
+strictly `median(ferrits) <= median(Rust)`, with no tolerance or rounded comparison.
 Nine measured pairs are the default. Times are integer nanoseconds; floats are
 compared by their exact binary64 bits. `check --artifacts ...` reruns correctness
 without building or reading a clock.

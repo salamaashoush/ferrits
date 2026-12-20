@@ -1,7 +1,7 @@
-// Declarative `wasm32-browser` host plugin for `@tsllvm/raylib`.
+// Declarative `wasm32-browser` host plugin for `@ferrits/raylib`.
 //
 // Supplies the `raylib` (canvas, input, gamepads, Web Audio pull worklet) and
-// `gl` (WebGL 2 over rlgl) WebAssembly import namespaces on top of `tsllvm.js`.
+// `gl` (WebGL 2 over rlgl) WebAssembly import namespaces on top of `ferrits.js`.
 
 export function register(host) {
   const rl = new RaylibHost(host);
@@ -181,29 +181,29 @@ class RaylibHost {
     const on = (target, name, f, opts) => h.listenOwned(owner, target, name, f, opts);
     on(c, "keydown", (e) => {
       const key = KEYS[e.code] ?? 0;
-      if (key) x.tsllvm_key(key, 1, e.repeat ? 1 : 0);
-      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) x.tsllvm_char(e.key.codePointAt(0));
+      if (key) x.ferrits_key(key, 1, e.repeat ? 1 : 0);
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) x.ferrits_char(e.key.codePointAt(0));
       if (PREVENT.has(e.code) || e.ctrlKey) e.preventDefault();
     });
     on(c, "keyup", (e) => {
       const key = KEYS[e.code] ?? 0;
-      if (key) x.tsllvm_key(key, 0, 0);
+      if (key) x.ferrits_key(key, 0, 0);
     });
     on(c, "mousedown", (e) => {
       c.focus();
       if (owner.closed) return;
       const [px, py] = at(e);
-      x.tsllvm_mouse_move(px, py, e.movementX, e.movementY);
-      x.tsllvm_mouse_button(e.button, 1);
+      x.ferrits_mouse_move(px, py, e.movementX, e.movementY);
+      x.ferrits_mouse_button(e.button, 1);
       e.preventDefault();
     });
-    on(window, "mouseup", (e) => { x.tsllvm_mouse_button(e.button, 0); });
+    on(window, "mouseup", (e) => { x.ferrits_mouse_button(e.button, 0); });
     on(c, "mousemove", (e) => {
       const [px, py] = at(e);
-      x.tsllvm_mouse_move(px, py, e.movementX, e.movementY);
+      x.ferrits_mouse_move(px, py, e.movementX, e.movementY);
     });
     on(c, "wheel", (e) => {
-      x.tsllvm_wheel(e.deltaX / 100, -e.deltaY / 100);
+      x.ferrits_wheel(e.deltaX / 100, -e.deltaY / 100);
       e.preventDefault();
     }, { passive: false });
     on(c, "contextmenu", (e) => e.preventDefault());
@@ -211,26 +211,26 @@ class RaylibHost {
       const list = e.touches;
       for (let i = 0; i < list.length && i < 8; i++) {
         const [px, py] = at(list[i]);
-        x.tsllvm_touch_point(i, list[i].identifier, px, py, 1);
+        x.ferrits_touch_point(i, list[i].identifier, px, py, 1);
       }
-      x.tsllvm_touch_count(list.length, action);
+      x.ferrits_touch_count(list.length, action);
       e.preventDefault();
     };
     on(c, "touchstart", (e) => touches(e, 1), { passive: false });
     on(c, "touchmove", (e) => touches(e, 2), { passive: false });
     on(c, "touchend", (e) => touches(e, 0), { passive: false });
     on(c, "touchcancel", (e) => touches(e, 3), { passive: false });
-    on(c, "focus", () => x.tsllvm_focus(1));
-    on(c, "blur", () => x.tsllvm_focus(0));
-    on(window, "focus", () => x.tsllvm_focus(document.activeElement === c ? 1 : 0));
-    on(window, "blur", () => x.tsllvm_focus(0));
-    on(document, "pointerlockchange", () => x.tsllvm_pointer_lock(h.ownsCanvasMode(owner, "pointerLockElement") ? 1 : 0));
+    on(c, "focus", () => x.ferrits_focus(1));
+    on(c, "blur", () => x.ferrits_focus(0));
+    on(window, "focus", () => x.ferrits_focus(document.activeElement === c ? 1 : 0));
+    on(window, "blur", () => x.ferrits_focus(0));
+    on(document, "pointerlockchange", () => x.ferrits_pointer_lock(h.ownsCanvasMode(owner, "pointerLockElement") ? 1 : 0));
     on(document, "fullscreenchange", () => {
       const onFs = h.ownsCanvasMode(owner, "fullscreenElement");
-      x.tsllvm_fullscreen_change(onFs ? 1 : 0);
+      x.ferrits_fullscreen_change(onFs ? 1 : 0);
       if (onFs) {
         this.canvasSize(screen.width, screen.height);
-        x.tsllvm_resize(screen.width, screen.height);
+        x.ferrits_resize(screen.width, screen.height);
       }
     });
     on(window, "paste", (e) => { this.clipboard = e.clipboardData?.getData("text") ?? ""; });
@@ -247,10 +247,10 @@ class RaylibHost {
         h.guard(() => {
           if (owner.closed) return h.turn();
           const bytes = new TextEncoder().encode(paths.join("\0") + "\0");
-          const ptr = h.exports.tsllvm_drop_room(bytes.length);
-          if (ptr === 0) throw new Error("tsllvm: no room for the dropped paths");
+          const ptr = h.exports.ferrits_drop_room(bytes.length);
+          if (ptr === 0) throw new Error("ferrits: no room for the dropped paths");
           new Uint8Array(h.memory.buffer, ptr, bytes.length).set(bytes);
-          h.exports.tsllvm_drop(paths.length, bytes.length);
+          h.exports.ferrits_drop(paths.length, bytes.length);
           return h.turn();
         });
       }, (error) => {
@@ -281,7 +281,7 @@ class RaylibHost {
     ctx.audioWorklet.addModule(url).then(() => {
       URL.revokeObjectURL(url);
       if (this.audio !== a) return;
-      a.node = new AudioWorkletNode(ctx, "tsllvm-pull", {
+      a.node = new AudioWorkletNode(ctx, "ferrits-pull", {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [channels],
@@ -289,7 +289,7 @@ class RaylibHost {
       });
       a.node.port.onmessage = (e) => this.audioPull(a, e.data);
       a.node.connect(ctx.destination);
-    }, (e) => console.warn("tsllvm: the audio worklet did not load", e));
+    }, (e) => console.warn("ferrits: the audio worklet did not load", e));
     const wake = () => {
       if (this.audio === a && a.running) ctx.resume().catch(() => {});
     };
@@ -340,7 +340,7 @@ class RaylibHost {
     let samples = null;
     const h = this.host;
     h.guard(() => {
-      const ptr = h.exports.tsllvm_audio_pull(a.chunk);
+      const ptr = h.exports.ferrits_audio_pull(a.chunk);
       if (ptr !== 0) samples = new Float32Array(h.memory.buffer, ptr, a.chunk * a.channels).slice();
     });
     if (samples === null) samples = new Float32Array(a.chunk * a.channels);
@@ -659,7 +659,7 @@ class Pull extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor("tsllvm-pull", Pull);
+registerProcessor("ferrits-pull", Pull);
 `;
 
 const CURSORS = ["default", "default", "text", "crosshair", "pointer", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize", "move", "not-allowed"];

@@ -1,4 +1,4 @@
-import { Window } from "tsllvm:window";
+import { Window } from "ferrits:window";
 
 const window = new Window({ width: 80, height: 60, visible: false });
 window.unref();

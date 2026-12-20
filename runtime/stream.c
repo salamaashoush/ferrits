@@ -205,7 +205,7 @@ struct TsStream {
 };
 
 // Which callbacks of a source answer a promise, in the order
-// `crates/tsllvm/src/build/new.rs` writes the bits.
+// `crates/ferrits/src/build/new.rs` writes the bits.
 enum { SOURCE_START = 1, SOURCE_PULL = 2, SOURCE_CANCEL = 4 };
 // And of a sink's, in the same order.
 enum { SINK_START = 1, SINK_WRITE = 2, SINK_CLOSE = 4 };
@@ -2422,7 +2422,7 @@ static void tee_pump(TsTee *t) {
 }
 
 // Two branches, in an array of two, because a tuple is a layout the compiler
-// lays out and the runtime does not know: `crates/tsllvm/build.rs` reads the two out and
+// lays out and the runtime does not know: `crates/ferrits/build.rs` reads the two out and
 // builds the pair the standard's signature promises.
 TsArray *ts_stream_tee(TsStream *s) {
   ts_stream_lock(s);

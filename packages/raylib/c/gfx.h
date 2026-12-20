@@ -1,8 +1,8 @@
-// Shared declarations for `@tsllvm/raylib` C shims over `<tsllvm.h>`.
+// Shared declarations for `@ferrits/raylib` C shims over `<ferrits.h>`.
 #ifndef TS_GFX_H
 #define TS_GFX_H
 
-#include <tsllvm.h>
+#include <ferrits.h>
 #include "raylib.h"
 
 #if !defined(GRAPHICS_API_OPENGL_33) && !defined(GRAPHICS_API_OPENGL_ES3)
@@ -20,9 +20,9 @@ int64_t tsi_gfx_box(const void *v, size_t n);
 void tsi_gfx_unbox(int64_t h);
 const double *tsi_gfx_window(const double *w, size_t len, size_t n);
 double *tsi_gfx_window_mut(double *w, size_t len, size_t n);
-tsllvm_str tsi_gfx_str(const char *s);
-tsllvm_str tsi_gfx_str_owned(char *s);
-TSLLVM_NORETURN void tsi_gfx_fail(const char *what);
+ferrits_str tsi_gfx_str(const char *s);
+ferrits_str tsi_gfx_str_owned(char *s);
+FERRITS_NORETURN void tsi_gfx_fail(const char *what);
 
 AutomationEvent tsi_gfx_read_automation_event(const double *w, size_t w_len);
 void tsi_gfx_write_automation_event(double *w, size_t w_len, AutomationEvent v);

@@ -1,4 +1,4 @@
-// tsllvm-refuses: is declared and nothing gives it a value
+// ferrits-refuses: is declared and nothing gives it a value
 //
 // The bare write does not register one, and that is the engines' rule rather
 // than this compiler's: `declare global` only appears in a module, TS2669

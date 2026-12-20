@@ -1,6 +1,6 @@
 // What a parallel call still holds once it has returned.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/parallel.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/parallel.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.
@@ -42,7 +42,7 @@ import {
   parSort,
   join,
   scope,
-} from "tsllvm:parallel";
+} from "ferrits:parallel";
 
 const TURNS = Number(process.argv[2] ?? "500");
 

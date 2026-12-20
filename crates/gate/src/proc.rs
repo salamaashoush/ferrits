@@ -270,16 +270,16 @@ mod tests {
     fn helper(role: &str, address: &str) -> Command {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "proc::tests::timeout_helper", "--nocapture"])
-            .env("TSLLVM_GATE_TIMEOUT_HELPER", role)
-            .env("TSLLVM_GATE_TIMEOUT_ADDRESS", address)
+            .env("FERRITS_GATE_TIMEOUT_HELPER", role)
+            .env("FERRITS_GATE_TIMEOUT_ADDRESS", address)
             .stdout(Stdio::null()).stderr(Stdio::null());
         cmd
     }
 
     #[test]
     fn timeout_helper() {
-        let Ok(role) = std::env::var("TSLLVM_GATE_TIMEOUT_HELPER") else { return };
-        let address = std::env::var("TSLLVM_GATE_TIMEOUT_ADDRESS").unwrap();
+        let Ok(role) = std::env::var("FERRITS_GATE_TIMEOUT_HELPER") else { return };
+        let address = std::env::var("FERRITS_GATE_TIMEOUT_ADDRESS").unwrap();
         if role == "parent" {
             assert!(helper("child", &address).spawn().unwrap().wait().unwrap().success());
         } else {
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn timeout_stops_descendants_and_preserves_other_processes() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tsllvm-gate-timeout-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits-gate-timeout-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let scratch = Scratch { dir };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

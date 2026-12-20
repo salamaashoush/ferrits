@@ -1,6 +1,6 @@
 // The frame, from a `Snapshot` and nothing else.
 //
-// Every widget here is `tsllvm:tui/widgets` and every number comes from the
+// Every widget here is `ferrits:tui/widgets` and every number comes from the
 // snapshot, so the same code draws live data and the canned data
 // `benchmarks/tui/scenes/monitor.ts` records. What state there is belongs to
 // the interface rather than to the machine: which process is selected, which
@@ -10,7 +10,7 @@ import {
   Constraint, Dataset, Event, Gauge, Layout, Line, List, ListState, Paragraph,
   Pulse, Rect, Row, Scrollbar, Span, Sparkline, Spinner, Style, Surface, Table,
   Tabs, Tween, Tweens, mix, rgb,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 import { Proc, Snapshot } from "./sysinfo.ts";
 
 const SORTS = ["cpu", "mem", "pid", "name"];

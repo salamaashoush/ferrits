@@ -1,11 +1,11 @@
 // node's `_http_common.js`: the parser every request and response is read
 // with, and the token rules both directions write by.
 //
-// The parser is `tsllvm:internal/http_parser`, node's `HTTPParser` over
+// The parser is `ferrits:internal/http_parser`, node's `HTTPParser` over
 // picohttpparser. node registers its callbacks on the binding once; here they
 // are this class's methods, handed to each `execute`, so the C handle holds no
 // function and the socket that owns a parser is no cycle through C.
-import * as binding from "tsllvm:internal/http_parser";
+import * as binding from "ferrits:internal/http_parser";
 import type { Socket } from "../../net.ts";
 import { IncomingMessage, readStart, readStop } from "./incoming.ts";
 import type { OutgoingMessage } from "./outgoing.ts";

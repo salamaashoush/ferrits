@@ -52,7 +52,7 @@ console.log(
 // 2. SubtleCrypto digest + HMAC generateKey / sign / verify
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-const digestBuf = await crypto.subtle.digest("SHA-256", enc.encode("tsllvm"));
+const digestBuf = await crypto.subtle.digest("SHA-256", enc.encode("ferrits"));
 console.log("subtle sha256:", hex(digestBuf));
 
 const hmacKey = await crypto.subtle.generateKey(

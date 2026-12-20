@@ -1,4 +1,4 @@
-// tsllvm-refuses: `writeFile` writes a string or a typed array, and this is a `unknown`
+// ferrits-refuses: `writeFile` writes a string or a typed array, and this is a `unknown`
 //
 // A module's function held as a value takes what the table says the member
 // takes, and for a write's data the table has no spelling: a string or any

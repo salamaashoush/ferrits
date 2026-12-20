@@ -9,7 +9,7 @@
 
 #include "skcms.h"
 
-// The numbers `lib/@tsllvm/webcodecs/video_frame.ts` gives each member of
+// The numbers `lib/@ferrits/webcodecs/video_frame.ts` gives each member of
 // the standard's enums; nought is a member the frame does not know.
 enum {
   TSI_PRIMARIES_BT709 = 1, TSI_PRIMARIES_BT470BG, TSI_PRIMARIES_SMPTE170M, TSI_PRIMARIES_BT2020,

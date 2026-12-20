@@ -1,4 +1,4 @@
-// The compute pool `tsllvm:parallel` runs on, and the deque under it.
+// The compute pool `ferrits:parallel` runs on, and the deque under it.
 //
 // Split out of `parallel.c` so the fork-join half and the data-parallel half
 // can be read apart. What they share is the pool: one thread per hardware

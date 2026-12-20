@@ -1,5 +1,5 @@
 import { strictEqual, ok } from "node:assert";
-import { Window } from "tsllvm:window";
+import { Window } from "ferrits:window";
 
 function drain(window: Window): void {
   while (window.pollEvent() !== null) {}

@@ -12,22 +12,22 @@
 //   - **Avg Frame** is the wall time between frames, which the display paces
 //     on both sides, so it says only whether either missed a vertical blank.
 //
-//     tsllvm run --release benchmarks/webgpu/animometer.ts
+//     ferrits run --release benchmarks/webgpu/animometer.ts
 //
-// `TSLLVM_TRIANGLES` is how many to draw, `TSLLVM_FRAMES` how many frames to
-// run, and `TSLLVM_MODE` which of the sample's three paths to take:
+// `FERRITS_TRIANGLES` is how many to draw, `FERRITS_FRAMES` how many frames to
+// run, and `FERRITS_MODE` which of the sample's three paths to take:
 // `bindgroups` is one bind group per triangle, `dynamic` is one bind group
 // with a dynamic offset per triangle, and `bundles` records the whole pass
 // once into a render bundle and executes that.
 
-import { Window } from "tsllvm:window";
-import type { GPUFragmentState, GPUPrimitiveState, GPUVertexState } from "tsllvm:webgpu";
+import { Window } from "ferrits:window";
+import type { GPUFragmentState, GPUPrimitiveState, GPUVertexState } from "ferrits:webgpu";
 
-const triangles = Number(process.env["TSLLVM_TRIANGLES"] ?? "20000");
-const frames = Number(process.env["TSLLVM_FRAMES"] ?? "600");
-const mode = process.env["TSLLVM_MODE"] ?? "bindgroups";
+const triangles = Number(process.env["FERRITS_TRIANGLES"] ?? "20000");
+const frames = Number(process.env["FERRITS_FRAMES"] ?? "600");
+const mode = process.env["FERRITS_MODE"] ?? "bindgroups";
 if (mode !== "bindgroups" && mode !== "dynamic" && mode !== "bundles") {
-  throw new Error(`TSLLVM_MODE is bindgroups, dynamic or bundles, not ${mode}`);
+  throw new Error(`FERRITS_MODE is bindgroups, dynamic or bundles, not ${mode}`);
 }
 
 const adapter = await navigator.gpu.requestAdapter();

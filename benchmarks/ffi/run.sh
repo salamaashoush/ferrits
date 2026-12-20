@@ -27,7 +27,7 @@ cargo build --release --quiet || exit 1
 # The library every column opens, built the way a real one would be.
 clang -O2 -shared -fPIC benchmarks/ffi/lib.c -o "$work/libbench.so" || exit 1
 clang -O2 benchmarks/ffi/floor.c -o "$work/c" -ldl || exit 1
-./target/release/tsllvm --release benchmarks/ffi/bench.ts -o "$work/a" || exit 1
+./target/release/ferrits --release benchmarks/ffi/bench.ts -o "$work/a" || exit 1
 
 cat > "$work/bun.js" <<'JS'
 // bun's own surface. Comparing bun through a `node:ffi` it does not have would
@@ -64,6 +64,6 @@ column() {
 
 printf "%-10s %12s   %s\n" caller "ns/call" check
 column "C" "$work/c"
-column tsllvm "$work/a"
+column ferrits "$work/a"
 [ -n "$NODE" ] && column node "$NODE" --no-warnings benchmarks/ffi/bench.mjs
 command -v bun >/dev/null && column "bun:ffi" bun "$work/bun.js"

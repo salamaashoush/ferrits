@@ -1,5 +1,5 @@
-import { Window } from "tsllvm:window";
-import { document, HTMLCanvasElement, HTMLTextAreaElement, InputEvent, KeyboardEvent, PointerEvent, WheelEvent } from "tsllvm:dom";
+import { Window } from "ferrits:window";
+import { document, HTMLCanvasElement, HTMLTextAreaElement, InputEvent, KeyboardEvent, PointerEvent, WheelEvent } from "ferrits:dom";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
@@ -12,7 +12,7 @@ check(first.width === 160 && first.pixelWidth === 160 && first.scale === 1, "win
 check(first.title === "Salama" && !second.visible, "window properties");
 first.title = "Salama's canvas";
 check(first.title === "Salama's canvas", "title update");
-const canvas = HTMLCanvasElement.from(document.getElementById("tsllvm")!);
+const canvas = HTMLCanvasElement.from(document.getElementById("ferrits")!);
 while (first.pollEvent() !== null) {}
 const a = first.nextEvent();
 const b = first.nextEvent();
@@ -58,7 +58,7 @@ const closing = first.nextEvent();
 first.close();
 check(await closing === null && first.closed && first.pollEvent() === null, "close drains pending reads");
 check(!second.closed && second.width === 80, "peer survives close");
-check(document.getElementById("tsllvm") !== null, "embedding canvas preserved");
+check(document.getElementById("ferrits") !== null, "embedding canvas preserved");
 second.close();
 first.close();
 console.log("window: ok");

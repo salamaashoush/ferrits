@@ -1,4 +1,4 @@
-// `tsllvm:parallel`: a pool of compute threads, parked between calls.
+// `ferrits:parallel`: a pool of compute threads, parked between calls.
 //
 // This is not `pool.c`. That one is four threads absorbing blocking syscalls,
 // which is libuv's shape and is deliberately not per core: its threads are
@@ -298,11 +298,11 @@ static int32_t par_width_cached;
 static _Thread_local int32_t par_inside;
 
 static int32_t cpu_count(void) {
-  // `TSLLVM_PAR_THREADS` is rayon's `RAYON_NUM_THREADS` under this project's
+  // `FERRITS_PAR_THREADS` is rayon's `RAYON_NUM_THREADS` under this project's
   // own name, and it is here for the same two reasons: a benchmark comparing
   // against another runtime has to pin both to the same width, and a program
   // sharing a machine with something else needs to leave it room.
-  const char *env = getenv("TSLLVM_PAR_THREADS");
+  const char *env = getenv("FERRITS_PAR_THREADS");
   if (env && *env) {
     long w = strtol(env, NULL, 10);
     if (w >= 1 && w <= 1024) return (int32_t)w;

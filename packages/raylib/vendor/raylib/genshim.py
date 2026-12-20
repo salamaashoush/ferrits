@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes every half of `tsllvm:raylib` from `raylib.h`.
+"""Writes every half of `ferrits:raylib` from `raylib.h`.
 
 raylib passes structs by value: of its 617 entry points more than half take or
 return one, over 35 struct types. The runtime table's whole vocabulary is
@@ -9,11 +9,11 @@ reads the header instead and writes all of it from one parse, so the halves
 cannot disagree about arity:
 
     runtime/raygen.c    the C wrappers
-    crates/tsllvm/src/rt/raylib.rs       what the compiler may call, and with what signature
-    crates/tsllvm/src/api/raylib.rs      what a program may call, and how it lowers
-    lib/@tsllvm/raylib/types.ts    the structs raylib carries, as classes
-    lib/@tsllvm/raylib/gen.ts      the TypeScript over the table, in raylib's own names
-    lib/@tsllvm/raylib/consts.ts   the enumerations, as const objects
+    crates/ferrits/src/rt/raylib.rs       what the compiler may call, and with what signature
+    crates/ferrits/src/api/raylib.rs      what a program may call, and how it lowers
+    lib/@ferrits/raylib/types.ts    the structs raylib carries, as classes
+    lib/@ferrits/raylib/gen.ts      the TypeScript over the table, in raylib's own names
+    lib/@ferrits/raylib/consts.ts   the enumerations, as const objects
 
 Run it from anywhere:  python3 runtime/vendor/raylib/genshim.py
 
@@ -41,7 +41,7 @@ otherwise.
   * `Color` is the one special case and it earns it: four bytes packed into one
     `i64` as **0xRRGGBBAA**, both directions. 176 parameters and 12 returns are
     a `Color`, and packed makes each one register rather than four.
-    `lib/@tsllvm/math/colors.ts` writes the same order; that pair is what `Color.rgba`
+    `lib/@ferrits/math/colors.ts` writes the same order; that pair is what `Color.rgba`
     means, and getting it backwards is a bug you chase through rendered output.
   * A handle struct is `RL_MALLOC`'d by the wrapper and travels as an `i64`
     pointer. `Image`, `Font`, `Model`, `Mesh`, `Shader`, `Sound` and the rest
@@ -81,7 +81,7 @@ RAYGUI = os.path.join(PKG_ROOT, "vendor", "raygui", "raygui.h")
 #         reason a tool with a properties panel is a hundred lines here.
 #
 # raymath is deliberately *not* one of these. It is `static inline` in C, so a
-# binding would be a call where `lib/@tsllvm/math/linear.ts` is inlined and escape-
+# binding would be a call where `lib/@ferrits/math/linear.ts` is inlined and escape-
 # analysed to nothing; the TypeScript is faster as well as nicer.
 #
 # rpng, rini and rres are not bound either. PNG chunk editing, INI files and a
@@ -167,7 +167,7 @@ RUST_KEYWORDS = {
     "try", "typeof", "unsized", "virtual", "yield", "abstract", "become", "gen",
 }
 
-# The math types are hand-written in `lib/@tsllvm/math/`, because chaining is
+# The math types are hand-written in `lib/@ferrits/math/`, because chaining is
 # what makes them worth having and a generator has nothing to say about
 # `a.add(b).scale(0.5)`. Everything else raylib carries is generated.
 HAND_TS = {"Vector2", "Vector3", "Vector4", "Matrix", "Color", "Rectangle"}
@@ -491,7 +491,7 @@ EXTRA_API = [
      "and the loop's own clock count from different moments and an instant "
      "would have to say which. Zero is a drain and nothing else. It is "
      "`runtime/async.c`'s rather than raylib's, and is declared here because "
-     "`lib/@tsllvm/raylib/loop.ts` is what calls it."),
+     "`lib/@ferrits/raylib/loop.ts` is what calls it."),
     ("core", "frameGap", ["Num"], "Promise<Void>", "ts_loop_frame_gap",
      "A deferred frame wait through the shared window scheduler. Native waits "
      "use fractional deadlines without pumping inside this call; browser waits "
@@ -1002,7 +1002,7 @@ class Fn:
                 raise Refuse(f"return type {ret}")
         elif rstar == "*" and base == "char":
             self.rt_ret, self.api_ret, self.ts_ret, self.native_ret = "ptr", "Str", "string", "ts_str"
-            self.c_ret = "tsllvm_str"
+            self.c_ret = "ferrits_str"
             fn = "tsi_gfx_str_owned" if self.name in OWNED else "tsi_gfx_str"
             self.body = [f"    return {fn}({call});"]
             self.ts_ret_expr = "%s"
@@ -1080,7 +1080,7 @@ def accessors(structs):
                     f"get{st.name}{fname[0].upper()}{fname[1:]}", ["Num"], "Str",
                     "ptr", ["i64"],
                     [f"    return tsi_gfx_str({recv}->{fname});"],
-                    f"tsllvm_str {cname}(int64_t h)",
+                    f"ferrits_str {cname}(int64_t h)",
                     f"export function get{st.name}{fname[0].upper()}{fname[1:]}"
                     f"(v: {st.name}): string {{ return raw.get{st.name}"
                     f"{fname[0].upper()}{fname[1:]}(v.handle); }}"))
@@ -1182,7 +1182,7 @@ def c_signature(fn):
 
 def emit_c(module, structs, used, built, fields, first):
     out = [
-        f"// `tsllvm:raylib/{module}`, one wrapper per raylib entry point in it.",
+        f"// `ferrits:raylib/{module}`, one wrapper per raylib entry point in it.",
         "//",
         "// Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is",
         "// the only place to change any of it: the same parse writes the member",
@@ -1265,11 +1265,11 @@ def windowed_structs(structs, used):
 
 def emit_gfx_h(structs, used):
     out = [
-        "// Shared declarations for `@tsllvm/raylib` C shims over `<tsllvm.h>`.",
+        "// Shared declarations for `@ferrits/raylib` C shims over `<ferrits.h>`.",
         "#ifndef TS_GFX_H",
         "#define TS_GFX_H",
         "",
-        "#include <tsllvm.h>",
+        "#include <ferrits.h>",
         '#include "raylib.h"',
         "",
         "#if !defined(GRAPHICS_API_OPENGL_33) && !defined(GRAPHICS_API_OPENGL_ES3)",
@@ -1287,9 +1287,9 @@ def emit_gfx_h(structs, used):
         "void tsi_gfx_unbox(int64_t h);",
         "const double *tsi_gfx_window(const double *w, size_t len, size_t n);",
         "double *tsi_gfx_window_mut(double *w, size_t len, size_t n);",
-        "tsllvm_str tsi_gfx_str(const char *s);",
-        "tsllvm_str tsi_gfx_str_owned(char *s);",
-        "TSLLVM_NORETURN void tsi_gfx_fail(const char *what);",
+        "ferrits_str tsi_gfx_str(const char *s);",
+        "ferrits_str tsi_gfx_str_owned(char *s);",
+        "FERRITS_NORETURN void tsi_gfx_fail(const char *what);",
         "",
     ]
     for st in windowed_structs(structs, used):
@@ -1351,8 +1351,8 @@ def native_param_to_c(nty, name):
         "f64": [f"double {name}"],
         "bool": [f"bool {name}"],
         "cstr": [f"const char *{name}"],
-        "ts_str_array": [f"tsllvm_str_array {name}"],
-        "ts_num_array": [f"tsllvm_num_array {name}"],
+        "ts_str_array": [f"ferrits_str_array {name}"],
+        "ts_num_array": [f"ferrits_num_array {name}"],
         "u8_slice": [f"const uint8_t *{name}", f"size_t {name}_len"],
         "f32_slice": [f"const float *{name}", f"size_t {name}_len"],
         "f64_slice": [f"double *{name}", f"size_t {name}_len"],
@@ -1371,14 +1371,14 @@ def native_ret_to_c(nty):
         "i32": "int32_t",
         "f64": "double",
         "bool": "bool",
-        "ts_str": "tsllvm_str",
-        "ts_u8_array": "tsllvm_u8_array",
-        "ts_i32_array": "tsllvm_i32_array",
-        "ts_u32_array": "tsllvm_u32_array",
-        "ts_f32_array": "tsllvm_f32_array",
-        "ts_f64_array": "tsllvm_f64_array",
-        "ts_str_array": "tsllvm_str_array",
-        "ts_num_array": "tsllvm_num_array",
+        "ts_str": "ferrits_str",
+        "ts_u8_array": "ferrits_u8_array",
+        "ts_i32_array": "ferrits_i32_array",
+        "ts_u32_array": "ferrits_u32_array",
+        "ts_f32_array": "ferrits_f32_array",
+        "ts_f64_array": "ferrits_f64_array",
+        "ts_str_array": "ferrits_str_array",
+        "ts_num_array": "ferrits_num_array",
     }[nty]
 
 
@@ -1442,9 +1442,9 @@ def emit_native_dts(module, built, hand, extra, refused, fields):
     used_types.discard("void")
     imports = ", ".join(sorted(used_types))
     head = [
-        f"// Native C bindings for `@tsllvm/raylib` ({module} module).",
+        f"// Native C bindings for `@ferrits/raylib` ({module} module).",
         "// Generated by `vendor/raylib/genshim.py` — do not edit by hand.",
-        f'import type {{ {imports} }} from "tsllvm:native";',
+        f'import type {{ {imports} }} from "ferrits:native";',
         "",
     ]
     rows.sort(key=lambda r: r[0])
@@ -1453,7 +1453,7 @@ def emit_native_dts(module, built, hand, extra, refused, fields):
 
 def emit_gfx_abi_h(built_all, fields_all):
     out = [
-        "// Compile-time ABI verification header for `@tsllvm/raylib`.",
+        "// Compile-time ABI verification header for `@ferrits/raylib`.",
         "// Generated by `vendor/raylib/genshim.py`.",
         "#ifndef TS_GFX_ABI_H",
         "#define TS_GFX_ABI_H",
@@ -1487,10 +1487,10 @@ def emit_gfx_abi_h(built_all, fields_all):
     return "\n".join(out)
 
 
-RT_HEAD = """//! `tsllvm:raylib/{module}`, over raylib\'s {module} module.
+RT_HEAD = """//! `ferrits:raylib/{module}`, over raylib\'s {module} module.
 //!
 //! Generated by `runtime/vendor/raylib/genshim.py`; edit that, not this. The
-//! same parse writes `crates/tsllvm/src/api/raylib/{module}.rs` and `runtime/gfx_{module}.c`,
+//! same parse writes `crates/ferrits/src/api/raylib/{module}.rs` and `runtime/gfx_{module}.c`,
 //! which is what keeps a member\'s arity and its helper\'s arity one number.
 //!
 //! `NONE` marks the ones that can throw, which is every loader: a texture that
@@ -1500,7 +1500,7 @@ RT_HEAD = """//! `tsllvm:raylib/{module}`, over raylib\'s {module} module.
 //! to spend.
 //!
 //! None of them is `LOOP`. raylib leaves no work behind for the event loop to
-//! come back to; the frame loop is `lib/@tsllvm/raylib/loop.ts` over `setTimeout`, so what
+//! come back to; the frame loop is `lib/@ferrits/raylib/loop.ts` over `setTimeout`, so what
 //! drives a frame is the loop the program already had.
 
 use super::super::{{Flag, Rt, rt}};
@@ -1530,10 +1530,10 @@ def emit_rt(module, built, hand, extra, fields):
     return RT_HEAD.format(module=module) + "\n".join(rows) + "\n];\n"
 
 
-API_HEAD = """//! `tsllvm:raylib/{module}`: raylib\'s {module} module, whole.
+API_HEAD = """//! `ferrits:raylib/{module}`: raylib\'s {module} module, whole.
 //!
 //! Generated by `runtime/vendor/raylib/genshim.py` from `raylib.h`; edit the
-//! generator, never this. The same parse writes `crates/tsllvm/src/rt/raylib/{module}.rs` and
+//! generator, never this. The same parse writes `crates/ferrits/src/rt/raylib/{module}.rs` and
 //! `runtime/gfx_{module}.c`, so a member, its helper and the wrapper behind it
 //! agree about arity by construction rather than by review.
 //!
@@ -1544,13 +1544,13 @@ API_HEAD = """//! `tsllvm:raylib/{module}`: raylib\'s {module} module, whole.
 //!
 //! This is the table, and it takes what a table can spell: doubles, packed
 //! colours, `Float64Array` windows and `i64` handles. What a program is meant
-//! to write against is `tsllvm:raylib`, the TypeScript over it in `lib/@tsllvm/raylib/`,
+//! to write against is `ferrits:raylib`, the TypeScript over it in `lib/@ferrits/raylib/`,
 //! where a `Vector2` is a class and a `Color` is a class and neither allocates.
 
 use super::super::*;
 
 members! {{
-    "tsllvm:raylib/raw/{module}" {{
+    "ferrits:raylib/raw/{module}" {{
 """
 
 
@@ -1666,7 +1666,7 @@ def emit_types(structs):
         "//",
         "// Generated by `runtime/vendor/raylib/genshim.py`; edit that, not this. The",
         "// math types are not here: `Vector2`, `Vector3`, `Vector4`, `Matrix`,",
-        "// `Color` and `Rectangle` are written by hand in `@tsllvm/math`, because",
+        "// `Color` and `Rectangle` are written by hand in `@ferrits/math`, because",
         "// chaining is what makes them worth having and a generator has nothing to",
         "// say about `a.add(b).scale(0.5)`.",
         "//",
@@ -1674,8 +1674,8 @@ def emit_types(structs):
         "// `unload` is raylib's own `Unload*`; there is no collector behind it,",
         "// exactly as there is none behind raylib in C.",
         "",
-        "import { Matrix, Rectangle, Vector2, Vector3, Vector4 } from \"@tsllvm/math/linear\";",
-        "import { Color } from \"@tsllvm/math/colors\";",
+        "import { Matrix, Rectangle, Vector2, Vector3, Vector4 } from \"@ferrits/math/linear\";",
+        "import { Color } from \"@ferrits/math/colors\";",
         "",
     ]
     # The handle classes.
@@ -1788,9 +1788,9 @@ def emit_ts(module, structs, built, hand, extra, fields, max_windows):
     used = sorted(n for n in seen if n in structs and n not in HAND_TS)
     linear = [name for name in maths if name != "Color"]
     if linear:
-        out.append("import { " + ", ".join(linear) + " } from \"@tsllvm/math/linear\";")
+        out.append("import { " + ", ".join(linear) + " } from \"@ferrits/math/linear\";")
     if "Color" in maths:
-        out.append("import { Color } from \"@tsllvm/math/colors\";")
+        out.append("import { Color } from \"@ferrits/math/colors\";")
     if used:
         out.append("import { " + ", ".join(used) + " } from \"./types\";")
     if maths or used:
@@ -1845,7 +1845,7 @@ def emit_ts(module, structs, built, hand, extra, fields, max_windows):
                    f"{{ {'' if rt == 'void' else 'return '}raw.{e.member}({call}); }}")
         out.append("")
     if module == "core":
-        out.append('import { pumpLoop as _pumpLoop, frameGap as _frameGap } from "tsllvm:loop";')
+        out.append('import { pumpLoop as _pumpLoop, frameGap as _frameGap } from "ferrits:loop";')
         out.append("export function pumpLoop(ms: number): void { _pumpLoop(ms); }")
         out.append("export function frameGap(ms: number): Promise<void> { return _frameGap(ms); }")
         out.append("")
@@ -1973,7 +1973,7 @@ def main():
         names += [f.member for f in fields[m]]
         dup = sorted({n for n in names if names.count(n) > 1})
         if dup:
-            sys.exit(f"tsllvm:raylib/{m} declares these twice: {', '.join(dup)}")
+            sys.exit(f"ferrits:raylib/{m} declares these twice: {', '.join(dup)}")
 
     left = sum(len(v) for v in refused.values())
     acc = sum(len(v) for v in fields.values())
@@ -1990,7 +1990,7 @@ def main():
 
 ALL_HEAD = """// Every generated entry point, re-exported by name.
 //
-// `tsllvm:raylib` is the ergonomic layer -- `texture.draw(at)`, `window.width`,
+// `ferrits:raylib` is the ergonomic layer -- `texture.draw(at)`, `window.width`,
 // `gui.checkBox(r, "On", on)` -- and this is what makes it complete rather than
 // a selection: every one of raylib\'s, rlgl\'s and raygui\'s functions is here
 // under its own name, so anything the shaped layer has no opinion about is
@@ -1999,7 +1999,7 @@ ALL_HEAD = """// Every generated entry point, re-exported by name.
 // Functions only. The two layers both have a `Texture` and a `Font` and mean
 // different things by them -- one is raylib\'s five-field struct, the other the
 // class with `draw` on it -- so the type names stay where they were declared
-// and `tsllvm:raylib/raylib` is where the raw ones are exported from.
+// and `ferrits:raylib/raylib` is where the raw ones are exported from.
 //
 // Generated by `runtime/vendor/raylib/genshim.py`; edit that, not this.
 
@@ -2023,19 +2023,19 @@ def emit_all(built, fields):
 
 
 MOD_HEAD = {
-    "rt": """//! The runtime\'s side of `tsllvm:raylib`, one file per capability.
+    "rt": """//! The runtime\'s side of `ferrits:raylib`, one file per capability.
 //!
 //! Six files rather than one, matching the six surfaces a program imports and
 //! the six units in `runtime/`. Every one of them is generated by
 //! `runtime/vendor/raylib/genshim.py`; this is the only hand-written line.
 """,
-    "api": """//! `tsllvm:raylib`: raylib, bound whole.
+    "api": """//! `ferrits:raylib`: raylib, bound whole.
 //!
 //! Six surfaces split by what a program is doing rather than by raylib\'s own
 //! file layout, one file each, all generated by
 //! `runtime/vendor/raylib/genshim.py` from `raylib.h`.
 //!
-//! What a program imports is `tsllvm:raylib`, which is TypeScript in `lib/@tsllvm/raylib/`
+//! What a program imports is `ferrits:raylib`, which is TypeScript in `lib/@ferrits/raylib/`
 //! compiled with the program: this is the boundary underneath it.
 """,
 }

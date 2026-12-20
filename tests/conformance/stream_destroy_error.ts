@@ -15,7 +15,7 @@ function show(what: string): void {
   console.log(what + ": " + log.join(" | "));
   log.length = 0;
 }
-const base = mkdtempSync(join(tmpdir(), "tsllvm-destroy-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-destroy-"));
 const file = join(base, "in.bin");
 writeFileSync(file, Buffer.alloc(200000, 7));
 

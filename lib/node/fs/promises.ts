@@ -1,12 +1,12 @@
-// `node:fs/promises`: its table under `tsllvm:internal/fs/promises`, with the
+// `node:fs/promises`: its table under `ferrits:internal/fs/promises`, with the
 // streams a `FileHandle` makes and the JS-layered promise helpers.
 
-import * as fsBinding from "tsllvm:internal/fs";
-import * as fspBinding from "tsllvm:internal/fs/promises";
+import * as fsBinding from "ferrits:internal/fs";
+import * as fspBinding from "ferrits:internal/fs/promises";
 import { NodeError } from "../internal/errors.ts";
 import "../internal/fs/streams.ts";
 
-export * from "tsllvm:internal/fs/promises";
+export * from "ferrits:internal/fs/promises";
 
 export interface DisposableTempDir {
   path: string;

@@ -1,4 +1,4 @@
-// tsllvm-refuses: a static method that reads its class is not built as a value yet
+// ferrits-refuses: a static method that reads its class is not built as a value yet
 // A static method read rather than called is the function with no receiver,
 // and one whose body reads `this` throws in node where it does. The body
 // that throws there is built for an instance method read off its object and

@@ -18,7 +18,7 @@ import * as fsp from "node:fs/promises";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 
-const base = join(tmpdir(), "tsllvm-fs-promises-glob");
+const base = join(tmpdir(), "ferrits-fs-promises-glob");
 fs.rmSync(base, { recursive: true, force: true });
 for (const d of ["packages/core/src", "packages/cli/src", "apps/web", "node_modules/dep", ".config"]) {
   fs.mkdirSync(join(base, d), { recursive: true });

@@ -14,7 +14,7 @@ import type { Dirent } from "node:fs";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 
-const base = join(tmpdir(), "tsllvm-fs-glob");
+const base = join(tmpdir(), "ferrits-fs-glob");
 fs.rmSync(base, { recursive: true, force: true });
 for (const d of ["src/lib/deep", "src/gen", "docs", ".cache/tmp", "node_modules/pkg"]) {
   fs.mkdirSync(join(base, d), { recursive: true });

@@ -1,7 +1,7 @@
 // A listener that captured the object it was registered on, made and dropped
 // every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/closure_cycles.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/closure_cycles.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. What this

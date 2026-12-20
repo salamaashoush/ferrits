@@ -1,7 +1,7 @@
 // Documents read at a layout that names some of their properties, kept whole
 // and let go of again.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/document_rest.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/document_rest.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

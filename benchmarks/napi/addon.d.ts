@@ -1,6 +1,6 @@
 /* What `addon.c` exports, in the shape napi-rs generates for a real package.
    This file is the only description of an addon's surface there is, and it is
-   what tsllvm compiles the call sites against. */
+   what ferrits compiles the call sites against. */
 export declare function add(a: number, b: number): number
 export declare function shout(s: string): string
 export declare function isEven(n: number): boolean

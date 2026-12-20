@@ -15,7 +15,7 @@
         1.118,
         1.163
       ],
-      "tsllvm": [
+      "ferrits": [
         1.016,
         1.057,
         1.017,
@@ -29,9 +29,9 @@
     },
     "median_ms": {
       "rust": 1.123,
-      "tsllvm": 1.017
+      "ferrits": 1.017
     },
-    "tsllvm_over_rust": 0.9056099732858414,
+    "ferrits_over_rust": 0.9056099732858414,
     "checksum": "1072743744260255",
     "accepted": true
   },
@@ -51,7 +51,7 @@
         2.708,
         2.71
       ],
-      "tsllvm": [
+      "ferrits": [
         2.684,
         2.688,
         2.695,
@@ -65,9 +65,9 @@
     },
     "median_ms": {
       "rust": 2.722,
-      "tsllvm": 2.68
+      "ferrits": 2.68
     },
-    "tsllvm_over_rust": 0.9845701689933872,
+    "ferrits_over_rust": 0.9845701689933872,
     "checksum": "100563461123444790",
     "accepted": true
   },
@@ -87,7 +87,7 @@
         16.825,
         16.842
       ],
-      "tsllvm": [
+      "ferrits": [
         20.481,
         20.471,
         20.429,
@@ -101,9 +101,9 @@
     },
     "median_ms": {
       "rust": 16.829,
-      "tsllvm": 20.469
+      "ferrits": 20.469
     },
-    "tsllvm_over_rust": 1.2162933032265733,
+    "ferrits_over_rust": 1.2162933032265733,
     "checksum": "2863373000079265487",
     "accepted": false
   },
@@ -123,7 +123,7 @@
         28.846,
         28.77
       ],
-      "tsllvm": [
+      "ferrits": [
         44.918,
         44.926,
         44.872,
@@ -137,9 +137,9 @@
     },
     "median_ms": {
       "rust": 28.837,
-      "tsllvm": 44.926
+      "ferrits": 44.926
     },
-    "tsllvm_over_rust": 1.5579290494850366,
+    "ferrits_over_rust": 1.5579290494850366,
     "checksum": "1645465820485284183",
     "accepted": false
   },
@@ -159,7 +159,7 @@
         0.209,
         0.209
       ],
-      "tsllvm": [
+      "ferrits": [
         0.209,
         0.209,
         0.209,
@@ -173,9 +173,9 @@
     },
     "median_ms": {
       "rust": 0.209,
-      "tsllvm": 0.209
+      "ferrits": 0.209
     },
-    "tsllvm_over_rust": 1.0,
+    "ferrits_over_rust": 1.0,
     "checksum": "3677790963",
     "accepted": true
   },
@@ -195,7 +195,7 @@
         5.787,
         5.791
       ],
-      "tsllvm": [
+      "ferrits": [
         5.794,
         5.792,
         5.792,
@@ -209,9 +209,9 @@
     },
     "median_ms": {
       "rust": 5.787,
-      "tsllvm": 5.794
+      "ferrits": 5.794
     },
-    "tsllvm_over_rust": 1.0012096077414896,
+    "ferrits_over_rust": 1.0012096077414896,
     "checksum": "9954842385062874553",
     "accepted": false
   }

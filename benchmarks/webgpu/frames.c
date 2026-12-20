@@ -119,11 +119,11 @@ static const char *SHADER =
 
 int main(void) {
   long total = 600;
-  const char *asked = getenv("TSLLVM_WEBGPU_FRAMES");
+  const char *asked = getenv("FERRITS_WEBGPU_FRAMES");
   if (asked && *asked) total = strtol(asked, NULL, 10);
   if (total <= 0) total = 600;
   long draws = 1;
-  const char *wanted = getenv("TSLLVM_WEBGPU_DRAWS");
+  const char *wanted = getenv("FERRITS_WEBGPU_DRAWS");
   if (wanted && *wanted) draws = strtol(wanted, NULL, 10);
   if (draws <= 0) draws = 1;
 

@@ -7,8 +7,8 @@
 import { finished, pipeline } from "node:stream/promises";
 import fs from "node:fs";
 
-const src = "/tmp/tsllvm-stream-promises-in.txt";
-const dst = "/tmp/tsllvm-stream-promises-out.txt";
+const src = "/tmp/ferrits-stream-promises-in.txt";
+const dst = "/tmp/ferrits-stream-promises-out.txt";
 fs.writeFileSync(src, "one\ntwo\nthree\n");
 
 await pipeline(fs.createReadStream(src), fs.createWriteStream(dst));
@@ -18,7 +18,7 @@ console.log(fs.readFileSync(dst, "utf8").trimEnd().split("\n").join(","));
 // the whole of what `pipeline` adds over `pipe`.
 let said = "resolved";
 try {
-  await pipeline(fs.createReadStream("/nonexistent/tsllvm"), fs.createWriteStream(dst));
+  await pipeline(fs.createReadStream("/nonexistent/ferrits"), fs.createWriteStream(dst));
 } catch (e) {
   said = e instanceof Error ? "rejected" : "rejected with something else";
 }
@@ -39,7 +39,7 @@ ended.end();
 await finished(ended);
 console.log("write finished");
 
-const missing = fs.createReadStream("/nonexistent/tsllvm");
+const missing = fs.createReadStream("/nonexistent/ferrits");
 try {
   await finished(missing);
   console.log("open resolved");

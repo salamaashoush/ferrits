@@ -25,11 +25,11 @@ pub const GROUP: &str = "webgpu";
 /// where the member a desktop cannot name is held to existing.
 const PAGE: &str = "tests/browser/webgpu.ts";
 
-/// `TSLLVM_DAWN_LIBRARY`, or the name the loader falls back to if the linker
+/// `FERRITS_DAWN_LIBRARY`, or the name the loader falls back to if the linker
 /// can already find it. The compiler's own loader reads the same variable, so
 /// a run inherits whatever this found.
 fn library() -> Option<String> {
-    if let Ok(path) = std::env::var("TSLLVM_DAWN_LIBRARY")
+    if let Ok(path) = std::env::var("FERRITS_DAWN_LIBRARY")
         && PathBuf::from(&path).is_file()
     {
         return Some(path);
@@ -69,7 +69,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
 /// standard declares it on (`GPUDevice.importExternalTexture` and
 /// `GPUQueue.copyExternalImageToTexture` are both implemented natively over
 /// `VideoFrame`, `OffscreenCanvas`, `ImageBitmap`, and `ImageData`, while
-/// `tsllvm:webgpu/browser` provides the browser `JsValue` helpers beside them).
+/// `ferrits:webgpu/browser` provides the browser `JsValue` helpers beside them).
 const ELSEWHERE: &[idl::Elsewhere] = &[];
 
 /// The TypeScript standing for an IDL interface this package does not declare
@@ -130,7 +130,7 @@ fn coverage(ctx: &Ctx) -> Outcome {
     let dir = ctx.scratch.dir("webgpu-idl");
     let file = dir.join("idl.ts");
         let probe = idl::Probe {
-        module: "tsllvm:webgpu",
+        module: "ferrits:webgpu",
         only: &[],
         elsewhere: ELSEWHERE,
         renamed: RENAMED,
@@ -175,7 +175,7 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
         Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 2))),
     };
     let Some(dawn) = library() else {
-        return Outcome::Skip("no Dawn: set TSLLVM_DAWN_LIBRARY to libwebgpu_dawn.so".into());
+        return Outcome::Skip("no Dawn: set FERRITS_DAWN_LIBRARY to libwebgpu_dawn.so".into());
     };
     if windowed && !presents() {
         return Outcome::Skip("no display for a window to present to".into());
@@ -183,16 +183,16 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
     // The example draws six hundred frames by default, which is ten seconds
     // of vertical blanks; the gate wants the paths, not the soak.
     let mut env = vec![
-        ("TSLLVM_DAWN_LIBRARY".to_string(), dawn),
-        ("TSLLVM_FRAMES".to_string(), "30".to_string()),
-        ("TSLLVM_CUBES".to_string(), "2000".to_string()),
+        ("FERRITS_DAWN_LIBRARY".to_string(), dawn),
+        ("FERRITS_FRAMES".to_string(), "30".to_string()),
+        ("FERRITS_CUBES".to_string(), "2000".to_string()),
         // Tetris plays itself here, and fast: thirty frames of a game nobody
         // is at would otherwise be one piece falling half way.
-        ("TSLLVM_TETRIS_DEMO".to_string(), "1".to_string()),
-        ("TSLLVM_LEVEL".to_string(), "12".to_string()),
+        ("FERRITS_TETRIS_DEMO".to_string(), "1".to_string()),
+        ("FERRITS_LEVEL".to_string(), "12".to_string()),
     ];
-    if let Ok(skia) = std::env::var("TSLLVM_SKIA_LIBRARY") {
-        env.push(("TSLLVM_SKIA_LIBRARY".to_string(), skia));
+    if let Ok(skia) = std::env::var("FERRITS_SKIA_LIBRARY") {
+        env.push(("FERRITS_SKIA_LIBRARY".to_string(), skia));
     }
     let spec = RunSpec { env: &env, timeout: ctx.timeout, ..RunSpec::default() };
     let out = build::run(ctx, p, &built, &spec);

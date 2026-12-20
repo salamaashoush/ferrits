@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface and node has
+// not-in-conformance: `ferrits:tui` is this compiler's own surface and node has
 // no such module, so there is nothing to compare against. `golden.sh` is the
 // gate for this file instead.
 //
@@ -6,7 +6,7 @@
 // no clock, no environment, no terminal size read back, so the bytes are the
 // same on every machine and the golden file means something.
 import { Block, Constraint, Layout, List, ListState, Paragraph, Style, Color, Terminal }
-  from "tsllvm:tui/widgets";
+  from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const rows = ["alpha", "beta", "gamma", "delta"];

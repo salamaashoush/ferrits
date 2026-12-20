@@ -1,4 +1,4 @@
-// `tsllvm:raylib/text`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/text`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member
@@ -125,7 +125,7 @@ void ts_gfx_get_glyph_atlas_rec(int64_t font, int64_t codepoint, double *out, si
     tsi_gfx_write_rectangle(out, out_len, r);
 }
 
-tsllvm_str ts_gfx_load_utf8(int32_t *codepoints, size_t codepoints_len, int64_t length) {
+ferrits_str ts_gfx_load_utf8(int32_t *codepoints, size_t codepoints_len, int64_t length) {
     (void)codepoints_len;
     return tsi_gfx_str_owned(LoadUTF8((int *)(void *)codepoints, (int)(length)));
 }
@@ -149,7 +149,7 @@ int64_t ts_gfx_get_codepoint_previous(const char *text, int32_t *codepointSize, 
     return (int64_t)(GetCodepointPrevious(text, (int *)(void *)codepointSize));
 }
 
-tsllvm_str ts_gfx_codepoint_to_utf8(int64_t codepoint, int32_t *utf8Size, size_t utf8Size_len) {
+ferrits_str ts_gfx_codepoint_to_utf8(int64_t codepoint, int32_t *utf8Size, size_t utf8Size_len) {
     (void)utf8Size_len;
     return tsi_gfx_str(CodepointToUTF8((int)(codepoint), (int *)(void *)utf8Size));
 }
@@ -167,39 +167,39 @@ int64_t ts_gfx_text_length(const char *text) {
     return (int64_t)(TextLength(text));
 }
 
-tsllvm_str ts_gfx_text_subtext(const char *text, int64_t position, int64_t length) {
+ferrits_str ts_gfx_text_subtext(const char *text, int64_t position, int64_t length) {
     return tsi_gfx_str(TextSubtext(text, (int)(position), (int)(length)));
 }
 
-tsllvm_str ts_gfx_text_remove_spaces(const char *text) {
+ferrits_str ts_gfx_text_remove_spaces(const char *text) {
     return tsi_gfx_str(TextRemoveSpaces(text));
 }
 
-tsllvm_str ts_gfx_get_text_between(const char *text, const char *begin, const char *end) {
+ferrits_str ts_gfx_get_text_between(const char *text, const char *begin, const char *end) {
     return tsi_gfx_str(GetTextBetween(text, begin, end));
 }
 
-tsllvm_str ts_gfx_text_replace(const char *text, const char *search, const char *replacement) {
+ferrits_str ts_gfx_text_replace(const char *text, const char *search, const char *replacement) {
     return tsi_gfx_str(TextReplace(text, search, replacement));
 }
 
-tsllvm_str ts_gfx_text_replace_alloc(const char *text, const char *search, const char *replacement) {
+ferrits_str ts_gfx_text_replace_alloc(const char *text, const char *search, const char *replacement) {
     return tsi_gfx_str_owned(TextReplaceAlloc(text, search, replacement));
 }
 
-tsllvm_str ts_gfx_text_replace_between(const char *text, const char *begin, const char *end, const char *replacement) {
+ferrits_str ts_gfx_text_replace_between(const char *text, const char *begin, const char *end, const char *replacement) {
     return tsi_gfx_str(TextReplaceBetween(text, begin, end, replacement));
 }
 
-tsllvm_str ts_gfx_text_replace_between_alloc(const char *text, const char *begin, const char *end, const char *replacement) {
+ferrits_str ts_gfx_text_replace_between_alloc(const char *text, const char *begin, const char *end, const char *replacement) {
     return tsi_gfx_str_owned(TextReplaceBetweenAlloc(text, begin, end, replacement));
 }
 
-tsllvm_str ts_gfx_text_insert(const char *text, const char *insert, int64_t position) {
+ferrits_str ts_gfx_text_insert(const char *text, const char *insert, int64_t position) {
     return tsi_gfx_str(TextInsert(text, insert, (int)(position)));
 }
 
-tsllvm_str ts_gfx_text_insert_alloc(const char *text, const char *insert, int64_t position) {
+ferrits_str ts_gfx_text_insert_alloc(const char *text, const char *insert, int64_t position) {
     return tsi_gfx_str_owned(TextInsertAlloc(text, insert, (int)(position)));
 }
 
@@ -213,23 +213,23 @@ int64_t ts_gfx_text_find_index(const char *text, const char *search) {
     return (int64_t)(TextFindIndex(text, search));
 }
 
-tsllvm_str ts_gfx_text_to_upper(const char *text) {
+ferrits_str ts_gfx_text_to_upper(const char *text) {
     return tsi_gfx_str(TextToUpper(text));
 }
 
-tsllvm_str ts_gfx_text_to_lower(const char *text) {
+ferrits_str ts_gfx_text_to_lower(const char *text) {
     return tsi_gfx_str(TextToLower(text));
 }
 
-tsllvm_str ts_gfx_text_to_pascal(const char *text) {
+ferrits_str ts_gfx_text_to_pascal(const char *text) {
     return tsi_gfx_str(TextToPascal(text));
 }
 
-tsllvm_str ts_gfx_text_to_snake(const char *text) {
+ferrits_str ts_gfx_text_to_snake(const char *text) {
     return tsi_gfx_str(TextToSnake(text));
 }
 
-tsllvm_str ts_gfx_text_to_camel(const char *text) {
+ferrits_str ts_gfx_text_to_camel(const char *text) {
     return tsi_gfx_str(TextToCamel(text));
 }
 

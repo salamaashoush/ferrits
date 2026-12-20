@@ -1,0 +1,930 @@
+---
+import { url } from '../site';
+
+interface BarItem {
+  label: string;
+  value: number;
+  display: string;
+  sub?: string;
+  us?: boolean;
+}
+
+interface BenchTab {
+  id: string;
+  tab: string;
+  title: string;
+  unit: string;
+  lower: boolean;
+  badge: string;
+  summary: string;
+  how: string;
+  raceable?: boolean;
+  raceSlowMo?: number;
+  items: BarItem[];
+}
+
+const BENCHMARKS: BenchTab[] = [
+  {
+    id: 'cold-start',
+    tab: 'Cold Start',
+    title: 'Process cold start · hello world',
+    unit: 'ms',
+    lower: true,
+    badge: '104× faster than Node',
+    summary: 'No parser, no bytecode compilation, no heap warm-up: the OS loader jumps straight into main.',
+    how: 'Mean of 200+ runs after 20 warm-ups on console.log("hello"), built --release.',
+    raceable: true,
+    raceSlowMo: 100,
+    items: [
+      { label: 'ferrits', value: 0.211, display: '0.211 ms (211 µs)', sub: 'static ELF', us: true },
+      { label: 'bun 1.4.0', value: 1.9, display: '1.9 ms', sub: 'JSC runtime' },
+      { label: 'node 26.8.1', value: 21.9, display: '21.9 ms', sub: 'V8 isolate boot' },
+    ],
+  },
+  {
+    id: 'peak-memory',
+    tab: 'Peak Memory',
+    title: 'Peak resident set size (RSS)',
+    unit: 'MB',
+    lower: true,
+    badge: '16× less RAM',
+    summary: 'Perceus reference counting placed at compile time. Zero collector threads, zero GC heap reserve.',
+    how: 'Peak kernel RSS (6,364 KiB for ferrits) including the 1,576 KiB wrapper floor in every bar.',
+    items: [
+      { label: 'ferrits', value: 6.2, display: '6.2 MB (6,364 KiB)', sub: 'Perceus RC', us: true },
+      { label: 'bun', value: 12.3, display: '12.3 MB', sub: 'JSC heap' },
+      { label: 'node', value: 98.3, display: '98.3 MB', sub: 'V8 heap + threads' },
+    ],
+  },
+  {
+    id: 'http-json',
+    tab: 'HTTP JSON API',
+    title: '3-route JSON API · GET /todos throughput',
+    unit: 'req/s',
+    lower: false,
+    badge: '1.36× Rust Axum',
+    summary: 'Standard node:http with compiler-specialized JSON.stringify over fixed object layouts.',
+    how: '64 concurrent connections, byte-identical responses verified before timing; Axum on 1 worker thread.',
+    items: [
+      { label: 'ferrits', value: 469034, display: '469,034 req/s', sub: 'node:http AOT', us: true },
+      { label: 'Rust Axum', value: 346125, display: '346,125 req/s', sub: 'hyper + tokio' },
+      { label: 'bun', value: 248347, display: '248,347 req/s' },
+      { label: 'node', value: 186313, display: '186,313 req/s' },
+    ],
+  },
+  {
+    id: 'postgres-sql',
+    tab: 'Postgres SQL',
+    title: 'PostgreSQL pipelined insert · runMany',
+    unit: 'µs/row',
+    lower: true,
+    badge: 'Beats C libpq · 3.6× Bun',
+    summary: 'Statements parsed by libpg_query 17 at build time; runMany pipelines Bind+Execute directly on the wire.',
+    how: '100,000 rows inside one transaction over local PostgreSQL; microseconds per row.',
+    items: [
+      { label: 'ferrits:sql', value: 1.7, display: '1.7 µs/row', sub: 'pipelined wire', us: true },
+      { label: 'C libpq', value: 1.9, display: '1.9 µs/row', sub: 'PQenterPipelineMode' },
+      { label: 'bun', value: 6.1, display: '6.1 µs/row', sub: 'bun:sql' },
+    ],
+  },
+  {
+    id: 'box2d-c',
+    tab: 'Box2D vs C',
+    title: '300-step 2D rigid-body physics simulation',
+    unit: 'ms',
+    lower: true,
+    badge: 'Faster than Direct C',
+    summary: 'C bitcode from @ferrits/box2d merges with TypeScript LLVM IR under FatLTO — zero FFI boundary.',
+    how: '300 fixed-timestep Box2D world steps; same C library compiled directly with clang -O3 -flto.',
+    items: [
+      { label: '@ferrits/box2d', value: 14.05, display: '14.05 ms', sub: 'TS + C FatLTO', us: true },
+      { label: 'Direct C (-O3 -flto)', value: 15.12, display: '15.12 ms', sub: 'clang C23' },
+    ],
+  },
+  {
+    id: 'parallel-8core',
+    tab: '8-Core Parallel',
+    title: '8M Float64Array × 24 Math.sqrt steps',
+    unit: 'ms',
+    lower: true,
+    badge: 'Matches Rayon',
+    summary: 'parMap lifts callbacks into persistent pthread entry points with AVX2 vectorization and zero RC.',
+    how: '8,000,000 doubles × 24 iterations across 8 CPU cores; checksum verified byte-identical to Rust + rayon.',
+    raceable: true,
+    raceSlowMo: 30,
+    items: [
+      { label: 'Rust + rayon', value: 20, display: '20 ms', sub: 'native baseline' },
+      { label: 'ferrits:parallel', value: 21, display: '21 ms', sub: 'parMap + SIMD', us: true },
+      { label: 'bun', value: 55, display: '55 ms', sub: 'Worker pool' },
+      { label: 'node', value: 77, display: '77 ms', sub: 'worker_threads' },
+    ],
+  },
+];
+
+function computeRatios(items: BarItem[]) {
+  const vals = items.map((i) => i.value);
+  const maxVal = Math.max(...vals, 1e-9);
+  const minVal = Math.min(...vals);
+  const logFloor = minVal / 3;
+  const logDenom = Math.log10(maxVal / logFloor);
+  return items.map((item) => {
+    const linear = Math.max(item.value / maxVal, 0.012);
+    const log10 = logDenom > 0 ? Math.max(Math.log10(item.value / logFloor) / logDenom, 0.04) : 1;
+    return { linear, log10 };
+  });
+}
+---
+
+<div class="blab" data-bench-lab data-scale="linear">
+  <!-- Top selector rail -->
+  <div class="blab-rail">
+    <div class="blab-tabs" role="tablist" aria-label="Benchmark categories" data-blab-tabs>
+      {
+        BENCHMARKS.map((b, i) => (
+          <button
+            type="button"
+            class="blab-tab"
+            role="tab"
+            id={`blab-tab-${b.id}`}
+            aria-controls={`blab-panel-${b.id}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            tabindex={i === 0 ? 0 : -1}
+            data-blab-tab={b.id}
+            data-raceable={b.raceable ? 'true' : 'false'}
+            data-slowmo={b.raceSlowMo ?? 1}
+          >
+            {b.tab}
+          </button>
+        ))
+      }
+    </div>
+
+    <!-- Toolbar: Scale toggle + Race control -->
+    <div class="blab-tools">
+      <button
+        type="button"
+        class="blab-race-btn"
+        data-blab-race
+        aria-label="Replay real-time slow-motion race"
+      >
+        <span class="blab-play" aria-hidden="true">▶</span>
+        <span data-blab-race-label>Replay race</span>
+        <span class="blab-slowmo" data-blab-slowmo>100× slow-mo</span>
+      </button>
+
+      <div class="blab-scale" role="group" aria-label="Chart scale">
+        <button type="button" class="blab-sbtn" data-blab-scale="linear" aria-pressed="true">
+          Linear
+        </button>
+        <button type="button" class="blab-sbtn" data-blab-scale="log10" aria-pressed="false">
+          Log10
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Active benchmark stage -->
+  <div class="blab-stage">
+    {
+      BENCHMARKS.map((b, idx) => {
+        const ratios = computeRatios(b.items);
+        const maxVal = Math.max(...b.items.map((x) => x.value));
+        return (
+          <section
+            class="blab-panel"
+            id={`blab-panel-${b.id}`}
+            role="tabpanel"
+            aria-labelledby={`blab-tab-${b.id}`}
+            data-blab-panel={b.id}
+            data-max={maxVal}
+            data-unit={b.unit}
+            data-slowmo={b.raceSlowMo ?? 1}
+            hidden={idx !== 0}
+          >
+            <div class="blab-phead">
+              <div>
+                <div class="blab-ptitle-row">
+                  <h3 class="blab-ptitle">{b.title}</h3>
+                  <span class="blab-dir">
+                    {b.lower ? 'LOWER IS BETTER' : 'HIGHER IS BETTER'}
+                  </span>
+                </div>
+                <p class="blab-summary">{b.summary}</p>
+              </div>
+              <div class="blab-phead-right">
+                <span class="blab-badge">{b.badge}</span>
+                {b.raceable && (
+                  <span class="blab-timer" data-blab-timer aria-live="off">
+                    T+ {maxVal.toFixed(b.id === 'cold-start' ? 2 : 0)} {b.unit}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div class="blab-bars">
+              {b.items.map((item, j) => (
+                <div
+                  class={`blab-row${item.us ? ' is-us' : ''}`}
+                  data-blab-row
+                  data-value={item.value}
+                  data-linear={ratios[j].linear.toFixed(5)}
+                  data-log10={ratios[j].log10.toFixed(5)}
+                >
+                  <div class="blab-rhead">
+                    <span class="blab-rlabel">
+                      <span class="blab-rname">{item.label}</span>
+                      {item.sub && <span class="blab-rsub">{item.sub}</span>}
+                    </span>
+                    <span class="blab-rval-wrap">
+                      <span class="blab-rdone" data-blab-done hidden>DONE</span>
+                      <span class="blab-rval">{item.display}</span>
+                    </span>
+                  </div>
+                  <div class="blab-track">
+                    <div
+                      class="blab-fill"
+                      data-blab-fill
+                      style={`transform: scaleX(${ratios[j].linear.toFixed(5)})`}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div class="blab-axis">
+              <span data-blab-axis-min>0 {b.unit}</span>
+              <span class="blab-axis-rule" />
+              <span class="blab-axis-scale-lbl" data-blab-axis-mode>LINEAR SCALE</span>
+              <span class="blab-axis-rule" />
+              <span>
+                {maxVal.toLocaleString('en-US')} {b.unit}
+              </span>
+            </div>
+
+            <p class="blab-how">{b.how}</p>
+          </section>
+        );
+      })
+    }
+  </div>
+
+  <!-- Reproducibility footer -->
+  <div class="blab-foot">
+    <span class="blab-method">
+      Single idle Linux host · <code>--release</code> (O3 + FatLTO) · repeatable scripts under
+      <code>benchmarks/</code>
+    </span>
+    <a class="blab-more" href={url('/benchmarks/')}>
+      Explore all 20+ benchmarks <span class="blab-arrow" aria-hidden="true">&rarr;</span>
+    </a>
+  </div>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>('[data-bench-lab]')) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-blab-tab]')];
+    const panels = [...root.querySelectorAll<HTMLElement>('[data-blab-panel]')];
+    const scaleBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-blab-scale]')];
+    const raceBtn = root.querySelector<HTMLButtonElement>('[data-blab-race]');
+    const raceLbl = root.querySelector<HTMLElement>('[data-blab-race-label]');
+    const slowMoEl = root.querySelector<HTMLElement>('[data-blab-slowmo]');
+    const tablist = root.querySelector<HTMLElement>('[data-blab-tabs]');
+
+    let activeId = tabs[0]?.dataset.blabTab ?? 'cold-start';
+    let scale: 'linear' | 'log10' = 'linear';
+    let rafId: number | null = null;
+
+    const prefersReduced = () =>
+      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const stopRace = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (raceBtn) raceBtn.dataset.running = 'false';
+      if (raceLbl) raceLbl.textContent = 'Replay race';
+    };
+
+    const getActivePanel = () => panels.find((p) => p.dataset.blabPanel === activeId);
+
+    const applyScaleToPanel = (panel: HTMLElement) => {
+      const rows = [...panel.querySelectorAll<HTMLElement>('[data-blab-row]')];
+      for (const row of rows) {
+        const fill = row.querySelector<HTMLElement>('[data-blab-fill]');
+        const done = row.querySelector<HTMLElement>('[data-blab-done]');
+        if (done) done.hidden = true;
+        row.dataset.finished = 'false';
+        if (fill) {
+          fill.style.transition = '';
+          const ratio = scale === 'log10' ? row.dataset.log10 : row.dataset.linear;
+          fill.style.transform = `scaleX(${ratio ?? '1'})`;
+        }
+      }
+      const modeLbl = panel.querySelector<HTMLElement>('[data-blab-axis-mode]');
+      if (modeLbl) {
+        modeLbl.textContent = scale === 'log10' ? 'LOG10 SCALE' : 'LINEAR SCALE';
+      }
+      const minLbl = panel.querySelector<HTMLElement>('[data-blab-axis-min]');
+      if (minLbl) {
+        const unit = panel.dataset.unit ?? '';
+        minLbl.textContent = scale === 'log10' ? 'log₁₀ floor' : `0 ${unit}`;
+      }
+      const timer = panel.querySelector<HTMLElement>('[data-blab-timer]');
+      if (timer) {
+        const maxVal = Number(panel.dataset.max ?? '0');
+        const unit = panel.dataset.unit ?? 'ms';
+        const decimals = panel.dataset.blabPanel === 'cold-start' ? 2 : 0;
+        timer.textContent = `T+ ${maxVal.toFixed(decimals)} ${unit}`;
+        timer.dataset.active = 'false';
+      }
+    };
+
+    const syncUI = () => {
+      stopRace();
+      root.dataset.scale = scale;
+
+      for (const tab of tabs) {
+        const on = tab.dataset.blabTab === activeId;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on && raceBtn) {
+          const isRaceable = tab.dataset.raceable === 'true';
+          raceBtn.hidden = !isRaceable;
+          if (slowMoEl) slowMoEl.textContent = `${tab.dataset.slowmo ?? '100'}× slow-mo`;
+        }
+      }
+
+      for (const btn of scaleBtns) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.blabScale === scale));
+      }
+
+      for (const panel of panels) {
+        const on = panel.dataset.blabPanel === activeId;
+        panel.hidden = !on;
+        if (on) applyScaleToPanel(panel);
+      }
+    };
+
+    const runRace = () => {
+      const panel = getActivePanel();
+      if (!panel) return;
+      stopRace();
+
+      // Races always display in linear time proportionality
+      if (scale !== 'linear') {
+        scale = 'linear';
+        root.dataset.scale = 'linear';
+        for (const btn of scaleBtns) {
+          btn.setAttribute('aria-pressed', String(btn.dataset.blabScale === 'linear'));
+        }
+        applyScaleToPanel(panel);
+      }
+
+      const rows = [...panel.querySelectorAll<HTMLElement>('[data-blab-row]')];
+      const timer = panel.querySelector<HTMLElement>('[data-blab-timer]');
+      const maxVal = Number(panel.dataset.max ?? '1');
+      const slowMo = Number(panel.dataset.slowmo ?? '100');
+      const unit = panel.dataset.unit ?? 'ms';
+      const decimals = panel.dataset.blabPanel === 'cold-start' ? 3 : 1;
+      const totalAnimMs = maxVal * slowMo;
+
+      if (prefersReduced()) {
+        for (const row of rows) {
+          const fill = row.querySelector<HTMLElement>('[data-blab-fill]');
+          const done = row.querySelector<HTMLElement>('[data-blab-done]');
+          if (fill) fill.style.transform = `scaleX(${row.dataset.linear ?? '1'})`;
+          if (done) done.hidden = false;
+          row.dataset.finished = 'true';
+        }
+        if (timer) timer.textContent = `T+ ${maxVal.toFixed(decimals)} ${unit}`;
+        return;
+      }
+
+      for (const row of rows) {
+        const fill = row.querySelector<HTMLElement>('[data-blab-fill]');
+        const done = row.querySelector<HTMLElement>('[data-blab-done]');
+        if (fill) {
+          fill.style.transition = 'none';
+          fill.style.transform = 'scaleX(0)';
+        }
+        if (done) done.hidden = true;
+        row.dataset.finished = 'false';
+      }
+
+      if (raceBtn) raceBtn.dataset.running = 'true';
+      if (raceLbl) raceLbl.textContent = 'Racing…';
+      if (timer) timer.dataset.active = 'true';
+
+      const t0 = performance.now();
+
+      const tick = (now: number) => {
+        const elapsedAnim = Math.min(now - t0, totalAnimMs);
+        const simTime = elapsedAnim / slowMo;
+
+        if (timer) {
+          timer.textContent = `T+ ${Math.min(simTime, maxVal).toFixed(decimals)} ${unit}`;
+        }
+
+        for (const row of rows) {
+          const val = Number(row.dataset.value ?? '0');
+          const fill = row.querySelector<HTMLElement>('[data-blab-fill]');
+          const done = row.querySelector<HTMLElement>('[data-blab-done]');
+          const progressVal = Math.min(simTime, val);
+          const ratio = Math.max(progressVal / maxVal, simTime > 0 ? 0.008 : 0);
+          if (fill) fill.style.transform = `scaleX(${ratio.toFixed(5)})`;
+
+          if (simTime >= val && row.dataset.finished !== 'true') {
+            row.dataset.finished = 'true';
+            if (done) done.hidden = false;
+          }
+        }
+
+        if (elapsedAnim < totalAnimMs) {
+          rafId = requestAnimationFrame(tick);
+        } else {
+          rafId = null;
+          if (raceBtn) raceBtn.dataset.running = 'false';
+          if (raceLbl) raceLbl.textContent = 'Replay race';
+          if (timer) {
+            timer.textContent = `T+ ${maxVal.toFixed(decimals)} ${unit}`;
+            timer.dataset.active = 'false';
+          }
+        }
+      };
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        activeId = tab.dataset.blabTab ?? activeId;
+        syncUI();
+      });
+    }
+
+    tablist?.addEventListener('keydown', (e) => {
+      const key = (e as KeyboardEvent).key;
+      if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(key)) return;
+      e.preventDefault();
+      const cur = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+      let next = cur;
+      if (key === 'ArrowRight') next = (cur + 1) % tabs.length;
+      else if (key === 'ArrowLeft') next = (cur - 1 + tabs.length) % tabs.length;
+      else if (key === 'Home') next = 0;
+      else if (key === 'End') next = tabs.length - 1;
+      const target = tabs[next];
+      if (target) {
+        activeId = target.dataset.blabTab ?? activeId;
+        syncUI();
+        target.focus();
+      }
+    });
+
+    for (const btn of scaleBtns) {
+      btn.addEventListener('click', () => {
+        const nextScale = btn.dataset.blabScale === 'log10' ? 'log10' : 'linear';
+        if (nextScale === scale) return;
+        stopRace();
+        scale = nextScale;
+        root.dataset.scale = scale;
+        for (const b of scaleBtns) {
+          b.setAttribute('aria-pressed', String(b.dataset.blabScale === scale));
+        }
+        const activePanel = getActivePanel();
+        if (activePanel) applyScaleToPanel(activePanel);
+      });
+    }
+
+    raceBtn?.addEventListener('click', runRace);
+
+    syncUI();
+  }
+</script>
+
+<style>
+  .blab {
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r, 4px);
+    background: var(--raised);
+    overflow: hidden;
+  }
+
+  .blab-rail {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.65rem 1rem;
+    padding: 0.65rem 0.9rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .blab-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .blab-tab {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.34rem 0.68rem;
+    cursor: pointer;
+    transition:
+      color 0.14s var(--ease),
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .blab-tab:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  .blab-tab[aria-selected='true'] {
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  }
+
+  .blab-tools {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-left: auto;
+  }
+
+  /* Replay race button */
+  .blab-race-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 650;
+    color: var(--accent-ink);
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.3rem 0.62rem;
+    cursor: pointer;
+    transition:
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .blab-race-btn[hidden] {
+    display: none;
+  }
+
+  .blab-race-btn:hover {
+    background: var(--accent-hi);
+    border-color: var(--accent-hi);
+  }
+
+  .blab-race-btn[data-running='true'] {
+    background: var(--raised);
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .blab-play {
+    font-size: 0.62rem;
+    line-height: 1;
+  }
+
+  .blab-slowmo {
+    font-size: 0.63rem;
+    opacity: 0.86;
+    padding-left: 0.32rem;
+    border-left: 1px solid currentColor;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Linear / Log10 toggle */
+  .blab-scale {
+    display: inline-flex;
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .blab-sbtn {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm, 2px);
+    padding: 0.22rem 0.5rem;
+    cursor: pointer;
+    transition:
+      color 0.14s var(--ease),
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .blab-sbtn:hover {
+    color: var(--ink);
+  }
+
+  .blab-sbtn[aria-pressed='true'] {
+    color: var(--ink);
+    background: var(--raised);
+    border-color: var(--line-strong);
+  }
+
+  /* Stage panel */
+  .blab-stage {
+    padding: 1.35rem 1.4rem 1.25rem;
+  }
+
+  .blab-panel[hidden] {
+    display: none;
+  }
+
+  .blab-phead {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+    margin-bottom: 1.35rem;
+  }
+
+  .blab-ptitle-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-bottom: 0.35rem;
+  }
+
+  .blab-ptitle {
+    margin: 0;
+    font-size: 1.06rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .blab-dir {
+    font-family: var(--font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--ink-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.1rem 0.42rem;
+    background: var(--surface);
+  }
+
+  .blab-summary {
+    margin: 0;
+    font-size: 0.88rem;
+    color: var(--ink-2);
+    max-width: 44rem;
+    line-height: 1.5;
+  }
+
+  .blab-phead-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    margin-left: auto;
+  }
+
+  .blab-badge {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    padding: 0.22rem 0.58rem;
+    white-space: nowrap;
+  }
+
+  .blab-timer {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.22rem 0.55rem;
+    min-width: 7.4rem;
+    text-align: right;
+  }
+
+  .blab-timer[data-active='true'] {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+  }
+
+  /* Bars */
+  .blab-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 0.95rem;
+  }
+
+  .blab-rhead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.32rem;
+  }
+
+  .blab-rlabel {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    min-width: 0;
+  }
+
+  .blab-rname {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+
+  .is-us .blab-rname {
+    color: var(--ink);
+    font-weight: 750;
+  }
+
+  .blab-rsub {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--ink-3);
+  }
+
+  .blab-rval-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex: none;
+  }
+
+  .blab-rdone {
+    font-family: var(--font-mono);
+    font-size: 0.6rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--v-built);
+    background: var(--v-built-bg);
+    border: 1px solid color-mix(in srgb, var(--v-built) 40%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    padding: 0.06rem 0.36rem;
+  }
+
+  .blab-rdone[hidden] {
+    display: none;
+  }
+
+  .blab-rval {
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+
+  .is-us .blab-rval {
+    color: var(--accent);
+    font-weight: 750;
+  }
+
+  .blab-track {
+    position: relative;
+    height: 0.72rem;
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    overflow: hidden;
+  }
+
+  .blab-fill {
+    width: 100%;
+    height: 100%;
+    transform-origin: left center;
+    background: color-mix(in srgb, var(--ink-3) 55%, transparent);
+    transition: transform 0.36s var(--ease);
+    will-change: transform;
+  }
+
+  .is-us .blab-fill {
+    background: var(--accent);
+  }
+
+  /* Axis */
+  .blab-axis {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 1.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .blab-axis-rule {
+    flex: 1;
+    height: 1px;
+    background: var(--line);
+  }
+
+  .blab-axis-scale-lbl {
+    letter-spacing: 0.09em;
+    font-weight: 600;
+  }
+
+  .blab-how {
+    margin: 0.75rem 0 0;
+    font-size: 0.78rem;
+    color: var(--ink-3);
+    line-height: 1.5;
+  }
+
+  /* Footer */
+  .blab-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem 1rem;
+    padding: 0.72rem 1.4rem;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    font-size: 0.8rem;
+  }
+
+  .blab-method {
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+  }
+
+  .blab-method code {
+    font-size: 0.95em;
+    padding: 0.04rem 0.28rem;
+    border-radius: var(--r-sm, 2px);
+  }
+
+  .blab-more {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 650;
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    white-space: nowrap;
+  }
+
+  .blab-more:hover .blab-arrow {
+    transform: translateX(3px);
+  }
+
+  .blab-arrow {
+    display: inline-block;
+    transition: transform 0.16s var(--ease);
+  }
+
+  @media (max-width: 680px) {
+    .blab-tools {
+      width: 100%;
+      justify-content: space-between;
+      margin-left: 0;
+    }
+    .blab-stage {
+      padding: 1.05rem;
+    }
+    .blab-foot {
+      padding: 0.7rem 1.05rem;
+    }
+    .blab-rsub {
+      display: none;
+    }
+  }
+</style>

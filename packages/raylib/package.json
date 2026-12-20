@@ -1,8 +1,8 @@
 {
-  "name": "@tsllvm/raylib",
+  "name": "@ferrits/raylib",
   "version": "0.1.0",
   "private": true,
-  "description": "raylib's whole surface in TypeScript over the six table surfaces of `tsllvm:raylib`.",
+  "description": "raylib's whole surface in TypeScript over the six table surfaces of `ferrits:raylib`.",
   "type": "module",
   "exports": {
     ".": "./index.ts",

@@ -9,20 +9,20 @@
 // started by the first `getGamepads()` and not before.
 
 import { availableParallelism } from "node:os";
-import { gpu, type GPU } from "tsllvm:webgpu";
-import { mediaDevices, type MediaDevices } from "tsllvm:media/stream";
-import { serial, type Serial } from "tsllvm:hardware/serial";
-import { requestMIDIAccess, type MIDIAccess, type MIDIOptions } from "tsllvm:hardware/midi";
-import { hid, type HID } from "tsllvm:hardware/hid";
-import { usb, type USB } from "tsllvm:hardware/usb";
-import { bluetooth, type Bluetooth } from "tsllvm:hardware/bluetooth";
+import { gpu, type GPU } from "ferrits:webgpu";
+import { mediaDevices, type MediaDevices } from "ferrits:media/stream";
+import { serial, type Serial } from "ferrits:hardware/serial";
+import { requestMIDIAccess, type MIDIAccess, type MIDIOptions } from "ferrits:hardware/midi";
+import { hid, type HID } from "ferrits:hardware/hid";
+import { usb, type USB } from "ferrits:hardware/usb";
+import { bluetooth, type Bluetooth } from "ferrits:hardware/bluetooth";
 import {
   getGamepads,
   Gamepad,
   GamepadButton,
   GamepadEvent,
   GamepadHapticActuator,
-} from "tsllvm:window/gamepad";
+} from "ferrits:window/gamepad";
 
 export { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator };
 
@@ -59,7 +59,7 @@ export class Navigator {
   get platform(): string { return platformOf(); }
   // This runtime's own name, as `process.version` is its own version and as
   // bun and deno name themselves here; node's is `Node.js/26`.
-  get userAgent(): string { return `tsllvm/${process.version.slice(1)}`; }
+  get userAgent(): string { return `ferrits/${process.version.slice(1)}`; }
   get gpu(): GPU { return gpu; }
   get mediaDevices(): MediaDevices { return mediaDevices; }
   get serial(): Serial { return serial; }

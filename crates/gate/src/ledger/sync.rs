@@ -19,7 +19,7 @@ pub const ANCHOR: &str = "<!-- ledger:counts -->";
 const FENCE: &str = "```";
 
 /// The text between the fences: totals per realm, then the editions, then
-/// the node modules and the `tsllvm:` modules one line each.
+/// the node modules and the `ferrits:` modules one line each.
 pub fn block(l: &Ledger) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -34,12 +34,12 @@ pub fn block(l: &Ledger) -> String {
             "ecmascript" => "ECMAScript",
             "web" => "Web APIs",
             "node" => "node modules and globals",
-            "tsllvm" => "tsllvm: modules",
+            "ferrits" => "ferrits: modules",
             other => other,
         }
     }
     let _ = writeln!(s, "{:<26} {:>6} {:>9} {:>11} {:>8} {:>10} {:>8} {:>6}", "", "built", "declared", "undeclared", "no-type", "no-module", "unclear", "all");
-    for realm in ["ecmascript", "web", "node", "tsllvm"] {
+    for realm in ["ecmascript", "web", "node", "ferrits"] {
         let c = l.counts(Some(realm));
         let n = |v: Verdict| c.get(&v).copied().unwrap_or(0);
         let total: usize = c.values().sum();
@@ -70,7 +70,7 @@ pub fn block(l: &Ledger) -> String {
         let _ = writeln!(s, "{group:<26} {built:>5} of {total} built");
     }
     s.push('\n');
-    for (group, (built, total)) in group_totals(l, "tsllvm") {
+    for (group, (built, total)) in group_totals(l, "ferrits") {
         let _ = writeln!(s, "{group:<26} {built:>5} of {total} built");
     }
     s.trim_end().to_string()

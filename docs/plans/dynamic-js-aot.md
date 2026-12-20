@@ -1,8 +1,8 @@
 # General AOT Support for Dynamic JavaScript Boundaries
 
-This plan tracks the five general compiler mechanisms that let `tsllvm` compile
+This plan tracks the five general compiler mechanisms that let `ferrits` compile
 real-world JavaScript/TypeScript npm packages (such as `eventemitter3`,
-`earcut`, `colord`, `parse-svg-path`, and `pixi.js`) while preserving `tsllvm`'s
+`earcut`, `colord`, `parse-svg-path`, and `pixi.js`) while preserving `ferrits`'s
 core contract: closed-world AOT compilation, fixed C-struct layouts and unboxed
 `i64`/`f64` math on statically typed code, Perceus RC, and zero embedded JS VM.
 

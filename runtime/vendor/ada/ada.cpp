@@ -507,7 +507,7 @@ inline Huff make_fixed_dist_huff() {
   return h;
 }
 
-// tsllvm: built on first use rather than by a static initialiser, which ran
+// ferrits: built on first use rather than by a static initialiser, which ran
 // in every program that links ada and kept the decoder behind it, whether or
 // not the program ever reads an internationalised domain name.
 inline const Huff& fixed_litlen_huff() {

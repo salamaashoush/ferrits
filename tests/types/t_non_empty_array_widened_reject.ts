@@ -1,4 +1,4 @@
-// tsllvm-refuses: expected `[number, ...number[]]`, found `number[]`
+// ferrits-refuses: expected `[number, ...number[]]`, found `number[]`
 //
 // tsc-rejects: TS2322
 // An array that may be empty where a non-empty one is required.

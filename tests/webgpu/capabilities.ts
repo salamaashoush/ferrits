@@ -1,4 +1,4 @@
-import { gpu, GPUPipelineError } from "tsllvm:webgpu";
+import { gpu, GPUPipelineError } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

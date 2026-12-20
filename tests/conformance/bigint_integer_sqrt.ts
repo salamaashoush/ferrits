@@ -1,4 +1,4 @@
-import { integerSqrt } from "../../lib/@tsllvm/math/index.ts";
+import { integerSqrt } from "../../lib/@ferrits/math/index.ts";
 
 let checks = 0;
 let checksum = 0n;

@@ -5,7 +5,7 @@
 // order raylib's documentation gives them. Anything written against raylib in
 // C, or against one of its C++/Go/Zig bindings, reads across a line at a time.
 //
-// What a program is usually better off importing is `tsllvm:raylib`, where a
+// What a program is usually better off importing is `ferrits:raylib`, where a
 // texture draws itself, a checkbox answers a boolean, and the window is an
 // object rather than nine free functions. That layer is written over this one;
 // nothing is hidden and neither is a wrapper around the other's back.

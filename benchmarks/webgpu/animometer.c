@@ -6,7 +6,7 @@
 // the frame's encoding, and the wall time between frames. `README.md` has the
 // command that builds it.
 //
-// `TSLLVM_TRIANGLES`, `TSLLVM_FRAMES` and `TSLLVM_MODE` are read here too, so
+// `FERRITS_TRIANGLES`, `FERRITS_FRAMES` and `FERRITS_MODE` are read here too, so
 // one command line runs both sides.
 #define _POSIX_C_SOURCE 200809L
 #include <dawn/webgpu.h>
@@ -172,21 +172,21 @@ enum Mode { MODE_BINDGROUPS, MODE_DYNAMIC, MODE_BUNDLES };
 
 int main(void) {
   long triangles = 20000;
-  const char *asked = getenv("TSLLVM_TRIANGLES");
+  const char *asked = getenv("FERRITS_TRIANGLES");
   if (asked && *asked) triangles = strtol(asked, NULL, 10);
   if (triangles < 0) triangles = 0;
   long frames = 600;
-  const char *wanted = getenv("TSLLVM_FRAMES");
+  const char *wanted = getenv("FERRITS_FRAMES");
   if (wanted && *wanted) frames = strtol(wanted, NULL, 10);
   if (frames <= 0) frames = 600;
-  const char *named = getenv("TSLLVM_MODE");
+  const char *named = getenv("FERRITS_MODE");
   if (!named || !*named) named = "bindgroups";
   enum Mode mode;
   if (strcmp(named, "bindgroups") == 0) mode = MODE_BINDGROUPS;
   else if (strcmp(named, "dynamic") == 0) mode = MODE_DYNAMIC;
   else if (strcmp(named, "bundles") == 0) mode = MODE_BUNDLES;
   else {
-    fprintf(stderr, "TSLLVM_MODE is bindgroups, dynamic or bundles, not %s\n", named);
+    fprintf(stderr, "FERRITS_MODE is bindgroups, dynamic or bundles, not %s\n", named);
     return 1;
   }
 

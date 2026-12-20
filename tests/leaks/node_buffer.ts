@@ -1,6 +1,6 @@
 // A `Buffer` allocated and dropped every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/node_buffer.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/node_buffer.ts -o /tmp/t
 //   /tmp/t 20000 && /tmp/t 40000
 //
 // `live=` on the last line has to be the same at both sizes. A `Buffer` is a

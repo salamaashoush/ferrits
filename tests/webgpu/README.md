@@ -1,18 +1,18 @@
 # WebGPU checks
 
-The TypeScript fixtures use the same `tsllvm:webgpu` API on desktop and in the
+The TypeScript fixtures use the same `ferrits:webgpu` API on desktop and in the
 browser. They require an adapter and fail if none is available.
 
 ```sh
-export TSLLVM_DAWN_LIBRARY="$TSLLVM_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
-target/release/tsllvm run --release --rc-check tests/webgpu/buffers.ts
-target/release/tsllvm run --release --rc-check tests/webgpu/compute.ts
-target/release/tsllvm run --release --rc-check tests/webgpu/lifetimes.ts
-target/release/tsllvm run --release --rc-check tests/webgpu/validation.ts
-TSLLVM_WEBGPU_SOFTWARE=1 target/release/tsllvm run --target wasm32-browser --rc-check tests/webgpu/compute.ts
+export FERRITS_DAWN_LIBRARY="$FERRITS_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
+target/release/ferrits run --release --rc-check tests/webgpu/buffers.ts
+target/release/ferrits run --release --rc-check tests/webgpu/compute.ts
+target/release/ferrits run --release --rc-check tests/webgpu/lifetimes.ts
+target/release/ferrits run --release --rc-check tests/webgpu/validation.ts
+FERRITS_WEBGPU_SOFTWARE=1 target/release/ferrits run --target wasm32-browser --rc-check tests/webgpu/compute.ts
 ```
 
-`TSLLVM_WEBGPU_SOFTWARE=1` opts the isolated headless Chromium test process into
+`FERRITS_WEBGPU_SOFTWARE=1` opts the isolated headless Chromium test process into
 SwiftShader WebGPU. It adds `--enable-unsafe-webgpu` and selects the software
 adapter; it does not change the user's browser profile or graphics settings.
 This is a testing configuration, not a hardware performance measurement. The
@@ -32,14 +32,14 @@ This standalone C ABI test requires a built Dawn shared library and a Vulkan
 adapter. It checks buffer upload, command submission, exact readback, validation
 error scopes and handle cleanup. It does not establish TypeScript API coverage.
 
-From the repository root, set `TSLLVM_DAWN_BUILD` to the Dawn build directory:
+From the repository root, set `FERRITS_DAWN_BUILD` to the Dawn build directory:
 
 ```sh
 test_dir=$(mktemp -d)
 clang -std=c23 -O1 -g -Wall -Wextra -Wpedantic -Wconversion -Werror \
-  -I"$TSLLVM_DAWN_BUILD/gen/include" tests/webgpu/native.c \
-  -L"$TSLLVM_DAWN_BUILD/src/dawn/native" \
-  -Wl,-rpath,"$TSLLVM_DAWN_BUILD/src/dawn/native" \
+  -I"$FERRITS_DAWN_BUILD/gen/include" tests/webgpu/native.c \
+  -L"$FERRITS_DAWN_BUILD/src/dawn/native" \
+  -Wl,-rpath,"$FERRITS_DAWN_BUILD/src/dawn/native" \
   -lwebgpu_dawn -o "$test_dir/webgpu-native"
 "$test_dir/webgpu-native"
 ```

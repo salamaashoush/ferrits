@@ -4,9 +4,9 @@
 // from the canvas or from the texture.
 
 import { OffscreenCanvas, ImageData, createImageBitmap, canvasDevice,
-  type OffscreenCanvasRenderingContext2D } from "tsllvm:canvas";
+  type OffscreenCanvasRenderingContext2D } from "ferrits:canvas";
 import { gpu, GPUBufferUsage, GPUMapMode, GPUTextureUsage, type GPUDevice,
-  type GPUTexture, type GPUTextureFormat } from "tsllvm:webgpu";
+  type GPUTexture, type GPUTextureFormat } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

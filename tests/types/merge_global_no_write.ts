@@ -1,4 +1,4 @@
-// tsllvm-refuses: is declared and nothing gives it a body
+// ferrits-refuses: is declared and nothing gives it a body
 //
 // The same declaration with nothing behind it, which `tsc --strict` accepts
 // and both engines throw on: `TypeError: [1,2,3].last is not a function`. So

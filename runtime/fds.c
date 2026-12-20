@@ -129,7 +129,7 @@ TsStdio *ts_tty_open(double fd, int32_t reader) {
 
 // Raw mode: every key as it is typed, with no line editing, no echo and no
 // signal characters. What a terminal program that reads keys needs, and what
-// `tsllvm:tui` asks for through its own path.
+// `ferrits:tui` asks for through its own path.
 //
 // The first call saves what the terminal was, so that turning it off restores
 // exactly that rather than a guess at what it should be.

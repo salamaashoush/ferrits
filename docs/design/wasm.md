@@ -8,13 +8,13 @@ target builds is run under wasmtime and, again, imported by a native program
 of this compiler's own, so the second half is what tests the first.
 
 `import * as m from "./add.wasm"` reads the module and compiles it. The bytes
-are on disk when `tsllvm build` runs, so everything an engine discovers at run
+are on disk when `ferrits build` runs, so everything an engine discovers at run
 time is known. The type section says what every export takes and answers,
 control flow is structured, and the operand stack is balanced. Each function
 becomes an LLVM function, `m.add(1, 2)` is a direct call to a native symbol,
 and nothing of the module survives to run time. That is the same decision
-`crates/tsllvm/src/regex/` made for a pattern written in the source, and it is
-its own mechanism under `crates/tsllvm/src/wasm/` rather than a path through
+`crates/ferrits/src/regex/` made for a pattern written in the source, and it is
+its own mechanism under `crates/ferrits/src/wasm/` rather than a path through
 the API table. `mod.rs` is the shapes, `parse.rs` the binary format, `emit.rs`
 the translation, `simd.rs` the vector proposal, `host.rs` every call the
 three versions of WASI have and which helper each is, and `text.rs` a
@@ -516,7 +516,7 @@ every fixture says so with `bun-diverges`.
 
 ## The target
 
-`tsllvm build --target wasm32-wasip1 app.ts` writes `app.wasm`, a WASI
+`ferrits build --target wasm32-wasip1 app.ts` writes `app.wasm`, a WASI
 preview 1 command module: `_start`, one exported memory, imports from
 `wasi_snapshot_preview1` and nothing else. It runs under wasmtime, wasmer and
 any other preview 1 host, under node through `node:wasi`, in a browser
@@ -527,8 +527,8 @@ what turns the network on, and `--target wasm32-wasip3` is the same again
 over the preview 3 libc; [Preview 2 and 3](#preview-2-and-3-a-socket) is
 what the two carry that the first does not. `--target
 wasm32-wasip1-threads` is preview 1 with a shared memory and `pthread`s,
-which is `node:worker_threads` and `tsllvm:parallel`, under [Threads](#threads).
-`tsllvm run --target <triple> app.ts` runs any of them under wasmtime with
+which is `node:worker_threads` and `ferrits:parallel`, under [Threads](#threads).
+`ferrits run --target <triple> app.ts` runs any of them under wasmtime with
 the working directory, `/tmp` and the zone database preopened, the machine's
 zone in `TZ`, and for a component the host's network, which is what a native
 build sees of the same machine. `wasm32-wasi` is accepted as the same triple
@@ -642,9 +642,9 @@ each: what no WASI has, and what preview 1 has not. `driver::link` refuses a
 program that reaches a helper of one by the surface's name before anything
 is compiled. Under preview 1 the refused surfaces are `node:net`,
 `node:dgram`, `node:dns`, `node:tls`, `node:http`, `node:http2`, `fetch`,
-`WebSocket`, `EventSource`, `tsllvm:sql`, `node:worker_threads`,
-`tsllvm:parallel`, `node:child_process`, `node:ffi`, an addon, `tsllvm:tui`,
-`tsllvm:raylib`, and a `.wasm` inside a `.wasm`. What stays is the language,
+`WebSocket`, `EventSource`, `ferrits:sql`, `node:worker_threads`,
+`ferrits:parallel`, `node:child_process`, `node:ffi`, an addon, `ferrits:tui`,
+`ferrits:raylib`, and a `.wasm` inside a `.wasm`. What stays is the language,
 the strings, the collections, `JSON`, `Date` and `Temporal`, `node:fs` in
 full, `node:path`, `node:os`, `node:readline`, streams, timers, promises,
 `node:zlib`, `URL`, `Buffer`, and, the three libraries compiling for
@@ -676,7 +676,7 @@ changed is which units are in the archive. `TS_HAS_SOCKETS` in `rt.h` is
 now `__wasip1__`'s complement, the eleven socket units come back, `nghttp2`
 and `picohttpparser` with them, and `TS_HAS_CHILD` is the guard that used to
 share its name, `child.c` needing a `fork` no preview has. What a program is
-refused on preview 2 is `node:worker_threads`, `tsllvm:parallel`,
+refused on preview 2 is `node:worker_threads`, `ferrits:parallel`,
 `node:child_process`, `node:ffi`, an addon, the two terminal surfaces and a
 nested `.wasm`.
 
@@ -732,7 +732,7 @@ or two slower, so the triple is accepted and held, and the async surface is
 there for a later runtime to reach for. The reader hosts the result, under
 [One host, three ABIs](#one-host-three-abis).
 
-wasmtime withholds the network unless asked, so `tsllvm run` and the gate
+wasmtime withholds the network unless asked, so `ferrits run` and the gate
 hand a component `-Sinherit-network`, `-Stcp`, `-Sudp` and
 `-Sallow-ip-name-lookup`, which `driver::wasmtime_args` answers for both. A
 preview 1 module gets none of them, having nothing to reach the network
@@ -748,7 +748,7 @@ link here adds `--import-memory`, `--export-memory` and a `--max-memory` of
 wasm32's whole four gigabytes, since a memory every thread shares is the
 host's to hand out and has to say how far it may grow. `worker.c` and
 `parallel.c` come back for it, so `node:worker_threads` and
-`tsllvm:parallel` are what the triple carries that preview 1 does not. The
+`ferrits:parallel` are what the triple carries that preview 1 does not. The
 counting was already written for it, a shared value's count being negative
 and updated atomically on every target ([threads.md](threads.md)), and a
 module binding a worker's file holds is a `thread_local` the emitter
@@ -774,7 +774,7 @@ thread to run it on, the pool is the pool, four threads absorbing the
 blocking calls, and `Atomics.wait` is the parking lot rather than a sleep.
 
 `sysconf` answers one processor under WASI, having no way to ask, so
-`tsllvm:parallel`'s pool is one wide unless `TSLLVM_PAR_THREADS` says
+`ferrits:parallel`'s pool is one wide unless `FERRITS_PAR_THREADS` says
 otherwise, which is what the gate and the table below set.
 `benchmarks/threads/map_par.ts` at `--release`, best of three, wall clock:
 
@@ -825,9 +825,9 @@ and a default or an absence in 48. From 45 the CLI also warns on stderr on
 every run that the flag is going, which a gate comparing merged output
 reads as the program's, so the gate wants 37 to 44 and 44 is what this was
 measured on. `toolchain::wasmtime_threads` finds one through
-`TSLLVM_WASMTIME_THREADS`, then as `wasmtime44` on the path or beside the
+`FERRITS_WASMTIME_THREADS`, then as `wasmtime44` on the path or beside the
 installer's own, then as the ordinary wasmtime where its version is inside
-the window; `tsllvm run` refuses by name without one, and the gate's
+the window; `ferrits run` refuses by name without one, and the gate's
 threaded checks skip with the same sentence, or with the warning's where
 the engine found is 45 or 46. A browser needs `SharedArrayBuffer` and the
 headers that unlock it, so the browser story is wasmtime-first.
@@ -837,7 +837,7 @@ headers that unlock it, so the browser story is wasmtime-first.
 binaryen's `wasm-opt` is a second optimiser over the module wasm-ld wrote,
 and where it is on the path a `--release` build runs it at `-O3` after the
 link, with every proposal `WASM_FEATURES` turned on named to it, and puts
-the result where the module was. `TSLLVM_WASM_OPT` names one that is not
+the result where the module was. `FERRITS_WASM_OPT` names one that is not
 on the path. Measured on `benchmarks/core` under wasmtime 48, best of five,
 wall clock, with binaryen 132:
 
@@ -924,7 +924,7 @@ threaded checks where no wasmtime between 37 and 44 can be found.
 The ledger holds the other half of the question, which is how much of the
 surface each target carries. Every probed member the native build has is
 checked again under each of the four triples with the same probe.
-`tsllvm check --target` answers the refusal without a wasi-sdk, since what
+`ferrits check --target` answers the refusal without a wasi-sdk, since what
 a target leaves out is read off the module rather than linked. The counts
 are in `docs/ledger.md` under *Under the WebAssembly targets* and in the
 block `just ledger` writes into `docs/roadmap.md`. A member the native
@@ -941,19 +941,19 @@ fixed, and the second half of this group is what holds them.
 
 ### The browser
 
-`tsllvm build --target wasm32-browser app.ts` writes `app.wasm`, the same
-preview 1 module the first target writes, and beside it `tsllvm.js`, the
+`ferrits build --target wasm32-browser app.ts` writes `app.wasm`, the same
+preview 1 module the first target writes, and beside it `ferrits.js`, the
 page that hosts it, and `app.html` once, a page that loads the two and is
-the program's to keep. `tsllvm run --target wasm32-browser app.ts` serves
+the program's to keep. `ferrits run --target wasm32-browser app.ts` serves
 the three from a local port and opens Chrome on them, headless where there
-is no display or `TSLLVM_HEADLESS` says so, and with ANGLE over SwiftShader
+is no display or `FERRITS_HEADLESS` says so, and with ANGLE over SwiftShader
 either way. The page brings the standard streams and the exit status back
 over the same port, so a terminal sees what the native build would print,
 byte for byte, and the gate compares it to node.
 
 Shared host modules are copied to unique adjacent files and renamed into
 place after the copy completes. Concurrent builds can serve the same output
-directory, so truncating `tsllvm.js` in place let a page import an empty
+directory, so truncating `ferrits.js` in place let a page import an empty
 module and wait forever without reaching the runtime. Readers now keep a
 complete file through replacement; a compiler test holds an open reader
 across an update and exercises concurrent writers.
@@ -981,7 +981,7 @@ actually asks of a page is smaller and known exactly. rlgl under
 unit and declared as imports by `runtime/browser/gengl.py` from the GLES
 loader header raylib vendors; the loop asks for a frame; the platform asks
 for a canvas, a title, a cursor and the clipboard; raudio asks for a
-device. `runtime/browser/tsllvm.js` answers all of it in 50,030 bytes. It
+device. `runtime/browser/ferrits.js` answers all of it in 50,030 bytes. It
 is the WASI a page can supply, with a file system in memory behind the file
 calls so a program writes an asset and raylib reads it back; the loop; the
 canvas with its events; a Web Audio context with a worklet in it; the
@@ -1009,15 +1009,15 @@ through compiled browser code; `tests/browser/host.mjs` tests the host boundary.
 **The loop is the page's.** A page cannot wait, and the runtime's loop was a
 turn around a wait. Its re-entrant half already existed, `ts_loop_pump(0)`
 being everything ready now and every timer due and never a wait, and the
-page drives that: `tsllvm_turn` runs one and answers when the next is due,
+page drives that: `ferrits_turn` runs one and answers when the next is due,
 which becomes a `setTimeout`, or -1 with nothing left, which is where node
 exits. A frame is `frameGap`, a promise the runtime hands the frame loop
-once a frame and `requestAnimationFrame` settles through `tsllvm_frame`,
+once a frame and `requestAnimationFrame` settles through `ferrits_frame`,
 so the frame drawn after the `await` is drawn inside the browser's own
 frame callback at the display's time; on a desktop the same promise is
 already settled when it is answered and the `await` costs a microtask.
 A turn's answer can be stale, which only JSPI makes possible and which
-ended a program in the middle of its work: `tsllvm_turn` is one of the
+ended a program in the middle of its work: `ferrits_turn` is one of the
 exports wrapped `promising`, so it answers a promise, and a delivery into
 the module can land before that promise settles. The `-1` it then carries
 means "nothing left" as of when the turn ran, and the delivery has queued
@@ -1079,7 +1079,7 @@ entered after that starts below and overlaps nothing; what overlaps is the
 first one resuming, since it carries on below its own suspension point and
 that is exactly where the second one's frames are. So a call entered while
 another has not answered yet runs on a block of its own: `__stack_pointer`
-is exported by the browser link, `tsllvm_stack_alloc` is where a megabyte
+is exported by the browser link, `ferrits_stack_alloc` is where a megabyte
 block comes from, the page switches the global for the length of the call
 and puts it back after, and `wait` restores the suspending activation's own
 pointer when it wakes it. The blocks are the module's to allocate and are
@@ -1121,7 +1121,7 @@ includes under `TS_BROWSER` and names in `InitAudioDevice`, and it is
 asynchronous: it has no read, write or loop callback, so miniaudio starts
 no device thread and waits on nothing, which is what lets a build with no
 threads open a device at all. The worklet plays what it holds and, before
-it runs out, posts the page a request; the page calls `tsllvm_audio_pull`,
+it runs out, posts the page a request; the page calls `ferrits_audio_pull`,
 which runs raudio's mixer into a buffer in the module's memory, and posts
 the samples back. So the mixer runs between two of the program's tasks
 exactly as an input event does, and nothing in raudio is entered while the
@@ -1144,7 +1144,7 @@ every page. raylib's own Emscripten build takes miniaudio's default there,
 a `ScriptProcessorNode` period of 2,048 frames, 42.7 ms, before the node's
 own buffering. A context made before anyone has touched the page is
 suspended by the browser's autoplay rule, and the host resumes it on the
-first key or click; `tsllvm run` starts Chrome with that rule off. Outside
+first key or click; `ferrits run` starts Chrome with that rule off. Outside
 a secure context a page has no worklet, and `audio.open()` throws there as
 it does on a machine with no sound card.
 
@@ -1156,7 +1156,7 @@ the cache, HTTP/2 and the cookie jar of the browser it is in, so
 crosses in pieces, one import per part, and the response comes back through
 exports: a head, then the body as the page reads it, then an end or a
 failure in the browser's own words. The bytes travel through a buffer the
-module hands out, `tsllvm_fetch_room`, because a page may not allocate in
+module hands out, `ferrits_fetch_room`, because a page may not allocate in
 the module's memory; `response.body` is the page's reader pushed through
 `tsi_msg_body_push`, so a consumer that stops reading stops the page's
 reader, and an `AbortController` here is one there.
@@ -1172,23 +1172,23 @@ would be the parse again.
 
 Two things about a page's `fetch` are the page's rather than this
 compiler's. A relative URL resolves against the page, which is what makes
-`fetch("tsllvm.js")` the fixture's whole claim and what no other target can
+`fetch("ferrits.js")` the fixture's whole claim and what no other target can
 do. And cross-origin is the browser's rule: a request the page's policy
 declines fails with the browser's message, where a native build would have
 connected. `redirect: "manual"` is the second, and it is a divergence
 [contract.md](contract.md) names: a browser answers an opaque redirect,
 status 0 and no headers, where node answers the 3xx itself.
 
-**The DOM is the page's objects held by number.** `tsllvm:dom` is the Web
+**The DOM is the page's objects held by number.** `ferrits:dom` is the Web
 platform's own interfaces, generated from its WebIDL by
-`runtime/browser/genidl.py` the way `tsllvm:raylib` is from `raylib.h`, and
+`runtime/browser/genidl.py` the way `ferrits:raylib` is from `raylib.h`, and
 what it stands on is one type: `JsValue`, a value the page holds by an
 index into a table the page keeps. A JavaScript object has no shape a
 module can hold, so what crosses is the index, what this side holds is a
 counted object with the index in it (`runtime/dom.c`), and its drop is the
 page forgetting the entry, so an element nobody holds is one the page can
 collect. One type for every interface rather than one per interface: which
-interface a handle is, is the class over it in `lib/@tsllvm/dom/`, where an
+interface a handle is, is the class over it in `lib/@ferrits/dom/`, where an
 `Element` is a class holding one exactly as a `Texture` is a class holding
 raylib's handle, and `new HTMLElement(el.raw)` is how a program says the
 handle `createElement` answered as an `Element` is the `HTMLElement` it
@@ -1196,26 +1196,26 @@ knows it to be, which is the standard's own signature and not a loss here.
 
 Three things cross beside a handle and each has one rule. A string in is
 its bytes and their length. A string out is written by the page into a
-room the module hands out, `tsllvm_dom_room`, called from inside the import
+room the module hands out, `ferrits_dom_room`, called from inside the import
 (a module re-entered from the page, which is wasm-bindgen's own allocator
 call), and the import answers the length, or -1 for a nullable member's
 `null`, which becomes the runtime's own `null` on this side. A listener is a
 closure this side keeps and a number the page holds: `addEventListener`
 answers that number, `removeEventListener` takes it, and an event arrives
-through `tsllvm_dom_fire` as a handle. The number is never reused, so an
+through `ferrits_dom_fire` as a handle. The number is never reused, so an
 event in flight cannot land on a listener added after its own was removed.
 
 One rule about the loop, found by the fixture: a listener the program
 fires itself, `button.click()` inside one of its own calls, runs inside
 that call, and the page must not run a turn after it. It did, the loop was
-empty, and the page ended the program mid-call. `tsllvm.js` counts its
+empty, and the page ended the program mid-call. `ferrits.js` counts its
 depth in the module and schedules a turn after a listener only at depth
 zero, which is a click from a person.
 
 The generator reads the vendored files under `runtime/browser/webidl/`
 and writes six halves from one parse: the imports (`browser/dom.h`), the
 wrappers (`dom_api.c`), the runtime table, the member table under
-`tsllvm:dom/raw`, the page's side (`browser/dom.js`, loaded only where the
+`ferrits:dom/raw`, the page's side (`browser/dom.js`, loaded only where the
 module imports it) and the classes. It reads statements rather than lines,
 so a member written over two lines, one typed `sequence<T>` or one behind
 a `[ChromeOnly]` on the line above is seen and named rather than dropped,
@@ -1280,7 +1280,7 @@ implementation's own arity was the whole rule:
 function, which is not a value a page's table can hold, so it crosses as
 the number `runtime/dom.c` keeps the closure under, exactly as
 `addEventListener`'s does, and the page fires it through
-`tsllvm_dom_notify` with the entries as a list in the room and the observer
+`ferrits_dom_notify` with the entries as a list in the room and the observer
 as a handle. An active listener or observation keeps the page callable after
 its initial work returns. Delivery does not end an observation, and each
 observer tracks its targets so `unobserve(a)` leaves `b` observed.
@@ -1389,8 +1389,8 @@ its path handed to the platform, so `LoadDroppedFiles` answers it and
 already does with a dropped file.
 
 Two things that found were not the platform's. `tests/browser/input.ts`
-dispatches a `mousedown` on the canvas through `tsllvm:dom` and reads it
-back through `tsllvm:raylib`, and it exists because the host had two methods
+dispatches a `mousedown` on the canvas through `ferrits:dom` and reads it
+back through `ferrits:raylib`, and it exists because the host had two methods
 named `listen`, the input wiring and the DOM's registration, and the DOM's
 won: no key or click reached a program in a page from the DOM commit to
 this one, and `interact.ts` drives raylib through automation events and
@@ -1404,7 +1404,7 @@ key now, and `content_key.rs` has the test.
 **What the target refuses by name** is what a page has not got: the socket
 units and everything over them, which is `node:net`, `node:http`,
 `node:http2`, `node:dgram`, `node:dns`, `node:tls`, `WebSocketServer` and
-`tsllvm:sql`; `node:child_process`, the terminal surfaces, `node:ffi`, an
+`ferrits:sql`; `node:child_process`, the terminal surfaces, `node:ffi`, an
 addon, and a nested `.wasm`. Each carries a page's own reason rather than
 WASI's, since a page has no socket at all where preview 1 merely has no
 `connect`. `fetch`, `WebSocket` and `EventSource` are not refused, being
@@ -1432,7 +1432,7 @@ solid there, as raylib's own web platform draws it.
 What it costs, `--release` with wasm-opt, bytes:
 
 ```
-hello with a timer and an await      73,782 wasm     50,030 tsllvm.js
+hello with a timer and an await      73,782 wasm     50,030 ferrits.js
 pace.ts, a window and two labels    214,814          913,288 native, stripped
 golden_audio.ts, a device and a mix  424,744
 golden.ts, the whole binding        903,780
@@ -1454,7 +1454,7 @@ constructs, observes and iterates over it; `ws.ts` and `events.ts`
 run against `net_server.ts`, which the gate builds natively and starts
 first, reading the ports off its first line and ending it after. The group
 skips by name without wasi-sdk
-or without a Chrome on the path or in `TSLLVM_CHROME`. `pace.ts` is a
+or without a Chrome on the path or in `FERRITS_CHROME`. `pace.ts` is a
 rate, which eight SwiftShader pages beside a parallel gate cannot hold,
 so `just raylib` runs it in a page on a quiet machine, as it runs
 `coexist.ts` natively.
@@ -1495,14 +1495,14 @@ the measurement page beside it:
 
 ```sh
 out=$(mktemp -d)
-target/release/tsllvm build --release --target wasm32-browser \
+target/release/ferrits build --release --target wasm32-browser \
   benchmarks/browser/callbacks.ts -o "$out/callbacks.wasm"
 cp benchmarks/browser/measure.html "$out/measure.html"
 python3 -m http.server 8000 --bind 127.0.0.1 --directory "$out"
 ```
 
 Open `http://127.0.0.1:8000/measure.html`; `?count=5000000` increases the
-workload. Frame pacing is `tsllvm run --release --target wasm32-browser
+workload. Frame pacing is `ferrits run --release --target wasm32-browser
 benchmarks/raylib/pace.ts`. Keep other graphics workloads idle when measuring
 it. Neither benchmark establishes performance parity with Rust across apps.
 
@@ -1537,7 +1537,7 @@ the gate has not got. What holds that path today is a person with a pad
 plugged in and a headed run, and nothing in `just ready` does. And
 Safari, which has no headless mode and no build for this machine: Firefox
 runs every page fixture and the graphics and audio gates under
-`TSLLVM_BROWSER=firefox`, measured on 155.0.1, and Safari is a browser a
+`FERRITS_BROWSER=firefox`, measured on 155.0.1, and Safari is a browser a
 person opens the page in.
 
 Under the reader, in the order a program meets them. A `v128` or a

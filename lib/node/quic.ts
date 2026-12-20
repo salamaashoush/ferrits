@@ -5,7 +5,7 @@
 import type { KeyObject } from "node:crypto";
 import { SocketAddress, type SocketAddressInitOptions } from "./net.ts";
 import { NodeError, invalidArgType, invalidArgValue } from "./internal/errors.ts";
-import { connect as connectSession, endpoint as bindEndpoint } from "tsllvm:internal/quic";
+import { connect as connectSession, endpoint as bindEndpoint } from "ferrits:internal/quic";
 
 type EndpointHandle = ReturnType<typeof bindEndpoint>;
 type SessionHandle = ReturnType<typeof connectSession>;

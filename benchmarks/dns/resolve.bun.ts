@@ -8,7 +8,7 @@ const BATCH = 32;
 const ROUNDS = 200;
 
 // A distinct name per query, every one the same length. See the note in
-// `resolve.tsllvm.ts`: a repeated name lets an engine answer from its own
+// `resolve.ferrits.ts`: a repeated name lets an engine answer from its own
 // cache, which measures the cache rather than the resolver.
 function nameFor(i: number): string {
   return "b" + (10000 + i) + ".example.";

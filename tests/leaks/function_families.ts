@@ -1,6 +1,6 @@
 // Functions declared in one body that name one another, every turn.
 //
-//   ./target/release/tsllvm --stats tests/leaks/function_families.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/function_families.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

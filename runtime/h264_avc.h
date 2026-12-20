@@ -1,7 +1,7 @@
 // Chrome's `H264AnnexBToAvcBitstreamConverter`, for the H.264 encoder.
 
-#ifndef TSLLVM_H264_AVC_H
-#define TSLLVM_H264_AVC_H
+#ifndef FERRITS_H264_AVC_H
+#define FERRITS_H264_AVC_H
 
 #include <stdbool.h>
 #include <stddef.h>

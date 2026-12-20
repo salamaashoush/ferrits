@@ -35,7 +35,7 @@ BUILTIN = {
     "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array",
     "Int32Array", "Float32Array", "Float64Array", "BigInt", "JSON", "Math",
 }
-# The surface in `crates/tsllvm/src/api/` a builtin's instance members are declared on.
+# The surface in `crates/ferrits/src/api/` a builtin's instance members are declared on.
 SURFACE = {b: f"{b}.prototype" for b in BUILTIN}
 
 BLOCK = re.compile(r"/\*.*?\*/", re.S)

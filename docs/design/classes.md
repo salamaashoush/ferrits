@@ -14,12 +14,12 @@ in a tree of 518 packages uses.
 ## What a class is at the machine level
 
 **A class is a name and a row.** `Ty::Class` carries the name; `ClassInfo` in
-`crates/tsllvm/src/infer/mod.rs` carries everything else: the base, the fields
+`crates/ferrits/src/infer/mod.rs` carries everything else: the base, the fields
 in alphabetical order, the methods, the `vslots` list, and one boolean called
 `polymorphic`.
 
 **`polymorphic` is set by inheritance and by nothing else.** `define_classes`
-in `crates/tsllvm/src/infer/decl.rs` walks the classes the program declares,
+in `crates/ferrits/src/infer/decl.rs` walks the classes the program declares,
 and for each one carrying `extends` marks both ends. A class nobody extends
 and which extends nobody stays false. That boolean is the whole of the
 closed-world assumption, and everything below is downstream of it.
@@ -28,7 +28,7 @@ closed-world assumption, and everything below is downstream of it.
 pushes a `ptr` into the struct only when the flag is set, and `field_bias`
 shifts every field index by one to match. `benchmarks/dispatch/field_mono.ts`
 and `field_poly.ts` differ by one empty subclass that is never instantiated,
-and `tsllvm build --emit llvm-ir` shows the difference:
+and `ferrits build --emit llvm-ir` shows the difference:
 
 ```
 %C.Point = type { i64, i64 }         field_mono.ts
@@ -82,7 +82,7 @@ so a type that admits it keeps a test where a type that does not pays
 nothing.
 
 **A method call is direct unless more than one implementation could answer
-it.** `virtual_slot` in `crates/tsllvm/src/build/call.rs` is the load-bearing
+it.** `virtual_slot` in `crates/ferrits/src/build/call.rs` is the load-bearing
 function:
 
 ```rust
@@ -127,7 +127,7 @@ printing the same checksum, and the runner compares every checksum against
 node. Inner-loop milliseconds, `--release`, load average 1.21:
 
 ```
-case            tsllvm       bun      node
+case            ferrits       bun      node
 mono                85       124       477
 poly                84       125       478
 mixed               84       177       494
@@ -466,7 +466,7 @@ to leave off. `new.target` is the class as a value, and a class is not a
 value here. `Proxy` is declared and not built. `String.prototype.x = f` with
 no declaration beside it is refused as a program cannot add `x` to
 `String.prototype`; the surface is fixed when the program is compiled, and
-the message names the file under `crates/tsllvm/src/api/` that would carry the
+the message names the file under `crates/ferrits/src/api/` that would carry the
 member. `globalThis.x = 1` with no declaration is refused the same way, with
 the sentence that `typeof x`, `"x" in globalThis` and `globalThis.x` are all
 answered at compile time.

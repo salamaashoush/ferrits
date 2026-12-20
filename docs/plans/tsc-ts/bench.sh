@@ -3,7 +3,7 @@
 # interleaved, five rounds, then whether the two printed the same thing.
 D=$(cd "$(dirname "$0")" && pwd)
 W=${TSC_TS_WORK:-$HOME/.cache/tsc-ts-perf}; mkdir -p "$W"
-REPO=${TSLLVM_REPO:-$HOME/Workspace/tsllvm}
+REPO=${FERRITS_REPO:-$HOME/Workspace/ferrits}
 SRC=${TSC_TS_SRC:-$HOME/Workspace/vendor/tsc-ts/packages/tsc-ts}
 SCRIPTC=${TSC_SCRIPTC:-$W/tsc-scriptc}
 export TSC_TS_LIB_DIR=${TSC_TS_LIB_DIR:-$HOME/Workspace/vendor/typescript-go/internal/bundled/libs}

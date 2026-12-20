@@ -1,0 +1,704 @@
+---
+import { Code } from 'astro:components';
+
+interface NativePackageTab {
+  id: string;
+  tab: string;
+  file: string;
+  headline: string;
+  benchLabel: string;
+  benchValue: string;
+  benchDetail: string;
+  archTitle: string;
+  archBody: string;
+  targets: string[];
+  code: string;
+  configLabel?: string;
+  configCode?: string;
+  configLang?: 'toml' | 'bash';
+}
+
+const PACKAGES: NativePackageTab[] = [
+  {
+    id: 'box2d',
+    tab: '@ferrits/box2d',
+    file: 'physics2d.ts',
+    headline: 'Box2D v3.3.0 compiled straight into your binary with FatLTO',
+    benchLabel: 'Measured vs Direct C',
+    benchValue: '14.05 ms vs 15.12 ms',
+    benchDetail: 'Beats hand-written Direct C (clang -O3 -flto) on the multi-body step benchmark with zero FFI trampoline.',
+    archTitle: 'Zero-alloc hot reads + ferrits.toml',
+    archBody:
+      'Flat body.x / body.y accessors and getPositionInto(pos) write straight into a reused Float32Array. The vendored C sources compile alongside your TypeScript and inline across FatLTO.',
+    targets: ['Linux', 'macOS', 'WASI', 'Browser'],
+    code: `import { World, BodyType } from "@ferrits/box2d";
+
+const world = new World({ gravity: { x: 0, y: -9.81 } });
+const body = world.createBody({
+  type: BodyType.Dynamic,
+  x: 0,
+  y: 12,
+});
+body.addBox(0.5, 0.5, { density: 1.0, friction: 0.6 });
+
+const pos = new Float32Array(2);
+for (let i = 0; i < 600; i++) {
+  world.step(1 / 60, 4);
+  body.getPositionInto(pos); // 0 heap allocations
+}
+console.log(body.x.toFixed(2), body.y.toFixed(2));`,
+    configLabel: 'packages/box2d/ferrits.toml',
+    configLang: 'toml',
+    configCode: `[[native]]
+name = "box2d-shim"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+abi-headers = ["c/box2d_abi.h"]
+c-std = "gnu17"`,
+  },
+  {
+    id: 'box3d',
+    tab: '@ferrits/box3d',
+    file: 'arena3d.ts',
+    headline: 'Box3D v0.2.0 rigid bodies & zero-allocation 3D raycasts',
+    benchLabel: 'Measured vs Direct C',
+    benchValue: '7.91 ms vs 8.07 ms',
+    benchDetail: 'Matches and edges past Direct C on 3D simulation; powers examples/arena3d, a 60 Hz multiplayer arena.',
+    archTitle: 'Reusable Float32Array transform packing',
+    archBody:
+      'getTransformInto(xform) writes [px, py, pz, qx, qy, qz, qw] directly into a 7-float scratch buffer, and castRayClosestInto runs raycasts without allocating a single object per tick.',
+    targets: ['Linux', 'macOS', 'WASI', 'Browser'],
+    code: `import { World3D, BodyType } from "@ferrits/box3d";
+
+const world = new World3D({ gravity: { x: 0, y: -9.81, z: 0 } });
+const crate = world.createBody({
+  type: BodyType.Dynamic,
+  position: { x: 0, y: 6, z: 0 },
+});
+crate.addBox(0.5, 0.5, 0.5, { density: 1.0, restitution: 0.2 });
+
+const xform = new Float32Array(7);
+const hit = new Float32Array(7);
+world.step(1 / 60, 4);
+crate.getTransformInto(xform);
+const bodyId = world.castRayClosestInto(0, 10, 0, 0, -20, 0, hit);`,
+    configLabel: 'examples/arena3d · 60 Hz authoritative sim',
+    configLang: 'bash',
+    configCode: `$ ferrits run --release examples/arena3d/server.ts
+  Box3D v0.2.0 · 36 dynamic crates + player spheres · 0 leaks`,
+  },
+  {
+    id: 'raylib',
+    tab: '@ferrits/raylib',
+    file: 'bounce.ts',
+    headline: 'raylib 6.1-dev + raygui 5.0 over SDL3, OpenGL 3.3 & WebGL2',
+    benchLabel: 'Graphics Stack',
+    benchValue: 'raylib 6.1 + raygui 5.0',
+    benchDetail: 'Same TypeScript source compiles to native SDL3/OpenGL 3.3 desktop binaries and browser WebGL2.',
+    archTitle: 'Stack-allocated vector math',
+    archBody:
+      'Escape analysis keeps transient Vector2 and Color instances on the stack, so fluent vector math like p.add(v.scale(dt)) lowers to the same register arithmetic as hand-written C.',
+    targets: ['Linux', 'macOS', 'Browser (WebGL2)'],
+    code: `import { window, draw, frame } from "@ferrits/raylib";
+import { Vector2 } from "@ferrits/math/linear";
+import { RAYWHITE, DARKBLUE } from "@ferrits/math/colors";
+
+let pos = new Vector2(450, 80);
+let vel = new Vector2(180, 0);
+const gravity = new Vector2(0, 900);
+
+window.open(900, 560, "ferrits raylib");
+await frame((dt) => {
+  vel = vel.add(gravity.scale(dt));
+  pos = pos.add(vel.scale(dt));
+  if (pos.y > 540) { pos = new Vector2(pos.x, 540); vel = new Vector2(vel.x, -vel.y * 0.86); }
+
+  draw.clear(RAYWHITE);
+  draw.circle(pos, 18, DARKBLUE);
+  if (window.shouldClose) window.close();
+});`,
+    configLabel: 'Single source -> desktop & web',
+    configLang: 'bash',
+    configCode: `$ ferrits build examples/raylib/bounce.ts --release
+$ ferrits build examples/raylib/bounce.ts --target wasm32-browser`,
+  },
+  {
+    id: 'parallel',
+    tab: 'ferrits:parallel',
+    file: 'par.ts',
+    headline: 'Callbacks lifted into native pthreads + AVX/NEON SIMD',
+    benchLabel: '8M doubles × 24 sqrt',
+    benchValue: '21 ms vs Rust + rayon 20 ms',
+    benchDetail: 'True shared-memory multi-core parallelism with no postMessage serialization or worker clone tax.',
+    archTitle: 'Compile-time thread entry lifting',
+    archBody:
+      'The compiler lifts parMap and parReduce callbacks directly into pthread work-stealing entry points. LLVM auto-vectorises the lifted loop across SIMD lanes on every core.',
+    targets: ['Linux', 'macOS', 'wasm32-wasip1-threads'],
+    code: `import { parMap, parReduce } from "ferrits:parallel";
+
+const xs = new Float64Array(8_000_000);
+for (let i = 0; i < xs.length; i++) xs[i] = i + 1;
+
+const roots = parMap(xs, (x) => {
+  let v = x;
+  for (let k = 0; k < 24; k++) v = Math.sqrt(v + 1.0);
+  return v;
+});
+
+const total = parReduce(roots, 0.0, (a, b) => a + b);
+console.log(total.toFixed(3));`,
+    configLabel: 'Measured on 8 cores (--release)',
+    configLang: 'bash',
+    configCode: `ferrits (parMap + SIMD) : 21 ms
+Rust + rayon            : 20 ms
+Node 26 (single-thread) : 340+ ms`,
+  },
+  {
+    id: 'sql',
+    tab: 'ferrits:sql',
+    file: 'postgres.ts',
+    headline: 'Postgres v3 wire client with compile-time libpg_query 17 check',
+    benchLabel: 'Wire Floor & Pipelining',
+    benchValue: '90 ns/row · 1.7 µs pipelined',
+    benchDetail: 'Hits the raw wire floor on SELECT (90 ns/row), runs 1.7 µs pipelined vs Bun’s 6.1 µs, and beats C libpq across all 5 ops.',
+    archTitle: 'Static row layouts, zero libpq dependency',
+    archBody:
+      'Speaks Postgres wire protocol v3 directly over ferrits sockets. libpg_query 17 checks every SQL literal at compile time and fixes column offsets so row.id and row.score are direct struct loads.',
+    targets: ['Linux', 'macOS', 'WASI P2/P3'],
+    code: `import { SQL } from "ferrits:sql";
+
+const db = new SQL(process.env.PGURL ?? "postgres://postgres@127.0.0.1/app");
+
+// Checked by libpg_query 17 at build time; typos fail compilation
+const insert = db.prepare(
+  "INSERT INTO metrics (id, name, score) VALUES ($1, $2, $3)"
+);
+insert.run(1, "select-wire", 90.0);
+
+// Fixed-offset record layout — no hash table per row
+const rows = db
+  .prepare("SELECT id, name, score FROM metrics ORDER BY id")
+  .all();
+for (const row of rows) console.log(row.id, row.name, row.score);`,
+    configLabel: '100k rows against Postgres 17 (loopback)',
+    configLang: 'bash',
+    configCode: `SELECT (100k rows) : 90 ns/row  (hits raw wire floor)
+Pipelined INSERT   : 1.7 µs/row (vs Bun 6.1 µs, libpq 1.91 µs)`,
+  },
+  {
+    id: 'gpu',
+    tab: 'WebGPU · Audio · Media',
+    file: 'render.ts',
+    headline: 'Native Dawn WebGPU, Skia Graphite 2D, Web Audio & WebCodecs',
+    benchLabel: 'Measured vs C++ Native',
+    benchValue: '+0.1% of C+Dawn · +4.4% Skia',
+    benchDetail: '+0.1% of C+Dawn on 20k-triangle render bundles, +4.4% of C++ on Skia Graphite Canvas 2D, plus Chrome-parity Web Audio & WebCodecs.',
+    archTitle: 'Standard Web APIs over native GPU & media engines',
+    archBody:
+      'Uses the exact W3C WebGPU, Canvas 2D, Web Audio, and WebCodecs (VP9 / AV1 / H.264 / Opus) surfaces backed by Google Dawn, Skia Graphite, and hardware media decoders — with zero browser shell overhead.',
+    targets: ['Linux (Vulkan)', 'macOS (Metal)', 'WebCodecs'],
+    code: `import { Window } from "ferrits:window";
+import { gpu, GPUBufferUsage } from "ferrits:webgpu";
+
+const win = new Window({ width: 1280, height: 720, title: "WebGPU" });
+const adapter = await gpu.requestAdapter();
+const device = await adapter!.requestDevice();
+
+const shader = device.createShaderModule({ code: WGSL_SOURCE });
+const uniformBuf = device.createBuffer({
+  size: 80,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+device.queue.writeBuffer(uniformBuf, 0, cameraMatrix);`,
+    configLabel: 'Native graphics & media stack',
+    configLang: 'bash',
+    configCode: `WebGPU (Dawn)   : +0.1% of C++ on 20k-tri render bundles
+Canvas 2D       : +4.4% of C++ via Skia Graphite
+Audio & Codecs  : Chrome-parity Web Audio · VP9 / AV1 / H.264 / Opus`,
+  },
+  {
+    id: 'tui',
+    tab: 'ferrits:tui',
+    file: 'monitor.ts',
+    headline: 'Pure TypeScript ratatui-style widgets over termbox2',
+    benchLabel: 'Frame Render Latency',
+    benchValue: '17.3 µs/frame · 37,800 fps',
+    benchDetail: '17.3 µs/frame at 120×40 vs 9.7 µs bare C, and 37,800 fps on single-row updates.',
+    archTitle: 'TypeScript widget tree, thin C terminal kernel',
+    archBody:
+      'Layouts, tables, sparklines, inputs, and modals live in pure TypeScript under lib/@ferrits/tui — avoiding an FFI boundary in the middle of every render pass and diffing straight into termbox2 cells.',
+    targets: ['Linux', 'macOS'],
+    code: `import {
+  Terminal, Layout, Constraint, Block, Borders,
+  Table, Row, Sparkline, Style, Color,
+} from "ferrits:tui/widgets";
+
+const term = new Terminal();
+term.draw((frame) => {
+  const [top, bottom] = Layout.vertical([
+    Constraint.length(7),
+    Constraint.fill(1),
+  ]).split(frame.area);
+
+  frame.render(new Sparkline([18, 42, 67, 94, 53, 81]).block(
+    new Block({ title: "CPU %", borders: Borders.ALL }),
+  ), top);
+  frame.render(new Table([new Row(["ferrits", "17.3 µs", "6.2 MB"])])
+    .style(new Style({ fg: Color.White })), bottom);
+});`,
+    configLabel: '120×40 dashboard benchmark',
+    configLang: 'bash',
+    configCode: `Full 120×40 frame : 17.3 µs (vs 9.7 µs bare C)
+Single-row update : 37,800 fps`,
+  },
+];
+---
+
+<div class="np" data-native-packages>
+  <!-- Part A: Interactive Tabbed Showcase -->
+  <div class="np-shell">
+    <div class="np-rail" role="tablist" aria-label="Native packages and ferrits modules">
+      {
+        PACKAGES.map((pkg, i) => (
+          <button
+            type="button"
+            class="np-tab"
+            role="tab"
+            id={`np-tab-${pkg.id}`}
+            aria-controls={`np-panel-${pkg.id}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            tabindex={i === 0 ? 0 : -1}
+            data-np-tab={pkg.id}
+          >
+            {pkg.tab}
+          </button>
+        ))
+      }
+    </div>
+
+    {
+      PACKAGES.map((pkg, i) => (
+        <section
+          class="np-panel"
+          id={`np-panel-${pkg.id}`}
+          role="tabpanel"
+          aria-labelledby={`np-tab-${pkg.id}`}
+          data-np-panel={pkg.id}
+          hidden={i !== 0}
+        >
+          <div class="np-code-pane">
+            <div class="np-pane-head">
+              <span class="np-file">{pkg.file}</span>
+              <span class="np-targets">
+                {pkg.targets.map((t) => (
+                  <span class="np-badge">{t}</span>
+                ))}
+              </span>
+            </div>
+            <div class="np-code-body">
+              <Code
+                code={pkg.code}
+                lang="ts"
+                themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+                defaultColor={false}
+              />
+            </div>
+          </div>
+
+          <div class="np-meta-pane">
+            <div class="np-bench-box">
+              <span class="np-bench-label">{pkg.benchLabel}</span>
+              <div class="np-bench-val">{pkg.benchValue}</div>
+              <p class="np-bench-detail">{pkg.benchDetail}</p>
+            </div>
+
+            <div class="np-arch">
+              <h3 class="np-headline">{pkg.headline}</h3>
+              <p class="np-arch-title">{pkg.archTitle}</p>
+              <p class="np-arch-body">{pkg.archBody}</p>
+            </div>
+
+            {pkg.configCode && (
+              <div class="np-cfg">
+                <div class="np-cfg-head">{pkg.configLabel}</div>
+                <div class="np-cfg-body">
+                  <Code
+                    code={pkg.configCode}
+                    lang={pkg.configLang ?? 'bash'}
+                    themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+                    defaultColor={false}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      ))
+    }
+  </div>
+
+  <!-- Part B: 3-Column Target & Foreign-Code Hairline Strip -->
+  <div class="np-strip">
+    <article class="strip-cell">
+      <div class="strip-head">
+        <span class="strip-idx">01</span>
+        <h3>Native Cross-Targets</h3>
+      </div>
+      <p class="strip-desc">
+        Cross-compile standalone native executables from one host using the cached modular sysroot — no Docker image or
+        language runtime shipped alongside your app.
+      </p>
+      <ul class="strip-list">
+        <li><code>linux</code> · <code>x86_64</code> &amp; <code>aarch64</code> (glibc &amp; static musl)</li>
+        <li><code>macos</code> · Apple Silicon (<code>arm64</code>) &amp; <code>x86_64</code></li>
+      </ul>
+    </article>
+
+    <article class="strip-cell">
+      <div class="strip-head">
+        <span class="strip-idx">02</span>
+        <h3>5 WebAssembly Targets</h3>
+      </div>
+      <p class="strip-desc">
+        Emit portable WebAssembly modules across server, threaded, and browser targets. <code>wasm32-wasip2</code> &amp;
+        <code>wasm32-wasip3</code> hit <strong>98.7% built</strong> in the CI-probed ledger.
+      </p>
+      <ul class="strip-list">
+        <li><code>wasm32-wasip1</code> · <code>wasm32-wasip2</code> · <code>wasm32-wasip3</code></li>
+        <li><code>wasm32-wasip1-threads</code> · <code>wasm32-browser</code></li>
+      </ul>
+    </article>
+
+    <article class="strip-cell">
+      <div class="strip-head">
+        <span class="strip-idx">03</span>
+        <h3>Two-Way Wasm &amp; Node-API</h3>
+      </div>
+      <p class="strip-desc">
+        Import <code>.wasm</code> modules straight to LLVM IR — <strong>800&times; faster</strong> call boundary than
+        Wasmtime C API, <strong>11&times; faster</strong> than Node — and link <code>.node</code> addons statically.
+      </p>
+      <ul class="strip-list">
+        <li><code>swc</code> <strong>12.6&times;</strong> · <code>oxc</code> <strong>9.7&times;</strong> · <code>rspack</code> <strong>6.5&times;</strong> faster than Node</li>
+        <li>Direct LLVM IR lowering with zero trampoline marshaling</li>
+      </ul>
+    </article>
+  </div>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>('[data-native-packages]')) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-np-tab]')];
+    const panels = [...root.querySelectorAll<HTMLElement>('[data-np-panel]')];
+
+    const activate = (id: string, focusTab = false) => {
+      tabs.forEach((tab) => {
+        const on = tab.dataset.npTab === id;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on && focusTab) tab.focus();
+      });
+      panels.forEach((panel) => {
+        panel.hidden = panel.dataset.npPanel !== id;
+      });
+    };
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => activate(tab.dataset.npTab!));
+      tab.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          const next = tabs[(idx + 1) % tabs.length];
+          activate(next.dataset.npTab!, true);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const prev = tabs[(idx - 1 + tabs.length) % tabs.length];
+          activate(prev.dataset.npTab!, true);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          activate(tabs[0].dataset.npTab!, true);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          activate(tabs[tabs.length - 1].dataset.npTab!, true);
+        }
+      });
+    });
+  }
+</script>
+
+<style>
+  .np {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+
+  /* Part A: Tabbed Showcase */
+  .np-shell {
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--raised);
+    overflow: hidden;
+  }
+
+  .np-rail {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .np-tab {
+    flex: none;
+    appearance: none;
+    border: 0;
+    border-right: 1px solid var(--line);
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 0.72rem 1.05rem;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 0.15s var(--ease), background 0.15s var(--ease), border-color 0.15s var(--ease);
+  }
+  .np-tab:hover {
+    color: var(--ink);
+    background: var(--raised);
+  }
+  .np-tab[aria-selected='true'] {
+    color: var(--accent);
+    background: var(--raised);
+    border-bottom-color: var(--accent);
+  }
+
+  .np-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    gap: 1px;
+    background: var(--line);
+  }
+  .np-panel[hidden] {
+    display: none;
+  }
+  @media (max-width: 920px) {
+    .np-panel {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .np-code-pane {
+    background: var(--sunken);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .np-pane-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.75rem;
+    padding: 0.65rem 1.15rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+  .np-file {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 650;
+    color: var(--ink);
+  }
+  .np-targets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+  .np-badge {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--raised);
+    border: 1px solid var(--line-strong);
+    border-radius: 2px;
+    padding: 0.12rem 0.42rem;
+    letter-spacing: 0.02em;
+  }
+  .np-code-body {
+    padding: 1.05rem 1.2rem;
+    overflow-x: auto;
+    flex: 1;
+  }
+  .np-code-body :global(.astro-code),
+  .np-cfg-body :global(.astro-code) {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent !important;
+    font-size: 0.79rem;
+    line-height: 1.62;
+  }
+
+  .np-meta-pane {
+    background: var(--raised);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .np-bench-box {
+    padding: 1.15rem 1.3rem;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--accent-tint) 42%, var(--raised));
+  }
+  .np-bench-label {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 0.32rem;
+  }
+  .np-bench-val {
+    font-family: var(--font-mono);
+    font-size: clamp(1.05rem, 0.92rem + 0.55vw, 1.32rem);
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    line-height: 1.2;
+  }
+  .np-bench-detail {
+    margin: 0.45rem 0 0;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: var(--ink-2);
+  }
+
+  .np-arch {
+    padding: 1.15rem 1.3rem;
+    flex: 1;
+  }
+  .np-headline {
+    margin: 0 0 0.5rem;
+    font-size: 1rem;
+    line-height: 1.3;
+    color: var(--ink);
+  }
+  .np-arch-title {
+    margin: 0 0 0.3rem;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 650;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .np-arch-body {
+    margin: 0;
+    font-size: 0.86rem;
+    line-height: 1.58;
+    color: var(--ink-2);
+  }
+
+  .np-cfg {
+    border-top: 1px solid var(--line);
+    background: var(--sunken);
+  }
+  .np-cfg-head {
+    padding: 0.45rem 1.3rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: var(--ink-3);
+  }
+  .np-cfg-body {
+    padding: 0.78rem 1.3rem;
+    overflow-x: auto;
+  }
+  .np-cfg-body :global(.astro-code) {
+    font-size: 0.75rem;
+    line-height: 1.55;
+  }
+
+  /* Part B: 3-Column Hairline Strip */
+  .np-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  @media (max-width: 900px) {
+    .np-strip {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  .strip-cell {
+    background: var(--raised);
+    padding: 1.3rem 1.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .strip-head {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+  }
+  .strip-idx {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    font-weight: 700;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    border-radius: 2px;
+    padding: 0.08rem 0.36rem;
+  }
+  .strip-cell h3 {
+    margin: 0;
+    font-size: 0.98rem;
+    color: var(--ink);
+  }
+  .strip-desc {
+    margin: 0;
+    font-size: 0.85rem;
+    line-height: 1.58;
+    color: var(--ink-2);
+  }
+  .strip-desc strong {
+    color: var(--ink);
+    font-weight: 680;
+  }
+  .strip-list {
+    list-style: none;
+    padding: 0.65rem 0 0;
+    margin: auto 0 0;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.78rem;
+    color: var(--ink-3);
+  }
+  .strip-list li {
+    margin: 0;
+    line-height: 1.5;
+  }
+  .strip-list strong {
+    color: var(--v-built);
+    font-weight: 680;
+  }
+</style>

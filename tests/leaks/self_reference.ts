@@ -1,6 +1,6 @@
 // A server named inside its own initializer, made and closed every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/self_reference.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/self_reference.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. What this

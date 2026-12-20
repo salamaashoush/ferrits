@@ -177,7 +177,7 @@ pub fn after_first_line(b: &[u8]) -> &[u8] {
 }
 
 /// A construct JavaScript does not have, checked against the same program
-/// written by hand beside it: tsllvm runs the extension, node runs the
+/// written by hand beside it: ferrits runs the extension, node runs the
 /// reference, and output and exit status must agree.
 fn extension(ctx: &Ctx, p: &Program) -> Outcome {
     let Some(reference) = p.reference.clone() else {

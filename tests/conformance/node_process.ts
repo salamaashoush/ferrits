@@ -97,9 +97,9 @@ attempt(() => process.setgid(0));
 attempt(() => process.setegid(0));
 attempt(() => process.setgroups([0]));
 attempt(() => process.initgroups("root", 0));
-attempt(() => process.setuid("tsllvm-no-such-user"));
-attempt(() => process.setgid("tsllvm-no-such-group"));
-attempt(() => process.initgroups("root", "tsllvm-no-such-group"));
+attempt(() => process.setuid("ferrits-no-such-user"));
+attempt(() => process.setgid("ferrits-no-such-group"));
+attempt(() => process.initgroups("root", "ferrits-no-such-group"));
 
 // What the control group allows, which is what a program sizing a cache inside
 // a container reads rather than the machine's total. The number is the

@@ -10,7 +10,7 @@
 import * as net from "./net.ts";
 import type { NetConnectOpts, ServerOpts } from "./net.ts";
 import { NodeError, NodeTypeError, invalidArgType, invalidArgValue } from "./internal/errors.ts";
-import { createContext, rootCertificates as systemRoots } from "tsllvm:internal/tls_wrap";
+import { createContext, rootCertificates as systemRoots } from "ferrits:internal/tls_wrap";
 
 type NativeContext = ReturnType<typeof createContext>;
 type Pem = string | Buffer | Array<string | Buffer>;

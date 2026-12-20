@@ -1,5 +1,5 @@
 // tsc-rejects: TS2353
-// tsllvm-refuses: Object literal may only specify known properties, and 'readableHighWaterMark' does not exist in type 'ZlibOptions'
+// ferrits-refuses: Object literal may only specify known properties, and 'readableHighWaterMark' does not exist in type 'ZlibOptions'
 //
 // A zlib stream reads the three marks its `Transform` buffers to, and node's
 // own typings declare none of them on `ZlibOptions`. So `tsc` refuses an

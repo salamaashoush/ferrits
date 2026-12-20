@@ -2,7 +2,7 @@
 //!
 //! Every probe must be clean under `tsc --strict`, so a failure is always
 //! this compiler's. A probe this compiler does not build yet says so in a
-//! `tsllvm-refuses:` line, which pins the refusal to its message and fails
+//! `ferrits-refuses:` line, which pins the refusal to its message and fails
 //! in both directions: one that stops firing is a line to delete, one that
 //! starts firing is a regression. A `tsc-rejects:` probe is the mirror: a
 //! program tsc refuses that this compiler has to refuse too, which is the
@@ -46,7 +46,7 @@ fn probe(ctx: &Ctx, p: &Program) -> Outcome {
     }
     let tsc = ctx.require_tsc();
     let tsc_out = oracle::tsc_lines(ctx, tsc, p, &p.path);
-    let want = p.header.tsllvm_refuses.as_deref();
+    let want = p.header.ferrits_refuses.as_deref();
 
     if let Some(code) = &p.header.tsc_rejects {
         if !tsc_out.iter().any(|l| l.contains(code.as_str())) {
@@ -71,7 +71,7 @@ fn probe(ctx: &Ctx, p: &Program) -> Outcome {
     let got = build::check(ctx, p);
     if let Some(want) = want {
         if got.ok() {
-            return Outcome::Fail("declares a refusal that no longer fires\ndelete the `tsllvm-refuses` line: this one builds now".into());
+            return Outcome::Fail("declares a refusal that no longer fires\ndelete the `ferrits-refuses` line: this one builds now".into());
         }
         if !got.stdout_str().contains(want) {
             return Outcome::Fail(format!("refused for a different reason than it declares\nwants: {want}\ngot:   {}", first_error(&got.stdout_str())));

@@ -23,7 +23,7 @@
 //   * **Colours are `Color` and matrices are `Matrix`**, not four bytes and
 //     sixteen floats.
 //
-// `tsllvm:raylib/raylib` still has all 162 entry points under rlgl's own names,
+// `ferrits:raylib/raylib` still has all 162 entry points under rlgl's own names,
 // so a C example ports across a line at a time, and nothing here hides one.
 //
 // ## The batch, which is why a draw does not happen when you write it
@@ -36,8 +36,8 @@
 // happened before the next line runs.
 
 import * as raw from "./raw/gl";
-import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { Texture, Shader } from "./assets";
 
 /// What a run of vertices between `begin` and `end` is read as. rlgl keeps
@@ -196,7 +196,7 @@ class Gl {
     raw.rlDrawRenderBatchActive();
     if (on) raw.rlEnableColorBlend(); else raw.rlDisableColorBlend();
   }
-  /// How it blends. `BlendMode` in `tsllvm:raylib/raylib` names them: alpha,
+  /// How it blends. `BlendMode` in `ferrits:raylib/raylib` names them: alpha,
   /// additive, multiplied, add colours, subtract colours.
   set blendMode(mode: number) {
     raw.rlDrawRenderBatchActive();

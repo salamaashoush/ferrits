@@ -647,7 +647,7 @@ static TsString *relative_resolved(TsString *from, TsString *to) {
 // ------------------------------------------------------------------- records
 
 // Alphabetical, which is the layout order and not node's enumeration order.
-// `crates/tsllvm/src/api/record.rs` carries the other one.
+// `crates/ferrits/src/api/record.rs` carries the other one.
 typedef struct {
   TsString *base;
   TsString *dir;

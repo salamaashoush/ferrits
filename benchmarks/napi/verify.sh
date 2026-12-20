@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The compiler's own half: a Node-API addon linked into a program tsllvm built,
+# The compiler's own half: a Node-API addon linked into a program ferrits built,
 # against the same addon under node.
 #
 #   ./benchmarks/napi/verify.sh
@@ -32,7 +32,7 @@ node benchmarks/napi/addon.mjs "$work/addon.node" > "$work/theirs" 2>&1
 # and nowhere else. The message an addon throws was read past its end until
 # the first of these said so.
 for mode in "--release" "--rc-check" "--sanitize"; do
-  ./target/release/tsllvm $mode "$work/addon.ts" -o "$work/exe" || exit 1
+  ./target/release/ferrits $mode "$work/addon.ts" -o "$work/exe" || exit 1
   "$work/exe" > "$work/mine" 2>&1
   if diff -q "$work/mine" "$work/theirs" >/dev/null; then
     echo "ok    addon.ts $mode is byte-identical to node"
@@ -47,7 +47,7 @@ done
 # declarations beside it, and a signature this boundary cannot carry.
 mkdir -p "$work/lone" && cp "$work/addon.node" "$work/lone/"
 printf 'import { add } from "./lone/addon.node";\nconsole.log(add(1, 2));\n' > "$work/lone.ts"
-if ./target/release/tsllvm check "$work/lone.ts" 2>&1 | grep -q "declarations are not beside it"; then
+if ./target/release/ferrits check "$work/lone.ts" 2>&1 | grep -q "declarations are not beside it"; then
   echo "ok    an addon with no declarations is refused by name"
 else
   echo "FAIL  an addon with no declarations was not refused"
@@ -60,7 +60,7 @@ fi
 printf 'export declare function odd(x: unknown): number\n' > "$work/odd.d.ts"
 cp "$work/addon.node" "$work/odd.node"
 printf 'import { odd } from "./odd.node";\nconsole.log(odd(1));\n' > "$work/odd.ts"
-if ./target/release/tsllvm check "$work/odd.ts" 2>&1 | grep -q "what crosses this boundary"; then
+if ./target/release/ferrits check "$work/odd.ts" 2>&1 | grep -q "what crosses this boundary"; then
   echo "ok    a signature this boundary cannot carry is refused at the import"
 else
   echo "FAIL  an uncarryable signature was not refused"
@@ -72,7 +72,7 @@ fi
 printf 'export declare function later(x: number): Promise<unknown>\n' > "$work/async.d.ts"
 cp "$work/addon.node" "$work/async.node"
 printf 'import { later } from "./async.node";\nconsole.log(await later(1));\n' > "$work/async.ts"
-if ./target/release/tsllvm check "$work/async.ts" 2>&1 | grep -q "answers \`Promise<unknown>\`"; then
+if ./target/release/ferrits check "$work/async.ts" 2>&1 | grep -q "answers \`Promise<unknown>\`"; then
   echo "ok    a promise of something this boundary cannot carry is refused too"
 else
   echo "FAIL  an uncarryable promise was not refused"
@@ -94,7 +94,7 @@ for p in "@swc/core" "@swc/core-linux-x64-gnu"; do
 done
 if [ "$famok" = 1 ]; then
   printf 'import { getTargetTriple } from "@swc/core-linux-x64-gnu/swc.linux-x64-gnu.node";\nconsole.log(getTargetTriple());\n' > "$fam/p.ts"
-  if ./target/release/tsllvm --release "$fam/p.ts" -o "$fam/exe" > "$fam/err" 2>&1 \
+  if ./target/release/ferrits --release "$fam/p.ts" -o "$fam/exe" > "$fam/err" 2>&1 \
      && [ "$("$fam/exe")" = "$(uname -m)-unknown-linux-gnu" ]; then
     echo "ok    an addon in a platform package finds its family's declarations"
   else
@@ -125,7 +125,7 @@ published() {
   cp "$dts" "$d/binding.d.ts"
   printf 'import { %s } from "./binding.node";\nconsole.log(%s());\n' "$export" "$export" \
     > "$d/p.ts"
-  if ! ./target/release/tsllvm --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+  if ! ./target/release/ferrits --release "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
     echo "FAIL  $name did not compile"; sed -n 1,3p "$d/err"; return 1
   fi
   local got
@@ -188,7 +188,7 @@ program() {
   # read answering an array, is covered.
   local mode
   for mode in "--release" "--rc-check"; do
-    if ! ./target/release/tsllvm $mode "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
+    if ! ./target/release/ferrits $mode "$d/p.ts" -o "$d/exe" > "$d/err" 2>&1; then
       echo "FAIL  $name did not compile $mode"; sed -n 1,3p "$d/err"; return 1
     fi
     "$d/exe" > "$d/mine" 2>&1

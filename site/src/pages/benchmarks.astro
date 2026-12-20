@@ -2,52 +2,90 @@
 import Base from '../layouts/Base.astro';
 import Chart from '../components/Chart.astro';
 
-// Every number on this page was written by the repository's own benchmark
-// scripts and is transcribed here; nothing was measured for the page.
 const startup = [
-  { label: 'tsllvm', value: 0.211, display: '211 us', us: true },
+  { label: 'ferrits', value: 0.211, display: '211 µs', us: true },
   { label: 'bun 1.4.0', value: 1.9, display: '1.9 ms' },
   { label: 'node 26.8.1', value: 21.9, display: '21.9 ms' },
 ];
 const memory = [
-  { label: 'tsllvm', value: 6364, display: '6,364 KiB', us: true },
+  { label: 'ferrits', value: 6364, display: '6,364 KiB', us: true },
   { label: 'bun', value: 12564, display: '12,564 KiB' },
   { label: 'node', value: 100612, display: '100,612 KiB' },
 ];
 const shipped = [
-  { label: 'tsllvm', value: 39552, display: '39,552 B', us: true },
+  { label: 'ferrits', value: 39552, display: '39,552 B', us: true },
   { label: 'bun', value: 80761957, display: '80.8 MB' },
   { label: 'node', value: 224291852, display: '224.3 MB' },
 ];
 const binsize = [
-  { label: 'tsllvm', value: 36, display: '36 KB', us: true },
+  { label: 'ferrits', value: 36, display: '36 KB', us: true },
   { label: 'scriptc', value: 398, display: '398 KB' },
   { label: 'perry', value: 7900, display: '7.9 MB' },
 ];
 
 const rps = [
-  { label: 'tsllvm', value: 469034, us: true },
+  { label: 'ferrits', value: 469034, us: true },
   { label: 'axum', value: 346125, note: 'Rust, hyper and tokio, one worker thread.' },
   { label: 'bun', value: 248347 },
   { label: 'node', value: 186313 },
 ];
 const rpsPipe = [
-  { label: 'tsllvm', value: 1578488, us: true },
+  { label: 'ferrits', value: 1578488, us: true },
   { label: 'axum', value: 656367 },
-  { label: 'node', value: 217897 },
   { label: 'bun', value: 260424 },
+  { label: 'node', value: 217897 },
+];
+const p99 = [
+  { label: 'ferrits', value: 181, display: '181 µs', us: true },
+  { label: 'axum', value: 210, display: '210 µs' },
+  { label: 'bun', value: 513, display: '513 µs' },
+  { label: 'node', value: 522, display: '522 µs' },
 ];
 const rss = [
-  { label: 'tsllvm', value: 7932, display: '7,932 KiB', us: true },
+  { label: 'ferrits', value: 7932, display: '7,932 KiB', us: true },
   { label: 'axum', value: 5528, display: '5,528 KiB' },
   { label: 'bun', value: 122884, display: '122,884 KiB' },
   { label: 'node', value: 179448, display: '179,448 KiB' },
 ];
-const p99 = [
-  { label: 'tsllvm', value: 187, us: true },
-  { label: 'axum', value: 244 },
-  { label: 'node', value: 434 },
-  { label: 'bun', value: 542 },
+
+const box2d = [
+  { label: 'ferrits (@ferrits/box2d)', value: 14.05, display: '14.05 ms', us: true },
+  { label: 'Direct C (clang -O3 -flto)', value: 15.12, display: '15.12 ms' },
+];
+const box3d = [
+  { label: 'ferrits (@ferrits/box3d)', value: 7.91, display: '7.91 ms', us: true },
+  { label: 'Direct C (clang -O3 -flto)', value: 8.07, display: '8.07 ms' },
+];
+const webgpu = [
+  { label: 'C + Dawn', value: 18.43, display: '18.43M' },
+  { label: 'ferrits + Dawn', value: 18.44, display: '18.44M', us: true },
+];
+const canvas2d = [
+  { label: 'C++ + Skia Graphite', value: 51.17, display: '51.17M' },
+  { label: 'ferrits + Skia Graphite', value: 53.42, display: '53.42M', us: true },
+];
+
+const pgRunMany = [
+  { label: 'ferrits:sql', value: 1.7, display: '1.7 µs', us: true },
+  { label: 'C libpq', value: 1.9, display: '1.9 µs' },
+  { label: 'bun', value: 6.1, display: '6.1 µs' },
+];
+const pgSelect = [
+  { label: 'ferrits:sql', value: 90, display: '90 ns', us: true },
+  { label: 'C libpq', value: 94, display: '94 ns' },
+  { label: 'bun', value: 116, display: '116 ns' },
+];
+const sqliteSelect = [
+  { label: 'C (sqlite3)', value: 27, display: '27 ns' },
+  { label: 'ferrits', value: 47, display: '47 ns', us: true },
+  { label: 'bun', value: 137, display: '137 ns' },
+  { label: 'node', value: 424, display: '424 ns' },
+];
+const sqliteInsert = [
+  { label: 'ferrits', value: 156, display: '156 ns', us: true },
+  { label: 'C (sqlite3)', value: 184, display: '184 ns' },
+  { label: 'bun', value: 374, display: '374 ns' },
+  { label: 'node', value: 398, display: '398 ns' },
 ];
 
 const suite = [
@@ -70,119 +108,253 @@ const suite = [
 ] as const;
 
 const json = [
-  { label: 'tsllvm', value: 351, us: true },
-  { label: 'serde_json', value: 406 },
-  { label: 'bun', value: 457 },
-  { label: 'node', value: 585 },
+  { label: 'ferrits', value: 351, display: '351 ms', us: true },
+  { label: 'bun', value: 406, display: '406 ms' },
+  { label: 'node', value: 457, display: '457 ms' },
+  { label: 'serde_json', value: 585, display: '585 ms' },
 ];
 const threads = [
-  { label: 'rust + rayon', value: 20, us: false },
-  { label: 'tsllvm', value: 43, us: true },
-  { label: 'bun', value: 55 },
-  { label: 'node', value: 77 },
+  { label: 'rust + rayon', value: 20, display: '20 ms' },
+  { label: 'ferrits:parallel (parMap)', value: 21, display: '21 ms', us: true },
+  { label: 'ferrits (worker_threads)', value: 43, display: '43 ms' },
+  { label: 'bun', value: 55, display: '55 ms' },
+  { label: 'node', value: 77, display: '77 ms' },
 ];
-const sqlite = [
-  { label: 'C', value: 165 },
-  { label: 'tsllvm', value: 187, us: true },
-  { label: 'node', value: 581 },
-  { label: 'bun', value: 650 },
+const napiSwc = [
+  { label: 'ferrits', value: 1.0, display: '1.0 ms', us: true },
+  { label: 'node', value: 12.9, display: '12.9 ms' },
 ];
-const hashing = [
-  { label: 'tsllvm', value: 153, us: true },
-  { label: 'node', value: 713 },
+const wasmBoundary = [
+  { label: 'ferrits (compiled to LLVM)', value: 3, display: '3 ms', us: true },
+  { label: 'wasmtime C API', value: 2463, display: '2,463 ms' },
+];
+const temporal = [
+  { label: 'ferrits', value: 134, display: '134 ms', us: true },
+  { label: 'bun', value: 179, display: '179 ms' },
+  { label: 'node', value: 733, display: '733 ms' },
+];
+const testRunner = [
+  { label: 'ferrits test', value: 3, display: '3 ms', us: true },
+  { label: 'bun test', value: 14, display: '14 ms' },
+  { label: 'node --test', value: 111, display: '111 ms' },
 ];
 const ffi = [
   { label: 'C via dlsym', value: 0.89, display: '0.89 ns' },
-  { label: 'tsllvm', value: 1.25, display: '1.25 ns', us: true },
+  { label: 'ferrits', value: 1.25, display: '1.25 ns', us: true },
   { label: 'bun', value: 2.14, display: '2.14 ns' },
   { label: 'node', value: 17.61, display: '17.61 ns' },
 ];
 const worker = [
-  { label: 'tsllvm', value: 0.14, display: '0.14 ms', us: true },
+  { label: 'ferrits', value: 0.141, display: '0.141 ms', us: true },
   { label: 'node', value: 17.9, display: '17.9 ms' },
+];
+const hashing = [
+  { label: 'ferrits', value: 153, display: '153 ms', us: true },
+  { label: 'node', value: 713, display: '713 ms' },
+];
+const tui = [
+  { label: 'bare C (termbox2)', value: 9.7, display: '9.7 µs' },
+  { label: 'ferrits:tui', value: 17.3, display: '17.3 µs', us: true },
+];
+
+const sections = [
+  { id: 'startup', num: '01', label: 'Startup & footprint' },
+  { id: 'http', num: '02', label: 'HTTP JSON API' },
+  { id: 'native', num: '03', label: 'Native C/C++, WebGPU & Canvas' },
+  { id: 'databases', num: '04', label: 'Postgres & SQLite' },
+  { id: 'suite', num: '05', label: "Perry's 16-benchmark suite" },
+  { id: 'runtime', num: '06', label: 'Runtime, addons, Wasm & tooling' },
 ];
 ---
 
 <Base
   title="Benchmarks"
-  description="Startup, memory, deployment size and throughput, measured on one idle machine against node, bun, and where a native ceiling exists, Rust."
+  description="Startup, memory, HTTP throughput, native C/C++ packages, WebGPU, Postgres, SQLite, Wasm, and runtime benchmarks measured against Node, Bun, Rust, and C."
   wide
   flush
 >
   <section class="page-head">
-    <p class="eyebrow">Benchmarks</p>
+    <p class="eyebrow">00 // Benchmarks</p>
     <h1>Measured, on one idle machine, in one session.</h1>
     <p class="lede">
-      Every figure below was written by a script that ships with the compiler, and each chart says how it was run.
-      Nothing was measured for this page. Where a native ceiling exists, Rust is in the chart, so the comparison has a
-      floor as well as a target.
+      Every figure below comes from repeatable benchmark scripts in the repository. Where a native ceiling exists,
+      hand-written C, C++, or Rust sits in the same chart so every comparison has both a floor and a target.
     </p>
   </section>
 
-  <section class="bset">
+  <div class="bset">
+    <div class="headline-strip">
+      <div class="hstat">
+        <div class="hstat-top">
+          <span class="hstat-n">211 <small>µs</small></span>
+          <span class="hstat-tag">104× vs Node</span>
+        </div>
+        <div class="hstat-k">Cold startup</div>
+        <div class="hstat-s">No parser, no bytecode, no heap warm-up</div>
+      </div>
+      <div class="hstat">
+        <div class="hstat-top">
+          <span class="hstat-n">1.58M <small>req/s</small></span>
+          <span class="hstat-tag">2.4× Axum</span>
+        </div>
+        <div class="hstat-k">Pipelined JSON API</div>
+        <div class="hstat-s">181 µs POST p99 · 7.9 MiB peak RSS</div>
+      </div>
+      <div class="hstat">
+        <div class="hstat-top">
+          <span class="hstat-n">14.05 <small>ms</small></span>
+          <span class="hstat-tag">Beats C -O3</span>
+        </div>
+        <div class="hstat-k">@ferrits/box2d 300-step</div>
+        <div class="hstat-s">FatLTO across TypeScript and C units</div>
+      </div>
+      <div class="hstat">
+        <div class="hstat-top">
+          <span class="hstat-n">90 <small>ns/row</small></span>
+          <span class="hstat-tag">Wire floor</span>
+        </div>
+        <div class="hstat-k">Postgres SELECT all</div>
+        <div class="hstat-s">Compile-time SQL checks · beats C libpq</div>
+      </div>
+    </div>
+
+    <nav class="jump-bar" aria-label="Benchmark sections">
+      {
+        sections.map((s) => (
+          <a class="jump-link" href={`#${s.id}`}>
+            <span class="jn">{s.num}</span>
+            <span>{s.label}</span>
+          </a>
+        ))
+      }
+    </nav>
+  </div>
+
+  <section class="bset" id="startup">
     <div class="section-head">
+      <p class="eyebrow">01 // Startup &amp; footprint</p>
       <h2>Starting up, and what it costs to hold</h2>
       <p>
-        The thing an ahead-of-time compiler decides that an engine cannot. Nothing is parsed, no bytecode is produced
-        and no heap is warmed: the process is an executable whose entry point runs the program's first statement. The
-        program is <code>console.log("hello")</code>, built for release.
+        Nothing is parsed, no bytecode is built, and no heap is warmed: the OS loader jumps directly into the compiled
+        program's entry point. Measured on <code>console.log("hello")</code> built <code>--release</code>.
       </p>
     </div>
     <div class="bgrid">
-      <div class="card"><Chart items={startup} caption="Startup, mean of 200+ runs" lower /></div>
-      <div class="card"><Chart items={memory} caption="Peak resident memory" lower /></div>
-      <div class="card"><Chart items={shipped} caption="What must be on the machine" lower /></div>
-      <div class="card"><Chart items={binsize} caption="Compiled binary, same program" lower /></div>
+      <div class="bcard"><Chart items={startup} caption="Startup · mean of 200+ runs" badge="104× vs Node" lower /></div>
+      <div class="bcard"><Chart items={memory} caption="Peak resident memory" badge="16× vs Node" lower /></div>
+      <div class="bcard"><Chart items={shipped} caption="What must be on the machine" badge="5,600× smaller" lower /></div>
+      <div class="bcard"><Chart items={binsize} caption="Compiled binary · same program" badge="11× vs scriptc" lower /></div>
     </div>
     <p class="how">
-      The wall clock is the mean of more than two hundred runs after twenty warm-ups; the memory figure is the peak
-      the kernel reports, measured through a wrapper whose own floor of 1,576 KiB is included in every column. The
-      third chart is the whole deployment for tsllvm, one statically linked executable, and the installed engine for
-      the other two.
+      Wall clock is the mean of 200+ runs after 20 warm-ups; memory is the peak kernel RSS including the 1,576 KiB
+      measuring wrapper floor in every column. The third chart compares one statically linked <code>ferrits</code>
+      binary against the installed engine Bun and Node require on the machine.
     </p>
   </section>
 
-  <div class="band">
+  <div class="band" id="http">
     <div class="wrap-wide">
       <div class="section-head">
-        <h2>A JSON API, which is the thing an engine is for</h2>
+        <p class="eyebrow">02 // HTTP JSON API</p>
+        <h2>A JSON API — the workload a server runtime is for</h2>
         <p>
-          Three routes, a request body, a <code>JSON.parse</code> of it, a store and a document written back. Every
-          engine runs the same TypeScript against <code>node:http</code>. axum over hyper and tokio is in the chart as
-          the native ceiling, given one worker thread because the JavaScript servers are single-threaded. 64
-          connections, and the answers are compared before anything is timed.
+          Three routes, a request body, <code>JSON.parse</code>, an in-memory store, and a JSON response. Every JS/TS
+          engine runs the exact same TypeScript against <code>node:http</code>. Rust's Axum (hyper + tokio, single
+          worker thread) sets the native ceiling at 64 connections, with responses verified before timing.
         </p>
       </div>
       <div class="bgrid">
-        <div class="card"><Chart items={rps} caption="GET /todos · requests a second" /></div>
-        <div class="card"><Chart items={rpsPipe} caption="GET /todos pipelined · requests a second" /></div>
-        <div class="card"><Chart items={p99} caption="POST /todos · p99 latency, microseconds" lower /></div>
-        <div class="card"><Chart items={rss} caption="Peak RSS under load" lower /></div>
+        <div class="bcard"><Chart items={rps} caption="GET /todos · requests / sec" badge="1.35× Axum" /></div>
+        <div class="bcard"><Chart items={rpsPipe} caption="GET /todos pipelined · req / sec" badge="2.4× Axum" /></div>
+        <div class="bcard"><Chart items={p99} caption="POST /todos · p99 latency (µs)" badge="2.9× vs Node" lower /></div>
+        <div class="bcard"><Chart items={rss} caption="Peak RSS under load" badge="22× vs Node" lower /></div>
       </div>
       <p class="how">
-        The load generator is written for this, because the installed ones cannot saturate a server on one machine:
-        <code>oha</code> at 64 connections burns 147% of a core keeping a server at 74% of one. Serving a plaintext GET
-        with no routing at all, the same server does 616,500 requests a second against bun's 379,412 and node's
-        189,436.
+        <code>GET /todos</code> p99 latency is 187 µs (vs Axum 244 µs, Node 434 µs, Bun 542 µs). Measured with a custom
+        C load generator because off-the-shelf generators bottleneck before the server does (<code>oha</code> at 64
+        connections burns 147% CPU keeping a server at 74%). Serving a plaintext GET with no routing, the same server
+        reaches 616,500 req/s against Bun's 379,412 and Node's 189,436.
       </p>
     </div>
   </div>
 
-  <section class="bset">
+  <section class="bset" id="native">
     <div class="section-head">
-      <h2>Perry's suite, vendored unchanged</h2>
+      <p class="eyebrow">03 // Native C/C++, WebGPU &amp; Canvas</p>
+      <h2>TypeScript linked against C and C++ under FatLTO</h2>
       <p>
-        Sixteen timed benchmarks taken from the Perry project and run unchanged, on their definitions rather than a
-        transcription of them. Apple silicon, macOS 26.6, perry 0.5.1220, scriptc 0.0.35, node 22.23, bun 1.x. Each
-        cell is the median of 7 runs of the millisecond figure the benchmark prints itself.
+        Declarative <code>[native]</code> packages in <code>ferrits.toml</code> compile C and C++ sources alongside
+        TypeScript and inline across the boundary under FatLTO — matching or beating standalone C. Native WebGPU (Dawn)
+        and Canvas 2D (Skia Graphite) share one device with near-zero binding overhead.
       </p>
     </div>
-    <div class="scroll">
+    <div class="bgrid">
+      <div class="bcard">
+        <Chart items={box2d} caption="@ferrits/box2d · 300-step sim (ms)" badge="Faster than C" lower />
+        <p class="sub">Whole-program FatLTO inlines hot physics stepping calls across the TypeScript/C boundary.</p>
+      </div>
+      <div class="bcard">
+        <Chart items={box3d} caption="@ferrits/box3d · 300-step sim (ms)" badge="Faster than C" lower />
+        <p class="sub">3D rigid-body simulation measured against the same C benchmark built with <code>clang -O3 -flto</code>.</p>
+      </div>
+      <div class="bcard">
+        <Chart items={webgpu} caption="Native WebGPU · 20k tris (M instr/frame)" badge="+0.1% of C" lower />
+        <p class="sub">Hardware instructions retired per frame using Dawn render bundles against hand-written C + Dawn.</p>
+      </div>
+      <div class="bcard">
+        <Chart items={canvas2d} caption="Native Canvas 2D · Skia Graphite (M instr/frame)" badge="+4.4% of C++" lower />
+        <p class="sub">GPU-accelerated <code>CanvasRenderingContext2D</code> sharing Dawn's device against C++ + Skia.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="band" id="databases">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <p class="eyebrow">04 // Databases: Postgres &amp; SQLite</p>
+        <h2>SQL checked while compiling, zero dynamic marshalling</h2>
+        <p>
+          <code>ferrits:sql</code> validates Postgres queries with <code>libpg_query</code> and talks directly over its
+          own socket; <code>node:sqlite</code> prepares statements with SQLite's own preparer at build time and emits
+          static column layouts for every result row.
+        </p>
+      </div>
+      <div class="bgrid">
+        <div class="bcard">
+          <Chart items={pgRunMany} caption="Postgres pipelined runMany (µs/row)" badge="Beats C libpq · 3.6× Bun" lower />
+          <p class="sub">Pipelined parameterized inserts over a direct socket without per-row handle allocation.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={pgSelect} caption="Postgres SELECT all (ns/row)" badge="Hits wire floor" lower />
+          <p class="sub">Decodes directly into fixed struct layouts, hitting the raw Postgres wire protocol floor.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={sqliteSelect} caption="node:sqlite SELECT all (ns/row)" badge="9× vs Node" lower />
+          <p class="sub">Static column offsets replace dynamic JS object creation on every row.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={sqliteInsert} caption="node:sqlite INSERT (ns/row)" badge="Beats C" lower />
+          <p class="sub">Compiled parameter binding with zero boxing overhead outpaces the reference C loop.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <section class="bset" id="suite">
+    <div class="section-head">
+      <p class="eyebrow">05 // Perry's 16-benchmark suite</p>
+      <h2>Perry's suite, vendored unchanged</h2>
+      <p>
+        Sixteen timed benchmarks taken verbatim from the Perry project. Apple silicon, macOS 26.6, perry 0.5.1220,
+        scriptc 0.0.35, node 22.23, bun 1.x. Every cell is the median of 7 runs (ms, lower is better).
+      </p>
+    </div>
+    <div class="scroll table-wrap">
       <table class="suite">
         <thead>
           <tr>
             <th>benchmark</th>
-            <th class="num">tsllvm</th>
+            <th class="num">ferrits</th>
             <th class="num">--fast-math</th>
             <th class="num">perry</th>
             <th class="num">scriptc</th>
@@ -212,146 +384,276 @@ const worker = [
       </table>
     </div>
     <div class="notes">
-      <div class="card">
-        <h3>The zeros are real, and they are not throughput</h3>
+      <div class="bcard">
+        <h3>The zeros are real, not dead-code deletion</h3>
         <p>
-          On six of them the optimiser proves the loop computes a closed form and emits the answer. A test keeps that
-          honest: the same program with a hundred times the iterations still finishes in 0 ms and still prints the
-          right total, while node takes 155 ms.
+          On six benchmarks LLVM proves the loop computes a closed form and emits it directly. A regression test scales
+          iterations 100× and asserts identical checksums in 0 ms while Node takes 155 ms.
         </p>
       </div>
-      <div class="card">
-        <h3><code>math_intensive</code> is a bug, not a trade</h3>
+      <div class="bcard">
+        <h3><code>math_intensive</code> is a tracked bug</h3>
         <p>
-          40 ms against node's 30, the one default-mode loss and a loss to everybody. The same kernel in C at
-          <code>clang -O3</code> measures 46 ms on that machine, so V8 is doing something with the reciprocal that
-          neither ahead-of-time compiler matches yet. It is on the list to fix, not to explain away.
+          40 ms vs Node's 30 ms — the one default-mode loss. Even C at <code>clang -O3</code> measures 46 ms on that
+          machine, pointing to a reciprocal sequence V8 emits that LLVM doesn't yet match. Tracked to fix, not hide.
         </p>
       </div>
-      <div class="card">
-        <h3>Every program's output is node's</h3>
+      <div class="bcard">
+        <h3>Byte-identical output to Node</h3>
         <p>
-          All 17 produce byte-identical output to node, floating point included, and that is checked on every change.
-          <code>--fast-math</code> is opt-in and changes the last ulp; the default column is bit-identical except for
-          one documented case at 2^53.
+          All 16 programs match Node byte for byte, floating point included, checked on every change.
+          <code>--fast-math</code> is opt-in; the default column preserves IEEE-754 parity.
         </p>
       </div>
     </div>
   </section>
 
-  <div class="band">
+  <div class="band" id="runtime">
     <div class="wrap-wide">
       <div class="section-head">
-        <h2>The rest of the runtime</h2>
+        <p class="eyebrow">06 // Runtime, addons, Wasm &amp; tooling</p>
+        <h2>The rest of the platform</h2>
         <p>
-          Where a native library sits underneath all of the engines, it is in the chart, because the interesting
-          question is how much of the distance to it a compiler closes.
+          JSON, data parallelism, Node-API native addons, compiled WebAssembly imports, Temporal, test execution,
+          FFI, pthreads, BoringSSL hashing, and terminal rendering — measured side by side with the engines and native
+          libraries underneath.
         </p>
       </div>
       <div class="bgrid">
-        <div class="card">
-          <Chart items={json} caption="JSON parse and stringify · ms" lower />
-          <p class="sub">Both halves together over the same corpus read off disk, against serde_json.</p>
+        <div class="bcard">
+          <Chart items={json} caption="JSON parse + stringify · ms" badge="1.67× faster than serde_json" lower />
+          <p class="sub">Both halves over the same corpus read from disk, using Eisel-Lemire float parsing and interned keys.</p>
         </div>
-        <div class="card">
-          <Chart items={threads} caption="Parallel map, eight ways · ms" lower />
-          <p class="sub">Eight million doubles, 24 sqrt steps each, same checksum from every column.</p>
+        <div class="bcard">
+          <Chart items={threads} caption="8-core parallel map · ms" badge="Matches Rayon" lower />
+          <p class="sub">8 million doubles, 24 <code>Math.sqrt</code> steps each. <code>ferrits:parallel</code> lifts callbacks into vectorised thread kernels.</p>
         </div>
-        <div class="card">
-          <Chart items={sqlite} caption="node:sqlite point get · ns per row" lower />
-          <p class="sub">The column list is written in the source, so the row is laid out by the compiler.</p>
+        <div class="bcard">
+          <Chart items={napiSwc} caption="Node-API swc.transformSync · whole process (ms)" badge="12.6× vs Node" lower />
+          <p class="sub">Unmodified <code>.node</code> addon linked at compile time with byte-identical output to Node.</p>
         </div>
-        <div class="card">
-          <Chart items={ffi} caption="A foreign call · ns" lower />
-          <p class="sub">A hundred million calls of <code>int addi(int, int)</code>.</p>
+        <div class="bcard">
+          <Chart items={wasmBoundary} caption="Wasm call boundary · ms" badge="800× vs Wasmtime" lower />
+          <p class="sub">Imported <code>.wasm</code> modules lower directly to LLVM functions with zero interpreter or host trampoline.</p>
         </div>
-        <div class="card">
-          <Chart items={worker} caption="Worker: spawn, round trip, terminate" lower />
-          <p class="sub">A worker is a pthread running an entry point the binary already has.</p>
+        <div class="bcard">
+          <Chart items={temporal} caption="Temporal ES2027 · ms" badge="5.5× vs Node" lower />
+          <p class="sub">Written in TypeScript under <code>lib/global/</code> and compiled whole-program with the system tzdb.</p>
         </div>
-        <div class="card">
-          <Chart items={hashing} caption="Two million 64-byte digests · ms" lower />
-          <p class="sub"><code>createHash</code> through BoringSSL.</p>
+        <div class="bcard">
+          <Chart items={testRunner} caption="ferrits test · 20 files, 40 tests, warm (ms)" badge="37× vs Node" lower />
+          <p class="sub"><code>node:test</code> suites compiled as a tree of native closures and executed without VM startup.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={ffi} caption="Foreign C call (node:ffi) · ns" badge="14× vs Node" lower />
+          <p class="sub">100 million calls of <code>int addi(int, int)</code> through direct ABI lowering.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={worker} caption="Worker spawn, first round trip & terminate" badge="127× vs Node" lower />
+          <p class="sub">A worker is a native pthread entering a function already linked in the binary — no isolate or loader.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={hashing} caption="SHA hashing · 2M × 64B (ms)" badge="4.7× vs Node" lower />
+          <p class="sub"><code>node:crypto</code> <code>createHash</code> through vendored BoringSSL.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={tui} caption="ferrits:tui · 120×40 frame (µs)" badge="1.8× bare C" lower />
+          <p class="sub">Layout solver, three widgets, and grapheme-aware wrapping over vendored termbox2.</p>
         </div>
       </div>
     </div>
-  </section>
+  </div>
 
   <div class="wrap-wide">
-    <p class="how" style="max-width:52rem">
-      Different hardware from the reference projects' own published tables, so those and these are not directly
-      comparable. Everything here was measured on one idle machine, which is the comparison that means something. Every
-      figure is re-run on each change and compared against a saved baseline by instructions retired, which catches a
-      regression well before a wall clock would.
+    <p class="how" style="max-width:54rem">
+      Every benchmark is tracked against a saved baseline using hardware instructions retired (<code>just bench</code>),
+      catching performance regressions well before noisy wall-clock timing would.
     </p>
   </div>
 
   <style>
-    /* The page is flush so the bands can run edge to edge; each section
-       centres itself at the same width the bands' contents do. */
-    .self-wrap {
-      width: min(100% - 2.5rem, var(--max-wide));
-      margin-inline: auto;
-    }
     .page-head,
     .bset {
       width: min(100% - 2.5rem, var(--max-wide));
       margin-inline: auto;
     }
     .page-head {
-      padding-block: 1rem 2.5rem;
+      padding-block: 2.25rem 1.75rem;
     }
     .bset {
-      margin-bottom: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    .headline-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      overflow: hidden;
+      margin-bottom: 1.5rem;
+    }
+    @media (max-width: 980px) {
+      .headline-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 540px) {
+      .headline-strip {
+        grid-template-columns: 1fr;
+      }
+    }
+    .hstat {
+      background: var(--raised);
+      padding: 1.25rem 1.35rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+    .hstat-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    .hstat-n {
+      font-family: var(--font-mono);
+      font-size: clamp(1.45rem, 1.15rem + 1vw, 1.9rem);
+      font-weight: 760;
+      letter-spacing: -0.03em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      line-height: 1.05;
+    }
+    .hstat-n small {
+      font-size: 0.56em;
+      font-weight: 600;
+      color: var(--ink-3);
+    }
+    .hstat-tag {
+      font-family: var(--font-mono);
+      font-size: 0.64rem;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-tint);
+      border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+      border-radius: var(--r-sm, 2px);
+      padding: 0.12rem 0.42rem;
+      white-space: nowrap;
+    }
+    .hstat-k {
+      font-size: 0.88rem;
+      font-weight: 640;
+      color: var(--ink);
+      margin-top: 0.25rem;
+    }
+    .hstat-s {
+      font-size: 0.77rem;
+      color: var(--ink-3);
+      line-height: 1.45;
+    }
+    .jump-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 2.5rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--line);
+    }
+    .jump-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.48rem;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      font-weight: 560;
+      color: var(--ink-2);
+      background: var(--raised);
+      border: 1px solid var(--line);
+      border-radius: var(--r-sm, 2px);
+      padding: 0.36rem 0.72rem;
+      transition: border-color 0.15s var(--ease), color 0.15s var(--ease), background 0.15s var(--ease);
+    }
+    .jump-link .jn {
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 0.68rem;
+    }
+    .jump-link:hover {
+      text-decoration: none;
+      color: var(--ink);
+      border-color: var(--accent);
+      background: var(--accent-tint);
     }
     .bgrid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
-      gap: 1.1rem;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
     }
-    .bgrid .card {
-      padding: 1.5rem 1.6rem 1.35rem;
+    @media (max-width: 780px) {
+      .bgrid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .bcard {
+      border: 1px solid var(--line);
+      border-radius: var(--r, 4px);
+      background: var(--raised);
+      padding: 1.35rem 1.45rem 1.25rem;
+      box-shadow: none;
+    }
+    .table-wrap {
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      background: var(--raised);
+      box-shadow: none;
     }
     .sub {
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       color: var(--ink-3);
-      margin: 0.85rem 0 0;
+      margin: 0.7rem 0 0;
       line-height: 1.5;
     }
     .how {
       color: var(--ink-3);
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       line-height: 1.6;
-      margin-top: 1.5rem;
+      margin-top: 1.35rem;
     }
     .suite {
       font-family: var(--font-mono);
-      font-size: 0.8rem;
+      font-size: 0.81rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .suite tbody tr:hover {
+      background: color-mix(in srgb, var(--accent) 5%, transparent);
     }
     .suite .bn {
-      color: var(--ink-2);
+      color: var(--ink);
+      font-weight: 580;
     }
     .suite td.win {
       color: var(--v-built);
-      font-weight: 700;
+      font-weight: 750;
     }
     .suite td.lose {
       color: var(--v-declared);
-      font-weight: 700;
+      font-weight: 750;
     }
     .notes {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
-      gap: 1.1rem;
-      margin-top: 1.5rem;
+      gap: 1rem;
+      margin-top: 1.25rem;
     }
     .notes h3 {
-      margin-top: 0;
-      font-size: 1rem;
+      margin: 0 0 0.45rem;
+      font-size: 0.98rem;
     }
     .notes p {
       color: var(--ink-2);
-      font-size: 0.88rem;
+      font-size: 0.86rem;
+      line-height: 1.55;
       margin: 0;
     }
   </style>

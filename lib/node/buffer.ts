@@ -1,4 +1,4 @@
-// `node:buffer` overlay over `tsllvm:internal/buffer`.
+// `node:buffer` overlay over `ferrits:internal/buffer`.
 // Adds `transcode` while keeping all byte kernels on `runtime/buffer.c`.
 
 export function transcode(

@@ -1,5 +1,5 @@
 {
-  "name": "tsllvm-effect-validation",
+  "name": "ferrits-effect-validation",
   "private": true,
   "type": "module",
   "dependencies": {

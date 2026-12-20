@@ -15,7 +15,7 @@ half of this area and have their own document, [threads.md](threads.md).
 
 ## A body split at its suspension points
 
-`crates/tsllvm/src/coro.rs`'s `split` turns `Term::Await` and `Term::Yield`
+`crates/ferrits/src/coro.rs`'s `split` turns `Term::Await` and `Term::Yield`
 into a park, a resume target and a dispatch switch. It decides the spill set
 from liveness and gives each spilled local a `FrameSlot`; frames are ordinary
 counted objects, so `rc::Slots` says what every slot holds and a store into one

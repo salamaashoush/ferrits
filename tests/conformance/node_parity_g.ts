@@ -65,12 +65,12 @@ console.log(
   fs.constants.UV_FS_SYMLINK_DIR,
 );
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tsllvm-wave-g-"));
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ferrits-wave-g-"));
 const tmpFile = path.join(tmpRoot, "a.txt");
 fs.writeFileSync(tmpFile, "hello world!");
 const fd = fs.openSync(tmpFile, "r+");
 
-const dispDir = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "tsllvm-wave-g-disp-"));
+const dispDir = fs.mkdtempDisposableSync(path.join(os.tmpdir(), "ferrits-wave-g-disp-"));
 const dispPath = dispDir.path;
 console.log("mkdtempDisposableSync exists before:", fs.existsSync(dispPath));
 dispDir.remove();

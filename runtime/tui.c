@@ -1,7 +1,7 @@
-// `tsllvm:tui`: the terminal, over termbox2.
+// `ferrits:tui`: the terminal, over termbox2.
 //
 // Fifteen helpers and nothing above them. What a program draws with is the
-// widget layer in `lib/@tsllvm/tui/`, which is TypeScript this compiler compiles: a
+// widget layer in `lib/@ferrits/tui/`, which is TypeScript this compiler compiles: a
 // layout solver and a `Block` written here would be C nobody can inline into
 // the program calling it, where the same code compiled with the program is
 // monomorphic classes over reference counting with no collector to pause a
@@ -25,27 +25,27 @@
 #include <string.h>
 #include <unistd.h>
 
-// The numbers `crates/tsllvm/src/api/tui.rs` hands a program as `STYLE_*`, `COLOR_BLACK` and
+// The numbers `crates/ferrits/src/api/tui.rs` hands a program as `STYLE_*`, `COLOR_BLACK` and
 // `MOD_*`. They are constants there because a call and a relocation per read is
 // not what a bit is worth, and that leaves two copies of each; these are what
 // stops the copies drifting. A termbox upgrade that moves a bit fails the build
 // here rather than the rendering on someone's screen.
-static_assert(TB_BOLD == 0x01000000, "STYLE_BOLD in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_UNDERLINE == 0x02000000, "STYLE_UNDERLINE in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_REVERSE == 0x04000000, "STYLE_REVERSE in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_ITALIC == 0x08000000, "STYLE_ITALIC in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_BLINK == 0x10000000, "STYLE_BLINK in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_BRIGHT == 0x40000000, "STYLE_BRIGHT in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_DIM == 0x80000000, "STYLE_DIM in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_STRIKEOUT == 0x100000000, "STYLE_STRIKEOUT in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_UNDERLINE_2 == 0x200000000, "STYLE_UNDERLINE_2 in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_OVERLINE == 0x400000000, "STYLE_OVERLINE in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_INVISIBLE == 0x800000000, "STYLE_INVISIBLE in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_HI_BLACK == 0x20000000, "COLOR_BLACK in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_MOD_ALT == 1, "MOD_ALT in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_MOD_CTRL == 2, "MOD_CTRL in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_MOD_SHIFT == 4, "MOD_SHIFT in crates/tsllvm/src/api/tui.rs");
-static_assert(TB_MOD_MOTION == 8, "MOD_MOTION in crates/tsllvm/src/api/tui.rs");
+static_assert(TB_BOLD == 0x01000000, "STYLE_BOLD in crates/ferrits/src/api/tui.rs");
+static_assert(TB_UNDERLINE == 0x02000000, "STYLE_UNDERLINE in crates/ferrits/src/api/tui.rs");
+static_assert(TB_REVERSE == 0x04000000, "STYLE_REVERSE in crates/ferrits/src/api/tui.rs");
+static_assert(TB_ITALIC == 0x08000000, "STYLE_ITALIC in crates/ferrits/src/api/tui.rs");
+static_assert(TB_BLINK == 0x10000000, "STYLE_BLINK in crates/ferrits/src/api/tui.rs");
+static_assert(TB_BRIGHT == 0x40000000, "STYLE_BRIGHT in crates/ferrits/src/api/tui.rs");
+static_assert(TB_DIM == 0x80000000, "STYLE_DIM in crates/ferrits/src/api/tui.rs");
+static_assert(TB_STRIKEOUT == 0x100000000, "STYLE_STRIKEOUT in crates/ferrits/src/api/tui.rs");
+static_assert(TB_UNDERLINE_2 == 0x200000000, "STYLE_UNDERLINE_2 in crates/ferrits/src/api/tui.rs");
+static_assert(TB_OVERLINE == 0x400000000, "STYLE_OVERLINE in crates/ferrits/src/api/tui.rs");
+static_assert(TB_INVISIBLE == 0x800000000, "STYLE_INVISIBLE in crates/ferrits/src/api/tui.rs");
+static_assert(TB_HI_BLACK == 0x20000000, "COLOR_BLACK in crates/ferrits/src/api/tui.rs");
+static_assert(TB_MOD_ALT == 1, "MOD_ALT in crates/ferrits/src/api/tui.rs");
+static_assert(TB_MOD_CTRL == 2, "MOD_CTRL in crates/ferrits/src/api/tui.rs");
+static_assert(TB_MOD_SHIFT == 4, "MOD_SHIFT in crates/ferrits/src/api/tui.rs");
+static_assert(TB_MOD_MOTION == 8, "MOD_MOTION in crates/ferrits/src/api/tui.rs");
 
 // Whether `tb_init` has run, which is what the exit hook asks. termbox answers
 // the same question with `TB_ERR_NOT_INIT`, and reading it out of a failure is
@@ -346,7 +346,7 @@ void ts_tui_set_cursor_style(TsString *style) {
 // ------------------------------------------------------------------ events
 //
 // The fields are in **alphabetical order**, which is the layout the compiler
-// gives the shape and is not the order `crates/tsllvm/src/api/record.rs` writes them in;
+// gives the shape and is not the order `crates/ferrits/src/api/record.rs` writes them in;
 // `abi-check` compares the two.
 typedef struct {
   TsString *button;

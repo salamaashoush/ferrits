@@ -3,7 +3,7 @@
 // Generated once from raylib's own enumerations and then kept: `KEY_LEFT_SHIFT`
 // is `Key.LeftShift`, which is what the rest of this layer reads like and what
 // autocomplete makes findable. raylib's spellings are still there under
-// `tsllvm:raylib/raylib` as `KeyboardKey.KEY_LEFT_SHIFT`, for an example being
+// `ferrits:raylib/raylib` as `KeyboardKey.KEY_LEFT_SHIFT`, for an example being
 // ported a line at a time.
 
 

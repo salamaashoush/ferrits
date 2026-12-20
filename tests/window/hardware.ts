@@ -5,7 +5,7 @@ import {
   validateMIDISend,
   parseHIDReportDescriptor,
   BluetoothUUID,
-} from "tsllvm:hardware";
+} from "ferrits:hardware";
 
 async function main(): Promise<void> {
   // 1. WebSerial: real POSIX PTY loopback over ReadableStream / WritableStream + signals
@@ -20,7 +20,7 @@ async function main(): Promise<void> {
 
   const writer = master.writable!.getWriter();
   const reader = slave.readable!.getReader();
-  const payload = new TextEncoder().encode("hello-webserial-tsllvm!");
+  const payload = new TextEncoder().encode("hello-webserial-ferrits!");
   await writer.write(payload);
   writer.releaseLock();
 
@@ -31,7 +31,7 @@ async function main(): Promise<void> {
     for (let i = 0; i < res.value.byteLength; i++) received.push(res.value[i]!);
   }
   reader.releaseLock();
-  strictEqual(new TextDecoder().decode(new Uint8Array(received)), "hello-webserial-tsllvm!");
+  strictEqual(new TextDecoder().decode(new Uint8Array(received)), "hello-webserial-ferrits!");
 
   await slave.setSignals({ dataTerminalReady: true, requestToSend: true });
   const sigs = await slave.getSignals();

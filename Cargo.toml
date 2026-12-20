@@ -1,15 +1,15 @@
 # The workspace: compiler stages and support crates under `crates/`.
 #
-# - `tsllvm-support`: target descriptions, cache primitives, `tsllvm.toml`
+# - `ferrits-support`: target descriptions, cache primitives, `ferrits.toml`
 #   config, build options, ICU slicing, IR sharding, and static regexes (zero
 #   LLVM or frontend dependencies).
-# - `tsllvm-runtime`: packed runtime sources (`runtime.pack`), modular archive
+# - `ferrits-runtime`: packed runtime sources (`runtime.pack`), modular archive
 #   compilation, `rustc`-style sysroot discovery/building, toolchain probing,
 #   CPU feature resolution, and browser execution.
-# - `tsllvm-core`: module loader, layout inference, API/runtime surface tables,
+# - `ferrits-core`: module loader, layout inference, API/runtime surface tables,
 #   MIR construction, Perceus ownership/RC passes, MIR optimisations, and
 #   WebAssembly IR lowering (zero LLVM dependency).
-# - `tsllvm` (the only default member, so `cargo build --release` builds it and
+# - `ferrits` (the only default member, so `cargo build --release` builds it and
 #   nothing else): LLVM IR / direct `LLVMBuilderRef` emission, driver pipeline,
 #   test runner, ABI verification, and CLI binary, re-exporting lower stages.
 # - `checker`: TypeScript's type checker ported over oxc's syntax.
@@ -22,21 +22,21 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/tsllvm-support",
-    "crates/tsllvm-runtime",
-    "crates/tsllvm-core",
-    "crates/tsllvm",
+    "crates/ferrits-support",
+    "crates/ferrits-runtime",
+    "crates/ferrits-core",
+    "crates/ferrits",
     "crates/checker",
     "crates/sqlcheck",
     "crates/pgcheck",
     "crates/llvm-backend",
     "crates/gate",
 ]
-default-members = ["crates/tsllvm"]
-exclude = ["crates/tsllvm/vendor/oxc-resolver"]
+default-members = ["crates/ferrits"]
+exclude = ["crates/ferrits/vendor/oxc-resolver"]
 
 [patch.crates-io]
-oxc_resolver = { path = "crates/tsllvm/vendor/oxc-resolver" }
+oxc_resolver = { path = "crates/ferrits/vendor/oxc-resolver" }
 
 [workspace.package]
 version = "0.1.0"
@@ -64,7 +64,7 @@ num-bigint = "=0.4.8"
 num-traits = "=0.2.19"
 serde_json = "=1.0.151"
 rustix = "=1.1.4"
-# `tsllvm.toml` and the benchmark manifest. Six crates, measured by removing
+# `ferrits.toml` and the benchmark manifest. Six crates, measured by removing
 # it: 121 with and 115 without. A TOML subset written by hand would have
 # accepted a file that is not TOML, and a reader that takes what TOML rejects
 # is a divergence.
@@ -83,10 +83,10 @@ sqlcheck = { path = "crates/sqlcheck" }
 pgcheck = { path = "crates/pgcheck" }
 llvm-backend = { path = "crates/llvm-backend" }
 checker = { path = "crates/checker" }
-tsllvm-support = { path = "crates/tsllvm-support" }
-tsllvm-runtime = { path = "crates/tsllvm-runtime" }
-tsllvm-core = { path = "crates/tsllvm-core" }
-tsllvm = { path = "crates/tsllvm" }
+ferrits-support = { path = "crates/ferrits-support" }
+ferrits-runtime = { path = "crates/ferrits-runtime" }
+ferrits-core = { path = "crates/ferrits-core" }
+ferrits = { path = "crates/ferrits" }
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
 # pointer trick in this project lives under `runtime/`, where C can be held to
@@ -169,7 +169,7 @@ strip = "symbols"
 [profile.dev.package.gate]
 opt-level = 3
 
-# Build scripts (notably `tsllvm-runtime/build.rs`, which deflates 36 MB of
+# Build scripts (notably `ferrits-runtime/build.rs`, which deflates 36 MB of
 # runtime and `lib/` sources via pure-Rust `miniz_oxide`) default to
 # `opt-level = 0` in both dev and release profiles. Optimising build scripts
 # slashes `runtime/` rebuild latency without changing any target artifact.

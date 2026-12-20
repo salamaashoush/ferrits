@@ -1,5 +1,5 @@
 // tsc-rejects: TS2554
-// tsllvm-refuses: no signature of this function takes
+// ferrits-refuses: no signature of this function takes
 //
 // A call that fits the widest signature and matches none of the declared ones.
 // The widest is the entry a closure has, so `(string, number | undefined,

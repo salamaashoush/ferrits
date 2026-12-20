@@ -1,7 +1,7 @@
 // The matcher for a pattern that was not known where it was written.
 //
 // `runtime/regexp.h` carries why this exists and why it mirrors
-// `crates/tsllvm/src/regex/mod.rs` rather than being an engine of its own choosing.
+// `crates/ferrits/src/regex/mod.rs` rather than being an engine of its own choosing.
 //
 // The shape is the compiled path's. A pattern is a tree, matched by walking it:
 // a class is one character's test, an alternation tries its branches in order,
@@ -1177,7 +1177,7 @@ int64_t ts_re_lre_find(void *cache, const char *src, int64_t src_len, const char
     char err[128];
     uint8_t *mine = lre_build(src, src_len, lre_flags_of(flags, flags_len, &bad), err, sizeof err);
     if (!mine) {
-      fprintf(stderr, "tsllvm: /%.*s/%.*s: %s\n", (int)src_len, src, (int)flags_len, flags, err);
+      fprintf(stderr, "ferrits: /%.*s/%.*s: %s\n", (int)src_len, src, (int)flags_len, flags, err);
       trap("a pattern the compiler checked would not compile");
     }
     uint8_t *none = NULL;
@@ -1194,7 +1194,7 @@ int64_t ts_re_lre_find(void *cache, const char *src, int64_t src_len, const char
 
 // The literal every match has to begin with, as far as it goes.
 //
-// Mirrors `first_byte` in `crates/tsllvm/src/regex/emit.rs` and extends it: `^`, `$` and `\b`
+// Mirrors `first_byte` in `crates/ferrits/src/regex/emit.rs` and extends it: `^`, `$` and `\b`
 // take no characters, so the literal is behind them, and a run of
 // single-character classes is a literal of that length rather than of one.
 // Alternatives have to agree, and only on what they share.

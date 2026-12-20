@@ -26,7 +26,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -153,28 +153,28 @@ RS
 
 # Every column is pinned to the same width, because a comparison between two
 # runtimes on different numbers of threads is not one. rayon's builder takes
-# eight and so does this; `TSLLVM_PAR_THREADS` is the same knob under this
+# eight and so does this; `FERRITS_PAR_THREADS` is the same knob under this
 # project's own name, and a machine with more cores than that answers faster
 # than the table says.
 W=${W:-8}
-export TSLLVM_PAR_THREADS=$W
+export FERRITS_PAR_THREADS=$W
 export RAYON_NUM_THREADS=$W
 
-printf "%-14s %10s %10s %10s %10s\n" case tsllvm bun node rayon
+printf "%-14s %10s %10s %10s %10s\n" case ferrits bun node rayon
 for pair in "serial:benchmarks/threads/map_serial.ts" \
             "parallel:benchmarks/threads/map.ts" \
-            "tsllvm:parallel:benchmarks/threads/map_par.ts" \
+            "ferrits:parallel:benchmarks/threads/map_par.ts" \
             "fork-join:benchmarks/threads/fork_join.ts" \
             "sort:benchmarks/threads/sort_serial.ts" \
             "par sort:benchmarks/threads/sort_par.ts"; do
   # The last field is the file and everything before it is the name, so that a
-  # case called `tsllvm:parallel` can carry the colon its specifier has.
+  # case called `ferrits:parallel` can carry the colon its specifier has.
   name=${pair%:*}
   f=${pair##*:}
   $T "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-14s %10s\n" "$name" "COMPILE"; continue; }
   b="-"; n="-"; r="-"
   case "$name" in
-    "tsllvm:parallel"|fork-join|"par sort") ;;
+    "ferrits:parallel"|fork-join|"par sort") ;;
     *)
       command -v bun >/dev/null && b=$(runN bun "$f")
       command -v "$NODE" >/dev/null && n=$(runN "$NODE" --no-warnings "$f")
@@ -188,7 +188,7 @@ for pair in "serial:benchmarks/threads/map_serial.ts" \
   fi
   [ "$name" = parallel ] && [ -x "$rayon_dir/target/release/raymap" ] \
     && r=$(runN "$rayon_dir/target/release/raymap")
-  # The `tsllvm:parallel` row has no counterpart in an engine: what it replaces
+  # The `ferrits:parallel` row has no counterpart in an engine: what it replaces
   # there is the worker program the row above already measures.
   # Neither of this project's own two rows has a counterpart in an engine:
   # what they replace there is the worker program the `parallel` row measures.
@@ -207,11 +207,11 @@ for pair in "serial:benchmarks/threads/map_serial.ts" \
   fi
   printf "%-14s %10s %10s %10s %10s\n" "$name" "$(runN "$work/e")" "$b" "$n" "$r"
   # Every column has to agree on the answer, which is what makes the times
-  # comparable at all. The `tsllvm:parallel` row is checked against the worker
+  # comparable at all. The `ferrits:parallel` row is checked against the worker
   # program's checksum instead, node having no `parMap` to run.
   mine=$(sumof "$work/e")
   case "$name" in
-    "tsllvm:parallel") ref=$(sumof "$NODE" --no-warnings benchmarks/threads/map.ts) ;;
+    "ferrits:parallel") ref=$(sumof "$NODE" --no-warnings benchmarks/threads/map.ts) ;;
     # A sort has one answer whatever produced it, so this row is held against
     # node running the serial one beside it.
     "par sort") ref=$(sumof "$NODE" --no-warnings benchmarks/threads/sort_serial.ts) ;;

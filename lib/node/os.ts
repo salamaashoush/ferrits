@@ -1,9 +1,9 @@
 // `node:os` overlay: exposes `os.networkInterfaces()` with Node's exact
 // IPv4 / IPv6 discriminated shapes (no `scopeid` property on IPv4 entries).
 
-import * as binding from "tsllvm:internal/os";
+import * as binding from "ferrits:internal/os";
 
-export * from "tsllvm:internal/os";
+export * from "ferrits:internal/os";
 
 export interface NetworkInterfaceInfoIPv4 {
   address: string;

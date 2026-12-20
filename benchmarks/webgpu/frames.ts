@@ -5,17 +5,17 @@
 // is about is the two numbers under it: how many of the frames drawn reached
 // the surface, and how much processor time one frame costs.
 //
-//     tsllvm run --release benchmarks/webgpu/frames.ts
+//     ferrits run --release benchmarks/webgpu/frames.ts
 //
-// `TSLLVM_WEBGPU_FRAMES` is how many frames to draw, 600 by default, and
-// `TSLLVM_WEBGPU_DRAWS` how many draw calls each frame carries, one by
+// `FERRITS_WEBGPU_FRAMES` is how many frames to draw, 600 by default, and
+// `FERRITS_WEBGPU_DRAWS` how many draw calls each frame carries, one by
 // default: what a complex scene costs is that call repeated.
 
-import { Window } from "tsllvm:window";
-import { gpu, GPUBufferUsage } from "tsllvm:webgpu";
+import { Window } from "ferrits:window";
+import { gpu, GPUBufferUsage } from "ferrits:webgpu";
 
-const total = Number(process.env["TSLLVM_WEBGPU_FRAMES"] ?? "600");
-const draws = Number(process.env["TSLLVM_WEBGPU_DRAWS"] ?? "1");
+const total = Number(process.env["FERRITS_WEBGPU_FRAMES"] ?? "600");
+const draws = Number(process.env["FERRITS_WEBGPU_DRAWS"] ?? "1");
 const adapter = await gpu.requestAdapter();
 if (adapter === null) throw new Error("WebGPU adapter required");
 const device = await adapter.requestDevice();

@@ -24,7 +24,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -33,11 +33,11 @@ inner() { "$@" 2>/dev/null | grep -oE '^[a-z_0-9]+:[0-9]+' | head -1 | cut -d: -
 runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=("$(inner "$@")"); done; med "${r[@]}"; }
 checksum() { "$@" 2>/dev/null | grep -oE '^check:.*' | head -1; }
 
-printf "%-10s %10s %10s %10s   %s\n" case tsllvm bun node checks
+printf "%-10s %10s %10s %10s   %s\n" case ferrits bun node checks
 fail=0
-for src in benchmarks/dns/*.tsllvm.ts; do
+for src in benchmarks/dns/*.ferrits.ts; do
   [ -e "$src" ] || continue
-  case=$(basename "$src" .tsllvm.ts)
+  case=$(basename "$src" .ferrits.ts)
   $T --unchecked-index "$src" -o "$work/$case" >"$work/cerr" 2>&1 \
     || { printf "%-10s %10s\n" "$case" COMPILE; sed -n 1p "$work/cerr"; fail=1; continue; }
 

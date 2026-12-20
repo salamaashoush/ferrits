@@ -3853,7 +3853,7 @@ export class PassThrough<T = any> extends Transform<T, T> {
 
 // The web streams here carry bytes, with a mark counted in chunks and no
 // reason handed to a `cancel` or an `abort`, which is the narrower surface
-// `crates/tsllvm/src/api/stream.rs` builds; a `Buffer` crosses as the
+// `crates/ferrits/src/api/stream.rs` builds; a `Buffer` crosses as the
 // `Uint8Array` it is, copied off the pool, and a string as its UTF-8.
 function webBytes(chunk: unknown): Uint8Array {
   if (chunk instanceof Uint8Array) return new Uint8Array(chunk);

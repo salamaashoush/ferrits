@@ -3,7 +3,7 @@
 // descriptor, read and written a chunk at a time through `fs.read` and
 // `fs.write` or whatever `options.fs` has instead, on the pool.
 
-import * as binding from "tsllvm:internal/fd";
+import * as binding from "ferrits:internal/fd";
 import { Readable, Writable, eos, errorOrDestroy } from "../../stream.ts";
 import type { ReadableOptions, WritableOptions, WriteChunk } from "../../stream.ts";
 import { NodeError, invalidArgType, outOfRange } from "../errors.ts";

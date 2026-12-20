@@ -1,0 +1,50 @@
+{
+  "name": "@ferrits/math",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed scalar, integer and linear algebra for native and JavaScript programs.",
+  "type": "module",
+  "source": "./index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "exports": {
+    ".": {
+      "ferrits": "./index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./integer": {
+      "ferrits": "./integer.ts",
+      "types": "./dist/integer.d.ts",
+      "default": "./dist/integer.js"
+    },
+    "./linear": {
+      "ferrits": "./linear.ts",
+      "types": "./dist/linear.d.ts",
+      "default": "./dist/linear.js"
+    },
+    "./colors": {
+      "ferrits": "./colors.ts",
+      "types": "./dist/colors.d.ts",
+      "default": "./dist/colors.js"
+    },
+    "./batch": {
+      "ferrits": "./batch.ts",
+      "types": "./dist/batch.d.ts",
+      "default": "./dist/batch.js"
+    },
+    "./fixed": {
+      "ferrits": "./fixed.ts",
+      "types": "./dist/fixed.d.ts",
+      "default": "./dist/fixed.js"
+    },
+    "./geometry": {
+      "ferrits": "./geometry.ts",
+      "types": "./dist/geometry.d.ts",
+      "default": "./dist/geometry.js"
+    }
+  }
+}

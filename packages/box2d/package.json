@@ -1,8 +1,8 @@
 {
-  "name": "@tsllvm/box2d",
+  "name": "@ferrits/box2d",
   "version": "3.3.0",
   "private": true,
-  "description": "Box2D v3.3.0 2D rigid-body physics engine packaged as a native tsllvm package.",
+  "description": "Box2D v3.3.0 2D rigid-body physics engine packaged as a native ferrits package.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

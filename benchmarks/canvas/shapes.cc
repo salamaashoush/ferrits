@@ -2,7 +2,7 @@
 // C++: the baseline the TypeScript is measured against.
 //
 // A canvas of 1024 by 768 with no window, so nothing paces a frame but the
-// work in it. Each frame clears, fills `TSLLVM_SHAPES` circles through a path
+// work in it. Each frame clears, fills `FERRITS_SHAPES` circles through a path
 // the way `arc` and `fill` build one, one rectangle for every eight, and
 // forty strings shaped the way `fillText` shapes them, then hands the
 // recording to the device. The same colours, positions and strings as the
@@ -70,8 +70,8 @@ static sk_sp<SkTextBlob> shape(SkShaper *shaper, sk_sp<SkUnicode> unicode,
 }
 
 int main() {
-  const int shapes = number("TSLLVM_SHAPES", 4000);
-  const int frames = number("TSLLVM_FRAMES", 120);
+  const int shapes = number("FERRITS_SHAPES", 4000);
+  const int frames = number("FERRITS_FRAMES", 120);
 
   wgpu::InstanceFeatureName timed = wgpu::InstanceFeatureName::TimedWaitAny;
   wgpu::InstanceDescriptor instanceDescriptor;

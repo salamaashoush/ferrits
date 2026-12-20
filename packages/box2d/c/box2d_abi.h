@@ -1,6 +1,6 @@
-/* box2d_abi.h — Compile-time ABI verification header for `@tsllvm/box2d`.
+/* box2d_abi.h — Compile-time ABI verification header for `@ferrits/box2d`.
  *
- * Included by both `c/shim.c` and `tsllvm`'s `abi-headers` verifier so the C
+ * Included by both `c/shim.c` and `ferrits`'s `abi-headers` verifier so the C
  * definitions and `src/raw.d.ts` declarations are statically checked to match.
  *
  * Handle encoding: Box2D body/shape/joint IDs pack losslessly into a 53-bit
@@ -9,26 +9,26 @@
  *   bits 30..36: world0 (7 bits, B2_MAX_WORLDS = 128)
  *   bits 37..52: generation (16 bits)
  */
-#ifndef TSLLVM_BOX2D_ABI_H
-#define TSLLVM_BOX2D_ABI_H
+#ifndef FERRITS_BOX2D_ABI_H
+#define FERRITS_BOX2D_ABI_H
 
-#include <tsllvm.h>
+#include <ferrits.h>
 
-TSLLVM_EXTERN_C_BEGIN
+FERRITS_EXTERN_C_BEGIN
 
 /* Diagnostics & version */
-tsllvm_str b2w_version(void);
+ferrits_str b2w_version(void);
 int32_t    b2w_simd_width(void);
 int32_t    b2w_alive_worlds(void);
 
 /* World lifecycle & stepping */
-tsllvm_ext b2w_world_create(float gx, float gy, int32_t worker_count);
-uint32_t   b2w_world_get_id(tsllvm_ext world);
-void       b2w_world_destroy(tsllvm_ext world);
-bool       b2w_world_is_valid(tsllvm_ext world);
-void       b2w_world_step(tsllvm_ext world, float time_step, int32_t sub_step_count);
-void       b2w_world_set_gravity(tsllvm_ext world, float gx, float gy);
-void       b2w_world_get_gravity(tsllvm_ext world, float *out_xy, size_t out_xy_len);
+ferrits_ext b2w_world_create(float gx, float gy, int32_t worker_count);
+uint32_t   b2w_world_get_id(ferrits_ext world);
+void       b2w_world_destroy(ferrits_ext world);
+bool       b2w_world_is_valid(ferrits_ext world);
+void       b2w_world_step(ferrits_ext world, float time_step, int32_t sub_step_count);
+void       b2w_world_set_gravity(ferrits_ext world, float gx, float gy);
+void       b2w_world_get_gravity(ferrits_ext world, float *out_xy, size_t out_xy_len);
 
 /* Closest raycast (takes cached u32 world_id to skip handle unwrap):
  * returns packed i53 hit body id (0 if no hit); writes [px, py, nx, ny, fraction] to out5. */
@@ -38,7 +38,7 @@ int64_t b2w_world_cast_ray_closest(uint32_t world_id,
                                    float *out5, size_t out5_len);
 
 /* Bodies (unboxed i53 handles, single-lookup validated nounwind fast paths) */
-int64_t b2w_body_create(tsllvm_ext world,
+int64_t b2w_body_create(ferrits_ext world,
                         int32_t body_type,
                         float x, float y, float angle,
                         bool fixed_rotation,
@@ -82,13 +82,13 @@ int64_t b2w_shape_add_capsule(int64_t body_id,
 void    b2w_shape_destroy(int64_t shape_id, bool update_body_mass);
 
 /* Joints */
-int64_t b2w_joint_create_distance(tsllvm_ext world,
+int64_t b2w_joint_create_distance(ferrits_ext world,
                                   int64_t body_a, int64_t body_b,
                                   float ax, float ay, float bx, float by,
                                   float length,
                                   bool enable_spring, float hertz, float damping_ratio,
                                   bool collide_connected);
-int64_t b2w_joint_create_revolute(tsllvm_ext world,
+int64_t b2w_joint_create_revolute(ferrits_ext world,
                                   int64_t body_a, int64_t body_b,
                                   float ax, float ay, float bx, float by,
                                   bool enable_limit, float lower_angle, float upper_angle,
@@ -102,6 +102,6 @@ int32_t b2w_read_positions(const double *body_ids, size_t body_ids_len,
 int32_t b2w_read_transforms(const double *body_ids, size_t body_ids_len,
                             float *out_xya, size_t out_xya_len);
 
-TSLLVM_EXTERN_C_END
+FERRITS_EXTERN_C_END
 
-#endif /* TSLLVM_BOX2D_ABI_H */
+#endif /* FERRITS_BOX2D_ABI_H */

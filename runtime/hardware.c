@@ -4,7 +4,7 @@
 //
 // All WebIDL classes, Promises, Streams, EventTarget dispatch, HID report
 // descriptor parsing, MIDI framing, USB descriptor trees, and GATT UUID
-// canonicalization live in TypeScript under `lib/@tsllvm/hardware/`.
+// canonicalization live in TypeScript under `lib/@ferrits/hardware/`.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -680,7 +680,7 @@ TsMediaValue *ts_hw_midi_open(TsString *id_str, int32_t is_output) {
     void *seq = NULL;
     if (alsa.seq_open(&seq, "default", is_output ? 1 : 2, 1) < 0 || !seq) return tsi_null;
     unsigned caps = is_output ? 0x21u : 0x42u;
-    int my_port = alsa.seq_create_simple_port(seq, "tsllvm", caps, 0x02u /* MIDI_GENERIC */);
+    int my_port = alsa.seq_create_simple_port(seq, "ferrits", caps, 0x02u /* MIDI_GENERIC */);
     if (my_port < 0) {
       alsa.seq_close(seq);
       return tsi_null;

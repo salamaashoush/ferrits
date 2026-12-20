@@ -1,0 +1,17 @@
+# Declarative native package manifest for `@ferrits/stb_image`
+# (nothings/stb: stb_image v2.34, stb_image_write v1.19;
+#  nothings/stb_image_resize: stb_image_resize2 v2.51).
+# Pure C11 with zero OS syscalls (STBI_NO_STDIO, STBI_WRITE_NO_STDIO):
+# builds identically on native targets, wasm32-wasip1, and wasm32-browser.
+
+[native]
+name = "stb_image"
+links = "stb_image"
+sources = [
+  "native/stb_image_shim.c",
+]
+bindings = ["src/raw.d.ts"]
+includes = ["native/vendor", "native"]
+abi-headers = ["native/stb_image_shim.h"]
+c-std = "c11"
+defines = { STBI_NO_STDIO = "1", STBI_WRITE_NO_STDIO = "1" }

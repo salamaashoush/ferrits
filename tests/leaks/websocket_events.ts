@@ -1,7 +1,7 @@
 // The standard spelling of the same connection, which builds an event object
 // per delivery where the `ws` spelling builds none.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/websocket_events.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/websocket_events.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.

@@ -1,0 +1,35 @@
+[package]
+name = "ferrits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxc_allocator.workspace = true
+oxc_span.workspace = true
+rustc-hash.workspace = true
+serde_json.workspace = true
+# Direct in-process LLVM codegen and LLD linking behind a safe Rust boundary.
+llvm-backend.workspace = true
+# Shared low-level compiler support (target, cache, config, options, icu, shard, regex).
+ferrits-support.workspace = true
+# Packed runtime sources, modular archives, sysroot, toolchain, cpu, browser.
+ferrits-runtime.workspace = true
+# Frontend, layout inference, MIR construction, RC/ownership, and MIR passes.
+ferrits-core.workspace = true
+usage.workspace = true
+
+[dev-dependencies]
+oxc_resolver.workspace = true
+
+[lib]
+name = "ferrits"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ferrits"
+path = "src/main.rs"
+
+[lints]
+workspace = true

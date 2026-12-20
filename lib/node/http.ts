@@ -1,7 +1,7 @@
 // `node:http`, which is node's `http.js` over the modules beside it in
 // `internal/http/`, each a port of the `_http_*.js` file of the same name.
 // `serve` is this compiler's own, the handler-shaped server, and is the
-// table's under `tsllvm:internal/http`.
+// table's under `ferrits:internal/http`.
 import { methods, setMaxIdleHTTPParsers } from "./internal/http/common.ts";
 import { Agent, globalAgent } from "./internal/http/agent.ts";
 import { ClientRequest, get, request } from "./internal/http/client.ts";
@@ -30,9 +30,9 @@ export {
   validateHeaderValue,
 };
 
-export { serve } from "tsllvm:internal/http";
+export { serve } from "ferrits:internal/http";
 // The Web classes node hangs on `http`, which are the globals.
-export { CloseEvent, MessageEvent, WebSocket } from "tsllvm:internal/http";
+export { CloseEvent, MessageEvent, WebSocket } from "ferrits:internal/http";
 
 export type { AgentOptions } from "./internal/http/agent.ts";
 export type { ClientRequestArgs, InformationEvent, RequestOptions } from "./internal/http/client.ts";

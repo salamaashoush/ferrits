@@ -1,0 +1,10 @@
+{
+  "name": "@ferrits/dom",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The Web platform's own interfaces as classes over the handles a page holds, generated from WebIDL.",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  }
+}

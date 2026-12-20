@@ -83,7 +83,7 @@ async function main(): Promise<void> {
   // this shape is generic: `value` is whatever was passed at the call, and its
   // representation is decided per call site, so C would have nothing to write
   // into that slot. A shape whose fields are fixed is a different case and the
-  // runtime does lay those out; `crates/tsllvm/src/api/record.rs` is where they are declared
+  // runtime does lay those out; `crates/ferrits/src/api/record.rs` is where they are declared
   // and what `abi-check` holds them to.
   const settled = await Promise.allSettled([later(1, 5), failing("nope"), later(3, 1)]);
   console.log("settled:", settled.length);

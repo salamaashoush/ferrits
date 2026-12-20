@@ -4,8 +4,8 @@
 compiler makes everywhere is one instruction: a signature written out at
 `dlopen` is known before the program runs, so a foreign call is an LLVM `call`
 with the C types on it, where node reads the same signature through libffi at
-every call. `crates/tsllvm/src/api/ffi.rs` is the table and
-`crates/tsllvm/src/build/lower/ffi.rs` the lowering; `tests/conformance/ffi.ts`
+every call. `crates/ferrits/src/api/ffi.rs` is the table and
+`crates/ferrits/src/build/lower/ffi.rs` the lowering; `tests/conformance/ffi.ts`
 is libc's `qsort` sorting through a TypeScript comparator, byte-identical to
 node.
 
@@ -19,7 +19,7 @@ an LLVM `call` with those types on it. Over a hundred million calls of
 
 ```
 C, through a dlsym pointer     0.89
-tsllvm                         1.25
+ferrits                         1.25
 bun:ffi                        2.14
 node:ffi                      17.61
 ```
@@ -102,4 +102,4 @@ The ledger counts `node:ffi`'s surface member by member; most of what node
 exports beyond `dlopen`, `dlsym`, `registerCallback` and the typed reads and
 writes is undeclared here. `node:ffi` needs no flag from node 26.10, which
 still prints an `ExperimentalWarning` for it, and it is prefix-only, which
-`PREFIX_ONLY` in `crates/tsllvm/src/api/mod.rs` records.
+`PREFIX_ONLY` in `crates/ferrits/src/api/mod.rs` records.

@@ -7,7 +7,7 @@
 //! Chrome ships, so an encoder held to it is held to neither. Chrome for
 //! Testing is Google's build of each release with nothing of the system's in
 //! it, so `gate chrome` fetches the current Stable one and every page oracle
-//! asks that, and `TSLLVM_CHROME` still names another where a question wants
+//! asks that, and `FERRITS_CHROME` still names another where a question wants
 //! a particular version.
 
 use std::path::{Path, PathBuf};
@@ -19,11 +19,11 @@ const VERSIONS: &str =
 /// so `gate cache clear` does not throw away a download of a hundred and
 /// fifty megabytes.
 pub fn dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("TSLLVM_GATE_CHROME") {
+    if let Some(p) = std::env::var_os("FERRITS_GATE_CHROME") {
         return PathBuf::from(p);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    home.join(".cache").join("tsllvm-chrome")
+    home.join(".cache").join("ferrits-chrome")
 }
 
 /// The name Chrome for Testing gives this machine's build, and where its
@@ -51,10 +51,10 @@ pub fn stable() -> Option<(PathBuf, String)> {
     binary.is_file().then_some((binary, version))
 }
 
-/// The Chrome the page oracles ask: `TSLLVM_CHROME` where it names one, and
+/// The Chrome the page oracles ask: `FERRITS_CHROME` where it names one, and
 /// otherwise the Stable release.
 pub fn oracle() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TSLLVM_CHROME") {
+    if let Some(p) = std::env::var_os("FERRITS_CHROME") {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
@@ -63,7 +63,7 @@ pub fn oracle() -> Option<PathBuf> {
 
 /// What the gate's header line says the oracle is.
 pub fn describe() -> String {
-    if let Some(p) = std::env::var_os("TSLLVM_CHROME") {
+    if let Some(p) = std::env::var_os("FERRITS_CHROME") {
         return format!("chrome {}", PathBuf::from(p).display());
     }
     match stable() {

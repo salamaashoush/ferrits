@@ -1,5 +1,5 @@
-import { Window } from "tsllvm:window";
-import { gpu, GPUTextureUsage } from "tsllvm:webgpu";
+import { Window } from "ferrits:window";
+import { gpu, GPUTextureUsage } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

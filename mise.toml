@@ -34,7 +34,7 @@ just = "latest"
 #
 #   clang and LLVM's `opt`  the runtime is C compiled with `-Werror` and the
 #                           IR goes through the verifier at -O0, -O2 and -O3.
-#                           `TSLLVM_CLANG` names a clang somewhere else, and
+#                           `FERRITS_CLANG` names a clang somewhere else, and
 #                           `just conformance` says so rather than passing quietly when
 #                           there is no `opt` to verify with.
 #   docker                  `just linux` builds the runtime in a container.
@@ -51,8 +51,8 @@ just = "latest"
 #                           wasi-threads, compile the exceptions proposal and
 #                           do not warn about the first on every run, as
 #                           `wasmtime44` on the path or named by
-#                           `TSLLVM_WASMTIME_THREADS`; without one they skip.
-#   binaryen                `wasm-opt` on the path, or named by `TSLLVM_WASM_OPT`,
+#                           `FERRITS_WASMTIME_THREADS`; without one they skip.
+#   binaryen                `wasm-opt` on the path, or named by `FERRITS_WASM_OPT`,
 #                           runs after a `--release` link of a core module and
 #                           is worth twelve percent of size; without it the
 #                           module is a little larger and nothing is skipped.

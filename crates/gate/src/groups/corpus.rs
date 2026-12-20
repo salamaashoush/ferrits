@@ -1,7 +1,7 @@
 //! Real-world corpus regression checks (`just corpus`).
 //!
-//! Runs `tsllvm check --unchecked-index` on the pinned real-world projects
-//! under `~/Workspace/vendor` (or `TSLLVM_VENDOR_DIR`). Each entry holds a
+//! Runs `ferrits check --unchecked-index` on the pinned real-world projects
+//! under `~/Workspace/vendor` (or `FERRITS_VENDOR_DIR`). Each entry holds a
 //! strict error ceiling (0 for `upm`, `std-env`, and `hono-app`; ratcheted
 //! down over time for `zod-mini`) so a fix in one project can never silently
 //! regress another. Entries whose vendor clone is absent on the current
@@ -30,7 +30,7 @@ const TARGETS: &[Target] = &[
 ];
 
 fn vendor_root() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("TSLLVM_VENDOR_DIR") {
+    if let Ok(dir) = std::env::var("FERRITS_VENDOR_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
             return Some(p);
@@ -61,10 +61,10 @@ fn check_target(ctx: &Ctx, rel_entry: &str, max_errors: usize) -> Outcome {
     if !entry.is_file() {
         return Outcome::Skip(format!("missing {}", entry.display()));
     }
-    let mut cmd = command(&ctx.tsllvm);
+    let mut cmd = command(&ctx.ferrits);
     cmd.args(["check", "--unchecked-index"])
         .arg(&entry)
-        .env("TSLLVM_NO_INSTALL", "1");
+        .env("FERRITS_NO_INSTALL", "1");
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
     let text = out.stdout_str();
     if out.timed_out {

@@ -235,7 +235,7 @@ int32_t ts_crypto_timing_safe_equal(TsArray *a, TsArray *b) {
 //
 // The one-shot chain does not reach here at all: `createHash(a).update(b)
 // .digest()` written as one expression is reduced to `EVP_Digest` by
-// `crates/tsllvm/src/build/lower/crypto.rs`, so a context is allocated only where the
+// `crates/ferrits/src/build/lower/crypto.rs`, so a context is allocated only where the
 // program keeps the object and feeds it more than once.
 typedef struct TsHash {
   int32_t rc;

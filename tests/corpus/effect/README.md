@@ -27,7 +27,7 @@ node tests/corpus/effect/run.mjs
 node tests/corpus/effect/run.mjs --sanitize
 ```
 
-The runner defaults to `target/release/tsllvm`; `--compiler /path/to/tsllvm`
+The runner defaults to `target/release/ferrits`; `--compiler /path/to/ferrits`
 selects another build. Native runs enable reference-count checks. A test passes
 only when Node and native execution both exit successfully with exactly the
 expected stdout and no stderr. Each failing run writes its full result to a

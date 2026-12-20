@@ -2,7 +2,7 @@
 // suite: it answers correctly, and what would be wrong with it is only visible
 // in the allocator's numbers.
 //
-//   ./target/release/tsllvm --stats tests/leaks/container_overwrite.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/container_overwrite.ts -o /tmp/t
 //   /tmp/t
 //
 // `live=` on the last line has to be the same at 50,000 turns as at 100,000.

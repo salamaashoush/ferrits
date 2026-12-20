@@ -94,7 +94,7 @@ extern "C" {
  *                      set.
  */
 
-// tsllvm: unconditional, where upstream leaves these to whoever compiles the
+// ferrits: unconditional, where upstream leaves these to whoever compiles the
 // file. `TB_OPT_ATTR_W` is the width of `uintattr_t` and of two fields of every
 // `struct tb_cell`, so a translation unit that sets it differently from the one
 // holding the implementation agrees with it about no structure at all, and
@@ -383,7 +383,7 @@ extern "C" {
 #define TB_OPT_READ_BUF 64
 #endif
 
-// tsllvm: how many codepoints one cell's grapheme cluster may hold before
+// ferrits: how many codepoints one cell's grapheme cluster may hold before
 // `tb_print_ex` starts a second one. A bound rather than a growing buffer,
 // because a cluster longer than this is not a glyph any terminal draws.
 #ifndef TB_OPT_CLUSTER_MAX
@@ -708,14 +708,14 @@ int tb_printf(int x, int y, uintattr_t fg, uintattr_t bg, const char *fmt, ...);
 int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     const char *str);
 
-/* tsllvm: the same, stopping once `max_w` columns have been drawn. A widget
+/* ferrits: the same, stopping once `max_w` columns have been drawn. A widget
  * placing text in a region of the screen would otherwise have to cut the string
  * to a column count itself, which is the walk below written a second time.
  */
 int tb_print_bounded(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     const char *str, int max_w);
 
-/* tsllvm: one grapheme cluster off the front of `str`, which is the walk
+/* ferrits: one grapheme cluster off the front of `str`, which is the walk
  * `tb_print*` does and the one thing a caller measuring or placing text needs
  * from it. Answers the bytes consumed, and zero at the end; fills `out` with
  * the cluster's codepoints, `nout` with how many and `width` with the columns
@@ -2673,7 +2673,7 @@ int tb_print(int x, int y, uintattr_t fg, uintattr_t bg, const char *str) {
     return tb_print_ex(x, y, fg, bg, NULL, str);
 }
 
-// tsllvm: which codepoint continues the cluster being built, beyond the
+// ferrits: which codepoint continues the cluster being built, beyond the
 // zero-width ones a width table already answers for.
 //
 // Two joins, both measured against what kitty, foot, wezterm and ghostty draw.
@@ -2751,7 +2751,7 @@ int tb_print_ex(int x, int y, uintattr_t fg, uintattr_t bg, size_t *out_w,
     return tb_print_bounded(x, y, fg, bg, out_w, str, INT_MAX);
 }
 
-// tsllvm: one cell per grapheme cluster rather than per codepoint, and a column
+// ferrits: one cell per grapheme cluster rather than per codepoint, and a column
 // budget the caller sets.
 //
 // Upstream starts a cell per codepoint of non-zero width and attaches the
@@ -3562,7 +3562,7 @@ static int load_builtin_caps(void) {
         }
     }
 
-    // tsllvm: xterm rather than TB_ERR_NO_TERM or TB_ERR_UNSUPPORTED_TERM. The
+    // ferrits: xterm rather than TB_ERR_NO_TERM or TB_ERR_UNSUPPORTED_TERM. The
     // six tables above are the whole of what this file knows, so `TERM=foot`,
     // `TERM=wezterm`, `TERM=ghostty` and every other name the system terminfo
     // cannot be read for stopped `tb_init` before the program drew anything.

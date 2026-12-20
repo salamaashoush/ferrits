@@ -32,7 +32,7 @@ const WEBCODECS: Standard = Standard {
         "runtime/vendor/w3c/webcodecs-opus-codec-registration.idl",
         "runtime/vendor/w3c/webcodecs-vp9-codec-registration.idl",
     ],
-    module: "tsllvm:webcodecs",
+    module: "ferrits:webcodecs",
     owned: WEBCODECS_OWNED,
     renamed: &[],
     scratch: "webcodecs-idl",

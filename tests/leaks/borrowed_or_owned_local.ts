@@ -1,7 +1,7 @@
 // A local that holds the argument it was handed on one path and a value of
 // its own on another, then copied into a call argument, at two sizes.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/borrowed_or_owned_local.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/borrowed_or_owned_local.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes. The local takes no count on the

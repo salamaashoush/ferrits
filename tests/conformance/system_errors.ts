@@ -52,7 +52,7 @@ await new Promise<void>((done) => {
   });
 });
 await new Promise<void>((done) => {
-  const child = spawn("tsllvm-no-such-program", ["a", "b"]);
+  const child = spawn("ferrits-no-such-program", ["a", "b"]);
   child.on("error", (e) => {
     fields(e);
     done();

@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // TerminalTextEffects' `slide`, ported closely enough to be compared against
 // `ttfx`'s published number rather than against a simplification of it.
@@ -21,7 +21,7 @@
 // effect needs. Not matched, and against it: this writes to a real pty with a
 // reader draining it, where theirs writes to `/dev/null`.
 import { performance } from "node:perf_hooks";
-import { Style, Terminal, rgb } from "tsllvm:tui/widgets";
+import { Style, Terminal, rgb } from "ferrits:tui/widgets";
 
 const argv = process.argv;
 const repeats = Number(argv[2] ?? "5");

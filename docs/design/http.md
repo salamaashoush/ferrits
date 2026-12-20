@@ -56,7 +56,7 @@ program, leaves first, as the standard's `InternalizeJSONProperty` is. The
 reviver is called on the object or array holding each value, the root's being
 the `{"": value}` the standard makes for it, so a `function` reviver reads its
 holder as `this`; a replacer is called the same way. The receiver is a hint on
-the member in `crates/tsllvm/src/api/json.rs`, the table's `Fn(..)` having no
+the member in `crates/ferrits/src/api/json.rs`, the table's `Fn(..)` having no
 way to spell one. The third `context` argument is not built, and the installed
 `tsc` does not declare it: a reviver taking three parameters is an error there.
 
@@ -82,7 +82,7 @@ decimal point from off the path. `runtime/tests/dec2flt_test.c` holds that
 against `strtod` over two million values. `benchmarks/json/run.sh`, milliseconds for
 the inner loop, every engine reading the same corpus off disk:
 
-| case | tsllvm | bun | node | serde_json |
+| case | ferrits | bun | node | serde_json |
 |---|---:|---:|---:|---:|
 | a page of records, parsed | 219 | 219 | 324 | 463 |
 | a feed of text, parsed | 226 | 258 | 225 | 386 |

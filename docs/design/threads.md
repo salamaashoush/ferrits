@@ -1,4 +1,4 @@
-# Workers, ports and tsllvm:parallel
+# Workers, ports and ferrits:parallel
 
 There is more than one thread, and the decision was made knowing what it
 commits to. A worker is a `pthread` running an entry point this binary already
@@ -6,7 +6,7 @@ has rather than an isolate. The bump arena and the event loop are per thread.
 What may cross a thread is a question the type answers before any body is
 typed. And the reference count encoding's negative half is the shared count.
 Two surfaces sit on that. `node:worker_threads` is node's, with a message
-protocol between threads; `tsllvm:parallel` is this project's own, where the
+protocol between threads; `ferrits:parallel` is this project's own, where the
 callback is lifted into a thread entry point while the program compiles, so
 there is no second file, no port and no message. The measurements are
 `benchmarks/threads/run.sh`'s, against rayon as well as the engines.
@@ -106,7 +106,7 @@ this replaced refused a worker that reached a module binding start-up had
 made, which is every worker in a program that keeps its node modules in one
 file. It costs a program with no worker nothing: both sets are empty, and
 `tests/modules/basic`, `reexport` and `typecycle` build to the same bytes as
-before. `tsllvm:parallel`'s pool threads are not threads that evaluate
+before. `ferrits:parallel`'s pool threads are not threads that evaluate
 anything, so a parallel body reading a per-thread binding would read one
 nothing wrote, and `Builder::check_parallel` refuses it by the binding's name.
 `tests/modules/threadlocal` is two workers on one file reading `1,3,6` twice,
@@ -115,7 +115,7 @@ worker both import, each seeing its own state and evaluating in its own order.
 
 A worker's file is resolved node's way twice over: `new Worker("./w.ts")` is
 relative to the working directory, applied where the compiler is standing so
-`tsllvm a/main.ts` and `node a/main.ts` from one shell resolve one file, and
+`ferrits a/main.ts` and `node a/main.ts` from one shell resolve one file, and
 `new Worker(new URL("./w.ts", import.meta.url))` is relative to the file. One
 function, `loader::worker_arg_of`, reads both. **A file handed over as a value
 is found among the ones the program names.** `new Worker(entry, ...)` where
@@ -159,7 +159,7 @@ send that the value can cross, which is `crossable` and the box id the
 
 `Ty::Worker(To, From)` and `Ty::MessagePort(To, From)` still carry a pair, but
 as a typing hint: what a literal argument is typed against and what an
-unannotated listener is handed. `crates/tsllvm/src/infer/ports.rs` fills it
+unannotated listener is handed. `crates/ferrits/src/infer/ports.rs` fills it
 before any body is typed, from the annotation on the `message` listener at
 each end and, where no listener says, from the check stage's types of the
 `postMessage` arguments, so `ch.port1.onmessage = (e) => e.data + 1` reads the
@@ -185,7 +185,7 @@ clone from a deep copy: two fields holding one object clone to two fields
 holding one copy, and an object that reaches itself terminates. It is skipped
 where nothing can alias, decided by `memo_free_layouts` counting the positions a
 layout can appear at rather than by an `if`. `structuredClone` is the same walk
-under its own name, one line in `crates/tsllvm/src/api/globals.rs`, and a
+under its own name, one line in `crates/ferrits/src/api/globals.rs`, and a
 transfer list is a move expressed through the memo: a buffer named in
 `postMessage(value, [buf])` is filed under itself before the walk starts, and
 the sender is left with the detached buffer a transfer always leaves.
@@ -312,7 +312,7 @@ are one list, so listeners run in the order they were registered whichever way
 each was written, and an `onmessage` assigned twice keeps the place the first
 assignment took. `MessageEvent<T>` is its own type rather than the socket's
 `MessageEvent`, whose `data` is text or bytes by the socket's `binaryType`: here
-it is what crossed, and `crates/tsllvm/src/infer/ports.rs` reads the `T` off
+it is what crossed, and `crates/ferrits/src/infer/ports.rs` reads the `T` off
 the annotation the same way it reads an `on` listener's. A bare `MessageEvent`
 on a port listener is `MessageEvent<any>` to `tsc` and takes what the port
 carries here. `receiveMessageOnPort` claims the
@@ -401,12 +401,12 @@ a count other threads have since moved is the one undo that is wrong.
 
 A message is a copy because two threads must not count one object with
 thread-local counts. A graph nobody will write again needs neither the copy nor
-the count, and `tsllvm:threads` is the surface that says so: `publish(v)` marks
+the count, and `ferrits:threads` is the surface that says so: `publish(v)` marks
 `v` and everything it reaches immortal and immutable, and from then on it
 crosses a port, `workerData` included, as the pointer it is.
 `sharesPublishedGraphs` answers `true`. The contract is scriptc's
 `@scriptc/threads`, and that specifier resolves here (`PACKAGE_REPLACEMENTS` in
-`crates/tsllvm/src/api/mod.rs`) ahead of the Node.js fallback the package ships,
+`crates/ferrits/src/api/mod.rs`) ahead of the Node.js fallback the package ships,
 so a program written against it, tsc-ts's parallel parse and check, compiles
 unchanged.
 
@@ -454,11 +454,11 @@ A 265,720-node tree handed to a worker in `workerData` and counted there takes
 (`tests/modules/publish_graph` is the fixture, with a Node.js stand-in for the
 package so node runs it too).
 
-## tsllvm:parallel
+## ferrits:parallel
 
 Seventeen members over two halves, declared in
-`crates/tsllvm/src/api/parallel.rs` and lowered by
-`crates/tsllvm/src/build/lower/parallel.rs`. The data-parallel half is `parMap`,
+`crates/ferrits/src/api/parallel.rs` and lowered by
+`crates/ferrits/src/build/lower/parallel.rs`. The data-parallel half is `parMap`,
 `parFor`, `parReduce`, `parSort` and the eight folds `parSum`, `parMin`,
 `parMax`, `parCount`, `parAny`, `parAll`, `parFindIndex` and `parFilter`, whose
 step this compiler supplies so their kernels are arithmetic. The fork-join half
@@ -495,7 +495,7 @@ free; eight is 21 against rayon's 20 and against the `worker_threads` program's
 44, which is the thirty lines of second file, `workerData` wiring and message
 count this surface replaces. `join` at eight is level with rayon's 6, and
 `parSort` at eight is 83 against rayon's 65 and the sequential sort's 633.
-`TSLLVM_PAR_THREADS` is rayon's `RAYON_NUM_THREADS` under this project's name,
+`FERRITS_PAR_THREADS` is rayon's `RAYON_NUM_THREADS` under this project's name,
 and `benchmarks/threads/run.sh` pins both to eight.
 
 **What a body may touch is read off the bodies it reaches**, in

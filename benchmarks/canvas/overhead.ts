@@ -1,15 +1,15 @@
 // `benchmarks/raylib/overhead_shaped.ts`'s frame through Canvas 2D: 2,000
 // sprites, 500 circles, 300 rectangles and 100 labels into a 320 by 240
 // window. The raylib frame and this one are the measurement the plan names
-// before anything of `tsllvm:raylib` is replaced; `README.md` has the numbers.
+// before anything of `ferrits:raylib` is replaced; `README.md` has the numbers.
 //
-//     tsllvm build --release benchmarks/canvas/overhead.ts
+//     ferrits build --release benchmarks/canvas/overhead.ts
 //     ./overhead                 every kind of draw
 //     ./overhead tex             one kind: tex, circle, rect or text
 //     ./overhead empty 200       the loop alone, for that many frames
 
-import { Window } from "tsllvm:window";
-import { getContext, OffscreenCanvas } from "tsllvm:canvas";
+import { Window } from "ferrits:window";
+import { getContext, OffscreenCanvas } from "ferrits:canvas";
 
 const kind = process.argv[2] ?? "all";
 const given = process.argv[3];

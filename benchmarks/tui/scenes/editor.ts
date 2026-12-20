@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The whole editor, driven by the keys in `editor.keys` and drawn on every
 // one of them. What it records is a session: the modes, the motions, the
@@ -14,15 +14,15 @@
 // No pseudoterminal. `:term` is the one thing here that cannot be recorded:
 // what a shell writes is that machine's hostname, that prompt and whatever the
 // timing was. `scenes/vt.ts` gates the parser over bytes written down instead.
-import { Surface, Terminal } from "tsllvm:tui/widgets";
-import { Doc, Editor } from "tsllvm:tui/editor";
+import { Surface, Terminal } from "ferrits:tui/widgets";
+import { Doc, Editor } from "ferrits:tui/editor";
 
 const FILES = new Map<string, string>();
 FILES.set(
   "main.ts",
   [
     "// the entry point",
-    "import { Rope } from \"tsllvm:tui/widgets\";",
+    "import { Rope } from \"ferrits:tui/widgets\";",
     "",
     "export function main(argv: string[]): number {",
     "  const doc = new Rope(argv[1] ?? \"\");",

@@ -1,6 +1,6 @@
 // Worker-thread WebGPU compute pass + readback running on a dedicated pthread.
 import { parentPort } from "node:worker_threads";
-import { GPUBufferUsage, GPUMapMode } from "tsllvm:webgpu";
+import { GPUBufferUsage, GPUMapMode } from "ferrits:webgpu";
 
 async function run(): Promise<void> {
   const adapter = await navigator.gpu.requestAdapter();

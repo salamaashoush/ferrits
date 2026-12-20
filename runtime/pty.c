@@ -1,10 +1,10 @@
-// `tsllvm:pty`: a pseudoterminal, and a child on the other end of it.
+// `ferrits:pty`: a pseudoterminal, and a child on the other end of it.
 //
 // What a terminal pane in a TUI needs and node has no surface for at all. The
 // three pieces are a pty pair, a child whose controlling terminal is the far
 // end of it, and a window size the child can be told about; everything above
 // that -- parsing what the child writes back into cells -- is TypeScript, in
-// `lib/@tsllvm/tui/vt.ts`, for the same reason the widgets are.
+// `lib/@ferrits/tui/vt.ts`, for the same reason the widgets are.
 //
 // **`posix_openpt` and not `forkpty`.** `forkpty` is BSD, lives in `libutil`
 // on glibc and would put `-lutil` on a link line this project keeps empty;
@@ -34,7 +34,7 @@
 #include <unistd.h>
 
 // The fields are in **alphabetical order**, which is the layout the compiler
-// gives the shape; `crates/tsllvm/src/api/record.rs` writes them in the order a program
+// gives the shape; `crates/ferrits/src/api/record.rs` writes them in the order a program
 // enumerates them and `abi-check` compares the two.
 typedef struct {
   double fd;

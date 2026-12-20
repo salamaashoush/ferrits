@@ -5,8 +5,8 @@
 import * as raw from "./native_gui";
 import * as T from "./types";
 
-import { Rectangle } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Rectangle } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { Font } from "./types";
 
 const W0 = new Float64Array(80);

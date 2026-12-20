@@ -2,11 +2,11 @@
  * Transparent C/C++ ABI type aliases for native package `.d.ts` declarations.
  *
  * Every alias is 100% standard TypeScript so `tsc` and editors type-check
- * calls with full parameter names, JSDoc, and zero cast noise, while `tsllvm`
+ * calls with full parameter names, JSDoc, and zero cast noise, while `ferrits`
  * reads the alias names from native `.d.ts` declarations to lower direct
  * zero-overhead LLVM `call @sym` instructions.
  */
-declare module "tsllvm:native" {
+declare module "ferrits:native" {
   // Fixed-width scalar C types (all cross in registers with zero boxing).
   export type i8 = number;
   export type u8 = number;
@@ -45,7 +45,7 @@ declare module "tsllvm:native" {
   export type f32_slice = Float32Array;
   export type f64_slice = Float64Array;
 
-  // Managed `<tsllvm.h>` opaque handle types (borrowed in, owned +1 RC out).
+  // Managed `<ferrits.h>` opaque handle types (borrowed in, owned +1 RC out).
   export type ts_str = string;
   export type ts_u8_array = Uint8Array;
   export type ts_i8_array = Int8Array;
@@ -61,7 +61,7 @@ declare module "tsllvm:native" {
   export type ts_num_array = number[];
   export type ts_arraybuffer = ArrayBuffer;
   export interface NativeHandle {
-    readonly __tsllvm_ext?: unique symbol;
+    readonly __ferrits_ext?: unique symbol;
   }
   export type ts_ext = NativeHandle;
   export type ts_promise<T> = Promise<T>;
@@ -69,7 +69,7 @@ declare module "tsllvm:native" {
   // Effect / ABI modifiers on return or parameter types (transparent to `tsc`).
   /** Override the exact C linker symbol name for this exported declaration. */
   export type Symbol<Name extends string, Ret> = Ret;
-  /** Function may unwind via `tsllvm_throw_*` (emits unwind edge & omits `nounwind`). */
+  /** Function may unwind via `ferrits_throw_*` (emits unwind edge & omits `nounwind`). */
   export type Throws<Ret> = Ret;
   /** Function has no observable side effects and always returns (`memory(none) willreturn nounwind`). */
   export type Pure<Ret> = Ret;

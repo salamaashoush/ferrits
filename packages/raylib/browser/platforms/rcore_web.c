@@ -4,14 +4,14 @@
 // `rcore.c` under `PLATFORM_WEB` includes `platforms/rcore_web.c` by that
 // relative name. The vendored tree carries no such file, raylib's own being
 // written against Emscripten, so the include falls through to this
-// directory, which `crates/tsllvm/src/runtime/units.rs` puts on the path
+// directory, which `crates/ferrits/src/runtime/units.rs` puts on the path
 // for the browser target and for nothing else.
 //
 // Nothing here waits. raylib's own web platform hands `emscripten_set_main_loop`
 // a frame function and lets Emscripten unwind the stack; here the frame is a
 // promise `ts_loop_frame_gap` in `runtime/async.c` makes and the page
 // settles from `requestAnimationFrame`, so the loop in
-// `lib/@tsllvm/raylib/loop.ts` is the same loop it is on a desktop. Input
+// `lib/@ferrits/raylib/loop.ts` is the same loop it is on a desktop. Input
 // arrives between frames, each event an export the page calls, written into
 // `CORE.Input` exactly where raylib's Emscripten platform writes it, and
 // `PollInputEvents` rotates the state the way that platform's does.
@@ -274,7 +274,7 @@ void PollInputEvents(void) {
 // half: what it calls with an event. Each writes what raylib's Emscripten
 // platform writes for the same event.
 
-TS_WEB_EXPORT("tsllvm_key") void tsi_web_key(int32_t key, int32_t down, int32_t repeat) {
+TS_WEB_EXPORT("ferrits_key") void tsi_web_key(int32_t key, int32_t down, int32_t repeat) {
   if (key <= 0 || key >= MAX_KEYBOARD_KEYS) return;
   if (down) {
     if (!repeat && CORE.Input.Keyboard.currentKeyState[key] == 0 &&
@@ -290,14 +290,14 @@ TS_WEB_EXPORT("tsllvm_key") void tsi_web_key(int32_t key, int32_t down, int32_t 
   }
 }
 
-TS_WEB_EXPORT("tsllvm_char") void tsi_web_char(int32_t codepoint) {
+TS_WEB_EXPORT("ferrits_char") void tsi_web_char(int32_t codepoint) {
   if (codepoint > 0 && CORE.Input.Keyboard.charPressedQueueCount < MAX_CHAR_PRESSED_QUEUE) {
     CORE.Input.Keyboard.charPressedQueue[CORE.Input.Keyboard.charPressedQueueCount] = codepoint;
     CORE.Input.Keyboard.charPressedQueueCount++;
   }
 }
 
-TS_WEB_EXPORT("tsllvm_mouse_button") void tsi_web_mouse_button(int32_t button, int32_t down) {
+TS_WEB_EXPORT("ferrits_mouse_button") void tsi_web_mouse_button(int32_t button, int32_t down) {
   int b = button == 0 ? MOUSE_BUTTON_LEFT : button == 1 ? MOUSE_BUTTON_MIDDLE
         : button == 2 ? MOUSE_BUTTON_RIGHT : -1;
   if (b < 0) return;
@@ -314,7 +314,7 @@ TS_WEB_EXPORT("tsllvm_mouse_button") void tsi_web_mouse_button(int32_t button, i
 #endif
 }
 
-TS_WEB_EXPORT("tsllvm_mouse_move") void tsi_web_mouse_move(float x, float y, float dx, float dy) {
+TS_WEB_EXPORT("ferrits_mouse_move") void tsi_web_mouse_move(float x, float y, float dx, float dy) {
   if (CORE.Input.Mouse.cursorLocked) {
     CORE.Input.Mouse.previousPosition.x = CORE.Input.Mouse.lockedPosition.x - dx;
     CORE.Input.Mouse.previousPosition.y = CORE.Input.Mouse.lockedPosition.y - dy;
@@ -336,12 +336,12 @@ TS_WEB_EXPORT("tsllvm_mouse_move") void tsi_web_mouse_move(float x, float y, flo
 #endif
 }
 
-TS_WEB_EXPORT("tsllvm_wheel") void tsi_web_wheel(float dx, float dy) {
+TS_WEB_EXPORT("ferrits_wheel") void tsi_web_wheel(float dx, float dy) {
   CORE.Input.Mouse.currentWheelMove.x = dx;
   CORE.Input.Mouse.currentWheelMove.y = dy;
 }
 
-TS_WEB_EXPORT("tsllvm_pointer_lock") void tsi_web_pointer_lock(int32_t locked) {
+TS_WEB_EXPORT("ferrits_pointer_lock") void tsi_web_pointer_lock(int32_t locked) {
   CORE.Input.Mouse.cursorLocked = locked != 0;
   if (locked) {
     CORE.Input.Mouse.lockedPosition = CORE.Input.Mouse.currentPosition;
@@ -351,14 +351,14 @@ TS_WEB_EXPORT("tsllvm_pointer_lock") void tsi_web_pointer_lock(int32_t locked) {
 
 // One touch point of a batch; `count` closes the batch, and a point past
 // the count is lifted.
-TS_WEB_EXPORT("tsllvm_touch_point") void tsi_web_touch_point(int32_t i, int32_t id, float x, float y, int32_t down) {
+TS_WEB_EXPORT("ferrits_touch_point") void tsi_web_touch_point(int32_t i, int32_t id, float x, float y, int32_t down) {
   if (i < 0 || i >= MAX_TOUCH_POINTS) return;
   CORE.Input.Touch.pointId[i] = id;
   CORE.Input.Touch.position[i] = (Vector2){x, y};
   CORE.Input.Touch.currentTouchState[i] = (char)(down ? 1 : 0);
 }
 
-TS_WEB_EXPORT("tsllvm_touch_count") void tsi_web_touch_count(int32_t count, int32_t action) {
+TS_WEB_EXPORT("ferrits_touch_count") void tsi_web_touch_count(int32_t count, int32_t action) {
   if (count > MAX_TOUCH_POINTS) count = MAX_TOUCH_POINTS;
   CORE.Input.Touch.pointCount = count;
   for (int i = count; i < MAX_TOUCH_POINTS; i++) CORE.Input.Touch.currentTouchState[i] = 0;
@@ -378,7 +378,7 @@ TS_WEB_EXPORT("tsllvm_touch_count") void tsi_web_touch_count(int32_t count, int3
 #endif
 }
 
-TS_WEB_EXPORT("tsllvm_resize") void tsi_web_resize(int32_t width, int32_t height) {
+TS_WEB_EXPORT("ferrits_resize") void tsi_web_resize(int32_t width, int32_t height) {
   if (!CORE.Window.ready) return;
   web_sized(width, height);
   CORE.Window.resizedLastFrame = true;
@@ -392,7 +392,7 @@ TS_WEB_EXPORT("tsllvm_resize") void tsi_web_resize(int32_t width, int32_t height
 static char *drop_room;
 static int32_t drop_room_cap;
 
-TS_WEB_EXPORT("tsllvm_drop_room") char *tsi_web_drop_room(int32_t len) {
+TS_WEB_EXPORT("ferrits_drop_room") char *tsi_web_drop_room(int32_t len) {
   if (len < 0) return NULL;
   if (len > drop_room_cap || !drop_room) {
     int32_t want = len > 0 ? len : 1;
@@ -404,7 +404,7 @@ TS_WEB_EXPORT("tsllvm_drop_room") char *tsi_web_drop_room(int32_t len) {
   return drop_room;
 }
 
-TS_WEB_EXPORT("tsllvm_drop") void tsi_web_drop(int32_t count, int32_t len) {
+TS_WEB_EXPORT("ferrits_drop") void tsi_web_drop(int32_t count, int32_t len) {
   if (CORE.Window.dropFileCount > 0) {
     for (unsigned int i = 0; i < CORE.Window.dropFileCount; i++) RL_FREE(CORE.Window.dropFilepaths[i]);
     RL_FREE(CORE.Window.dropFilepaths);
@@ -428,12 +428,12 @@ TS_WEB_EXPORT("tsllvm_drop") void tsi_web_drop(int32_t count, int32_t len) {
   CORE.Window.dropFileCount = (unsigned int)taken;
 }
 
-TS_WEB_EXPORT("tsllvm_focus") void tsi_web_focus(int32_t focused) {
+TS_WEB_EXPORT("ferrits_focus") void tsi_web_focus(int32_t focused) {
   if (focused) FLAG_CLEAR(CORE.Window.flags, FLAG_WINDOW_UNFOCUSED);
   else FLAG_SET(CORE.Window.flags, FLAG_WINDOW_UNFOCUSED);
 }
 
-TS_WEB_EXPORT("tsllvm_fullscreen_change") void tsi_web_fullscreen_change(int32_t on) {
+TS_WEB_EXPORT("ferrits_fullscreen_change") void tsi_web_fullscreen_change(int32_t on) {
   if (on) FLAG_SET(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
   else FLAG_CLEAR(CORE.Window.flags, FLAG_FULLSCREEN_MODE);
 }
@@ -458,7 +458,7 @@ int InitPlatform(void) {
   rlLoadExtensions(NULL);
   InitTimer();
   CORE.Storage.basePath = GetWorkingDirectory();
-  TRACELOG(LOG_INFO, "PLATFORM: WEB (tsllvm): Initialized successfully");
+  TRACELOG(LOG_INFO, "PLATFORM: WEB (ferrits): Initialized successfully");
   (void)platform;
   return 0;
 }

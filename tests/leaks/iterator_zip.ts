@@ -1,6 +1,6 @@
 // What `Iterator.zip` still holds once the walk is over.
 //
-//   ./target/release/tsllvm --stats tests/leaks/iterator_zip.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/iterator_zip.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

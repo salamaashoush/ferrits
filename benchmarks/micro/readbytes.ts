@@ -17,7 +17,7 @@
 // read rather than the write.
 import { existsSync, writeFileSync, readFileSync } from "node:fs";
 
-const path = "/tmp/tsllvm-readfile-bench.txt";
+const path = "/tmp/ferrits-readfile-bench.txt";
 
 if (!existsSync(path)) {
   let block = "";

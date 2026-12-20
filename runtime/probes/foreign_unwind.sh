@@ -26,7 +26,7 @@ cat > "$work/raise.c" <<'C'
 static struct _Unwind_Exception ex;
 static void cleanup(_Unwind_Reason_Code r, struct _Unwind_Exception *e) { (void)r; (void)e; }
 void ts_raise(void) {
-  ex.exception_class = 0x54534C4C564D0000ULL;   /* "TSLLVM\0\0" */
+  ex.exception_class = 0x54534C4C564D0000ULL;   /* "FERRITS\0\0" */
   ex.exception_cleanup = cleanup;
   printf("no handler, rc=%d\n", (int)_Unwind_RaiseException(&ex));
 }
@@ -47,7 +47,7 @@ int main() {
 }
 CPP
 
-cc=${TSLLVM_CLANG:-clang}
+cc=${FERRITS_CLANG:-clang}
 "$cc" -c "$work/raise.c" -o "$work/raise.o"
 "${cc}++" "$work/probe.cpp" "$work/raise.o" -o "$work/probe"
 out=$("$work/probe")

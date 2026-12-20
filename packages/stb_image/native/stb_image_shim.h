@@ -1,12 +1,12 @@
-/* stb_image_shim.h — Compile-time ABI verification header for `@tsllvm/stb_image`.
+/* stb_image_shim.h — Compile-time ABI verification header for `@ferrits/stb_image`.
  *
- * Included by both `native/stb_image_shim.c` and `tsllvm`'s `abi-headers` verifier
+ * Included by both `native/stb_image_shim.c` and `ferrits`'s `abi-headers` verifier
  * so the C definitions and `src/raw.d.ts` declarations are statically checked to match.
  */
-#ifndef TSLLVM_STB_IMAGE_SHIM_H
-#define TSLLVM_STB_IMAGE_SHIM_H
+#ifndef FERRITS_STB_IMAGE_SHIM_H
+#define FERRITS_STB_IMAGE_SHIM_H
 
-#include <tsllvm.h>
+#include <ferrits.h>
 
 #if defined(__cplusplus)
   #if defined(__GNUC__) || defined(__clang__)
@@ -20,7 +20,7 @@
   #define STBW_RESTRICT
 #endif
 
-TSLLVM_EXTERN_C_BEGIN
+FERRITS_EXTERN_C_BEGIN
 
 /* Parse image header without decoding pixels.
  * Writes [width, height, channels] into `out3` (requires out3_len >= 3).
@@ -53,6 +53,6 @@ int32_t stbw_resize_rgba_into(const uint8_t * STBW_RESTRICT src, size_t src_len,
                               uint8_t * STBW_RESTRICT dst, size_t dst_len,
                               int32_t dst_w, int32_t dst_h);
 
-TSLLVM_EXTERN_C_END
+FERRITS_EXTERN_C_END
 
-#endif /* TSLLVM_STB_IMAGE_SHIM_H */
+#endif /* FERRITS_STB_IMAGE_SHIM_H */

@@ -1,4 +1,4 @@
-import { gpu, GPUBufferUsage } from "tsllvm:webgpu";
+import { gpu, GPUBufferUsage } from "ferrits:webgpu";
 
 function refuses(what: string, run: () => void): void {
   try { run(); } catch (error) { if (error instanceof TypeError) return; throw error; }

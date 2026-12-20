@@ -1,7 +1,7 @@
-import { Window } from "tsllvm:window";
-import { window as graphics, draw, frame } from "@tsllvm/raylib";
-import { RAYWHITE } from "@tsllvm/math/colors";
-import { document } from "tsllvm:dom";
+import { Window } from "ferrits:window";
+import { window as graphics, draw, frame } from "@ferrits/raylib";
+import { RAYWHITE } from "@ferrits/math/colors";
+import { document } from "ferrits:dom";
 
 const window = new Window({ width: 100, height: 80, highDpi: false });
 graphics.open(160, 100, "Salama");

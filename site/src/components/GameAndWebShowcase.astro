@@ -1,0 +1,1004 @@
+---
+import { Code } from 'astro:components';
+import { REPO, url } from '../site';
+
+interface Pillar {
+  index: string;
+  tag: string;
+  title: string;
+  metric: string;
+  metricSub: string;
+  summary: string;
+  specs: string[];
+  href: string;
+}
+
+interface DrawerTab {
+  id: string;
+  coord: string;
+  label: string;
+  file: string;
+  surface: string;
+  code: string;
+  proofTitle: string;
+  proofMetric: string;
+  proofPoints: string[];
+  buildCmd: string;
+}
+
+const PILLARS: Pillar[] = [
+  {
+    index: '01',
+    tag: 'GPU & 2D',
+    title: 'WebGPU & Canvas 2D',
+    metric: '5.75 ms',
+    metricSub: 'vs Chrome 6.17 ms · +0.1% of C+Dawn',
+    summary:
+      'Native Dawn WebGPU compiled directly into your binary alongside Skia Graphite Canvas 2D sharing the exact same WGPUDevice (+4.4% of C++ Skia) — zero browser IPC, zero readback copies.',
+    specs: ['ferrits:webgpu', 'Skia Graphite', 'Render Bundles', 'WGSL Compute'],
+    href: url('/platform/#webgpu'),
+  },
+  {
+    index: '02',
+    tag: 'AUDIO & CODECS',
+    title: 'Web Audio & WebCodecs',
+    metric: 'Chrome parity',
+    metricSub: 'DSP ≤ 1e-6 · bit-exact decoders',
+    summary:
+      'Native Web Audio node graph held line-for-line against Chrome Stable, paired with VP9, AV1, H.264, and Opus encoders/decoders plus SIMD libyuv pixel pipelines and media capture streams.',
+    specs: ['OfflineAudioContext', 'VP9 · AV1 · H.264', 'Opus · libyuv', 'Zero-copy VideoFrame'],
+    href: url('/platform/#audio-media'),
+  },
+  {
+    index: '03',
+    tag: 'DIRECT I/O',
+    title: 'Web Hardware (Native)',
+    metric: '5 W3C APIs',
+    metricSub: 'Serial · MIDI · HID · USB · Bluetooth',
+    summary:
+      'Drive synthesizers, microcontrollers, custom controllers, and BLE sensors using standard navigator.* Web APIs directly from a native binary — with zero browser sandbox or chooser walls.',
+    specs: ['TCSETS2 Baud', 'SysEx MIDI', 'HID Descriptors', 'libusb · BlueZ'],
+    href: url('/platform/#hardware'),
+  },
+  {
+    index: '04',
+    tag: 'REAL-TIME 3D',
+    title: 'Game Dev & Physics Kit',
+    metric: '7.91 ms',
+    metricSub: 'Box3D vs C 8.07 ms · Box2D 14.05 ms (beats C)',
+    summary:
+      'First-class vendored C engines linked under FatLTO with Perceus RC: @ferrits/raylib (6.1-dev + raygui 5.0), @ferrits/box2d, @ferrits/box3d, @ferrits/stb_image, @ferrits/lz4, @ferrits/math & SDL3 gamepads.',
+    specs: ['@ferrits/raylib', '@ferrits/box2d / box3d', '@ferrits/lz4 / stb_image', 'FatLTO Inlined'],
+    href: url('/platform/#gamedev'),
+  },
+];
+
+const DRAWER_TABS: DrawerTab[] = [
+  {
+    id: 'webgpu',
+    coord: 'TAB 01',
+    label: 'WebGPU Compute/Render',
+    file: 'compute.ts',
+    surface: 'ferrits:webgpu · Dawn native + Skia Graphite',
+    code: `import { gpu, GPUBufferUsage, GPUMapMode } from "ferrits:webgpu";
+
+const adapter = await gpu.requestAdapter();
+const device = await adapter!.requestDevice();
+
+const shader = device.createShaderModule({
+  code: \`
+    @group(0) @binding(0) var<storage, read_write> words: array<u32>;
+    override factor: u32 = 1u;
+    @compute @workgroup_size(8)
+    fn transform(@builtin(global_invocation_id) id: vec3u) {
+      if (id.x < arrayLength(&words)) { words[id.x] = words[id.x] * factor + id.x; }
+    }
+  \`,
+});
+
+const pipeline = device.createComputePipeline({
+  layout: "auto",
+  compute: { module: shader, constants: { factor: 7 } },
+});
+const storage = device.createBuffer({
+  size: 256,
+  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+});
+const readback = device.createBuffer({
+  size: 256,
+  usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+});
+
+const encoder = device.createCommandEncoder();
+const pass = encoder.beginComputePass();
+pass.setPipeline(pipeline);
+pass.setBindGroup(0, device.createBindGroup({
+  layout: pipeline.getBindGroupLayout(0),
+  entries: [{ binding: 0, resource: { buffer: storage } }],
+}));
+pass.dispatchWorkgroups(8);
+pass.end();
+encoder.copyBufferToBuffer(storage, 0, readback, 0, 256);
+device.queue.submit([encoder.finish()]);
+
+await readback.mapAsync(GPUMapMode.READ);
+const out = new Uint32Array(readback.getMappedRange());`,
+    proofTitle: 'Dawn C++ ABI + Shared Skia Graphite Device',
+    proofMetric: '5.75 ms vs Chrome 6.17 ms (+0.1% of C+Dawn)',
+    proofPoints: [
+      '20k-triangle Animometer render bundles execute within 0.1% of hand-written C + Dawn.',
+      'Skia Graphite Canvas 2D shares the same WGPUDevice (+4.4% of C++ Skia) with zero readbacks.',
+      'Supports render bundles, indirect dispatch, occlusion/timestamp queries, and validation scopes.',
+    ],
+    buildCmd: 'ferrits run --release compute.ts',
+  },
+  {
+    id: 'audio-media',
+    coord: 'TAB 02',
+    label: 'Web Audio & Media',
+    file: 'audio_video.ts',
+    surface: 'Web Audio API + WebCodecs (VP9 / AV1 / H.264 / Opus)',
+    code: `// 1. Chrome-parity Web Audio filter graph
+const ctx = new OfflineAudioContext(1, 2048, 22050);
+const src = new AudioBufferSourceNode(ctx, { buffer: ctx.createBuffer(1, 2048, 22050) });
+const filter = new BiquadFilterNode(ctx, { type: "peaking", frequency: 1000, Q: 2, gain: 12 });
+filter.frequency.setValueAtTime(200, 0);
+filter.frequency.exponentialRampToValueAtTime(8000, 0.09);
+src.connect(filter).connect(ctx.destination);
+src.start();
+const rendered = await ctx.startRendering();
+
+// 2. Hardware-grade WebCodecs VP9 video encoding
+const encoder = new VideoEncoder({
+  output: (chunk: EncodedVideoChunk) => {
+    const packet = new Uint8Array(chunk.byteLength);
+    chunk.copyTo(packet);
+  },
+  error: (e: DOMException) => { throw e; },
+});
+encoder.configure({ codec: "vp09.00.10.08", width: 1280, height: 720, bitrate: 2_500_000 });
+const frame = new VideoFrame(new Uint8Array(1280 * 720 * 4), {
+  format: "RGBA", codedWidth: 1280, codedHeight: 720, timestamp: 0,
+});
+encoder.encode(frame, { keyFrame: true });
+frame.close();
+await encoder.flush();`,
+    proofTitle: 'Held Line-for-Line Against Chrome Stable',
+    proofMetric: 'Biquad/IIR exact · VP9/AV1/H.264/Opus',
+    proofPoints: [
+      'Every fixture in tests/audio/ and tests/media/ runs natively under --rc-check and inside headless Chrome.',
+      'Ports Chromium SIMD AudioParam lanes, fdlibm ramps, PFFFT analyser, and libyuv AVX2/NEON/SVE.',
+      'Links Chromium-pinned libvpx (VP8/VP9), dav1d + libaom (AV1), VA-API / OpenH264 (H.264), and libopus.',
+    ],
+    buildCmd: 'ferrits build --release audio_video.ts -o pipeline',
+  },
+  {
+    id: 'hardware',
+    coord: 'TAB 03',
+    label: 'Web Hardware (Serial/MIDI/HID)',
+    file: 'hardware.ts',
+    surface: 'navigator.serial · midi · hid · usb · bluetooth',
+    code: `import { BluetoothUUID, MIDIStreamParser } from "ferrits:hardware";
+
+// WebSerial: arbitrary baud rate (Linux TCSETS2 / BOTHER) over Streams
+const [port] = await navigator.serial.getPorts();
+if (port) {
+  await port.open({ baudRate: 250000, dataBits: 8, stopBits: 1, parity: "none" });
+  const writer = port.writable!.getWriter();
+  await writer.write(new TextEncoder().encode("PING\\n"));
+  writer.releaseLock();
+  await port.setSignals({ dataTerminalReady: true, requestToSend: true });
+}
+
+// WebMIDI: Running Status, interleaved clock (0xF8), and SysEx framing
+const midi = await navigator.requestMIDIAccess({ sysex: true });
+const parser = new MIDIStreamParser();
+parser.feed(new Uint8Array([0x90, 0x3c, 0xf8, 0x64, 0xf0, 0x7e, 0x01, 0xf7]), true, (pkt) => {
+  console.log("midi packet", pkt.byteLength);
+});
+
+// WebHID, WebUSB & Web Bluetooth directly from OS drivers
+const hidDevices = await navigator.hid.getDevices();
+const usbDevices = await navigator.usb.getDevices();
+const btReady = await navigator.bluetooth.getAvailability();
+const batterySvc = BluetoothUUID.getService("battery_service");`,
+    proofTitle: 'Standard Web APIs · Zero Browser Sandbox',
+    proofMetric: 'Serial · MIDI · HID · USB · BLE GATT',
+    proofPoints: [
+      'Ships as a single native CLI or daemon binary — no Electron shell, no browser permission prompts.',
+      'Full W3C spec compliance: locked stream close() rejection, Running Status MIDI, HID Push/Pop descriptors.',
+      'Backs onto real OS subsystems: POSIX TTY/TCSETS2, ALSA/CoreMIDI, hidapi, libusb, and BlueZ.',
+    ],
+    buildCmd: 'ferrits run --release hardware.ts',
+  },
+  {
+    id: 'gamedev',
+    coord: 'TAB 04',
+    label: 'Game Dev (Raylib + Box3D)',
+    file: 'arena_loop.ts',
+    surface: '@ferrits/raylib + @ferrits/box3d + @ferrits/math',
+    code: `import { window, draw, frame, input, Key } from "@ferrits/raylib";
+import { World3D, BodyType } from "@ferrits/box3d";
+import { RED, RAYWHITE } from "@ferrits/math/colors";
+
+// Authoritative 3D physics world (Box3D v0.2.0 linked via FatLTO)
+const world = new World3D({ gravity: { x: 0, y: -9.81, z: 0 } });
+const floor = world.createBody({ type: BodyType.Static, position: { x: 0, y: -1, z: 0 } });
+floor.addBox(20, 1, 20);
+
+const ball = world.createBody({ type: BodyType.Dynamic, position: { x: 0, y: 5, z: 0 } });
+ball.addSphere(0.5, 0, 0, 0, { density: 1, restitution: 0.5 });
+
+// Zero-allocation out-slice for hot 60 Hz readback
+const pos = new Float32Array(3);
+
+window.open(900, 560, "ferrits · raylib + box3d");
+let at = window.centre;
+await frame((dt) => {
+  world.step(1 / 60, 4);
+  ball.getPositionInto(pos);
+  at = at.add(input.direction(Key.A, Key.D, Key.W, Key.S).scale(300 * dt));
+  draw.clear(RAYWHITE);
+  draw.circle(at, 24, RED);
+});`,
+    proofTitle: 'Native C Packages Inlined Across FatLTO',
+    proofMetric: 'Box3D 7.91 ms vs Direct C 8.07 ms',
+    proofPoints: [
+      'Unboxed i53 generational handles + Float32Array out-slices eliminate per-frame heap traffic.',
+      'Deterministic Perceus RC cleans up World3D and GPU resources with zero GC frame spikes.',
+      'Targets Linux, macOS (SDL3 / OpenGL 3.3), and wasm32-browser (WebGL2) from the same source.',
+    ],
+    buildCmd: 'ferrits build --release --rc-check arena_loop.ts -o game',
+  },
+];
+---
+
+<section class="gw-section" aria-labelledby="gw-heading">
+  <div class="wrap-wide">
+    <div class="gw-head">
+      <div>
+        <p class="gw-coord">PLATFORM &amp; GAME DEV // EXCLUSIVE NATIVE STACK</p>
+        <h2 id="gw-heading">WebGPU, Audio, Hardware &amp; 3D Physics — compiled to native silicon.</h2>
+      </div>
+      <p class="gw-lede">
+        No other TypeScript runtime or AOT compiler ships this out of the box: Dawn WebGPU, Skia Graphite Canvas 2D,
+        Chrome-parity Web Audio &amp; WebCodecs, native Web Hardware APIs, and LTO-inlined C physics &amp; rendering
+        packages — compiling cleanly to both native executables and <code>wasm32-browser</code>.
+      </p>
+    </div>
+
+    <!-- 4-Pillar Shared-Border Feature Grid -->
+    <div class="gw-pillars">
+      {
+        PILLARS.map((p) => (
+          <a class="gw-pillar" href={p.href}>
+            <div class="gw-pillar-top">
+              <span class="gw-idx">{p.index} // {p.tag}</span>
+              <span class="gw-arrow" aria-hidden="true">&rarr;</span>
+            </div>
+            <h3>{p.title}</h3>
+            <div class="gw-metric-box">
+              <div class="gw-metric">{p.metric}</div>
+              <div class="gw-metric-sub">{p.metricSub}</div>
+            </div>
+            <p class="gw-summary">{p.summary}</p>
+            <div class="gw-specs">
+              {p.specs.map((s) => (
+                <span>{s}</span>
+              ))}
+            </div>
+          </a>
+        ))
+      }
+    </div>
+
+    <!-- Interactive 4-Tab Code & Proof Drawer -->
+    <div class="gw-drawer" data-gw-tabs>
+      <div class="gw-tabbar" role="tablist" aria-label="Platform and Game Dev code examples">
+        {
+          DRAWER_TABS.map((t, i) => (
+            <button
+              type="button"
+              class="gw-tab"
+              role="tab"
+              id={`gw-tab-${t.id}`}
+              aria-controls={`gw-panel-${t.id}`}
+              aria-selected={i === 0 ? 'true' : 'false'}
+              tabindex={i === 0 ? 0 : -1}
+              data-gw-tab={t.id}
+            >
+              <span class="gw-tab-coord">{t.coord}</span>
+              <span class="gw-tab-label">{t.label}</span>
+            </button>
+          ))
+        }
+      </div>
+
+      {
+        DRAWER_TABS.map((t, i) => (
+          <div
+            class="gw-panel"
+            id={`gw-panel-${t.id}`}
+            role="tabpanel"
+            aria-labelledby={`gw-tab-${t.id}`}
+            hidden={i !== 0}
+          >
+            <div class="gw-code-col">
+              <div class="gw-bar">
+                <span class="gw-file">{t.file}</span>
+                <span class="gw-surface">{t.surface}</span>
+              </div>
+              <div class="gw-code-wrap">
+                <Code
+                  code={t.code}
+                  lang="ts"
+                  themes={{ light: 'github-light', dark: 'github-dark-dimmed' }}
+                  defaultColor={false}
+                />
+              </div>
+            </div>
+
+            <aside class="gw-proof-col">
+              <div class="gw-proof-head">
+                <span class="gw-proof-eyebrow">ARCHITECTURAL PROOF</span>
+                <h4>{t.proofTitle}</h4>
+                <div class="gw-proof-badge">{t.proofMetric}</div>
+              </div>
+              <ul class="gw-proof-list">
+                {t.proofPoints.map((pt) => (
+                  <li>{pt}</li>
+                ))}
+              </ul>
+              <div class="gw-cmd">
+                <span class="gw-prompt">$</span>
+                <code>{t.buildCmd}</code>
+              </div>
+              <div class="gw-proof-actions">
+                <a class="gw-cta-primary" href={url('/platform/')}>
+                  Explore full Platform &amp; Game Dev Kit <span aria-hidden="true">&rarr;</span>
+                </a>
+                <a class="gw-cta-secondary" href={url('/benchmarks/')}>
+                  All benchmarks
+                </a>
+              </div>
+            </aside>
+          </div>
+        ))
+      }
+    </div>
+
+    <!-- Flagship Proof Callout: examples/arena3d/ -->
+    <div class="gw-arena">
+      <div class="gw-arena-lead">
+        <div class="gw-arena-meta">
+          <span class="gw-arena-badge">FLAGSHIP PROOF</span>
+          <code>examples/arena3d/</code>
+        </div>
+        <h3>60 Hz 3D Multiplayer Physics Arena — Native Desktop + Browser WASM from One TypeScript Repo</h3>
+        <p>
+          End-to-end production architecture combining all five native pillars: an authoritative 60 Hz
+          <code>@ferrits/box3d</code> server, <code>@ferrits/lz4</code> binary snapshot compression,
+          <code>@ferrits/stb_image</code> software-rendered PNG minimaps, a 3D <code>@ferrits/raylib</code> SDL3/OpenGL
+          desktop client, and a <code>--target wasm32-browser</code> WebGL2 client over WebSockets — verified leak-free
+          under <code>--release --rc-check</code>.
+        </p>
+      </div>
+      <div class="gw-arena-grid">
+        <div class="gw-arena-node">
+          <span class="gw-node-k">SERVER // NATIVE</span>
+          <strong>server.ts + sim.ts</strong>
+          <span>60 Hz Box3D (36 crates + players), LZ4 frames, WebSocket room broadcast</span>
+        </div>
+        <div class="gw-arena-node">
+          <span class="gw-node-k">DESKTOP // SDL3 + GL 3.3</span>
+          <strong>client.ts</strong>
+          <span>Raylib 3D renderer, quaternion nlerp interpolation, PNG minimap export</span>
+        </div>
+        <div class="gw-arena-node">
+          <span class="gw-node-k">WEB // WASM32-BROWSER</span>
+          <strong>browser_client.ts</strong>
+          <span>Same Box3D + LZ4 + stb_image compiled to WASM + ferrits:dom &amp; WebSocket</span>
+        </div>
+      </div>
+      <div class="gw-arena-foot">
+        <span class="gw-arena-cmd">
+          <span>$</span> ferrits build --release --rc-check examples/arena3d/client.ts -o arena3d_client
+        </span>
+        <div class="gw-arena-links">
+          <a href={url('/platform/#arena3d')}>Architecture breakdown &rarr;</a>
+          <a href={`${REPO}/tree/main/examples/arena3d`}>View source on GitHub &rarr;</a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const containers = document.querySelectorAll<HTMLElement>('[data-gw-tabs]');
+  for (const root of containers) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const activate = (id: string) => {
+      for (const tab of tabs) {
+        const active = tab.dataset.gwTab === id;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        const panel = root.querySelector<HTMLElement>(`#gw-panel-${tab.dataset.gwTab}`);
+        if (panel) panel.hidden = !active;
+      }
+    };
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => activate(tab.dataset.gwTab!));
+    }
+    root.addEventListener('keydown', (ev) => {
+      const key = (ev as KeyboardEvent).key;
+      if (key !== 'ArrowRight' && key !== 'ArrowLeft') return;
+      const idx = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+      if (idx < 0) return;
+      const next = tabs[(idx + (key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length]!;
+      activate(next.dataset.gwTab!);
+      next.focus();
+    });
+  }
+</script>
+
+<style>
+  .gw-section {
+    padding: 5rem 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+
+  .gw-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 1.25rem 3rem;
+    align-items: end;
+    margin-bottom: 2.25rem;
+  }
+
+  .gw-coord {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 0.7rem;
+  }
+
+  .gw-head h2 {
+    margin: 0;
+    font-size: clamp(1.7rem, 1.25rem + 1.65vw, 2.5rem);
+    letter-spacing: -0.032em;
+    line-height: 1.08;
+  }
+
+  .gw-lede {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: 0.98rem;
+    line-height: 1.62;
+  }
+
+  /* 4-pillar 1px shared hairline grid */
+  .gw-pillars {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line-strong);
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    overflow: hidden;
+    margin-bottom: 1.5rem;
+  }
+
+  .gw-pillar {
+    display: flex;
+    flex-direction: column;
+    background: var(--raised);
+    padding: 1.35rem 1.3rem 1.2rem;
+    color: inherit;
+    text-decoration: none;
+    transition: background 0.16s var(--ease);
+  }
+
+  .gw-pillar:hover {
+    text-decoration: none;
+    background: var(--bg);
+  }
+
+  .gw-pillar:hover .gw-arrow {
+    color: var(--accent);
+    transform: translateX(3px);
+  }
+
+  .gw-pillar-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .gw-idx {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--ink-3);
+  }
+
+  .gw-arrow {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    color: var(--ink-3);
+    transition: transform 0.16s var(--ease), color 0.16s var(--ease);
+  }
+
+  .gw-pillar h3 {
+    margin: 0 0 0.8rem;
+    font-size: 1.08rem;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+
+  .gw-metric-box {
+    border-left: 2px solid var(--accent);
+    background: var(--sunken);
+    padding: 0.55rem 0.7rem;
+    margin-bottom: 0.9rem;
+    border-radius: 0 2px 2px 0;
+  }
+
+  .gw-metric {
+    font-family: var(--font-mono);
+    font-size: 1.15rem;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+  }
+
+  .gw-metric-sub {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--accent);
+    margin-top: 0.22rem;
+    line-height: 1.35;
+  }
+
+  .gw-summary {
+    font-size: 0.86rem;
+    line-height: 1.56;
+    color: var(--ink-2);
+    margin: 0 0 1rem;
+    flex: 1;
+  }
+
+  .gw-specs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid var(--line);
+  }
+
+  .gw-specs span {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    color: var(--ink-3);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    padding: 0.14rem 0.4rem;
+    white-space: nowrap;
+  }
+
+  /* Interactive 4-Tab Code & Proof Drawer */
+  .gw-drawer {
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    background: var(--raised);
+    overflow: hidden;
+    margin-bottom: 1.5rem;
+  }
+
+  .gw-tabbar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border-bottom: 1px solid var(--line-strong);
+  }
+
+  .gw-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.18rem;
+    padding: 0.8rem 1rem;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: var(--surface);
+    color: var(--ink-2);
+    text-align: left;
+    cursor: pointer;
+    font: inherit;
+    transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
+  }
+
+  .gw-tab:hover {
+    background: var(--raised);
+    color: var(--ink);
+  }
+
+  .gw-tab[aria-selected='true'] {
+    background: var(--raised);
+    color: var(--ink);
+    border-bottom-color: var(--accent);
+  }
+
+  .gw-tab-coord {
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--ink-3);
+  }
+
+  .gw-tab[aria-selected='true'] .gw-tab-coord {
+    color: var(--accent);
+  }
+
+  .gw-tab-label {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 650;
+    line-height: 1.25;
+  }
+
+  .gw-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.95fr);
+  }
+
+  .gw-panel[hidden] {
+    display: none;
+  }
+
+  .gw-code-col {
+    min-width: 0;
+    border-right: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gw-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.6rem 1rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--sunken);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .gw-file {
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .gw-surface {
+    color: var(--ink-3);
+    text-align: right;
+  }
+
+  .gw-code-wrap {
+    flex: 1;
+    background: var(--sunken);
+    overflow-x: auto;
+  }
+
+  .gw-code-wrap :global(pre) {
+    border: 0;
+    border-radius: 0;
+    margin: 0;
+    padding: 1rem 1.15rem;
+    font-size: 0.79rem;
+    line-height: 1.56;
+    background: transparent !important;
+  }
+
+  .gw-proof-col {
+    display: flex;
+    flex-direction: column;
+    padding: 1.35rem 1.4rem;
+    background: var(--raised);
+    gap: 1rem;
+  }
+
+  .gw-proof-eyebrow {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--steel, var(--v-no-module));
+    margin-bottom: 0.35rem;
+  }
+
+  .gw-proof-head h4 {
+    margin: 0 0 0.65rem;
+    font-size: 1.08rem;
+    color: var(--ink);
+  }
+
+  .gw-proof-badge {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.73rem;
+    font-weight: 700;
+    color: var(--v-built);
+    background: var(--v-built-bg);
+    border: 1px solid color-mix(in srgb, var(--v-built) 32%, transparent);
+    border-radius: 2px;
+    padding: 0.25rem 0.55rem;
+  }
+
+  .gw-proof-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    flex: 1;
+  }
+
+  .gw-proof-list li {
+    position: relative;
+    padding-left: 1rem;
+    margin: 0;
+    font-size: 0.87rem;
+    line-height: 1.52;
+    color: var(--ink-2);
+  }
+
+  .gw-proof-list li::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0.55em;
+    width: 5px;
+    height: 5px;
+    background: var(--accent);
+    border-radius: 1px;
+  }
+
+  .gw-cmd {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.62rem 0.8rem;
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    overflow-x: auto;
+  }
+
+  .gw-prompt {
+    color: var(--accent);
+    font-weight: 700;
+    user-select: none;
+  }
+
+  .gw-cmd code {
+    background: none;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .gw-proof-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--line);
+  }
+
+  .gw-cta-primary,
+  .gw-cta-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 0.56rem 0.9rem;
+    border-radius: 3px;
+    border: 1px solid transparent;
+    transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
+  }
+
+  .gw-cta-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .gw-cta-primary:hover {
+    text-decoration: none;
+    background: var(--accent-hi);
+  }
+
+  .gw-cta-secondary {
+    background: var(--surface);
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  .gw-cta-secondary:hover {
+    text-decoration: none;
+    border-color: var(--accent);
+  }
+
+  /* Flagship Arena3D Proof Callout */
+  .gw-arena {
+    border: 1px solid var(--line-strong);
+    border-radius: 3px;
+    background: var(--raised);
+    overflow: hidden;
+  }
+
+  .gw-arena-lead {
+    padding: 1.35rem 1.45rem;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .gw-arena-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    margin-bottom: 0.6rem;
+  }
+
+  .gw-arena-badge {
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    font-weight: 750;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    border-radius: 2px;
+    padding: 0.14rem 0.45rem;
+  }
+
+  .gw-arena-meta code {
+    font-size: 0.75rem;
+    border-radius: 2px;
+  }
+
+  .gw-arena-lead h3 {
+    margin: 0 0 0.5rem;
+    font-size: 1.15rem;
+    color: var(--ink);
+  }
+
+  .gw-arena-lead p {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--ink-2);
+    line-height: 1.58;
+    max-width: 72rem;
+  }
+
+  .gw-arena-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px;
+    background: var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .gw-arena-node {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 1rem 1.25rem;
+    background: var(--surface);
+  }
+
+  .gw-node-k {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--steel, var(--v-no-module));
+  }
+
+  .gw-arena-node strong {
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+    color: var(--ink);
+  }
+
+  .gw-arena-node span:last-child {
+    font-size: 0.82rem;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+
+  .gw-arena-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.8rem 1.5rem;
+    padding: 0.8rem 1.45rem;
+    background: var(--sunken);
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+  }
+
+  .gw-arena-cmd {
+    color: var(--ink-2);
+    overflow-x: auto;
+  }
+
+  .gw-arena-cmd span {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .gw-arena-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.1rem;
+  }
+
+  .gw-arena-links a {
+    font-weight: 650;
+    color: var(--accent);
+  }
+
+  @media (max-width: 1120px) {
+    .gw-pillars {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .gw-tabbar {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .gw-panel {
+      grid-template-columns: 1fr;
+    }
+    .gw-code-col {
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
+  }
+
+  @media (max-width: 860px) {
+    .gw-head {
+      grid-template-columns: 1fr;
+    }
+    .gw-arena-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .gw-pillars,
+    .gw-tabbar {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

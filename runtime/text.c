@@ -1102,7 +1102,7 @@ static void str_props_put(TsString *s, void *props, const TsElemOps *ops, void (
     size_t old_cap = str_props_cap;
     str_props = calloc(cap, sizeof(StrProps));
     if (!str_props) {
-      fputs("tsllvm: out of memory\n", stderr);
+      fputs("ferrits: out of memory\n", stderr);
       exit(1);
     }
     str_props_cap = cap;
@@ -1188,7 +1188,7 @@ void *ts_string_props_for(TsString *s, TsString *key) {
     if (need > room) {
       char *grown = realloc(text, need);
       if (!grown) {
-        fputs("tsllvm: out of memory\n", stderr);
+        fputs("ferrits: out of memory\n", stderr);
         exit(1);
       }
       text = grown;
@@ -2949,7 +2949,7 @@ int64_t ts_array_num_index(double v) {
 
 [[noreturn]] void ts_array_key_property(TsString *key) {
   fprintf(stderr,
-          "tsllvm: an array was read at the key `%s`, which names a property of the array "
+          "ferrits: an array was read at the key `%s`, which names a property of the array "
           "rather than an element; JavaScript answers that property, which the element type "
           "the read is typed as cannot hold\n",
           tsi_cstr(key));

@@ -3,7 +3,7 @@
 `numeric.patch` applies to LLVM **22.1.8**, tag `llvmorg-22.1.8`, commit
 `ca7933e47d3a3451d81e72ac174dcb5aa28b59d1`. It changes the backend generally,
 without recognizing a library, game or benchmark. It is an optional private
-toolchain, not a claim that tsllvm has reached Rust performance parity.
+toolchain, not a claim that ferrits has reached Rust performance parity.
 
 The patch contains two independent changes and three test files:
 
@@ -28,22 +28,22 @@ LLVM's Apache-2.0 WITH LLVM-exception license and source headers are retained.
 
 ## Build without replacing system tools
 
-Run from the tsllvm repository root. The configuration matches the verified
+Run from the ferrits repository root. The configuration matches the verified
 Linux x86-64 build: host Clang/lld 22.1.8, CMake, Ninja, Python 3, and binutils
 headers including `/usr/include/plugin-api.h`. Eight compile jobs and one
 link job were used on a 64 GiB machine; lower concurrency if necessary.
 
 ```sh
-tsllvm_root=$(pwd)
-mkdir -p "$tsllvm_root/target"
-llvm_numeric_root=$(mktemp -d "$tsllvm_root/target/llvm-numeric.XXXXXX")
+ferrits_root=$(pwd)
+mkdir -p "$ferrits_root/target"
+llvm_numeric_root=$(mktemp -d "$ferrits_root/target/llvm-numeric.XXXXXX")
 git clone --depth 1 --filter=blob:none --sparse --branch llvmorg-22.1.8 \
   https://github.com/llvm/llvm-project.git "$llvm_numeric_root/source"
 git -C "$llvm_numeric_root/source" sparse-checkout set llvm clang cmake third-party
 test "$(git -C "$llvm_numeric_root/source" rev-parse HEAD)" = \
   ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-git -C "$llvm_numeric_root/source" apply --check "$tsllvm_root/toolchains/llvm/numeric.patch"
-git -C "$llvm_numeric_root/source" apply "$tsllvm_root/toolchains/llvm/numeric.patch"
+git -C "$llvm_numeric_root/source" apply --check "$ferrits_root/toolchains/llvm/numeric.patch"
+git -C "$llvm_numeric_root/source" apply "$ferrits_root/toolchains/llvm/numeric.patch"
 
 cmake -S "$llvm_numeric_root/source/llvm" -B "$llvm_numeric_root/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -73,8 +73,8 @@ cache for this backend; never reuse a cache populated by a different patched
 binary at the same path:
 
 ```sh
-export TSLLVM_CLANG="$llvm_numeric_root/build/bin/clang"
-export TSLLVM_CACHE_DIR="$llvm_numeric_root/cache"
+export FERRITS_CLANG="$llvm_numeric_root/build/bin/clang"
+export FERRITS_CACHE_DIR="$llvm_numeric_root/cache"
 ```
 
 Clang's LTO link must select this build's `build/lib/LLVMgold.so`, not the
@@ -139,7 +139,7 @@ index without disturbing its patched working files:
 ```sh
 git -C "$llvm_numeric_root/source" diff --cached --quiet HEAD
 git -C "$llvm_numeric_root/source" apply --check --cached \
-  "$tsllvm_root/toolchains/llvm/numeric.patch"
+  "$ferrits_root/toolchains/llvm/numeric.patch"
 ```
 
 Both commands passed when this patch was packaged. They verify applicability

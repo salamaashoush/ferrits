@@ -150,15 +150,15 @@ static void load_skia(void) {
     skia_load_error = dawn;
     return;
   }
-  const char *path = getenv("TSLLVM_SKIA_LIBRARY");
-  void *library = dlopen(path && *path ? path : "libtsllvm_skia.so", RTLD_NOW | RTLD_LOCAL);
+  const char *path = getenv("FERRITS_SKIA_LIBRARY");
+  void *library = dlopen(path && *path ? path : "libferrits_skia.so", RTLD_NOW | RTLD_LOCAL);
   if (!library) {
     // What the loader said, rather than a guess at it: the shim names the
     // ICU symbols this program publishes, so an unresolved one is the
     // interesting half of the message and used to be thrown away.
     const char *why = dlerror();
     snprintf(skia_dlerror, sizeof skia_dlerror,
-        "Cannot load Skia: %s; set TSLLVM_SKIA_LIBRARY to the built libtsllvm_skia.so",
+        "Cannot load Skia: %s; set FERRITS_SKIA_LIBRARY to the built libferrits_skia.so",
         why ? why : "no such file");
     skia_load_error = skia_dlerror;
     return;
@@ -166,7 +166,7 @@ static void load_skia(void) {
 #define SKIA_LOAD(name, ret, args) do { \
     void *address = dlsym(library, "ts_skia_" #name); \
     if (!address) { \
-      skia_load_error = "libtsllvm_skia.so does not export ts_skia_" #name; \
+      skia_load_error = "libferrits_skia.so does not export ts_skia_" #name; \
       return; \
     } \
     memcpy(&skia.name, &address, sizeof address); \

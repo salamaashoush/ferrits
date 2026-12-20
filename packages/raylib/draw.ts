@@ -12,8 +12,8 @@
 import * as shapes from "./raw/shapes";
 import * as core from "./raw/core";
 import * as textmod from "./raw/text";
-import { Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color, BLACK } from "@tsllvm/math/colors";
+import { Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color, BLACK } from "@ferrits/math/colors";
 import { Font } from "./assets";
 
 /// What an outline needs and a fill does not.
@@ -265,7 +265,7 @@ class Draw {
     core.endScissorMode();
   }
 
-  /// Draw with a different blend. `BlendMode` in `tsllvm:raylib/raylib` names
+  /// Draw with a different blend. `BlendMode` in `ferrits:raylib/raylib` names
   /// them: `BLEND_ADDITIVE` is what makes a particle glow, `BLEND_MULTIPLIED`
   /// what makes a shadow.
   blend(mode: number, fn: () => void): void {

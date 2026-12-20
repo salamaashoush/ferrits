@@ -1,6 +1,6 @@
 // An event stream opened and let go of again, both ends, a turn each.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/sse.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/sse.ts -o /tmp/t
 //   /tmp/t 40 && /tmp/t 80
 //
 // `live=` on the last line has to be the same at both sizes.

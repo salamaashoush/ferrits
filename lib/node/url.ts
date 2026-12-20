@@ -1,12 +1,12 @@
-// `node:url` overlay over `tsllvm:internal/url`.
+// `node:url` overlay over `ferrits:internal/url`.
 // Provides the legacy `Url` class and helpers (`parse`, `format`, `resolve`,
 // `resolveObject`, `urlToHttpOptions`, `fileURLToPathBuffer`, `domainToASCII`,
 // `domainToUnicode`) and re-exports `URLPattern`.
 
-import * as binding from "tsllvm:internal/url";
+import * as binding from "ferrits:internal/url";
 import * as qs from "./querystring.ts";
 
-export * from "tsllvm:internal/url";
+export * from "ferrits:internal/url";
 export { URLPattern } from "../global/urlpattern.ts";
 
 export interface URLFormatOptions {

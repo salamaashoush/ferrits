@@ -1,4 +1,4 @@
-// Desktop 3D client (`@tsllvm/raylib` + `@tsllvm/stb_image` + `@tsllvm/lz4` + `ws`)
+// Desktop 3D client (`@ferrits/raylib` + `@ferrits/stb_image` + `@ferrits/lz4` + `ws`)
 // and automated `--headless` E2E client for the Multiplayer 3D Physics Arena.
 //
 // Interactive mode (default):
@@ -10,7 +10,7 @@
 
 import { writeFileSync } from "node:fs";
 import { Camera3D, Key, draw, draw3d, frame, gl, input, window } from "../../packages/raylib/index.ts";
-import { Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
+import { Rectangle, Vector2, Vector3 } from "@ferrits/math/linear";
 import {
   BLACK,
   BLUE,
@@ -27,7 +27,7 @@ import {
   RED,
   SKYBLUE,
   WHITE,
-} from "@tsllvm/math/colors";
+} from "@ferrits/math/colors";
 import {
   BODY_KIND_CRATE,
   BODY_KIND_PLAYER,
@@ -420,7 +420,7 @@ async function runHeadless(): Promise<void> {
     });
   });
 
-  // Render minimap PNG (+ 64x64 thumbnail via `@tsllvm/stb_image`) and optionally write to disk.
+  // Render minimap PNG (+ 64x64 thumbnail via `@ferrits/stb_image`) and optionally write to disk.
   const minimapPngBytes = exportMinimap(minimapPath);
 
   initialPos.clear();
@@ -521,7 +521,7 @@ async function runInteractive(): Promise<void> {
     connected = false;
   });
 
-  window.open(W, H, `tsllvm 3D Physics Arena — ${playerName}`, {
+  window.open(W, H, `ferrits 3D Physics Arena — ${playerName}`, {
     msaa: true,
     resizable: true,
     fps: 60,
@@ -653,7 +653,7 @@ async function runInteractive(): Promise<void> {
     // 2D HUD overlay
     draw.rect(new Rectangle(14, 14, 540, 166), hudBg, { rounded: 0.12 });
     draw.text(
-      "tsllvm 3D Physics Arena (@tsllvm/box3d + lz4 + stb_image + raylib)",
+      "ferrits 3D Physics Arena (@ferrits/box3d + lz4 + stb_image + raylib)",
       new Vector2(26, 24),
       { size: 15, color: GOLD },
     );

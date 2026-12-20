@@ -1,4 +1,4 @@
-// Overlay over `tsllvm:internal/path` adding `path.win32` while keeping POSIX
+// Overlay over `ferrits:internal/path` adding `path.win32` while keeping POSIX
 // operations on the native Tier-1 `runtime/path.c` byte kernel.
 import {
   basename,

@@ -27,7 +27,7 @@ Three things were wrong, and none of them was the work itself.
 **Every program was built `--release` for every check.** A `--release` build
 is 2.4 seconds for a 15 KB program, almost all of it the LTO link against the
 runtime's bitcode; the same program at the default `-O1` builds in 0.11
-seconds, and the compiler's own note in `crates/tsllvm/src/main.rs` says it runs the same.
+seconds, and the compiler's own note in `crates/ferrits/src/main.rs` says it runs the same.
 `--release --sanitize` was worse: the sanitised runtime cannot be
 `--gc-sections`'d, so every such build re-optimised the whole runtime, 42
 seconds a program even for hello world. That one combination was ten of the
@@ -128,7 +128,7 @@ decided on the second and the cache corrected.
 **The machine is shared.** A slot per core, held with a file lock while a
 check runs, and the slots are shared by every gate on the box: two runs in
 two worktrees each get half the cores rather than each taking all of them.
-`TSLLVM_GATE_SLOTS=0` turns it off.
+`FERRITS_GATE_SLOTS=0` turns it off.
 
 ## What a fixture may say
 
@@ -143,7 +143,7 @@ misspelling cannot become prose that holds the file to nothing.
     not-in-conformance: <why>  no engine can be compared against
     engine-lacks: node X       node has not shipped X; not compared
     tsc-diverges: TS2345       tsc reports this; the code must still fire
-    tsllvm-refuses: <message>  declined, and the message is pinned
+    ferrits-refuses: <message>  declined, and the message is pinned
     tsc-rejects: TS2322        tsc refuses it and this compiler must too
     output-diverges            exit status compared, output only non-empty
     irreconcilable             a divergent program no flag reconciles
@@ -161,7 +161,7 @@ misspelling cannot become prose that holds the file to nothing.
     leaks         live bytes at exit are flat in the turn count
     ir            the IR through the LLVM verifier at -O0, -O2 and -O3
     reproducible  the same source compiled twice is the same module and binary
-    testrunner    node:test and tsllvm test, against node running the same files
+    testrunner    node:test and ferrits test, against node running the same files
     runtime       the C tests for the runtime's memory operations
     sanitize      every example under the address and UB sanitisers
     tsan          every threaded example under the thread sanitiser
@@ -181,7 +181,7 @@ misspelling cannot become prose that holds the file to nothing.
 scripts did not; the contract in `AGENTS.md` names both. The C tests get the
 runtime's unit list from the compiler's own `runtime_units`, linked as a
 library, rather than from `sed` over
-`crates/tsllvm/src/main.rs`.
+`crates/ferrits/src/main.rs`.
 
 ## What it measures now
 
@@ -218,7 +218,7 @@ faster by doing less work is reported rather than believed.
     just bench fib                   every case whose name contains it
     just bench --save main           keep this table under a name
     just bench --against main        compare, and flag what moved past 1%
-    just bench --with /path/tsllvm   a second compiler in the same rounds
+    just bench --with /path/ferrits   a second compiler in the same rounds
     just bench --fail                exit 1 on a regression, for a script
 
 Baselines live under the cache as `bench/<name>.json`; `last` is written on
@@ -270,6 +270,6 @@ Three bugs the old gate could not see, found by running everything at once:
   a write, which `tsan` had not reported because the two accesses were
   never close enough in its history.
 - The compiler hashed the absolute path of every runtime source into the
-  archive key, so a cache under `TSLLVM_CACHE_DIR` never matched the default
+  archive key, so a cache under `FERRITS_CACHE_DIR` never matched the default
   one and rebuilt the runtime; the key is the relative path now.
 - `reproducible.sh`, above.

@@ -1,4 +1,4 @@
-# tsllvm
+# ferrits
 
 An optimizing ahead-of-time compiler from a statically-typed TypeScript subset
 to native machine code. oxc parses and resolves symbols, a two-pass analyser
@@ -15,7 +15,7 @@ No VM, no JIT, no bytecode: the output is an ordinary Mach-O/ELF binary.
    |                                bounds-check removal
    v
  Analysis (NodeId -> Ty, Repr)
-   |  crates/tsllvm/build.rs                      a control flow graph, no type logic
+   |  crates/ferrits/build.rs                      a control flow graph, no type logic
    v
  MIR (blocks, places, operands)
    |  own/storage.rs                frames, answer slots, regions
@@ -61,33 +61,33 @@ it was handed rather than a document built at run time.
 ## Using it
 
 ```
-curl -fsSL https://tsllvm.dev/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferrits/main/install.sh | sh
 ```
 
-macOS and Linux, on Apple silicon and x86-64. The script fetches one binary
-from the release page, checks its digest and puts it in `~/.tsllvm/bin`;
-`--version <tag>` pins a release and `--dir` puts it somewhere else. The
-compiler emits LLVM IR and hands it to clang, which also compiles the C
-runtime it links in, so building a program needs a clang new enough for
-`-std=c23` on the machine. `TSLLVM_CLANG` names one somewhere else.
+macOS and Linux, on Apple silicon and x86-64. The script fetches the
+self-contained toolchain (`bin/ferrits` with embedded LLVM + LLD and a prebuilt
+modular `lib/ferrits/` sysroot), checks its digest, and installs it under
+`~/.ferrits`; `--version <tag>` pins a release and `--dir` puts it somewhere
+else. End users need no external `clang` or linker installed to compile and run
+TypeScript programs.
 
 ```
-tsllvm build app.ts -o app        # compile to a native executable
-tsllvm run   app.ts a b c         # compile and run; everything after the file is the program's
-tsllvm check app.ts               # type check only
-tsllvm test                       # compile every test found and run it, in shards
-tsllvm build --emit=llvm-ir app.ts   # print the LLVM IR; `--emit=mir` the MIR
+ferrits build app.ts -o app        # compile to a native executable
+ferrits run   app.ts a b c         # compile and run; everything after the file is the program's
+ferrits check app.ts               # type check only
+ferrits test                       # compile every test found and run it, in shards
+ferrits build --emit=llvm-ir app.ts   # print the LLVM IR; `--emit=mir` the MIR
 
-tsllvm app.ts                     # same as `build`
-tsllvm --release app.ts -o app    # the build's flags go before the file
+ferrits app.ts                     # same as `build`
+ferrits --release app.ts -o app    # the build's flags go before the file
 ```
 
-That is the whole command line, and `tsllvm build --help` is the rest of it:
+That is the whole command line, and `ferrits build --help` is the rest of it:
 `--release`, `-O0` to `-O3` and `-Os`, `--lto`, `--linker`, `--cflag`,
 `--ldflag`, `--target`, `--fast-math`, `--strict-f64`, `--unchecked-index`,
 `--icu`, the sanitisers and `--rc-check`. The runtime is compiled on the first
 build and cached after it, the way cargo compiles a dependency, so there is
-nothing to warm and no command for it; `tsllvm clean` says what the cache
+nothing to warm and no command for it; `ferrits clean` says what the cache
 holds and removes it.
 
 Building the compiler instead of installing it: `mise install` gets the pinned
@@ -95,10 +95,10 @@ node, bun and `just`, `bun install` gets the `tsc` and `@types/node` the
 conformance gate type checks against, and rustup reads `rust-toolchain.toml`.
 What is left is clang, LLVM's `opt`, and docker for `just linux`; `mise.toml`
 says what each is for and what is skipped without it. Then `cargo build
---release`, and the compiler is `target/release/tsllvm`.
+--release`, and the compiler is `target/release/ferrits`.
 
 The settings that are a program's rather than one build's go in
-`tsllvm.toml` beside it, under `[build]`, and a flag on the command line wins
+`ferrits.toml` beside it, under `[build]`, and a flag on the command line wins
 over the file:
 
 ```toml
@@ -114,7 +114,7 @@ module apart and caches the result, so relinking the URL fixture after an edit
 is 37 ms with lld and 91 with the default linker, against 1,670 for fat. What
 it costs is measured, on this machine, at 18 to 19% more instructions retired
 on the dispatch benchmarks, 3 to 4% on objects and loops, and 5% fewer on
-allocation. That is why fat is what `--release` ships. `just bench --with <a second tsllvm>` is how that was measured and
+allocation. That is why fat is what `--release` ships. `just bench --with <a second ferrits>` is how that was measured and
 answers the same question for any pair.
 
 `--target <triple>` builds for another platform. The emitted module carries no
@@ -130,16 +130,16 @@ older than this one.
 command that runs under wasmtime, node's `node:wasi`, a browser shim, or a
 program this compiler built by importing it. A component with `wasi:sockets`
 is what `--target wasm32-wasip2` builds, which is `node:net`, `node:http`,
-`fetch`, `WebSocket` and `tsllvm:sql` under wasmtime, and `wasm32-wasip3` is the
+`fetch`, `WebSocket` and `ferrits:sql` under wasmtime, and `wasm32-wasip3` is the
 same over the preview 3 libc; `wasm32-wasip1-threads` is a module with a shared
-memory, which is `node:worker_threads` and `tsllvm:parallel` under the wasmtime
+memory, which is `node:worker_threads` and `ferrits:parallel` under the wasmtime
 releases that still run wasi-threads. `wasm32-browser` is the same module
-hosted by a page, with `tsllvm:raylib` drawing through WebGL 2 and the loop
+hosted by a page, with `ferrits:raylib` drawing through WebGL 2 and the loop
 driven from the browser's timers and animation frames, run in Chrome by
-`tsllvm run`. All five select wasi-sdk rather than zig,
+`ferrits run`. All five select wasi-sdk rather than zig,
 found through `WASI_SDK_PATH`; `docs/design/wasm.md` has why, what the runtime
 carries there, and what it costs, which is within fifteen percent of native on
-compute and under half of node on every core benchmark. `tsllvm run` under any
+compute and under half of node on every core benchmark. `ferrits run` under any
 of them runs the module with wasmtime. `just wasm` is the gate that holds every
 example and every conformance fixture to node's output six times: under
 wasmtime as a preview 1 module, hosted by the compiler's own WebAssembly
@@ -150,7 +150,7 @@ the threaded triple, under wasmtime and hosted by the reader.
 `<arch>-linux-gnu` and `<arch>-linux-musl` are built; a musl binary is static
 and runs wherever the architecture does. macOS is refused by name because the
 raylib units want that SDK's frameworks, which no compiler bundles, and Windows
-because the poller is POSIX and there is no win32 arm behind it. `tsllvm:raylib` is refused for every
+because the poller is POSIX and there is no win32 arm behind it. `ferrits:raylib` is refused for every
 target for the same reason macOS is, before anything is compiled. Without
 `--target` nothing changes: the same clang on the same command line, which is
 what the gates measure and is the faster of the two, zig's clang being a
@@ -176,7 +176,7 @@ just conformance       # every program vs node, every example vs `tsc --strict`
 just types             # each type-system construct against tsc
 just rc                # every program with and without --rc-check
 just sanitize          # every example under the address and UB sanitisers
-just testrunner        # `node:test` and `tsllvm test`, against node's own
+just testrunner        # `node:test` and `ferrits test`, against node's own
 just runtime           # the C tests for the runtime's memory operations
 just bench             # the benchmarks: instructions retired, ms, against a baseline
 just memory            # peak RSS and bytes live at exit, against bun and node
@@ -208,7 +208,7 @@ lines from describe the same ABI, and neither reads the other.
 
 The contract is that a program behaves the same here as it does in a JavaScript
 engine. `just conformance` enforces it: every example must produce byte-identical
-output and the same exit status under tsllvm and **node**, and must also pass
+output and the same exit status under ferrits and **node**, and must also pass
 `tsc --strict --noUncheckedIndexedAccess` with no errors. A program this
 compiler accepts that `tsc` rejects is a bug, and so is the reverse.
 
@@ -222,14 +222,14 @@ read traps; the vendored benchmarks are written for that mode.
 
 ## Running tests
 
-`node:assert` and `node:test` are built, and `tsllvm test` runs a suite written
+`node:assert` and `node:test` are built, and `ferrits test` runs a suite written
 against them. Twenty files and forty tests, two assertions each, on this
 machine:
 
 ```
 node --test          111 ms
 bun test              14 ms
-tsllvm test            3 ms      warm; the first build is 302 ms
+ferrits test            3 ms      warm; the first build is 302 ms
 ```
 
 Most of node's figure is the boot: `node -e ''` alone is 10 ms and node spawns
@@ -244,7 +244,7 @@ Eight files that each wait 60 ms:
 ```
 one shard, in order   484 ms
 node --test           134 ms
-tsllvm test            64 ms      the eight overlap, so it costs about one
+ferrits test            64 ms      the eight overlap, so it costs about one
 ```
 
 And a suite with nothing in it to divide is not divided: below the floor the
@@ -253,7 +253,7 @@ and streams its output as it goes. The boundaries stay contiguous blocks of the
 file list whatever the timings say, which is what keeps a sharded report
 identical to an unsharded one, byte for byte.
 
-The binary is cached under `~/.cache/tsllvm/test`, keyed on every source the
+The binary is cached under `~/.cache/ferrits/test`, keyed on every source the
 loader reached plus the compiler's own runtime stamp. A second run pays the
 load, which is 0.7 ms for those 44 files, and nothing else; a watch loop pays
 the tests.
@@ -270,15 +270,15 @@ is emitted: `node:test` is a runner and four reporters, and a suite that uses
 one of them used to carry all five. No class the program cannot build is
 emitted either, which is a separate question because a vtable is written for
 every polymorphic class whether anything constructs one or not. And the object
-is cached on the module it came from, under `~/.cache/tsllvm/modules`, so an
+is cached on the module it came from, under `~/.cache/ferrits/modules`, so an
 edit that leaves the emitted module identical (a comment, a type annotation, a
 body nothing calls) links what it built last time.
 
 ```
                                           before    after
-tsllvm test, warm                           3 ms     3 ms
-tsllvm test, after an edit                452 ms   302 ms
-tsllvm test, edit that emits the same          -    71 ms
+ferrits test, warm                           3 ms     3 ms
+ferrits test, after an edit                452 ms   302 ms
+ferrits test, edit that emits the same          -    71 ms
 examples/raylib/tetris.ts                   1118 ms   311 ms
 benchmarks/tui/scenes/vt.ts              1535 ms   344 ms
 benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
@@ -334,7 +334,7 @@ none of them is effort:
   from the argument types at each call; one added at run time has no call to
   emit at.
 - **`run()`.** It takes the files to run, and a file here has to be compiled
-  into the binary before the binary starts. `tsllvm test <paths>` is where
+  into the binary before the binary starts. `ferrits test <paths>` is where
   that list is chosen and it is chosen at compile time.
 
 `--test-timeout` is built and is a race rather than an interruption: a body
@@ -393,7 +393,7 @@ object to link.
 
 What resolves: relative paths, `node_modules` including scoped packages and
 subpaths, a package's `exports`, `module` or `main`, and the `node:` builtins
-in `MODULES` in `crates/tsllvm/src/api/mod.rs`, which is the same list `module.isBuiltin`
+in `MODULES` in `crates/ferrits/src/api/mod.rs`, which is the same list `module.isBuiltin`
 answers from. A specifier written `./m.js` finds `./m.ts`, which is what
 `moduleResolution: nodenext` does. `export` in every form, including
 `export default`, `export { a as b } from`, and `export *`. `import * as m`
@@ -428,8 +428,8 @@ should be.
 
 ## The node surface
 
-Every method, static, global and node module is one line in `crates/tsllvm/src/api/`, and
-`infer.rs` and `crates/tsllvm/build.rs` both read it, so the two cannot disagree about arity
+Every method, static, global and node module is one line in `crates/ferrits/src/api/`, and
+`infer.rs` and `crates/ferrits/build.rs` both read it, so the two cannot disagree about arity
 or about what a member lowers to. `just abi` holds that table against the
 runtime's own: a helper a member names has to exist and take the number of
 arguments the member passes it.
@@ -439,7 +439,7 @@ the pieces a first example needed:
 
 - **`node:os`**, every member node has. `cpus()` and `userInfo()` answer
   records the runtime lays out and the compiler counts, which is what
-  `crates/tsllvm/src/api/record.rs` is for: the fields are fixed, so the layout is known
+  `crates/ferrits/src/api/record.rs` is for: the fields are fixed, so the layout is known
   before any program is read, and the counting operations travel to the
   runtime as an argument rather than the runtime naming a shape. `os.constants`
   is three namespaces of platform numbers, and a signal one platform has and
@@ -516,7 +516,7 @@ the pieces a first example needed:
   ```
                 insert   point get   select all
       C            184        165           27
-      tsllvm       156        187           47
+      ferrits       156        187           47
       node         398        581          424
       bun          374        650          137
   ```
@@ -532,7 +532,7 @@ the pieces a first example needed:
 
   ```
       C, through a dlsym pointer     0.89
-      tsllvm                         1.25
+      ferrits                         1.25
       bun:ffi                        2.14
       node:ffi                      17.61
   ```
@@ -572,7 +572,7 @@ the pieces a first example needed:
 ## Data parallelism
 
 ```ts
-import { parMap, parFor, parReduce, join, scope } from "tsllvm:parallel";
+import { parMap, parFor, parReduce, join, scope } from "ferrits:parallel";
 
 const out = parMap(data, (x) => Math.sqrt(x + 1) * 1.5);
 const total = parReduce(data, 0, (a, b) => a + b);
@@ -591,7 +591,7 @@ LLVM inlines the body and vectorises the loop exactly as it does one written
 out, and the pool underneath is started once rather than per call. Eight
 million doubles with twenty-four `Math.sqrt` steps each, at eight threads:
 
-| | serial | worker threads | `tsllvm:parallel` | rust + rayon |
+| | serial | worker threads | `ferrits:parallel` | rust + rayon |
 |-|--------|----------------|-------------------|--------------|
 | map | 162 ms | 44 | **21** | 20 |
 | recursive fork-join | 48 ms | - | **6** | 6 |
@@ -617,12 +617,12 @@ all of it, and it found four races on its first run.
 
 ## The terminal
 
-`import { Terminal, Block, List } from "tsllvm:tui/widgets"` is a TUI with
+`import { Terminal, Block, List } from "ferrits:tui/widgets"` is a TUI with
 ratatui's widgets: `Rect`, `Constraint`, `Layout`, `Style`, `Span`, `Line`,
 `Surface`, `Terminal`, `Block`, `Paragraph`, `List`, `Table`, `Gauge`, `Chart`,
 `Canvas`, `BarChart`, `Sparkline`, `Scrollbar` and `Tabs`.
 
-The `tsllvm:` prefix is required and there is no bare spelling. node resolves
+The `ferrits:` prefix is required and there is no bare spelling. node resolves
 `fs` as well as `node:fs` because node does, and that is an obligation node's
 own history created; nothing obliges the same of a namespace this project
 invented, and claiming the bare `tui` would shadow whatever a program had at
@@ -634,7 +634,7 @@ encoder; it was measured against termpaint and beat it 11x to 34x on time and
 by six on the bytes a frame emits, which is the number that decides it because
 it is what a session over a network pays. `runtime/tui.c` is seventeen helpers
 and nothing above them. Everything else (the layout solver, the text wrapping,
-every widget) is TypeScript in `lib/@tsllvm/tui/`, compiled with the
+every widget) is TypeScript in `lib/@ferrits/tui/`, compiled with the
 program that imports it, which is what makes a widget tree monomorphic classes
 with vtables over reference counting and no collector to pause a frame.
 
@@ -676,7 +676,7 @@ that, theirs writes to `/dev/null` and this writes to a pty. What the number is
 actually good for is the conclusion it supports: at ten thousand frames a
 second the renderer is not what a port of that library would be waiting on. `benchmarks/tui/bench.sh` is
 that table and `just tui` is the gate: node has no
-`tsllvm:tui`, so what stands in for `just conformance` is the escape bytes
+`ferrits:tui`, so what stands in for `just conformance` is the escape bytes
 themselves, recorded on a pty. A one-row change is 119 bytes, one cursor move
 and three SGR runs.
 
@@ -700,12 +700,12 @@ termpaint gets the same three wrong, so there was no library to copy from.
 
 ## Graphics
 
-`import { window, draw, frame, input, Key } from "tsllvm:raylib"` is raylib 6.1,
+`import { window, draw, frame, input, Key } from "ferrits:raylib"` is raylib 6.1,
 rlgl and raygui: windowing, input, 2D and 3D drawing, textures, fonts, models,
 audio, shaders and 61 immediate-mode UI controls.
 
 ```ts
-import { window, draw, frame, mouse, Vector2, RAYWHITE, RED } from "tsllvm:raylib";
+import { window, draw, frame, mouse, Vector2, RAYWHITE, RED } from "ferrits:raylib";
 
 window.open(900, 560, "hello");
 await frame(() => {
@@ -726,14 +726,14 @@ bigger one travels through a `Float64Array` window. A `Color` is one `i64` as
 the boxes are remembered so that an interior pointer such as `model.meshes[0]`
 survives being passed to the `unload` its type names.
 
-Three layers. `tsllvm:raylib` is the shape: the noun comes first
+Three layers. `ferrits:raylib` is the shape: the noun comes first
 (`texture.draw(at)`, `window.width`, `music.playing`) and what varies goes in
 an options bag rather than in five function names. A raygui control **answers
 its new value** instead of writing through an `int *`. A pair that must not be
 split takes what goes between it, so an early `return` cannot leave the camera
-pushed or the render target bound. `tsllvm:raylib/raylib` is the same capability
+pushed or the render target bound. `ferrits:raylib/raylib` is the same capability
 under raylib's own C names, one function per entry point, so an example ports
-across a line at a time. `tsllvm:raylib/raw/core` and its seven siblings are the
+across a line at a time. `ferrits:raylib/raw/core` and its seven siblings are the
 table underneath both, and are reachable rather than hidden.
 
 The shape reaches the third dimension as well as the second. A `Model` carries
@@ -747,7 +747,7 @@ stacks, framebuffers, and the blend and depth state, for the pass this layer
 has no name for.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary TypeScript
-classes in the shared `@tsllvm/math` package, not compiler builtins. That is measured rather
+classes in the shared `@ferrits/math` package, not compiler builtins. That is measured rather
 than assumed: 5,000,000 iterations, `--release`, minimum of fifteen runs.
 
 ```
@@ -941,14 +941,14 @@ ordinary executable whose entry point runs the program's first statement.
 `ru_maxrss` through a forking C wrapper for the peak, whose own floor on this
 machine is 1,576 KiB.
 
-| | tsllvm | bun 1.4.0 | node 26.8.1 |
+| | ferrits | bun 1.4.0 | node 26.8.1 |
 |---|---:|---:|---:|
 | startup, mean | **211 us** | 1.9 ms | 21.9 ms |
-| against tsllvm | 1x | 8.9x | 104x |
+| against ferrits | 1x | 8.9x | 104x |
 | peak RSS | **6,364 KiB** | 12,564 KiB | 100,612 KiB |
 | what has to be on the machine to run it | **39,552 B** | 80.8 MB | 224.3 MB |
 
-The last row is what a deployment carries. For tsllvm it is the whole
+The last row is what a deployment carries. For ferrits it is the whole
 artifact, one statically linked executable with the C runtime inside it; for
 the other two it is the installed engine, which the program then needs beside
 it. `05_fibonacci.ts` builds to 36 KB here against scriptc's 398 KB and
@@ -960,7 +960,7 @@ rather than a transcription. Apple silicon, macOS 26.6, `perry 0.5.1220`,
 `scriptc 0.0.35`, node 22.23, bun 1.x. Each cell is the median of 7 runs of the
 millisecond figure the benchmark prints itself. Lower is better.
 
-| benchmark | tsllvm | tsllvm `--fast-math` | perry | scriptc | node | bun |
+| benchmark | ferrits | ferrits `--fast-math` | perry | scriptc | node | bun |
 |---|---:|---:|---:|---:|---:|---:|
 | loop_overhead | **0** | 0 | 68 | 68 | 53 | 33 |
 | array_write | **1** | 1 | 1 | 57 | 6 | 4 |
@@ -992,7 +992,7 @@ the 16 timed benchmarks:
 The single loss in every column is `math_intensive`, and `--fast-math` turns it
 into a 3x win. `scriptc` rejects `17_loop_data_dependent`.
 
-Binary size for `05_fibonacci.ts`: tsllvm 36 KB, scriptc 398 KB, perry 7.9 MB.
+Binary size for `05_fibonacci.ts`: ferrits 36 KB, scriptc 398 KB, perry 7.9 MB.
 
 Every one of the 17 programs compiles, and `just verify` checks that
 all 17 produce byte-identical output to node, floating point included.
@@ -1007,7 +1007,7 @@ single-threaded and giving one side every core is not a comparison. Before the
 numbers, a fixed sequence of requests goes to each engine and the answers are
 compared. 64 connections, Linux, one idle machine.
 
-| route | | tsllvm | axum | bun | node |
+| route | | ferrits | axum | bun | node |
 |---|---|---:|---:|---:|---:|
 | `GET /todos` | req/s | **469,034** | 346,125 | 248,347 | 186,313 |
 | | req/s pipelined | **1,578,488** | 656,367 | 260,424 | 217,897 |
@@ -1042,7 +1042,7 @@ every response into a histogram rather than sampling one.
 engine reads the same corpus off disk, so what is compared is the parse.
 Milliseconds for the inner loop, lower is better.
 
-| case | tsllvm | bun | node | serde_json |
+| case | ferrits | bun | node | serde_json |
 |---|---:|---:|---:|---:|
 | a page of records, parsed | **219** | 219 | 324 | 463 |
 | a feed of text, parsed | **226** | 258 | 225 | 386 |
@@ -1064,7 +1064,7 @@ values.
 `benchmarks/micro/run.sh`, which generates the input a case declares and feeds
 every engine the same bytes. Milliseconds for the inner loop, lower is better.
 
-| case | tsllvm | bun | node | what it does |
+| case | ferrits | bun | node | what it does |
 |---|---:|---:|---:|---|
 | `nodepath` | **34** | 72 | 133 | `join`, `resolve`, `basename`, `dirname`, `extname`, `normalize`, `relative` over six paths |
 | `readline` | **8** | 55 | 28 | 300,000 lines off standard input, one `for await` |
@@ -1091,7 +1091,7 @@ milliseconds here against bun's fifteen and node's twenty-nine.
 steps each, eight threads, and the same checksum from every column because
 `sqrt` is correctly rounded everywhere. Milliseconds, lower is better.
 
-| case | tsllvm | bun | node | rust + rayon |
+| case | ferrits | bun | node | rust + rayon |
 |---|---:|---:|---:|---:|
 | serial | 322 | 328 | 332 | **158** |
 | parallel, eight ways | **43** | 55 | 77 | 20 |
@@ -1121,7 +1121,7 @@ loop in the project and it is not a threading result.
   is also a statement about how fragile these microbenchmarks are.
 - **`math_intensive` is the one default-mode loss, and it is a loss to
   everybody.** 40 ms against node's 30 and perry's 39. For reference the same
-  kernel in C at `clang -O3` measures 46 ms on this machine, so tsllvm is
+  kernel in C at `clang -O3` measures 46 ms on this machine, so ferrits is
   already past the C baseline; V8 is doing something specific with the
   reciprocal that neither AOT compiler matches. `--fast-math` gets it to 11 ms.
 - **`--fast-math` is opt-in** and changes the last ulp. The default column is
@@ -1264,7 +1264,7 @@ What is missing is worth stating exactly:
   what keeps ten million method calls at 0 ms. Ownership passing at the
   remaining sites, and reuse, are not.
 
-`tsllvm` rejects arrow functions and function values with a specific diagnostic
+`ferrits` rejects arrow functions and function values with a specific diagnostic
 rather than pretending. That boundary is the honest answer to "can you run
 TypeScript natively": you can run a subset that looks like TypeScript, and the
 size of that subset is set by how much runtime you are willing to ship.
@@ -1300,25 +1300,25 @@ count of refused constructs rather than a share of programs that run.
 ## Layout
 
 ```
-crates/tsllvm/src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
-crates/tsllvm/src/loader.rs  module resolution, parsing, one id space, dependency order
-crates/tsllvm/src/infer/     type check, representation fixpoint, BCE;
+crates/ferrits/src/ty.rs      Ty (the TypeScript type) and Repr (i64 or double)
+crates/ferrits/src/loader.rs  module resolution, parsing, one id space, dependency order
+crates/ferrits/src/infer/     type check, representation fixpoint, BCE;
                one file per pass
-crates/tsllvm/src/mir.rs     the mid-level representation
-crates/tsllvm/src/build/     AST to MIR; the only place that knows about syntax. One file
+crates/ferrits/src/mir.rs     the mid-level representation
+crates/ferrits/src/build/     AST to MIR; the only place that knows about syntax. One file
                per syntactic category, and lower/ for the members whose
                lowering is control flow, one file per surface
-crates/tsllvm/src/own/       where each allocation lives, what is counted and where,
+crates/ferrits/src/own/       where each allocation lives, what is counted and where,
                and which layouts the cycle collector walks
-crates/tsllvm/src/verify.rs  invariants checked between passes
-crates/tsllvm/src/emit.rs    MIR to LLVM IR; contains no type inference
-crates/tsllvm/src/lib.rs     the compiler as a library; main.rs is the thin binary over it
-crates/tsllvm/src/api/       the API surface, one file per service; infer and build read it
-crates/tsllvm/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
+crates/ferrits/src/verify.rs  invariants checked between passes
+crates/ferrits/src/emit.rs    MIR to LLVM IR; contains no type inference
+crates/ferrits/src/lib.rs     the compiler as a library; main.rs is the thin binary over it
+crates/ferrits/src/api/       the API surface, one file per service; infer and build read it
+crates/ferrits/src/wasm/      WebAssembly: the binary decoded, and the LLVM functions a
                module becomes. mod.rs the shapes, parse.rs the format,
                emit.rs the translation, simd.rs the vector proposal,
                host.rs every WASI call and the runtime helper it is
-crates/tsllvm/src/rt/        the runtime's C surface, one file per service, beside its api/
+crates/ferrits/src/rt/        the runtime's C surface, one file per service, beside its api/
 runtime/       strings (ropes), arrays, bump allocator, printing,
                the loop and its poller, the threadpool, files, sockets, HTTP,
                and the Encoding Standard's decoder

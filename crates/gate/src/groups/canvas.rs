@@ -34,7 +34,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
             // A fixture that opens a window needs a display; one drawing
             // only into an `OffscreenCanvas` needs a device and nothing else.
             let windowed = std::fs::read_to_string(&path)
-                .is_ok_and(|text| text.contains("tsllvm:window"));
+                .is_ok_and(|text| text.contains("ferrits:window"));
             let p = Program::load(&ctx.root, &path);
             Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
@@ -125,7 +125,7 @@ pub(crate) struct Standard {
 
 const HTML: Standard = Standard {
     path: "runtime/vendor/whatwg/html.idl",
-    module: "tsllvm:canvas",
+    module: "ferrits:canvas",
     owned: OWNED,
     renamed: &[],
     scratch: "canvas-idl",
@@ -134,10 +134,10 @@ const HTML: Standard = Standard {
     also: &[],
 };
 
-/// The Geometry Interfaces, every declaration of which is `tsllvm:geometry`'s.
+/// The Geometry Interfaces, every declaration of which is `ferrits:geometry`'s.
 const GEOMETRY: Standard = Standard {
     path: "runtime/vendor/w3c/geometry.idl",
-    module: "tsllvm:geometry",
+    module: "ferrits:geometry",
     owned: &[],
     renamed: &[],
     scratch: "geometry-idl",
@@ -146,12 +146,12 @@ const GEOMETRY: Standard = Standard {
     also: &[],
 };
 
-/// The Gamepad API, `tsllvm:window/gamepad`, with `getGamepads()` on the
+/// The Gamepad API, `ferrits:window/gamepad`, with `getGamepads()` on the
 /// global `navigator` the way a page has it. `WindowEventHandlers` is not
 /// here: a program for node has no global `window` to fire the two events on.
 const GAMEPAD: Standard = Standard {
     path: "runtime/vendor/w3c/gamepad.idl",
-    module: "tsllvm:window/gamepad",
+    module: "ferrits:window/gamepad",
     owned: &[
         "Gamepad",
         "GamepadButton",
@@ -277,18 +277,18 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
         Ok(exe) => exe,
         Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 2))),
     };
-    let Some(dawn) = library("TSLLVM_DAWN_LIBRARY") else {
-        return Outcome::Skip("no Dawn: set TSLLVM_DAWN_LIBRARY to libwebgpu_dawn.so".into());
+    let Some(dawn) = library("FERRITS_DAWN_LIBRARY") else {
+        return Outcome::Skip("no Dawn: set FERRITS_DAWN_LIBRARY to libwebgpu_dawn.so".into());
     };
-    let Some(skia) = library("TSLLVM_SKIA_LIBRARY") else {
-        return Outcome::Skip("no Skia: set TSLLVM_SKIA_LIBRARY to libtsllvm_skia.so".into());
+    let Some(skia) = library("FERRITS_SKIA_LIBRARY") else {
+        return Outcome::Skip("no Skia: set FERRITS_SKIA_LIBRARY to libferrits_skia.so".into());
     };
     if windowed && !presents() {
         return Outcome::Skip("no display for a canvas to present to".into());
     }
     let env = vec![
-        ("TSLLVM_DAWN_LIBRARY".to_string(), dawn),
-        ("TSLLVM_SKIA_LIBRARY".to_string(), skia),
+        ("FERRITS_DAWN_LIBRARY".to_string(), dawn),
+        ("FERRITS_SKIA_LIBRARY".to_string(), skia),
     ];
     let spec = RunSpec { env: &env, timeout: ctx.timeout, ..RunSpec::default() };
     let out = build::run(ctx, p, &built, &spec);

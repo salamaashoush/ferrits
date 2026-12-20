@@ -8,7 +8,7 @@
 // dictionary through the room one item at a time, a variadic as a list the
 // page stages, and a promise as a number the page settles.
 
-import { document, window, Element, HTMLElement, HTMLInputElement, MouseEvent, Node } from "tsllvm:dom";
+import { document, window, Element, HTMLElement, HTMLInputElement, MouseEvent, Node } from "ferrits:dom";
 
 let failures = 0;
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What a method call costs, and what giving up the closed world would cost it.
 #
-# `virtual_slot` in `crates/tsllvm/src/build/call.rs` answers `None` unless more than one
+# `virtual_slot` in `crates/ferrits/src/build/call.rs` answers `None` unless more than one
 # implementation of the method being called is reachable, so most calls are
 # direct and LLVM inlines them. What is left goes through the vtable, and a
 # handful of implementations becomes a compare and direct calls rather than a
@@ -33,7 +33,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -41,7 +41,7 @@ med() { python3 -c "import sys;v=sorted(int(x) for x in sys.argv[1:] if x);print
 inner() { "$@" 2>/dev/null | grep -oE '^[a-z_0-9]+:[0-9]+' | head -1 | cut -d: -f2; }
 runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=("$(inner "$@")"); done; med "${r[@]}"; }
 
-printf "%-12s %9s %9s %9s %7s   %s\n" case tsllvm bun node bytes checks
+printf "%-12s %9s %9s %9s %7s   %s\n" case ferrits bun node bytes checks
 fail=0
 for b in mono poly mixed field_mono field_poly alloc alloc_poly accessor superchain isinstance; do
   f=benchmarks/dispatch/$b.ts
@@ -62,7 +62,7 @@ done
 echo
 printf "%-12s %s\n" case "call sites"
 for b in mono poly mixed superchain isinstance; do
-  mir=$(./target/release/tsllvm build --emit=mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
+  mir=$(./target/release/ferrits build --emit=mir --unchecked-index "benchmarks/dispatch/$b.ts" 2>/dev/null)
   printf "%-12s virtual %d, direct to a method %d\n" "$b" \
     "$(printf '%s' "$mir" | grep -c 'call Virtual')" \
     "$(printf '%s' "$mir" | grep -cE 'call Static\("@ts\.[A-Z][A-Za-z0-9_]*\.')"

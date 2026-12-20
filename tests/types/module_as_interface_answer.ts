@@ -1,5 +1,5 @@
 // tsc-rejects: TS2322
-// tsllvm-refuses: `fs.readFileSync` answers a `Buffer` called that way, and the method a `string`
+// ferrits-refuses: `fs.readFileSync` answers a `Buffer` called that way, and the method a `string`
 //
 // A module where an interface is wanted has to answer each method the way
 // the interface declares it, and what a function of `node:fs` answers follows

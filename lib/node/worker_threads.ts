@@ -1,4 +1,4 @@
-// `node:worker_threads` overlay over `tsllvm:internal/worker_threads`.
+// `node:worker_threads` overlay over `ferrits:internal/worker_threads`.
 // Re-exports `BroadcastChannel`, implements `markAsUntransferable`,
 // `isMarkedAsUntransferable`, `markAsUncloneable`, and `resourceLimits`.
 

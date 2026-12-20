@@ -5,7 +5,7 @@
 
 import { getFrameTime, getMonitorRefreshRate, getCurrentMonitor, beginDrawing,
          endDrawing, windowShouldClose, isWindowOpen } from "./raw/core";
-import { frameGap } from "tsllvm:loop";
+import { frameGap } from "ferrits:loop";
 
 /// What a frame callback is handed: seconds since the last one, which is the
 /// number every piece of game logic is written against.

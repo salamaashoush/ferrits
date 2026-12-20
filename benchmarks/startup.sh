@@ -32,14 +32,14 @@ echo 'console.log("Hello, World!");' > "$work/hello.ts"
 cp "$work/hello.ts" "$work/hello.js"
 cd "$work"
 
-./../../"$OLDPWD"/target/release/tsllvm >/dev/null 2>&1 || true
-BIN="$OLDPWD/target/release/tsllvm"
-"$BIN" build --release hello.ts -o t_tsllvm >/dev/null 2>&1 || { echo "tsllvm build failed" >&2; exit 1; }
+./../../"$OLDPWD"/target/release/ferrits >/dev/null 2>&1 || true
+BIN="$OLDPWD/target/release/ferrits"
+"$BIN" build --release hello.ts -o t_ferrits >/dev/null 2>&1 || { echo "ferrits build failed" >&2; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
-cmds=("/usr/bin/true" "./t_tsllvm")
-names=("(fork+exec floor)" "tsllvm")
-sizes=("0" "$(stat -f %z t_tsllvm 2>/dev/null || stat -c %s t_tsllvm)")
+cmds=("/usr/bin/true" "./t_ferrits")
+names=("(fork+exec floor)" "ferrits")
+sizes=("0" "$(stat -f %z t_ferrits 2>/dev/null || stat -c %s t_ferrits)")
 
 # The other ahead-of-time compilers, where they are installed.
 if have porf; then

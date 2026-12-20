@@ -8,7 +8,7 @@
 //
 // It is here so `bestiary.ts` and `benchmarks/raylib/golden.ts` both have a model
 // with an animation in it without a binary in the repository. Nothing in
-// `tsllvm:raylib` writes model files and nothing should: reading them is raylib's
+// `ferrits:raylib` writes model files and nothing should: reading them is raylib's
 // and writing them is a program's.
 //
 // ## IQM, in one paragraph
@@ -37,7 +37,7 @@
 // and its animation in another. A flat skeleton is the shape both halves agree
 // about, and for a creature made of segments it is also the natural one.
 
-import { Vector3, Vector4 } from "@tsllvm/math/linear";
+import { Vector3, Vector4 } from "@ferrits/math/linear";
 
 /// One bone of the skeleton, in the model's own space.
 export interface RigBone {

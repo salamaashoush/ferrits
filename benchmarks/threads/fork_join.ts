@@ -11,8 +11,8 @@
 // left fold's, summing in a different order being what a parallel reduction
 // is.
 //
-//   TSLLVM_PAR_THREADS=1 ./e   # the serial cost of the same tree
-import { join } from "tsllvm:parallel";
+//   FERRITS_PAR_THREADS=1 ./e   # the serial cost of the same tree
+import { join } from "ferrits:parallel";
 
 const N = 1 << 22;
 const data = new Float64Array(N);

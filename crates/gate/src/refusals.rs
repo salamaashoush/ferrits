@@ -198,16 +198,16 @@ fn check(ctx: &Ctx, entry: &Path, through: bool) -> Result<Vec<Refusal>, String>
     cmd.arg("-c")
         .arg(format!("ulimit -c 0; ulimit -v {LIMIT_KB}; exec \"$@\""))
         .arg("sh")
-        .arg(&ctx.tsllvm)
+        .arg(&ctx.ferrits)
         .arg("check")
         .arg(entry)
         .current_dir(entry.parent().unwrap_or(&ctx.root))
-        .env("TSLLVM_MAX_ERRORS", "1000000")
-        .env("TSLLVM_TRACK_DIAGNOSTICS", "1")
-        .env("TSLLVM_NO_INSTALL", "1")
-        .env_remove("TSLLVM_NO_CHECKPOINT");
+        .env("FERRITS_MAX_ERRORS", "1000000")
+        .env("FERRITS_TRACK_DIAGNOSTICS", "1")
+        .env("FERRITS_NO_INSTALL", "1")
+        .env_remove("FERRITS_NO_CHECKPOINT");
     if through {
-        cmd.env("TSLLVM_NO_CHECKPOINT", "1");
+        cmd.env("FERRITS_NO_CHECKPOINT", "1");
     }
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, PATIENCE);
     if out.timed_out {

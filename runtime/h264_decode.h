@@ -1,8 +1,8 @@
 // Chrome's `H264Decoder` and `H264DPB`: what a hardware H.264 decoder needs
 // done in software around it, which is everything but the macroblocks.
 
-#ifndef TSLLVM_H264_DECODE_H
-#define TSLLVM_H264_DECODE_H
+#ifndef FERRITS_H264_DECODE_H
+#define FERRITS_H264_DECODE_H
 
 #include "h264_parse.h"
 

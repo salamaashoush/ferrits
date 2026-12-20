@@ -120,7 +120,7 @@ TS_ELEM_OPS(ts_elem_ws, void, ts_ws_dup, ts_ws_drop);
 static char *ws_room;
 static int64_t ws_room_cap;
 
-TS_WEB_EXPORT("tsllvm_ws_room") char *tsi_web_ws_room(int32_t len) {
+TS_WEB_EXPORT("ferrits_ws_room") char *tsi_web_ws_room(int32_t len) {
   if (len < 0) return NULL;
   // A payload of no bytes still wants a pointer that is not null, which is
   // the page's test for "no room", so the room is never smaller than one.
@@ -244,7 +244,7 @@ static void ws_finish(TsWs *w) {
 
 // The handshake settled: the room holds the protocol and the extensions the
 // browser agreed on, on two lines.
-TS_WEB_EXPORT("tsllvm_ws_open") void tsi_web_ws_did_open(int32_t id, int32_t len) {
+TS_WEB_EXPORT("ferrits_ws_open") void tsi_web_ws_did_open(int32_t id, int32_t len) {
   TsWs *w = ws_of(id);
   if (!w || w->state != WS_CONNECTING) return;
   size_t n = len < 0 ? 0 : (size_t)len;
@@ -263,7 +263,7 @@ TS_WEB_EXPORT("tsllvm_ws_open") void tsi_web_ws_did_open(int32_t id, int32_t len
 
 // One message, its bytes in the room. Both shapes of listener see it, the
 // event built inside the walk only where something is registered for one.
-TS_WEB_EXPORT("tsllvm_ws_message") void tsi_web_ws_did_message(int32_t id, int32_t len, int32_t binary) {
+TS_WEB_EXPORT("ferrits_ws_message") void tsi_web_ws_did_message(int32_t id, int32_t len, int32_t binary) {
   TsWs *w = ws_of(id);
   if (!w || w->state != WS_OPEN) return;
   int64_t n = len < 0 ? 0 : len;
@@ -278,7 +278,7 @@ TS_WEB_EXPORT("tsllvm_ws_message") void tsi_web_ws_did_message(int32_t id, int32
 
 // The browser's `error` event, which says nothing about why, as node's does
 // not either: what `Error.message` answers is the empty string.
-TS_WEB_EXPORT("tsllvm_ws_error") void tsi_web_ws_did_error(int32_t id) {
+TS_WEB_EXPORT("ferrits_ws_error") void tsi_web_ws_did_error(int32_t id) {
   TsWs *w = ws_of(id);
   if (!w || w->state == WS_CLOSED) return;
   if (!tsi_listening(w->on_error)) return;
@@ -290,7 +290,7 @@ TS_WEB_EXPORT("tsllvm_ws_error") void tsi_web_ws_did_error(int32_t id) {
 
 // The connection is over, with the code and whether it closed cleanly as
 // the browser reports them and the reason in the room.
-TS_WEB_EXPORT("tsllvm_ws_close") void tsi_web_ws_did_close(int32_t id, int32_t code, int32_t len, int32_t clean) {
+TS_WEB_EXPORT("ferrits_ws_close") void tsi_web_ws_did_close(int32_t id, int32_t code, int32_t len, int32_t clean) {
   TsWs *w = ws_of(id);
   if (!w) return;
   w->close_code = code;

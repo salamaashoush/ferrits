@@ -8,8 +8,8 @@
 import * as core from "./raw/core";
 import * as models from "./raw/models";
 import * as T from "./raw/types";
-import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
-import { Color, WHITE } from "@tsllvm/math/colors";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@ferrits/math/linear";
+import { Color, WHITE } from "@ferrits/math/colors";
 import { Image, Shader, Texture } from "./assets";
 
 /// A 2D camera: pan, zoom and rotate a world that is bigger than the window.
@@ -117,7 +117,7 @@ export class Camera3D {
   get right(): Vector3 { return this.forward.cross(this.raw.up).normalize(); }
   get distance(): number { return this.raw.position.distance(this.raw.target); }
 
-  /// raylib's built-in movement. `CameraMode` in `tsllvm:raylib/raylib` names the
+  /// raylib's built-in movement. `CameraMode` in `ferrits:raylib/raylib` names the
   /// modes: free, orbital, first person, third person.
   update(mode: number): this {
     core.updateCamera(this.raw, mode);
@@ -247,7 +247,7 @@ export class Model {
     models.drawModelWires(this.raw, at, opts.scale ?? 1, opts.tint ?? WHITE);
   }
 
-  /// The texture a material map uses. `MaterialMapIndex` in `tsllvm:raylib/raylib`
+  /// The texture a material map uses. `MaterialMapIndex` in `ferrits:raylib/raylib`
   /// names the maps; `0` is the diffuse one, which is what "the texture" means
   /// for most models.
   setTexture(materialIndex: number, mapType: number, t: Texture): this {
@@ -299,7 +299,7 @@ export class Model {
 }
 
 /// What a mesh is drawn with: a shader, and up to twelve maps of a texture, a
-/// colour and a number each. `MaterialMapIndex` in `tsllvm:raylib/raylib` names
+/// colour and a number each. `MaterialMapIndex` in `ferrits:raylib/raylib` names
 /// the maps -- albedo, metalness, normal, roughness -- and `0` is the one that
 /// means "the texture" for a model that has only one.
 export class Material {

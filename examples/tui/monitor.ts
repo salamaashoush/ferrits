@@ -8,8 +8,8 @@
 // rows, and a click on a column header that sorts by it. `peekEvent` is what
 // makes that one loop rather than two threads.
 //
-// Run it with `tsllvm run examples/tui/monitor.ts`.
-import { Clock, Terminal } from "tsllvm:tui/widgets";
+// Run it with `ferrits run examples/tui/monitor.ts`.
+import { Clock, Terminal } from "ferrits:tui/widgets";
 import { Sampler } from "./sysinfo.ts";
 import { Ui, click, draw, key } from "./dashboard.ts";
 

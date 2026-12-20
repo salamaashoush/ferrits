@@ -31,7 +31,7 @@ static void unlink_request(TsiFrameRequest *request) {
   }
 }
 
-TS_WEB_EXPORT("tsllvm_frame") void tsi_web_frame(double id, double delta_ms) {
+TS_WEB_EXPORT("ferrits_frame") void tsi_web_frame(double id, double delta_ms) {
   for (TsiFrameRequest *request = requests; request; request = request->next) {
     if ((double)request->id != id || !request->source) continue;
     request->time_stamp = ts_perf_now() + delta_ms;

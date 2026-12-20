@@ -1,4 +1,4 @@
-import type { NativeHandle } from "tsllvm:native";
+import type { NativeHandle } from "ferrits:native";
 import * as raw from "./raw.d.ts";
 
 export const BodyType = {

@@ -1,5 +1,5 @@
 // tsc-rejects: TS2322
-// tsllvm-refuses: expected
+// ferrits-refuses: expected
 const tag: unique symbol = Symbol.for("mixed-index-invalid");
 interface Entries {
   readonly [tag]: typeof tag;

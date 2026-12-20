@@ -1,7 +1,7 @@
-import { integerSqrt } from "@tsllvm/math";
-import { gcd } from "@tsllvm/math/integer";
-import { Matrix, Vector3 } from "@tsllvm/math/linear";
-import { transformPoints3 } from "@tsllvm/math/batch";
+import { integerSqrt } from "@ferrits/math";
+import { gcd } from "@ferrits/math/integer";
+import { Matrix, Vector3 } from "@ferrits/math/linear";
+import { transformPoints3 } from "@ferrits/math/batch";
 
 class Rng {
   state: number;

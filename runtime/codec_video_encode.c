@@ -46,7 +46,7 @@ enum {
 // description that came with it, which `take` writes after the chunk.
 enum { P_KEY, P_TEMPORAL, P_TIMESTAMP, P_PRIMARIES, P_TRANSFER, P_MATRIX, P_RANGE, P_DESCRIPTION, P_COUNT };
 
-// `VideoPixelFormat` as `lib/@tsllvm/webcodecs/video_frame.ts` numbers the
+// `VideoPixelFormat` as `lib/@ferrits/webcodecs/video_frame.ts` numbers the
 // four libvpx is handed.
 enum { F_I420 = 0, F_I420P10 = 1, F_I444 = 12, F_I444P10 = 13, F_NV12 = 18 };
 

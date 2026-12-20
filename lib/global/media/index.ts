@@ -9,4 +9,4 @@ export {
   MediaStreamTrackProcessor,
   MediaStreamTrackGenerator,
   CanvasCaptureMediaStreamTrack,
-} from "tsllvm:media";
+} from "ferrits:media";

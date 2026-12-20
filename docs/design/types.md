@@ -1015,7 +1015,7 @@ conditional type, so the signature depends on the string written at it.
 ## Measured against five libraries
 
 The method is the same for each: check every file in the reachable set with
-the error cap lifted (`TSLLVM_MAX_ERRORS=100000`) and count distinct
+the error cap lifted (`FERRITS_MAX_ERRORS=100000`) and count distinct
 `file:line: message` sites over the whole set. The entry point reports twenty
 before and after any fix, an error at the front of the type graph hiding
 everything behind it, and a per-file sweep counts a deep error once per file
@@ -1163,7 +1163,7 @@ every row.
 **Two rows before them are not Effect's code.** The reading was 414 sites in 103
 files, and 307 of them were in `@types/node` and the `undici-types` it pulls:
 declarations of node's surface, in files no program imports from, describing
-what `crates/tsllvm/src/api/` already describes. `dep` has always answered a
+what `crates/ferrits/src/api/` already describes. `dep` has always answered a
 `node:` specifier from that table before looking at any declaration, so the
 package was a second description of a surface this compiler is, and every
 refusal it produced was about a member held under another name or not built.

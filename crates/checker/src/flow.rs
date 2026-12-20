@@ -1001,7 +1001,7 @@ impl<'a> Checker<'a> {
             return t;
         }
         // Boxed `Number` / `Boolean` wrapper objects are never constructed in
-        // tsllvm (`build/expr.rs` folds `x instanceof Number|Boolean` to `false`).
+        // ferrits (`build/expr.rs` folds `x instanceof Number|Boolean` to `false`).
         // Narrowing `assume_true` through the minimal `Number`/`Boolean` lib stub
         // would produce `{}` and corrupt `typeof x === "number" || x instanceof Number`.
         if let Expression::Identifier(id) = b.right.without_parentheses()

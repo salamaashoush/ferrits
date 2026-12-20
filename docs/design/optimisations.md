@@ -404,7 +404,7 @@ NaN, infinities and the ends of the signed 64-bit range preserve the comparison
 against the integer converted to double. `number_comparison.ts` compares all four
 orderings, in both operand orders, against that explicit conversion.
 
-`crates/tsllvm/src/infer/repr.rs` decides this with a demotion fixpoint. Every
+`crates/ferrits/src/infer/repr.rs` decides this with a demotion fixpoint. Every
 `number`-typed variable, parameter, return value and class field starts
 optimistic at `Repr::Int`. Anything that can produce a non-integral value
 demotes its destination to `Repr::F64`:
@@ -448,7 +448,7 @@ may hold a number differently ([generics.md](generics.md)).
 The propagation is interprocedural, which is what makes recursion work:
 
 ```
-$ tsllvm build --show-repr benchmarks/suite/05_fibonacci.ts
+$ ferrits build --show-repr benchmarks/suite/05_fibonacci.ts
   let N                    i64
   let result               i64
   fn  fib                  (i64) -> i64
@@ -502,7 +502,7 @@ Any one of these costs every array its integer payload.
 - `Object.values` over a layout with a number field.
 
 When a benchmark is unexpectedly slow, count the remainders first:
-`tsllvm build --emit llvm-ir --unchecked-index f.ts | grep -c ts_num_rem`. A
+`ferrits build --emit llvm-ir --unchecked-index f.ts | grep -c ts_num_rem`. A
 call to `ts_num_rem` is a `%` on doubles, `fmod` behind a whole-number fast
 path; the same expression over integer elements is an `srem`.
 `tests/conformance/int_arrays.ts` is the file that must keep its integer
@@ -511,7 +511,7 @@ real engine. If a change makes `int_arrays.ts` emit a `ts_num_rem`, something
 started demoting that should not.
 
 **A missed demotion is a wrong answer, not a slow one.** Two guards make it a
-compile error instead. `elem_convert` in `crates/tsllvm/src/build/expr.rs`
+compile error instead. `elem_convert` in `crates/ferrits/src/build/expr.rs`
 refuses to round a double into an integer element and names the expression,
 where truncating would answer `a[0] = 0.5; a[0]` with `0`. `runtime_array`
 beside it refuses to hand back an array the runtime filled with doubles while
@@ -519,7 +519,7 @@ the program holds its elements as integers. Anything new that writes a payload
 or snapshots one goes through those two.
 
 **A structural layout's number fields are doubles**, whatever the fixpoint
-found for them. `finish_layouts` in `crates/tsllvm/src/infer/decl.rs` sets
+found for them. `finish_layouts` in `crates/ferrits/src/infer/decl.rs` sets
 every field of every `Shape` to `F64` after the fixpoint, so the fixpoint's
 answer for an object literal, an interface or a record is thrown away. Two
 things hold it there. The runtime fills some shapes itself, `process.cpuUsage`
@@ -560,7 +560,7 @@ the zero the call site padded with and so was refused outright, and
 `arguments`, which is what `dual` in Effect switches on. `Builder::closure_call`
 is the only way to write one and `call_with` refuses a closure callee outright,
 because a call that misses it puts an argument in the count's register:
-`tsllvm:parallel`'s reducer was a hand-written `RValue::Call` that did exactly
+`ferrits:parallel`'s reducer was a hand-written `RValue::Call` that did exactly
 that, so `verify` checks the last argument of every closure call as well. It
 costs one register argument on the indirect path, which is the path that was
 already paying for a pointer it could not see through; a direct call is
@@ -579,7 +579,7 @@ here is specialise the storage by key type and inline the fast path at the
 call, and that is what this is.
 
 **The probe is chosen while compiling.** `MapKey` in
-`crates/tsllvm/src/build/lower/collection.rs` is a key as the table's typed
+`crates/ferrits/src/build/lower/collection.rs` is a key as the table's typed
 entry points take it: an `i64`, a double, a string, a number or a string under
 the tag a sum-keyed table holds that member at, or the general pair. Each
 typed entry, `ts_map_slot_int` and its siblings in `runtime/collections.c`, is
@@ -699,7 +699,7 @@ for a throw.
 `for...of` over a `Map` or a `Set`, over `keys()`, `values()` or `entries()`
 of one, the two `forEach`s, and the pair array `Object.entries`, `[...m]` and
 a spread of `entries()` build all go through one emitter, `walk_table` in
-`crates/tsllvm/src/build/lower/collection.rs`, with the binding, the callback
+`crates/ferrits/src/build/lower/collection.rs`, with the binding, the callback
 or the push as its body. The predicate that says a loop is one of these,
 `api::map::walked`, is read by the representation pass too: a walked table
 demotes nothing, because nothing is snapshotted, and what the loop binds is
@@ -741,7 +741,7 @@ the out-of-range arm answers `undefined`, and under `--unchecked-index` it is a
 branch to `ts_oob`, declared `cold noreturn`. When the index can be proven in
 range there is no check at all and the access is a bare `getelementptr`.
 
-The proof is `crates/tsllvm/src/infer/bce.rs`, which is purely syntactic and
+The proof is `crates/ferrits/src/infer/bce.rs`, which is purely syntactic and
 runs before the type pass because whether `a[i]` has type `T` or
 `T | undefined` depends on its answer. The shape it recognises:
 
@@ -767,7 +767,7 @@ builder carries that as `no_grow`, which is what the store lowering consults.
 A store at that index into some *other* array cannot grow it either, once a
 test outside the loop says the array is at least as long as the bound.
 `Analysis::loop_guards` records those arrays per loop, and `for_stmt` in
-`crates/tsllvm/src/build/stmt.rs` emits the loop twice: one copy runs when the
+`crates/ferrits/src/build/stmt.rs` emits the loop twice: one copy runs when the
 guard holds and stores without the growth check, the other is the loop exactly
 as written. And a call in the loop body refuses the fact, for the reason above.
 
@@ -784,7 +784,7 @@ modes.
 bound says anything about it. What does is the mask: `x & mask` for a mask
 whose 32-bit form is not negative is never below zero and never past the mask,
 so an array longer than the mask holds every index the loop can make. The
-unswitch pass in `crates/tsllvm/src/inline/unswitch.rs` versions such a loop:
+unswitch pass in `crates/ferrits/src/inline/unswitch.rs` versions such a loop:
 before it starts, a test that the array is there and longer than the mask
 chooses a copy in which each test of that index is answered, whichever form it
 took, the trap under `--unchecked-index` or the `undefined` arm otherwise.
@@ -870,7 +870,7 @@ for (let i = from; i < to; i++) { ...data[i]... }
 Nothing about the range is provable here and nothing needs to be: `from >= 0`
 and `to <= data.length` is one test outside the loop, and it makes every
 `data[i]` inside in range. So the loop is emitted twice, the way the growth
-guard already emits one, and `SliceGuard` in `crates/tsllvm/src/infer/mod.rs`
+guard already emits one, and `SliceGuard` in `crates/ferrits/src/infer/mod.rs`
 is that fact. The arrays it covers are the typed arrays whose length is under a
 name, which is the fact the section above proves; an ordinary array's length
 has no name the guard can test against.
@@ -915,7 +915,7 @@ before anything else on that thread, exactly as `main` does, so it is an
 initialiser too, and the program went from 1,244M instructions to 837M.
 
 The third is the `Math.floor` soundness line in the section above, measured
-and left alone. `tsllvm:parallel` reaches the same workload with none of the
+and left alone. `ferrits:parallel` reaches the same workload with none of the
 three, its kernel being written by the compiler with an `i64` counter and the
 array in a register, which is why that file is 21 ms and this one is 43
 ([threads.md](threads.md)).
@@ -929,7 +929,7 @@ for (let i = 0; i < N; i++) {
 }
 ```
 
-`p` never leaves the iteration. `crates/tsllvm/src/own/storage.rs` marks a
+`p` never leaves the iteration. `crates/ferrits/src/own/storage.rs` marks a
 `new C(...)` in the MIR as `on_stack` when nothing that holds it outlives the
 frame, and the emitter then gives the object an `alloca` in the entry block
 rather than a heap allocation.
@@ -1225,7 +1225,7 @@ TypeScript type system hands that promise over for free: a `number[]` payload
 buffer, an array header, a `%TsString`, and each `class` field are separate
 allocations of unrelated types, and no expression in the subset can produce a
 pointer that is two of those at once. So each gets its own node, written by
-`tbaa` in `crates/tsllvm/src/emit.rs`:
+`tbaa` in `crates/ferrits/src/emit.rs`:
 
 ```llvm
 !1 = !{!"ts.array.header", !0}
@@ -1345,7 +1345,7 @@ the old byte-range slicing did not. `tests/conformance/string_units_non_ascii.ts
 ## Chain fusion
 
 `a.map(f).filter(g).reduce(h, 0)` is three loops and two arrays nobody ever
-sees. `crates/tsllvm/src/build/fuse.rs` builds the whole chain as one loop:
+sees. `crates/ferrits/src/build/fuse.rs` builds the whole chain as one loop:
 each adapter is a step inside the body rather than a loop of its own, a
 `filter` that rejects jumps to the increment, and no intermediate array is
 built, so a chain over ten million elements allocates once instead of three
@@ -1409,7 +1409,7 @@ at a load average of 2.5 against node 26.8.1, the version `mise.toml` pins;
 better:
 
 ```
-case        tsllvm     bun    node     was
+case        ferrits     bun    node     was
 chain            3      32     178     178     map/filter/reduce with `x % 3`
 manual           3       9      35     180     the same loop written by hand
 nomod            1      51     252      13     map/filter/reduce, no modulo
@@ -1440,7 +1440,7 @@ it is not in these units.
 and, every turn, `ts_gen_next` calling the body through a pointer, the body's
 `ts_gen_yield` finding its generator through thread-local state and
 `ts_gen_value` reading back the bits: four calls LLVM cannot see through, for
-what C writes as one loop. `crates/tsllvm/src/generators.rs` copies the body
+what C writes as one loop. `crates/ferrits/src/generators.rs` copies the body
 into the function that drives it instead. Each `yield` stores its value and
 jumps into the loop body; the loop coming round again jumps through a switch
 on which `yield` it was to the code after it. The frame, the object and the
@@ -1740,14 +1740,14 @@ default and the default output stays bit-identical to node.
 
 Perry documents the same flag and the same reasoning, including the observation
 that Apple Clang contracts to FMA by default while Rust and LLVM's own defaults
-do not. `tsllvm` sits in the no-contract cluster unless asked otherwise.
+do not. `ferrits` sits in the no-contract cluster unless asked otherwise.
 
 ## Where the ceiling is
 
 Measured against the same programs written in C and compiled with the same
 clang, because beating the engines says nothing about how much is left.
 
-| | tsllvm | clang C |
+| | ferrits | clang C |
 |---|---|---|
 | an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
 | one array per field, five million elements, four passes | 8 ms | 8 ms |
@@ -1794,7 +1794,7 @@ a single `return`.
 **Escape analysis's remaining bodies.** Each of these is a body that still
 allocates, and a probe with `--stats` confirms each. A mutating builder,
 `Paragraph.of(t).withWrap(true).render(a)` with each `withX` ending
-`return this`, which is how every widget in `lib/@tsllvm/tui` is written;
+`return this`, which is how every widget in `lib/@ferrits/tui` is written;
 handing the receiver back is not keeping it, so the chain belongs in the frame,
 and what it needs is the answer's liveness tied to the receiver's the way an
 alias is above. An absent answer spelled `| null`, or one whose class owns a

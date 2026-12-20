@@ -186,7 +186,7 @@ def main():
     mappings = native_mappings(enums, schema, header)
     outputs = {
         ROOT / "runtime/webgpu_enums.h": generate_header(mappings),
-        ROOT / "lib/@tsllvm/webgpu/enums.ts": generate_types(enums),
+        ROOT / "lib/@ferrits/webgpu/enums.ts": generate_types(enums),
     }
     for path, content in outputs.items():
         if args.check:

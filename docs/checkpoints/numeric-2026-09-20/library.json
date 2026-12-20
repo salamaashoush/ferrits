@@ -8,7 +8,7 @@
   "cpu_affinity": [
     0
   ],
-  "prepared": "/home/sashoush/Workspace/tsllvm/target/bench/math/prepared-nd55853t/prepared.json",
+  "prepared": "/home/sashoush/Workspace/ferrits/target/bench/math/prepared-nd55853t/prepared.json",
   "cases": {
     "integer_sqrt": {
       "samples_ns": {
@@ -23,7 +23,7 @@
           1966714,
           1963865
         ],
-        "tsllvm": [
+        "ferrits": [
           2499073,
           2572924,
           2506974,
@@ -37,10 +37,10 @@
       },
       "median_ns": {
         "rust": 1963885,
-        "tsllvm": 2504613
+        "ferrits": 2504613
       },
       "checksum": 8058635527793201151,
-      "tsllvm_over_rust": 1.2753358776099415,
+      "ferrits_over_rust": 1.2753358776099415,
       "accepted": false
     },
     "gcd": {
@@ -56,7 +56,7 @@
           32171664,
           32169234
         ],
-        "tsllvm": [
+        "ferrits": [
           51038414,
           50842824,
           50921334,
@@ -70,10 +70,10 @@
       },
       "median_ns": {
         "rust": 32171664,
-        "tsllvm": 50921334
+        "ferrits": 50921334
       },
       "checksum": 356001,
-      "tsllvm_over_rust": 1.5828007528612758,
+      "ferrits_over_rust": 1.5828007528612758,
       "accepted": false
     },
     "vector3": {
@@ -89,7 +89,7 @@
           74480,
           74610
         ],
-        "tsllvm": [
+        "ferrits": [
           211180,
           206929,
           197050,
@@ -103,10 +103,10 @@
       },
       "median_ns": {
         "rust": 74550,
-        "tsllvm": 206109
+        "ferrits": 206109
       },
       "checksum": 4694876091974607744,
-      "tsllvm_over_rust": 2.764708249496982,
+      "ferrits_over_rust": 2.764708249496982,
       "accepted": false
     },
     "matrix": {
@@ -122,7 +122,7 @@
           1801815,
           1811745
         ],
-        "tsllvm": [
+        "ferrits": [
           1229636,
           1224437,
           1231007,
@@ -136,10 +136,10 @@
       },
       "median_ns": {
         "rust": 1807745,
-        "tsllvm": 1229636
+        "ferrits": 1229636
       },
       "checksum": 4691563765811848192,
-      "tsllvm_over_rust": 0.6802043429797897,
+      "ferrits_over_rust": 0.6802043429797897,
       "accepted": true
     },
     "transform_points3": {
@@ -155,7 +155,7 @@
           11130840,
           11152451
         ],
-        "tsllvm": [
+        "ferrits": [
           14087242,
           14074502,
           14065052,
@@ -169,10 +169,10 @@
       },
       "median_ns": {
         "rust": 11142081,
-        "tsllvm": 14067153
+        "ferrits": 14067153
       },
       "checksum": 13908904291373555712,
-      "tsllvm_over_rust": 1.2625247473968282,
+      "ferrits_over_rust": 1.2625247473968282,
       "accepted": false
     }
   }

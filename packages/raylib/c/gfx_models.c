@@ -1,4 +1,4 @@
-// `tsllvm:raylib/models`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/models`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member
@@ -664,7 +664,7 @@ void ts_gfx_get_ray_collision_quad(double ray_position_x, double ray_position_y,
 // The fields of the structs raylib keeps behind a handle. A pointer one
 // answers is borrowed: it points into what the outer handle owns.
 
-tsllvm_str ts_gfx_get_bone_info_name(int64_t h) {
+ferrits_str ts_gfx_get_bone_info_name(int64_t h) {
     return tsi_gfx_str(((BoneInfo *)(intptr_t)h)->name);
 }
 
@@ -760,7 +760,7 @@ void ts_gfx_get_model_bone_matrices_at(int64_t h, int64_t i, double *out, size_t
     tsi_gfx_write_matrix(out, out_len, ((Model *)(intptr_t)h)->boneMatrices[i]);
 }
 
-tsllvm_str ts_gfx_get_model_animation_name(int64_t h) {
+ferrits_str ts_gfx_get_model_animation_name(int64_t h) {
     return tsi_gfx_str(((ModelAnimation *)(intptr_t)h)->name);
 }
 

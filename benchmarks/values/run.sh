@@ -28,7 +28,7 @@
 # `handed` is the shaped layer's own shape, a method that hands its argument
 # on and reads a field of its own across the call, and it is held to one more
 # thing than the others: the method's code carries no count on that field.
-# `tsllvm:raylib` drew a sprite through it and paid nineteen instructions there
+# `ferrits:raylib` drew a sprite through it and paid nineteen instructions there
 # for an increment and a release the raw call beneath never asked for.
 #
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.
@@ -46,7 +46,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -57,10 +57,10 @@ runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=
 # Objects the runtime handed out over the whole run. Every one of these
 # programs builds five million values and must ask for none of them.
 objects() { # <exe> -> count
-  "$1" 2>&1 >/dev/null | sed -n 's/^tsllvm-stats  *object  *allocs=\([0-9]*\).*/\1/p' | head -1
+  "$1" 2>&1 >/dev/null | sed -n 's/^ferrits-stats  *object  *allocs=\([0-9]*\).*/\1/p' | head -1
 }
 
-printf "%-10s %8s %8s %8s %10s   %s\n" case tsllvm bun node allocs checks
+printf "%-10s %8s %8s %8s %10s   %s\n" case ferrits bun node allocs checks
 fail=0
 counted() { # <file> <function> -> dup and release calls inside it
   $T --emit llvm-ir "$1" 2>/dev/null | awk -v fn="$2" '$0 ~ "^define .*@"fn"\\(" {on=1} on {print} on && /^}/ {exit}' \

@@ -1,5 +1,5 @@
 // The same service under node, through `node:http`, which is node's fastest
-// path to it. `hello.tsllvm.ts` beside it is the Web-standard handler and
+// path to it. `hello.ferrits.ts` beside it is the Web-standard handler and
 // `hello.bun.ts` is bun's own.
 //
 // Port zero and a printed port, because a fixed one collides with whatever

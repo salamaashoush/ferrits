@@ -115,7 +115,7 @@ pub fn parse_libs(target: Option<&str>, libs: &[String]) -> Vec<crate::SourceFil
 
 /// Where the bundled declarations of node's surface are named from, so a
 /// relative import between them resolves among them.
-pub const TYPES_ROOT: &str = "/@tsllvm/types";
+pub const TYPES_ROOT: &str = "/@ferrits/types";
 
 /// Node's declarations, `@types/node` and the `undici-types` it imports.
 ///

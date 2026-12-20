@@ -107,7 +107,7 @@ int32_t ts_wasi_sock_shutdown(TsWasmMemory *m, int32_t fd, int32_t how);
 // last, and a list the host answers is allocated in the guest through the
 // realloc. Handles are indices into one table of resources this unit keeps,
 // starting at one, and a call naming a handle of the wrong kind traps.
-// `crates/tsllvm/src/rt/wasi.rs` carries the same signatures and `abi-check`
+// `crates/ferrits/src/rt/wasi.rs` carries the same signatures and `abi-check`
 // holds the two together.
 typedef int32_t (*TsWasiRealloc)(int32_t old_ptr, int32_t old_size, int32_t align, int32_t new_size);
 
@@ -254,7 +254,7 @@ void ts_wasi2_udp_drop(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);
 // synchronous lowering; a call of an `async func` whose result is written
 // through the pointer passed last answers the packed subtask status instead,
 // `RETURNED` where it finished now. The built-ins take the memory and the
-// realloc of the option list they were defined with. `crates/tsllvm/src/rt/wasi.rs`
+// realloc of the option list they were defined with. `crates/ferrits/src/rt/wasi.rs`
 // carries the same signatures and `abi-check` holds the two together.
 
 void ts_wasi3_environment_get_environment(TsWasmMemory *m, TsWasiRealloc realloc_fn, int32_t a0);

@@ -38,7 +38,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -46,7 +46,7 @@ med() { python3 -c "import sys;v=sorted(int(x) for x in sys.argv[1:] if x);print
 inner() { "$@" 2>/dev/null | grep -oE '^[a-z_0-9]+:[0-9]+' | head -1 | cut -d: -f2; }
 runN() { inner "$@" >/dev/null 2>&1; local r=(); for _ in $(seq "$RUNS"); do r+=("$(inner "$@")"); done; med "${r[@]}"; }
 
-printf "%-18s %8s %8s %8s   %s\n" case tsllvm bun node checks
+printf "%-18s %8s %8s %8s   %s\n" case ferrits bun node checks
 fail=0
 for b in millions scattered values big_class arrays_in_class deep_chain; do
   f=benchmarks/objects/$b.ts

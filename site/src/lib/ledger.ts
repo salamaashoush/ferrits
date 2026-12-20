@@ -3,7 +3,7 @@ import ledger from '../data/ledger.json';
 export type Verdict = 'built' | 'declared' | 'undeclared' | 'no-type' | 'no-module' | 'unclear';
 
 export interface Row {
-  realm: 'ecmascript' | 'web' | 'node' | 'tsllvm';
+  realm: 'ecmascript' | 'web' | 'node' | 'ferrits';
   group: string;
   surface: string;
   name: string;
@@ -14,6 +14,7 @@ export interface Row {
   proposal?: string;
   engines?: string[];
   source: 'probe' | 'table' | 'package';
+  targets?: Record<string, string>;
 }
 
 export interface Counts {
@@ -26,6 +27,13 @@ export interface Counts {
   total: number;
 }
 
+export interface TargetCounts {
+  built: number;
+  refused: number;
+  failed: number;
+  probed: number;
+}
+
 export const VERDICTS: Verdict[] = ['built', 'declared', 'undeclared', 'no-type', 'no-module', 'unclear'];
 
 export const VERDICT_LABEL: Record<Verdict, string> = {
@@ -34,21 +42,26 @@ export const VERDICT_LABEL: Record<Verdict, string> = {
   undeclared: 'refused with no line in the table behind it',
   'no-type': 'on a type that does not exist here',
   'no-module': 'on a module this compiler does not implement',
-  unclear: 'known to the checker, no probe could call it',
+  unclear: 'known to the checker, no probe could call them',
 };
 
 export const REALMS = [
   { id: 'ecmascript', title: 'ECMAScript', blurb: 'The language and its standard library, by edition and proposal, through ES2027.' },
   { id: 'web', title: 'Web APIs', blurb: 'The globals a browser and node share: URL, fetch, streams, events, crypto.' },
   { id: 'node', title: 'Node', blurb: "Every builtin module and the globals node adds, member by member." },
-  { id: 'tsllvm', title: 'tsllvm:', blurb: "This project's own modules, which node does not have." },
+  { id: 'ferrits', title: 'ferrits:', blurb: "This project's own modules, which node does not have." },
 ] as const;
 
 export const data = ledger as unknown as {
   schema: number;
   compiler: { version: string };
   engines: string[];
-  counts: { all: Counts; realms: Record<string, Counts>; editions: Record<string, { built: number; total: number }> };
+  counts: {
+    all: Counts;
+    realms: Record<string, Counts>;
+    editions: Record<string, { built: number; total: number }>;
+    targets: Record<string, TargetCounts>;
+  };
   rows: Row[];
 };
 
@@ -85,7 +98,7 @@ export function spell(r: Row): string {
     const rest = r.surface.slice(5);
     return r.name ? `${rest}.${r.name}` : `${rest} (called)`;
   }
-  if (r.realm === 'tsllvm') {
+  if (r.realm === 'ferrits') {
     return r.surface === r.group ? r.name : `${r.surface}.${r.name}`;
   }
   return `${r.surface}.${r.name}`;

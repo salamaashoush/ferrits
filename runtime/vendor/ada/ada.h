@@ -9525,7 +9525,7 @@ struct url_search_params_iter {
   inline bool has_next() const;
 
  private:
-  // tsllvm: one built on first use and never destroyed. A static member was
+  // ferrits: one built on first use and never destroyed. A static member was
   // constructed at load and registered for destruction at exit in every
   // program that links ada, and kept the parameter list's code with it.
   static url_search_params& empty() {

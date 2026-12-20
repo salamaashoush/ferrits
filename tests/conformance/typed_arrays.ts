@@ -80,7 +80,7 @@ console.log(held.length, held[0] === b, held[1] === b);
 
 // The methods, all of which are a memset, a memcpy or a memchr with the range
 // clamped the way `Array.prototype.slice` clamps it. Each is one line of the
-// table in `crates/tsllvm/src/api/bytes.rs` and no code in the compiler.
+// table in `crates/ferrits/src/api/bytes.rs` and no code in the compiler.
 const m = new Uint8Array(6);
 m.fill(7);
 console.log("filled:", m[0], m[5]);

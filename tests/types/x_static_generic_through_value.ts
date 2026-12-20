@@ -1,4 +1,4 @@
-// tsllvm-refuses: a generic static through a class value is not built there
+// ferrits-refuses: a generic static through a class value is not built there
 // A static with type parameters of its own is one body per set of type
 // arguments, picked while compiling. Through a value that may be a class
 // below declaring the static again, which body runs is known only where the

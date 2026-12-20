@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The terminal inside a terminal, over bytes written down here rather than
 // bytes a child produced. That is the whole reason `vt.ts` opens nothing: a
@@ -12,9 +12,9 @@
 // something that asks for one and never hears back waits for ever.
 import {
   Block, BorderSet, Color, Constraint, Layout, Rect, Style, Surface, Terminal,
-} from "tsllvm:tui/widgets";
-import { VtScreen, keyBytes } from "tsllvm:tui/editor";
-import { Event } from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
+import { VtScreen, keyBytes } from "ferrits:tui/editor";
+import { Event } from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const out = process.stdout;

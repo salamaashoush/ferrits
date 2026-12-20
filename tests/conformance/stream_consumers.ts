@@ -14,7 +14,7 @@ import { Readable } from "node:stream";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 
-const path = "/tmp/tsllvm-stream-consumers.json";
+const path = "/tmp/ferrits-stream-consumers.json";
 fs.writeFileSync(path, '{"n":[1,2,3],"s":"x"}');
 
 console.log(await text(fs.createReadStream(path)));

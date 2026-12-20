@@ -1,16 +1,16 @@
 // Browser client (`--target wasm32-browser`) for the Multiplayer 3D Physics Arena.
 //
 // Combines ALL browser-compatible first-class native packages in one WASM binary:
-//   - `@tsllvm/box3d`     — 3D rigid-body physics (client-side prediction)
-//   - `@tsllvm/lz4`       — LZ4-framed binary snapshot codec (`protocol.ts`)
-//   - `@tsllvm/stb_image` — PNG encode + header `info` + `decodeRGBA` + `resizeRGBA`
-//   - `tsllvm:dom`        — live browser DOM isometric/minimap viewport & telemetry HUD
+//   - `@ferrits/box3d`     — 3D rigid-body physics (client-side prediction)
+//   - `@ferrits/lz4`       — LZ4-framed binary snapshot codec (`protocol.ts`)
+//   - `@ferrits/stb_image` — PNG encode + header `info` + `decodeRGBA` + `resizeRGBA`
+//   - `ferrits:dom`        — live browser DOM isometric/minimap viewport & telemetry HUD
 //   - Browser `WebSocket` — optional live multiplayer connection (`binaryType = "arraybuffer"`)
 //
 // Build & run in headless Chrome:
-//   ./target/release/tsllvm run --release --target wasm32-browser examples/arena3d/browser_client.ts
+//   ./target/release/ferrits run --release --target wasm32-browser examples/arena3d/browser_client.ts
 
-import { document, HTMLImageElement, HTMLPreElement } from "tsllvm:dom";
+import { document, HTMLImageElement, HTMLPreElement } from "ferrits:dom";
 import { decodeRGBA, encodePNG, info, resizeRGBA } from "../../packages/stb_image/src/index.ts";
 import {
   BTN_IMPULSE,
@@ -52,7 +52,7 @@ function hasPngSignature(bytes: Uint8Array): boolean {
   );
 }
 
-// 1. Local `@tsllvm/box3d` client-side prediction + `@tsllvm/lz4` snapshot codec verification.
+// 1. Local `@ferrits/box3d` client-side prediction + `@ferrits/lz4` snapshot codec verification.
 const localWorld = new ArenaWorld();
 const localPlayerId = 1;
 const localBodyId = localWorld.addPlayer(localPlayerId);
@@ -90,7 +90,7 @@ const avgRaw = totalRaw / 30;
 const avgCmp = totalCmp / 30;
 const ratio = avgCmp / avgRaw;
 
-// 2. `@tsllvm/stb_image` full encode -> info -> decodeRGBA -> resizeRGBA roundtrip right inside WASM.
+// 2. `@ferrits/stb_image` full encode -> info -> decodeRGBA -> resizeRGBA roundtrip right inside WASM.
 const minimapRgba = new Uint8Array(MINIMAP_SIZE * MINIMAP_SIZE * 4);
 renderMinimapRGBA(rxSnap, minimapRgba, MINIMAP_SIZE, localBodyId);
 
@@ -158,7 +158,7 @@ if (body !== null) {
   root.setAttribute("style", "display:flex;flex-direction:column;gap:12px;max-width:640px;");
 
   const heading = document.createElement("h2");
-  heading.textContent = "tsllvm 3D Physics Arena (WASM: box3d + lz4 + stb_image + dom)";
+  heading.textContent = "ferrits 3D Physics Arena (WASM: box3d + lz4 + stb_image + dom)";
   heading.setAttribute("style", "margin:0;color:#ffcb00;font-size:16px;");
   root.appendChild(heading);
 

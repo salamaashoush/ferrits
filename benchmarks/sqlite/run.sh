@@ -21,7 +21,7 @@
 #
 #     engine       select all   strict all
 #     C                    28           30
-#     tsllvm               52           47
+#     ferrits               52           47
 #     node                329          318
 #     bun                 142          138
 #
@@ -58,7 +58,7 @@ clang -O2 -w -I"$sq" $defines -c "$sq/sqlite3.c" -o "$work/sqlite3.o" || exit 1
 clang -O2 -I"$sq" benchmarks/sqlite/bench.c "$work/sqlite3.o" -o "$work/c" \
   -lpthread -lm -ldl || exit 1
 
-./target/release/tsllvm --release benchmarks/sqlite/bench.ts -o "$work/a" || exit 1
+./target/release/ferrits --release benchmarks/sqlite/bench.ts -o "$work/a" || exit 1
 
 run_one() { "$@" 2>/dev/null; }
 med() {
@@ -93,6 +93,6 @@ nsr() { [ "$1" = "-" ] && { echo -; return; }; python3 -c "print(round($1*1e6/($
 printf "%-10s %10s %10s %10s %10s   %s\n" engine insert "point get" "select all" "strict all" check
 printf "%-10s %10s %10s %10s %10s\n" "" "ns/row" "ns/row" "ns/row" "ns/row"
 column C "$work/c"
-column tsllvm "$work/a"
+column ferrits "$work/a"
 [ -n "$NODE" ] && column node "$NODE" benchmarks/sqlite/bench.mjs
 command -v bun >/dev/null && column bun bun benchmarks/sqlite/bench.ts

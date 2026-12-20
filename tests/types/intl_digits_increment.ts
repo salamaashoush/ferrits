@@ -1,4 +1,4 @@
-// tsllvm-refuses: `roundingIncrement` needs `minimumFractionDigits` and `maximumFractionDigits` written and equal
+// ferrits-refuses: `roundingIncrement` needs `minimumFractionDigits` and `maximumFractionDigits` written and equal
 //
 // The digit options are written at the call, so a range the standard refuses
 // is known before the program runs. Node answers a `RangeError` when the

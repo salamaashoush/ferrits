@@ -617,7 +617,7 @@ TsFsWatcher *ts_fs_watch(TsString *path, int32_t persistent, void *cb) {
   w->base = strdup(slash && slash[1] ? slash + 1 : p);
   w->refd = persistent != 0;
   if (cb) tsi_listen(&w->on_change, cb, TS_LISTEN_ON);
-  dispatch_queue_t q = dispatch_queue_create("tsllvm.fs.watch", DISPATCH_QUEUE_SERIAL);
+  dispatch_queue_t q = dispatch_queue_create("ferrits.fs.watch", DISPATCH_QUEUE_SERIAL);
   w->queue = q;
   if (dir) {
     w->real = strdup(real);

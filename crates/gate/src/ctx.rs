@@ -74,7 +74,7 @@ pub type Build = OnceLock<Result<crate::build::Artifact, String>>;
 
 pub struct Ctx {
     pub root: PathBuf,
-    pub tsllvm: PathBuf,
+    pub ferrits: PathBuf,
     /// The hash of the compiler binary, which carries the runtime and `lib/`
     /// inside it. Part of every build key.
     pub compiler_id: u64,
@@ -180,8 +180,8 @@ impl Ctx {
     }
 
     /// The compiler, with the profile's flags in front of the caller's.
-    pub fn tsllvm(&self, flags: &[&str]) -> std::process::Command {
-        let mut c = command(&self.tsllvm);
+    pub fn ferrits(&self, flags: &[&str]) -> std::process::Command {
+        let mut c = command(&self.ferrits);
         c.current_dir(&self.root);
         c.args(self.opt_flags());
         c.args(flags);
@@ -190,8 +190,8 @@ impl Ctx {
 
     /// The compiler with none of the profile's flags: for a subcommand, or
     /// for a build whose optimisation level is the check's own business.
-    pub fn tsllvm_bare(&self) -> std::process::Command {
-        let mut c = command(&self.tsllvm);
+    pub fn ferrits_bare(&self) -> std::process::Command {
+        let mut c = command(&self.ferrits);
         c.current_dir(&self.root);
         c
     }
@@ -216,27 +216,27 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
             crate::fatal("cargo build --release failed");
         }
     }
-    let tsllvm = root.join("target/release/tsllvm");
-    let Some(compiler_id) = hash_file(&tsllvm) else {
-        crate::fatal(&format!("no {}: run `just build`", tsllvm.display()));
+    let ferrits = root.join("target/release/ferrits");
+    let Some(compiler_id) = hash_file(&ferrits) else {
+        crate::fatal(&format!("no {}: run `just build`", ferrits.display()));
     };
 
     let node = probe_node(&root);
     let bun = which("bun").and_then(|p| Tool::probe(p, "--version"));
-    let clang = std::env::var_os("TSLLVM_CLANG")
+    let clang = std::env::var_os("FERRITS_CLANG")
         .map(PathBuf::from)
         .or_else(|| which("clang"))
         .and_then(|p| Tool::probe(p, "--version"));
-    let Some(clang) = clang else { crate::fatal("no clang on PATH and no TSLLVM_CLANG") };
+    let Some(clang) = clang else { crate::fatal("no clang on PATH and no FERRITS_CLANG") };
     let opt = which("opt").or_else(|| {
         let p = PathBuf::from("/opt/homebrew/opt/llvm/bin/opt");
         p.is_file().then_some(p)
     });
     let (tsc, tsc_identity) = probe_tsc(&root);
 
-    let cache_root = std::env::var_os("TSLLVM_GATE_CACHE").map(PathBuf::from).unwrap_or_else(|| {
+    let cache_root = std::env::var_os("FERRITS_GATE_CACHE").map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        home.join(".cache").join("tsllvm-gate")
+        home.join(".cache").join("ferrits-gate")
     });
     let cache = Cache::open(cache_root);
     // Oracles are cheap to keep and expensive to recompute; binaries are the
@@ -256,7 +256,7 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
     let execution_context = crate::cache::execution_context(&root);
     Ctx {
         root,
-        tsllvm,
+        ferrits,
         compiler_id,
         profile: opts.profile,
         jobs: opts.jobs,
@@ -276,8 +276,8 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
             (cfg!(target_os = "macos") && time.is_file()).then_some(time)
         }),
         wasmtime: probe_wasmtime(),
-        wasi_sdk: tsllvm::toolchain::wasi_sdk().and_then(|sdk| Tool::probe(sdk.join("bin").join("clang"), "--version")),
-        wasmtime_threads: tsllvm::toolchain::wasmtime_threads().and_then(|p| Tool::probe(p, "--version")),
+        wasi_sdk: ferrits::toolchain::wasi_sdk().and_then(|sdk| Tool::probe(sdk.join("bin").join("clang"), "--version")),
+        wasmtime_threads: ferrits::toolchain::wasmtime_threads().and_then(|p| Tool::probe(p, "--version")),
         cache,
         scratch,
         builds: Mutex::new(HashMap::new()),
@@ -287,9 +287,9 @@ pub fn open(root: PathBuf, opts: &Options) -> Ctx {
 }
 
 /// wasmtime, on the path or where its own installer puts it, which is the
-/// compiler's own rule for `tsllvm run`.
+/// compiler's own rule for `ferrits run`.
 fn probe_wasmtime() -> Option<Tool> {
-    Tool::probe(tsllvm::toolchain::wasmtime()?, "--version")
+    Tool::probe(ferrits::toolchain::wasmtime()?, "--version")
 }
 
 /// Scratch directories a killed run left behind.
@@ -340,7 +340,7 @@ fn probe_node(root: &Path) -> Node {
     if flag_ok {
         return Node { tool, ts_flag: Some("--experimental-transform-types".into()), enums: true };
     }
-    let dir = std::env::temp_dir().join(format!("tsllvm-gate-probe-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ferrits-gate-probe-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let probe = dir.join("probe.ts");
     let _ = std::fs::write(&probe, "const x: number = 1;\nif (x !== 1) process.exit(1);\n");

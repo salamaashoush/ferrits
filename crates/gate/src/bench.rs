@@ -55,8 +55,8 @@ fn usage() -> ! {
 
 OPTIONS
     --runs N            rounds per engine (default 5)
-    --engines a,b       which columns: tsllvm, node, bun, ref (default all)
-    --with PATH         a second tsllvm to build every case with, in the same rounds;
+    --engines a,b       which columns: ferrits, node, bun, ref (default all)
+    --with PATH         a second ferrits to build every case with, in the same rounds;
                         its instructions and the difference are two more columns
     --save NAME         keep this table as a baseline under NAME
     --against NAME      compare to a baseline (default: `last`, when there is one)
@@ -91,7 +91,7 @@ fn parse(args: &[String]) -> Opts {
     let mut o = Opts {
         wanted: Vec::new(),
         runs: 5,
-        engines: vec!["tsllvm".into(), "node".into(), "bun".into(), "ref".into()],
+        engines: vec!["ferrits".into(), "node".into(), "bun".into(), "ref".into()],
         with: None,
         save: None,
         against: None,
@@ -128,8 +128,8 @@ fn parse(args: &[String]) -> Opts {
         crate::fatal("rounds must be positive and the regression threshold must be finite and nonnegative");
     }
     if o.gate && (o.against.is_none() || !o.perf || o.runs < 3 || o.save.is_some()
-        || ["tsllvm", "node", "bun"].iter().any(|name| !o.engines.iter().any(|e| e == name))) {
-        crate::fatal("--gate requires --against, perf, at least three rounds, tsllvm/node/bun, and no --save");
+        || ["ferrits", "node", "bun"].iter().any(|name| !o.engines.iter().any(|e| e == name))) {
+        crate::fatal("--gate requires --against, perf, at least three rounds, ferrits/node/bun, and no --save");
     }
     o
 }
@@ -408,12 +408,12 @@ fn measure_suite(ctx: &Ctx, suite: &Suite, o: &Opts, filter: &[String], table: &
         let stdin = input_for(&p);
 
         let mut engines: Vec<Engine> = Vec::new();
-        if o.engines.iter().any(|e| e == "tsllvm") {
+        if o.engines.iter().any(|e| e == "ferrits") {
             match build::build(ctx, &p, &flags) {
                 Ok(art) => {
                     let mut argv = vec![art.exe.to_string_lossy().into_owned()];
                     argv.extend(args.iter().cloned());
-                    engines.push(Engine { name: "tsllvm".into(), argv, counted: true });
+                    engines.push(Engine { name: "ferrits".into(), argv, counted: true });
                 }
                 Err(e) => {
                     problems.push(format!("{case_name}: does not compile\n{}", build::head(&e, 2)));
@@ -429,7 +429,7 @@ fn measure_suite(ctx: &Ctx, suite: &Suite, o: &Opts, filter: &[String], table: &
             if r.ok() {
                 let mut argv = vec![out.to_string_lossy().into_owned()];
                 argv.extend(args.iter().cloned());
-                engines.push(Engine { name: format!("tsllvm@{}", with_id.clone().unwrap_or_default()), argv, counted: true });
+                engines.push(Engine { name: format!("ferrits@{}", with_id.clone().unwrap_or_default()), argv, counted: true });
             } else {
                 problems.push(format!("{case_name}: the second compiler refused it\n{}", build::head(&r.stdout_str(), 2)));
             }
@@ -513,8 +513,8 @@ fn measure_suite(ctx: &Ctx, suite: &Suite, o: &Opts, filter: &[String], table: &
         for (name, by_engine) in samples {
             let key = if suite.cases.is_empty() { case_name.clone() } else { format!("{}/{name}", suite.name) };
             // The checksum: every engine's last line against node's, or
-            // against tsllvm's where node did not run.
-            let anchor = by_engine.get("node").or_else(|| by_engine.get("tsllvm")).and_then(|s| s.check.clone());
+            // against ferrits's where node did not run.
+            let anchor = by_engine.get("node").or_else(|| by_engine.get("ferrits")).and_then(|s| s.check.clone());
             for (e, s) in &by_engine {
                 if let (Some(a), Some(c)) = (&anchor, &s.check)
                     && a != c
@@ -618,12 +618,12 @@ fn performance_failures(
             failures.push(format!("{name}: no reviewed baseline"));
             continue;
         };
-        let mine = &engines["tsllvm"];
-        let old = &previous["tsllvm"];
+        let mine = &engines["ferrits"];
+        let old = &previous["ferrits"];
         if mine["input"].as_str().is_none() || mine["input"] != old["input"] {
             failures.push(format!("{name}: benchmark source, dependencies or build arguments changed"));
         }
-        for engine in ["tsllvm", "node", "bun"] {
+        for engine in ["ferrits", "node", "bun"] {
             let sample = &engines[engine];
             if sample["samples"].as_u64() != Some(rounds as u64)
                 || sample["ms"].as_f64().is_none_or(|v| !v.is_finite() || v <= 0.0)
@@ -657,7 +657,7 @@ fn performance_failures(
             continue;
         }
         let ratio = |value: &serde_json::Value| -> Option<f64> {
-            let native = value["tsllvm"]["ms"].as_f64()?;
+            let native = value["ferrits"]["ms"].as_f64()?;
             let bun = value["bun"]["ms"].as_f64()?;
             (native.is_finite() && bun.is_finite() && native > 0.0 && bun > 0.0).then_some(native / bun)
         };
@@ -727,7 +727,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         }
         return true;
     }
-    if o.engines.iter().any(|e| e == "tsllvm") && o.perf && ctx.perf.is_none() {
+    if o.engines.iter().any(|e| e == "ferrits") && o.perf && ctx.perf.is_none() {
         eprintln!("note: no `perf` on PATH, so no instruction counts; milliseconds only");
     }
     let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()));
@@ -803,7 +803,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         }
     }
     let order = |e: &String| -> usize {
-        if e == "tsllvm" { 0 } else if e.starts_with("tsllvm@") { 1 } else if e == "node" { 2 } else if e == "bun" { 3 } else { 4 }
+        if e == "ferrits" { 0 } else if e.starts_with("ferrits@") { 1 } else if e == "node" { 2 } else if e == "bun" { 3 } else { 4 }
     };
     engines.sort_by_key(order);
 
@@ -812,7 +812,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     for e in &engines {
         let _ = write!(out, " {:>10}", e);
     }
-    let compare_bun = engines.iter().any(|e| e == "bun") && engines.iter().any(|e| e == "tsllvm");
+    let compare_bun = engines.iter().any(|e| e == "bun") && engines.iter().any(|e| e == "ferrits");
     if compare_bun { let _ = write!(out, " {:>8}", "bun/ts"); }
     let _ = write!(out, " {:>6}", "noise");
     let has_perf = table.values().any(|by| by.values().any(|s| !s.instructions.is_empty()));
@@ -825,7 +825,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
     // they compare this compiler to a saved run, and two identical binaries
     // read a few thousand instructions apart across runs, from the
     // environment the loader parses on the way to `main`.
-    let with_engine = engines.iter().find(|e| e.starts_with("tsllvm@")).cloned();
+    let with_engine = engines.iter().find(|e| e.starts_with("ferrits@")).cloned();
     let mut with_more = 0usize;
     let mut with_fewer = 0usize;
     if has_perf && with_engine.is_some() {
@@ -840,7 +840,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
         for e in &engines {
             let _ = write!(out, " {:>10}", fmt_ms(by.get(e).and_then(Sample::median_ms)));
         }
-        let mine = by.get("tsllvm");
+        let mine = by.get("ferrits");
         if compare_bun {
             let ratio = match (mine.and_then(Sample::median_ms), by.get("bun").and_then(Sample::median_ms)) {
                 (Some(native), Some(bun)) if native > 0.0 => format!("{:.2}x", bun / native),
@@ -869,7 +869,7 @@ pub fn main(ctx: &Ctx, args: &[String]) -> bool {
             let _ = write!(out, " {:>9} {dw:>8}", fmt_instr(theirs));
         }
         if let Some(b) = &against {
-            let before = b.get("cases").and_then(|c| c.get(case)).and_then(|c| c.get("tsllvm"));
+            let before = b.get("cases").and_then(|c| c.get(case)).and_then(|c| c.get("ferrits"));
             let bi = before.and_then(|t| t.get("instructions")).and_then(|v| v.as_u64());
             let bms = before.and_then(|t| t.get("ms")).and_then(|v| v.as_f64());
             let di = match (mine.and_then(Sample::min_instructions), bi) {
@@ -940,7 +940,7 @@ mod tests {
             "samples": 5, "counted_samples": 5, "input": "fixture",
             "checksum": "checksum:42"});
         json!({"architecture": "x86_64", "affinity": "two_cpus", "cases": {"core/map": {
-            "tsllvm": sample, "node": sample, "bun": sample
+            "ferrits": sample, "node": sample, "bun": sample
         }}})
     }
 
@@ -954,10 +954,10 @@ mod tests {
     fn performance_gate_rejects_instruction_and_relative_time_regressions() {
         let baseline = measured();
         let mut current = baseline.clone();
-        current["cases"]["core/map"]["tsllvm"]["instructions"] = json!(1020000);
+        current["cases"]["core/map"]["ferrits"]["instructions"] = json!(1020000);
         assert!(performance_failures(&current, &baseline, 5, 1.0).iter().any(|s| s.contains("native instructions")));
         current = baseline.clone();
-        current["cases"]["core/map"]["tsllvm"]["ms"] = json!(15.0);
+        current["cases"]["core/map"]["ferrits"]["ms"] = json!(15.0);
         assert!(performance_failures(&current, &baseline, 5, 1.0).iter().any(|s| s.contains("relative to Bun")));
     }
 
@@ -966,7 +966,7 @@ mod tests {
         let baseline = measured();
         for field in ["samples", "counted_samples", "instructions", "input", "checksum", "ms"] {
             let mut current = baseline.clone();
-            current["cases"]["core/map"]["tsllvm"].as_object_mut().unwrap().remove(field);
+            current["cases"]["core/map"]["ferrits"].as_object_mut().unwrap().remove(field);
             assert!(!performance_failures(&current, &baseline, 5, 1.0).is_empty(), "missing {field}");
         }
         let mut current = baseline.clone();

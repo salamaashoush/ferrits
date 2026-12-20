@@ -1,7 +1,7 @@
 // What a caught subclass of `Error` still holds once `instanceof Error` has
 // narrowed it.
 //
-//   ./target/release/tsllvm --stats tests/leaks/error_subclass_narrowed.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/error_subclass_narrowed.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

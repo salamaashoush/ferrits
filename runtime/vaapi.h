@@ -1,8 +1,8 @@
 // H.264 decoding on the machine's own decoder through VA-API, for
 // `codec_video.c`.
 
-#ifndef TSLLVM_VAAPI_H
-#define TSLLVM_VAAPI_H
+#ifndef FERRITS_VAAPI_H
+#define FERRITS_VAAPI_H
 
 #include "h264_decode.h"
 

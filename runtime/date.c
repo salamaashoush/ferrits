@@ -537,7 +537,7 @@ enum {
 };
 
 // Every getter, as one helper taking which field and whether the question is
-// asked in UTC. The table in `crates/tsllvm/src/api/date.rs` names the pair, so the sixteen
+// asked in UTC. The table in `crates/ferrits/src/api/date.rs` names the pair, so the sixteen
 // members are sixteen lines there and one function here.
 static int64_t local_offset_ms(TsDate *d) {
   if (d->off_ms == TS_DATE_NO_OFF) {
@@ -571,7 +571,7 @@ static void decompose(TsDate *d, int idx) {
 }
 
 // Every getter, as one helper taking which field it wants and whether the
-// question was asked in UTC. The table in `crates/tsllvm/src/api/date.rs` names the pair, so
+// question was asked in UTC. The table in `crates/ferrits/src/api/date.rs` names the pair, so
 // the seventeen members there are this one function.
 double ts_date_field(TsDate *d, int32_t which, int32_t utc) {
   if (!d || isnan(d->ms)) return (double)NAN;

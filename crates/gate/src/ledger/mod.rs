@@ -1,18 +1,18 @@
 //! The surface a program can reach, measured by asking the compiler.
 //!
-//! `crates/tsllvm/src/api/` is not the whole surface, so a diff against it
+//! `crates/ferrits/src/api/` is not the whole surface, so a diff against it
 //! reports gaps that are not there: `Array.prototype.map` and `flat` are built
 //! with no row in the table because their result type comes from a callback,
 //! `Math.PI` is a constant in the builder, and the global functions sit under
 //! the empty surface. The oracle that cannot be wrong about this is the
 //! compiler, so the ledger enumerates the surface out of the engines, writes
-//! one probe program per member, runs `tsllvm check` over it and reads the
+//! one probe program per member, runs `ferrits check` over it and reads the
 //! answer.
 //!
 //! Three realms, one pipeline. The ECMAScript intrinsics and node's own API
 //! are enumerated by `surface.mjs`, run under node and bun and unioned for the
 //! language half because no one engine is the standard, and probed here. The
-//! `tsllvm:` namespace has no oracle but the compiler, so `table.rs` reads it
+//! `ferrits:` namespace has no oracle but the compiler, so `table.rs` reads it
 //! off the API table the gate already links and takes the table's own word for
 //! what is built.
 //!
@@ -38,10 +38,10 @@
 //!
 //! A second axis is the WebAssembly targets. Every probed member the native
 //! compiler builds is checked again under each of `WASM_TARGETS`, which is
-//! the same `tsllvm check` with a `--target`: what the target refuses it
+//! the same `ferrits check` with a `--target`: what the target refuses it
 //! refuses by the surface's name, which is read off the module rather than
 //! linked, so the axis needs no wasi-sdk and answers the same on every
-//! machine. The `tsllvm:` realm is the table's word and is not on it.
+//! machine. The `ferrits:` realm is the table's word and is not on it.
 
 mod editions;
 mod probes;
@@ -78,7 +78,7 @@ pub enum TargetVerdict {
 /// One member of the surface and the compiler's answer for it.
 #[derive(Clone, Debug)]
 pub struct Row {
-    /// `ecmascript`, `web`, `node` or `tsllvm`.
+    /// `ecmascript`, `web`, `node` or `ferrits`.
     pub realm: &'static str,
     /// The section a row is reported under: the intrinsic, the module, the
     /// global's name.
@@ -323,7 +323,7 @@ fn enumerate(ctx: &Ctx) -> (Vec<String>, Vec<Member>) {
 
 // ------------------------------------------------------------------ probing
 
-/// `tsllvm check` over a probe, cached under the compiler and the source.
+/// `ferrits check` over a probe, cached under the compiler and the source.
 /// Answers whether it compiled and what it said.
 fn probe(ctx: &Ctx, surface: &str, source: &str, run: bool) -> (bool, String) {
     let key = Key::of(&(ctx.compiler_id, source, run, 1u8));
@@ -339,12 +339,12 @@ fn probe(ctx: &Ctx, surface: &str, source: &str, run: bool) -> (bool, String) {
     for (name, bytes) in probes::files(surface) {
         write_bytes(&dir.join(name), bytes);
     }
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.current_dir(&dir).arg("check").arg(&path);
     let mut out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
     let mut ok = out.ok() && !out.stdout_str().contains("error:");
     if ok && run {
-        let mut cmd = ctx.tsllvm_bare();
+        let mut cmd = ctx.ferrits_bare();
         cmd.current_dir(&dir).arg("run").arg(&path);
         let ran = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(300));
         let text = ran.stdout_str();
@@ -378,7 +378,7 @@ fn probe_target(ctx: &Ctx, surface: &str, source: &str, triple: &'static str) ->
         for (name, bytes) in probes::files(surface) {
             write_bytes(&dir.join(name), bytes);
         }
-        let mut cmd = ctx.tsllvm_bare();
+        let mut cmd = ctx.ferrits_bare();
         cmd.current_dir(&dir).arg("check").arg("--target").arg(triple).arg(&path);
         let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
         let _ = std::fs::remove_dir_all(&dir);
@@ -745,7 +745,7 @@ pub fn measure(ctx: &Ctx) -> Ledger {
 }
 
 fn version(ctx: &Ctx) -> String {
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.arg("--version");
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(30));
     out.stdout_str().trim().to_string()

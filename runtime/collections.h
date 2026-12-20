@@ -215,7 +215,7 @@ int64_t tsi_iter_slot_width(const TsIter *it);
 
 // The hash a table looks a string up by, for a caller that has the bytes in
 // cache already and would rather fill `TsString::hash` there than have the
-// table walk them a second time. `crates/tsllvm/src/emit.rs::str_hash` computes the same
+// table walk them a second time. `crates/ferrits/src/emit.rs::str_hash` computes the same
 // answer for a literal and `runtime/tests/hash.c` holds the two together.
 uint32_t tsi_hash_bytes(const char *p, int64_t n);
 

@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-fs-len-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-fs-len-"));
 const file = join(base, "data.bin");
 
 const out = openSync(file, "w");

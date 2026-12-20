@@ -17,11 +17,11 @@ helpers. Binding native entry points alone does not establish browser parity.
 
 ## The objective is the browser's primitives, and raylib is on the way out
 
-Decided 2026-09-21, in that order and not before it: `tsllvm:gfx` stays
+Decided 2026-09-21, in that order and not before it: `ferrits:gfx` stays
 supported and unchanged until Canvas 2D is complete enough to be measured
 against it. Nothing about raylib changes on the strength of a plan. What a program draws with here is what a page draws
 with: Canvas 2D, WebGPU, Web Audio, and the window and input events
-`tsllvm:window` already owns. `tsllvm:gfx` is raylib 6.1, rlgl and raygui
+`ferrits:window` already owns. `ferrits:gfx` is raylib 6.1, rlgl and raygui
 bound whole, 946 members over nine files, and it carries a second GPU stack:
 raylib keeps its own OpenGL renderer where everything else here is Dawn.
 Two rasterisers, two font stacks and two GPU APIs in one runtime is the
@@ -34,7 +34,7 @@ What replaces each half, by where its members are today:
 | `shapes.rs`, `text.rs` | 156 | Canvas 2D over Skia Graphite |
 | `textures.rs` | 133 | Canvas 2D images, and WebGPU textures |
 | `models.rs`, `gl.rs` | 274 | WebGPU, with glTF as a library over it |
-| `core.rs` | 232 | `tsllvm:window`, which already owns the window |
+| `core.rs` | 232 | `ferrits:window`, which already owns the window |
 | `audio.rs` | 90 | Web Audio over the SDL3 device |
 | `gui.rs` | 61 | a widget library over Canvas 2D |
 
@@ -46,7 +46,7 @@ neither, and neither is a reason to keep an OpenGL renderer.
 order is Canvas 2D to completeness first, because it is what `shapes`,
 `text` and half of `textures` become. Then a graphics surface of this
 project's own over it, then Web Audio, then the examples move. Only then do
-`tsllvm:gfx` and rlgl go, and with them the only OpenGL in the runtime.
+`ferrits:gfx` and rlgl go, and with them the only OpenGL in the runtime.
 Until that last step every raylib member keeps working.
 
 Current evidence: `target/window-native.erEWqn/ready.json` records 452 passes
@@ -121,7 +121,7 @@ void-array storage and abort-watcher removal bugs. Focused O0/strict-f64/RC runs
 passed on desktop and browser; the new compiler fixtures also passed native
 O0/strict-f64/RC. Clippy and all 71 host tests passed.
 
-The native `@tsllvm/window` API now has checked public IDs, controls, queued/FIFO
+The native `@ferrits/window` API now has checked public IDs, controls, queued/FIFO
 promise reads, UTF-16 composition offsets, exact BigInt input IDs and renderer
 leases across reentrant native calls. Its scheduler source uses the existing
 runtime loop, including poll/check/timer fairness. The next work is capability
@@ -169,16 +169,16 @@ Structural representations now become uniform before the inference fixpoint.
 `tests/conformance/structural_number_repr.ts` covers fractions, signed zero,
 exceptional values, aliases, generics and captured writes without any window API.
 
-## Decided 2026-09-22: raylib goes, and `tsllvm:gfx` is ours
+## Decided 2026-09-22: raylib goes, and `ferrits:gfx` is ours
 
-`tsllvm:gfx` stops being a binding. raylib, rlgl and raygui are removed with
+`ferrits:gfx` stops being a binding. raylib, rlgl and raygui are removed with
 their generator, their eight `raw` tables, their C wrappers and the OpenGL
 renderer under them, and nothing keeps their names alive: no compatibility
-module, no `tsllvm:gfx/raylib`. What replaces them is a high-level API of this
+module, no `ferrits:gfx/raylib`. What replaces them is a high-level API of this
 project's own for games and graphics programming. It stands only on the
 standard surfaces below it.
 
-- The platform is `tsllvm:window` for windows, input and frames, with the
+- The platform is `ferrits:window` for windows, input and frames, with the
   standard Gamepad API over SDL3's gamepads, which a game needs and the
   window layer does not deliver yet.
 - 2D is Canvas 2D over Skia Graphite. The overhead frame now costs what
@@ -189,7 +189,7 @@ standard surfaces below it.
 - Sound is the Web Audio API. It does not exist here yet and is built as a
   standard surface, its pinned IDL checked the way WebGPU's and Canvas 2D's
   are, over an SDL3 device.
-- Geometry and maths are the Geometry Interfaces and `@tsllvm/math`.
+- Geometry and maths are the Geometry Interfaces and `@ferrits/math`.
 
 The high-level API is where the ergonomics live, and it is measured against
 the surfaces under it: a layer that costs more than the calls it makes is a
@@ -199,18 +199,18 @@ What it holds, and what each part stands on:
 
 | part | stands on | replaces |
 | --- | --- | --- |
-| window, frame loop, input, gamepads | `tsllvm:window`, Gamepad API | `core.rs` |
+| window, frame loop, input, gamepads | `ferrits:window`, Gamepad API | `core.rs` |
 | 2D drawing, sprites, text, render targets | Canvas 2D, `OffscreenCanvas` | `shapes.rs`, `text.rs`, half of `textures.rs` |
 | images: generation, processing, export | `ImageData`, raster canvases | the rest of `textures.rs` |
 | 3D: meshes, materials, lights, shadows, cameras, instancing | WebGPU | `models.rs`, `gl.rs` |
 | models: glTF 2.0 with skins and animations | WebGPU, `createImageBitmap` | raylib's model loaders |
 | sound: effects, streamed music, spatial audio | Web Audio | `audio.rs` |
-| immediate-mode widgets | Canvas 2D, text input from `tsllvm:window` | `gui.rs` |
+| immediate-mode widgets | Canvas 2D, text input from `ferrits:window` | `gui.rs` |
 
 Order, each with its gate before the next depends on it:
 
 1. 2D over Canvas 2D, faster than raylib on every kind of 2D work, then the
-   frame, input state and window of `tsllvm:gfx` over `tsllvm:window`,
+   frame, input state and window of `ferrits:gfx` over `ferrits:window`,
    checked by the pixel goldens `golden.ts` holds raylib to, ported, and by
    the overhead frame through the new API.
 2. The Gamepad API, and user classes extending `Event` and `EventTarget`,
@@ -228,12 +228,12 @@ Order, each with its gate before the next depends on it:
 **Decided 2026-09-23: the new API is built at its own name.** A window
 leases either raylib's OpenGL or a WebGPU surface, never both, so the two
 cannot share a program and the raylib layer cannot be replaced a file at a
-time. The binding moves to `tsllvm:raylib` for the migration:
-`lib/@tsllvm/raylib/`, its tables `tsllvm:raylib/raw/*` generated by the
+time. The binding moves to `ferrits:raylib` for the migration:
+`lib/@ferrits/raylib/`, its tables `ferrits:raylib/raw/*` generated by the
 same `genshim.py`, `examples/raylib/`, `benchmarks/raylib/`, `just raylib`
-and [design/raylib.md](../design/raylib.md). `tsllvm:gfx` is the new API from
+and [design/raylib.md](../design/raylib.md). `ferrits:gfx` is the new API from
 its first line, step 6 ports the examples from one to the other, and step 7
-deletes `tsllvm:raylib` whole. The runtime's `ts_gfx_` helpers keep their
+deletes `ferrits:raylib` whole. The runtime's `ts_gfx_` helpers keep their
 names until then, since step 7 deletes them too.
 
 **Switching has to be earned, measured.** Said 2026-09-22: raylib is not
@@ -264,7 +264,7 @@ frame (0.34M against 0.08M) are not yet.
 
 - One owner for windows, input, the event loop, native surfaces and teardown.
   Existing raylib graphics must use that owner instead of keeping an independent
-  window system. No duplicate math library: use `@tsllvm/math` directly.
+  window system. No duplicate math library: use `@ferrits/math` directly.
 - Native windowing belongs to the platform layer; WebGPU and Canvas 2D consume
   its surfaces. A renderer must not terminate another renderer's platform or
   overwrite its input callbacks.
@@ -292,14 +292,14 @@ Initial constraints, established before the SDL integration:
 
 - `runtime/vendor/raylib/rcore.c` owns a global `CORE` and unconditionally
   initializes the OpenGL renderer. `runtime/gfx.c` and
-  `lib/@tsllvm/raylib/window.ts` assume one window.
+  `lib/@ferrits/raylib/window.ts` assume one window.
 - `platforms/rcore_desktop_glfw.c` owns the GLFW window, callbacks, current GL
   context, presentation and global GLFW termination. A no-API window cannot
   use that path unchanged. Native handles differ by platform; the X11 accessor
   returns a pointer to the stored XID, not the display/window pair Dawn needs.
 - This vendor slice contains X11 and Cocoa, not a complete Wayland/Windows
   backend. That is a dependency/build gap, not an API design to preserve.
-- `runtime/browser/tsllvm.js` initializes a WebGL2 canvas and owns input
+- `runtime/browser/ferrits.js` initializes a WebGL2 canvas and owns input
   listeners. `runtime/async.c` already supplies frame scheduling. Extend these
   ownership boundaries instead of adding a second event loop.
 

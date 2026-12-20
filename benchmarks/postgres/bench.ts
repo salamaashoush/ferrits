@@ -8,7 +8,7 @@
 // differently: postgres names every result column in its `RowDescription` and
 // a `SELECT` whose column list is written in the source has those names before
 // the program runs, so a field read is a load rather than a hash lookup.
-import { SQL } from "tsllvm:sql";
+import { SQL } from "ferrits:sql";
 
 const url = process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe";
 const db = new SQL(url);

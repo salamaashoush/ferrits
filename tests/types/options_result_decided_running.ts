@@ -1,5 +1,5 @@
 // tsc-rejects: TS2769
-// tsllvm-refuses: `readdirSync` needs `withFileTypes` as `true` or `false` where this is compiled
+// ferrits-refuses: `readdirSync` needs `withFileTypes` as `true` or `false` where this is compiled
 //
 // Whether a listing answers names or `Dirent`s is its result type, so the
 // option that decides it has to be known where the call is compiled: written

@@ -10,7 +10,7 @@ import type {
   ts_ext,
   ts_str,
   u32,
-} from "tsllvm:native";
+} from "ferrits:native";
 
 /* Diagnostics & version */
 export declare function b3w_version(): Readonly<ts_str>;

@@ -5,10 +5,10 @@
 // Reads its text from standard input where there is any, and falls back to
 // something to look at where there is not.
 //
-//   tsllvm run examples/tui/slide.ts
-//   cat README.md | tsllvm run examples/tui/slide.ts
+//   ferrits run examples/tui/slide.ts
+//   cat README.md | ferrits run examples/tui/slide.ts
 import { performance } from "node:perf_hooks";
-import { Color, Style, Terminal, rgb } from "tsllvm:tui/widgets";
+import { Color, Style, Terminal, rgb } from "ferrits:tui/widgets";
 import { readFileSync } from "node:fs";
 
 const FPS = Number(process.argv[2] ?? "60");
@@ -26,13 +26,13 @@ try {
 if (text.trim() === "") {
   text = [
     "",
-    "   tsllvm",
+    "   ferrits",
     "",
     "   a typed subset of TypeScript, compiled",
     "   through LLVM with reference counting",
     "   and no garbage collector at all",
     "",
-    "   this is tsllvm:tui drawing 8,740 cells",
+    "   this is ferrits:tui drawing 8,740 cells",
     "   at ten thousand frames a second",
     "",
     "   press q to leave",

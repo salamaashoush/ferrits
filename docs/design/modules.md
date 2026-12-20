@@ -1,6 +1,6 @@
 # Modules
 
-A program is as many files as its imports reach, and `crates/tsllvm/src/loader.rs`
+A program is as many files as its imports reach, and `crates/ferrits/src/loader.rs`
 is what turns an import specifier into another set of statements in the one
 MIR module the whole program compiles to. The central decision is that every
 specifier is resolved once, when the program is compiled, and the answer is
@@ -71,24 +71,24 @@ rewrites and before the appended extensions took all three styles to one probe;
 on the 1,025-file graph resolution went from 15.7 ms to 4.7 and the whole load
 from 24.2 ms to 13.4, with candidate paths from 27,522 to 3,058. Removing the rewrites from in front of the literal breaks every package on
 npm, so they stay there. That probe counter belonged to the hand-written resolver and is
-no longer printed; the phase split that remains is under `TSLLVM_PHASES` below.
+no longer printed; the phase split that remains is under `FERRITS_PHASES` below.
 
 ### Packages
 
 The compiler and API ledger share Oxc's resolver. The pinned 11.24.3
-dependency carries a local patch in `crates/tsllvm/vendor/oxc-resolver`:
+dependency carries a local patch in `crates/ferrits/vendor/oxc-resolver`:
 recursive target resolution distinguishes explicit null from an unmatched
 condition. Null blocks later conditions; an unmatched condition permits them.
 Array fallbacks preserve that distinction and the last invalid-target error.
-`crates/tsllvm/tests/resolver_targets.rs` compares imports and exports with
+`crates/ferrits/tests/resolver_targets.rs` compares imports and exports with
 Node, including nested conditions, arrays and subpath patterns.
 
 Bare specifiers walk `node_modules` upward from the importing file, as node
 does, and then the tree this binary unpacked, where `lib/` is laid out the way
 `node_modules` is. That order is what lets a program that installed
-`@tsllvm/tui`, published or linked from a workspace, get that copy by the
+`@ferrits/tui`, published or linked from a workspace, get that copy by the
 ordinary rules while a program that installed nothing gets the embedded one.
-An embedded package resolves other `@tsllvm/` packages from the application's
+An embedded package resolves other `@ferrits/` packages from the application's
 entry point as well. Otherwise a shared class imported by the application and
 by an embedded library would arrive from both the installed package and the
 runtime cache, creating incompatible class identities. Relative imports stay
@@ -97,7 +97,7 @@ dependency resolution context.
 
 An `exports` map is an *ordered* object and the package decides which of its
 keys wins: node walks the object's own keys and takes the first whose condition
-is active. This compiler activates five conditions, `tsllvm`, `source`, `import`, `node`
+is active. This compiler activates five conditions, `ferrits`, `source`, `import`, `node`
 and `default`, and the list is deliberately short because naming more of them
 means claiming to be more things rather than preferring them more strongly.
 `module` is not among them, and outside an `exports` map the entry fields are
@@ -110,7 +110,7 @@ a refusal is the better of the two. Subpath patterns, `"./*": "./dist/*.js"`,
 and the `imports` map resolve, and `@types/<pkg>` mangling and `typesVersions`
 are read on the declaration side.
 
-Two of those conditions are this project's. `tsllvm` is first so a package may
+Two of those conditions are this project's. `ferrits` is first so a package may
 keep an entry written for this compiler beside the one it publishes for node.
 `source` is Parcel's spelling, as a condition and as a top-level field, for a
 package that ships the TypeScript it was built from. It is worth more here than
@@ -216,14 +216,14 @@ compiler's default is strict with `noUncheckedIndexedAccess`, and
 `--unchecked-index` is the flag that turns the latter off; letting a resolver
 setting change what a program type-checks as would be a second source for a
 decision that has one. What this compiler is told about a program that the
-source cannot say is `tsllvm.toml`, a file of this project's own
+source cannot say is `ferrits.toml`, a file of this project's own
 ([cli.md](cli.md)), and `tsconfig.json` stays TypeScript's.
 
 ### Builtins, and this project's own names
 
 `node:fs` and `fs` name the same module, because node resolves both and a
 program written for node writes either. `MODULES` in
-`crates/tsllvm/src/api/mod.rs` is the list of importable surfaces, and
+`crates/ferrits/src/api/mod.rs` is the list of importable surfaces, and
 `normalise_specifier` answers a specifier against it. Three names are
 prefix-only, `PREFIX_ONLY` being `ffi`, `sqlite` and `test`: node answers
 `MODULE_NOT_FOUND` for the bare spelling, so `import { test } from "test"` falls
@@ -247,13 +247,13 @@ missing namespace but as a type not built. The records a module's calls answer
 are importable under node's names, `AddressInfo` from `net` and its
 neighbours in `MODULE_TYPES`, and read as the record the call builds.
 
-A `tsllvm:` name requires its prefix, and the asymmetry with `node:` is
+A `ferrits:` name requires its prefix, and the asymmetry with `node:` is
 deliberate: nothing obliges this compiler to answer the bare `tui`, and doing
 so would shadow whatever a program had at `./tui.ts` or in `node_modules`.
-`tsllvm:tui/widgets` is `@tsllvm/tui/widgets`, handed to the resolver like any
+`ferrits:tui/widgets` is `@ferrits/tui/widgets`, handed to the resolver like any
 bare name, with the embedded `lib/` as one more `modules` directory after the
 project's own `node_modules`; a name no package answers falls through to the
-table, which is what `tsllvm:parallel` and `tsllvm:raylib/raw/*` are, and a name
+table, which is what `ferrits:parallel` and `ferrits:raylib/raw/*` are, and a name
 neither answers is refused with the list of what exists. `lib/node/` and
 `lib/global/` are not packages: `NODE_SOURCES` says which node modules are a
 file rather than a table, and it is asked before the table because
@@ -265,14 +265,14 @@ table and a file over it, `fs`, `fs/promises` and `child_process`, and the file
 answers the names it declares while the table answers every other. The module
 stays the table's to every pass, so its special cases and lowering rules still
 hold for `execSync`; `lib/node/child_process.ts` declares `spawn`, `exec` and
-`ChildProcess`, and its `export * from "tsllvm:internal/child_process"` is the
-fall-through. `tsllvm:internal/<m>` is the table under its binding's name,
+`ChildProcess`, and its `export * from "ferrits:internal/child_process"` is the
+fall-through. `ferrits:internal/<m>` is the table under its binding's name,
 reachable from `lib/` and from nothing else (`INTERNAL_NS`), and a few are
 bindings with no public module at all: `fd`, `process_wrap`, `pipe_wrap` and
 `uv`, as node's `internalBinding` has names no program imports. The check stage
 types a binding by the `@types/node` declarations of the module it is under,
-`tsllvm:internal/fs` as `node:fs`, unless that module is wholly a file: the
-declarations of `node:zlib` are then the file's own, so `tsllvm:internal/zlib`
+`ferrits:internal/fs` as `node:fs`, unless that module is wholly a file: the
+declarations of `node:zlib` are then the file's own, so `ferrits:internal/zlib`
 is typed by the table alone, which is what it is.
 `GLOBAL_SOURCES` maps `Temporal` and the WebGPU names to their files, and a
 file whose unresolved references name one of those globals, or one of the
@@ -286,7 +286,7 @@ is a namespace over the file's exports, which is `Temporal`.
 
 ### A branch the target cannot reach
 
-[`Tsllvm.build` and `tsllvm:build`](conditional-compilation.md) expose the
+[`Ferrits.build` and `ferrits:build`](conditional-compilation.md) expose the
 requested output target and declared application features. Their conditions
 use the same evaluator as compatibility guards, with semantic binding
 identities so local variables cannot be mistaken for compiler constants.
@@ -469,7 +469,7 @@ the answer they had before. `tests/modules/parallel_dts` is the fixture.
 
 ### `@types/node` describes a surface this compiler is
 
-`crates/tsllvm/src/api/` is one table holding every node module, global and
+`crates/ferrits/src/api/` is one table holding every node module, global and
 member, and `dep` answers a `node:` specifier from it before it looks at any
 declaration at all. `@types/node` describes the same surface to `tsc`, so
 reading it adds a second description that can only disagree with the first.
@@ -531,7 +531,7 @@ only edge a `.d.ts` has that is not an import. `@types/node`'s `index.d.ts` is
 which is the failure this compiler is built not to have. `path` names a file beside this
 one and `types` a package, which the declaration resolver answers through
 `@types`; `lib` names a TypeScript standard library and is skipped, because that
-surface is `crates/tsllvm/src/api/` here and pulling in `lib.esnext.d.ts` would
+surface is `crates/ferrits/src/api/` here and pulling in `lib.esnext.d.ts` would
 describe a second one.
 
 ### What the pair reaches, and what caps it
@@ -548,7 +548,7 @@ nothing exports and nothing declares.
 
 The whole-program answer is the dual of `infer_returns`: **an unannotated
 parameter is inferred from its call sites**, in `infer_params` in
-`crates/tsllvm/src/infer/check.rs`, because every call site is in hand by
+`crates/ferrits/src/infer/check.rs`, because every call site is in hand by
 construction, which is the assumption an ordinary TypeScript checker cannot
 make. Types travel forward from the declaration, which pins the exported
 signatures, rather than out of a constraint system. Each round settles the
@@ -570,7 +570,7 @@ next door for the type parameters the `.js` cannot have. An empty container
 takes its type from what is put into it. 53 of them are in that one `dist`, 35
 `= []`, 10 `new Map()`, 4 `new Set()` and 4 `new WeakMap()`, each of which
 this compiler refuses by name. `filled_with` in
-`crates/tsllvm/src/infer/fill.rs` reads `lines.push(s)` instead, over the file's
+`crates/ferrits/src/infer/fill.rs` reads `lines.push(s)` instead, over the file's
 nodes so a write inside a lambda counts and by symbol so a `lines` in one
 function says nothing about a `lines` in another. And a value is followed into
 the calls it is handed to: the parser threads one `state` through every helper,
@@ -800,8 +800,8 @@ up by another has two hoisting rules in it; with none, the first of `bun`,
 `package.json`, both resolvers' caches are cleared because they had cached the
 tree as it was, and a second miss in the same build does not run it again.
 This compiler had a package manager embedded, `aube`, and removing it took the
-tree from 577 crates to 121 and the binary from 41.1 MB to 20.5; `tsllvm
-install` and `tsllvm add` are refused by name and say that a build already
+tree from 577 crates to 121 and the binary from 41.1 MB to 20.5; `ferrits
+install` and `ferrits add` are refused by name and say that a build already
 does it ([cli.md](cli.md)).
 
 An optional dependency that is not installed is the one shape this does not
@@ -853,7 +853,7 @@ otherwise. The sample also found a bug: a 513-file graph was the smallest that
 collided two metadata numberings LLVM refused, 257 passed, and no program in
 this repository was ever large enough to reach it.
 
-`TSLLVM_PHASES=1 tsllvm check <entry>` splits the load. On the 1,025-file
+`FERRITS_PHASES=1 ferrits check <entry>` splits the load. On the 1,025-file
 graph, milliseconds, median of three:
 
 ```
@@ -887,7 +887,7 @@ That CLI is where the arrangement pays for itself. Median of fifteen runs of
 digits:
 
 ```
-tsllvm, native      0.3 ms      565 KB binary
+ferrits, native      0.3 ms      565 KB binary
 bun                12.5 ms
 node, type-stripped 23.4 ms
 /usr/bin/true       0.2 ms      the fork and exec floor
@@ -903,7 +903,7 @@ which is what the graph itself cost, and ours comes from the compiler's own
 clock and needs no subtraction:
 
 ```
- files  specs   tsllvm  graph    node  graph  node.ts  graph     bun  graph
+ files  specs   ferrits  graph    node  graph  node.ts  graph     bun  graph
      1      0      0.6      -    10.6      -     22.2      -    13.3      -
     17     40      2.0    0.2    13.1    2.5     34.3   12.1    16.5    3.2
     65    181      6.1    0.8    19.3    8.7     51.8   29.6    19.9    6.6
@@ -995,8 +995,8 @@ Each of these was run, and the compiler's message is the one quoted.
   `node:cluster` and the rest of `NODE_BUILTINS` that `MODULES` lacks: `is not
   one of the node modules this compiler implements`. The node surface is the
   API table's business rather than the graph's.
-- A `tsllvm:` name no surface answers: refused with the list of the ones that
-  exist, because nothing on disk is ever called `tsllvm:tui` and the resolver's
+- A `ferrits:` name no surface answers: refused with the list of the ones that
+  exist, because nothing on disk is ever called `ferrits:tui` and the resolver's
   message would be about a package.
 - A bare specifier no package answers after the install: `cannot resolve
   not-installed-pkg from main.ts: Cannot find module`, which is also what an
@@ -1053,7 +1053,7 @@ the set answering an already-linked namespace; what does not fold is a compile
 error naming the expression and saying which forms do. Prior art agrees on
 the mechanism and differs on the input. The argument for doing it here rather
 than copying esbuild is that the set can come out of the type checker.
-`Ty::StrLit` and `Ty::StrSet` exist in `crates/tsllvm/src/ty.rs` today and are
+`Ty::StrLit` and `Ty::StrSet` exist in `crates/ferrits/src/ty.rs` today and are
 already narrowed through `typeof`, a literal comparison and a `switch`, so
 `import(`./readers/${kind}.ts`)` with `kind: "json" | "yaml"` folds to two
 edges without the caller ever writing a literal. A glob cannot do that, and a

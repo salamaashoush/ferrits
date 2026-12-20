@@ -15,9 +15,9 @@ it points at. Every statement that prepares has its column names, `SELECT *`
 and a join included. And a column of a `STRICT` table is read at the type
 sqlite guarantees, with no tag and no box.
 
-`runtime/sqlite.c` is the C, `crates/tsllvm/src/api/sqlite.rs` the table,
-`crates/tsllvm/src/build/lower/sqlite.rs` the emitted binds and column reads,
-`crates/tsllvm/src/infer/sql.rs` the pass that prepares statements while
+`runtime/sqlite.c` is the C, `crates/ferrits/src/api/sqlite.rs` the table,
+`crates/ferrits/src/build/lower/sqlite.rs` the emitted binds and column reads,
+`crates/ferrits/src/infer/sql.rs` the pass that prepares statements while
 compiling, and `crates/sqlcheck/` the sqlite it prepares them with. Postgres is
 the same argument over a wire protocol and has its own document,
 [postgres.md](postgres.md).
@@ -25,7 +25,7 @@ the same argument over a wire protocol and has its own document,
 ## A row is a layout, pinned once at `prepare`
 
 `db.prepare("SELECT id, name FROM t")` has its arity and its names in the
-source, so `result_columns` in `crates/tsllvm/src/api/sqlite.rs` reads them,
+source, so `result_columns` in `crates/ferrits/src/api/sqlite.rs` reads them,
 the row becomes a record the compiler laid out, and `all` is a straight line of
 `sqlite3_column_*` calls into stores at known offsets. Nothing in
 `runtime/sqlite.c` ever sees a row as a row: what is C there is opening a
@@ -55,7 +55,7 @@ underneath all of them, from `benchmarks/sqlite/run.sh` on this machine:
 ```
                        insert   point get   select all
     C, this amalgamation   184        165           27
-    tsllvm                 156        187           47
+    ferrits                 156        187           47
     node 26.8.1            398        581          424
     bun 1.4.0              374        650          137
 ```
@@ -132,7 +132,7 @@ The cell encoding is handed over once, the way `unknown`'s is. sqlite calls
 the closure, so a value has to be built where there is no emitted code to
 build one, and a sum's tags are `ty::sum_slots`'s and vary with the member
 list; `Flag::SQLCELL` on the two registering helpers in
-`crates/tsllvm/src/rt/sqlite.rs` is what makes a program that registers a
+`crates/ferrits/src/rt/sqlite.rs` is what makes a program that registers a
 callback pay for the handover and every other program not. The callback's
 arity is what the registration declares, so neither member is a signature in
 the table: `tc_sqlite_function` reads the parameter list where node reads
@@ -242,7 +242,7 @@ what the linker reports is that the bitcode archive it fell through to has an
 unrecognised format. So the list is written once, in `sqlite_defines.rs`
 beside `Cargo.toml`, and included rather than imported, because a build script
 cannot read a `const` out of the crate it builds. The compiler's
-`crates/tsllvm/src/runtime/units.rs` includes it for the amalgamation and for
+`crates/ferrits/src/runtime/units.rs` includes it for the amalgamation and for
 `runtime/sqlite.c`, `crates/sqlcheck/build.rs` includes it for the copy
 compiled into the compiler, `just abi` compiles against it, and the gate's
 benchmark runner and `benchmarks/sqlite/run.sh` read the list out of the file
@@ -261,7 +261,7 @@ program creates the database it then queries. There is no cache: a schema in
 the source tree is the answer at its source, and the compiler applies it and
 prepares against it every time, at the microseconds measured below.
 
-`check_sql` in `crates/tsllvm/src/infer/sql.rs` runs before the typecheck
+`check_sql` in `crates/ferrits/src/infer/sql.rs` runs before the typecheck
 rather than inside it, because `prepare`'s result *is* its row, so the schema
 has to be whole before the first one is typed, and the `exec` that creates a
 table is regularly in another file or below the query in the same one. It
@@ -319,10 +319,10 @@ every multi-line schema in this repository being one. A template with an
 expression in it is text this compiler does not have and is checked by nobody,
 exactly as it was.
 
-## The second schema source is `tsllvm.toml`, and the two are never merged
+## The second schema source is `ferrits.toml`, and the two are never merged
 
 A database the program opens rather than creates needs a second source, and
-that is a `.sql` file named in `tsllvm.toml`, the first one at or above the
+that is a `.sql` file named in `ferrits.toml`, the first one at or above the
 entry:
 
 ```
@@ -334,7 +334,7 @@ The value is a file, a directory, or a list of either; a directory contributes
 every `.sql` directly in it in name order, which is what a directory of
 migrations is, and does not recurse. Each file is applied on its own so a
 message points at the file it is about rather than at an offset into a
-concatenation. `crates/tsllvm/src/config.rs` is the reader, and
+concatenation. `crates/ferrits/src/config.rs` is the reader, and
 [cli.md](cli.md) has why the file is this project's own rather than a key in
 `tsconfig.json`.
 
@@ -456,7 +456,7 @@ disagree; everything else keeps `null` in the union.
 `STRICT INTEGER` and a `STRICT REAL` are both `number` here, and
 `sqlite3_column_int64` on a float truncates it, so which `sqlite3_column_*` a
 row's field takes cannot be read off its type. `intern_sql_row` in
-`crates/tsllvm/src/infer/decl.rs` folds the cells into the key, so two rows
+`crates/ferrits/src/infer/decl.rs` folds the cells into the key, so two rows
 with the same names and the same types and different readers are two layouts,
 which is the argument `null_proto` already makes one step further down. A side
 table keyed on the shape alone would have answered one statement's readers for
@@ -476,7 +476,7 @@ than the quantisation. Nine runs, ns per row, this machine:
 ```
 engine       select all   strict all
 C                    28           30
-tsllvm               52           47
+ferrits               52           47
 node                329          318
 bun                 142          138
 ```
@@ -573,7 +573,7 @@ store, a `prepare` behind a tag function, and what it needs first is the
 tagged template itself rather than anything here.
 
 Three shapes are declined rather than built, each a sentence and none a gap. A
-database the program did not create and no `tsllvm.toml` describes, a
+database the program did not create and no `ferrits.toml` describes, a
 connection whose name leaves `db.member(...)`, and a statement whose text was
 not written out each keep what they had: names from the token walk where it
 can read them and node's record where it cannot. The nullability the schema

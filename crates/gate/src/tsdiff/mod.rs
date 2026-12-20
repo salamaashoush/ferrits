@@ -29,7 +29,7 @@ type Key = (PathBuf, u32, u32);
 
 /// One program as this checker typed it: every site and how many errors it
 /// reported, or why it did not load.
-type Ours = (PathBuf, Result<(Vec<tsllvm::infer::probe::Typed>, usize), String>);
+type Ours = (PathBuf, Result<(Vec<ferrits::infer::probe::Typed>, usize), String>);
 
 struct Theirs {
     kinds: Option<BTreeSet<String>>,
@@ -203,7 +203,7 @@ fn our_side(entries: &[PathBuf]) -> Vec<Ours> {
                         .stack_size(256 << 20)
                         .spawn({
                             let entry = entry.clone();
-                            move || tsllvm::infer::probe::program(&entry)
+                            move || ferrits::infer::probe::program(&entry)
                         })
                         .map_err(|e| e.to_string())
                         .and_then(|h| h.join().map_err(|_| "the checker panicked".to_string()))

@@ -1,0 +1,13 @@
+{
+  "name": "@ferrits/hardware",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./serial": "./serial.ts",
+    "./midi": "./midi.ts",
+    "./hid": "./hid.ts",
+    "./usb": "./usb.ts",
+    "./bluetooth": "./bluetooth.ts"
+  }
+}

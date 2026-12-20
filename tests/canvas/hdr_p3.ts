@@ -2,13 +2,13 @@
 // and standard ImageData (`rgba-unorm8` + `rgba-float16`, `Uint8ClampedArray | Float16Array`).
 
 import { strictEqual } from "node:assert";
-import { OffscreenCanvas, ImageData, createImageBitmap } from "tsllvm:canvas";
+import { OffscreenCanvas, ImageData, createImageBitmap } from "ferrits:canvas";
 import {
   MediaStreamTrackProcessor,
   CanvasCaptureMediaStreamTrack,
   captureCanvasStream,
-} from "tsllvm:media";
-import { VideoFrame } from "tsllvm:webcodecs";
+} from "ferrits:media";
+import { VideoFrame } from "ferrits:webcodecs";
 
 async function main(): Promise<void> {
   // 1. Float16 ImageData construction & direct TypedArray union indexing

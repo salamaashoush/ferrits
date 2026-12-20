@@ -25,7 +25,7 @@ async function main() {
   );
 
   // 3. fs.promises.mkdtempDisposable (explicit + [Symbol.asyncDispose])
-  const tmpBase = path.join(os.tmpdir(), "tsllvm-w5a-");
+  const tmpBase = path.join(os.tmpdir(), "ferrits-w5a-");
   const dir = await fsp.mkdtempDisposable(tmpBase);
   const autoPath = dir.path;
   try {
@@ -79,7 +79,7 @@ async function main() {
 
   // 7. fs.promises.lchmod on Linux
   try {
-    await fsp.lchmod("/tmp/nonexistent-tsllvm", 0o644);
+    await fsp.lchmod("/tmp/nonexistent-ferrits", 0o644);
   } catch (e) {
     console.log("lchmod err:", (e as { code?: string }).code);
   }

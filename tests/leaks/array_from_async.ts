@@ -1,6 +1,6 @@
 // What `Array.fromAsync` still holds once the promise has settled.
 //
-//   ./target/release/tsllvm --stats tests/leaks/array_from_async.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/array_from_async.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `live=` has to be the same at both sizes.

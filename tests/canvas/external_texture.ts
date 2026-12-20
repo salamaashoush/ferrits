@@ -2,8 +2,8 @@
 // as WGSL `texture_external` on Dawn, plus HDR `OffscreenCanvas` WebGPU
 // (`rgba16float`, `display-p3`, `toneMapping: { mode: "extended" }`).
 
-import { canvasDevice } from "tsllvm:canvas";
-import { VideoFrame } from "tsllvm:webcodecs";
+import { canvasDevice } from "ferrits:canvas";
+import { VideoFrame } from "ferrits:webcodecs";
 
 function assert(ok: boolean, msg: string): void {
   if (!ok) throw new Error(msg);

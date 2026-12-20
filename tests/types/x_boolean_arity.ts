@@ -1,5 +1,5 @@
 // tsc-rejects: TS2554
-// tsllvm-refuses: takes 1..1 argument(s)
+// ferrits-refuses: takes 1..1 argument(s)
 //
 // `Boolean(x)` takes whatever it is given because every value here has a
 // truthy half, and the table writes `_` in that position for exactly that

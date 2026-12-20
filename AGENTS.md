@@ -1,4 +1,4 @@
-# tsllvm
+# ferrits
 
 `README.md` has the pipeline, how to build and use the compiler, and the
 benchmark tables. `docs/` is the rest, and `docs/README.md` indexes it:
@@ -27,7 +27,7 @@ typing is replaced in. `refcount.md`,
 counting, what the types buy, and table-driven unwinding with the project's
 own personality. `concurrency.md` is async as state machines and the loop's
 ordering rules; `threads.md` is workers as pthreads, what crosses a port, and
-`tsllvm:parallel`, whose callbacks are lifted into thread entry points while
+`ferrits:parallel`, whose callbacks are lifted into thread entry points while
 compiling. `modules.md` is resolution, declaration files and cycles. `io.md`,
 `http.md`, `network.md` and `crypto.md` are the runtime a server needs: the
 loop, files, sockets, the HTTP server and the Streams Standard; JSON, the
@@ -37,11 +37,11 @@ zlib-ng, nghttp2, ngtcp2 and nghttp3.
 `web.md` is the Web platform surface as a surface. `extend.md` is declaration
 merging, and `sqlite.md` and `postgres.md` are the two databases with SQL
 checked while compiling. `ffi.md` and `napi.md` are the two foreign-code
-boundaries. `test-runner.md` and `cli.md` are `tsllvm test` and the command
-line with `tsllvm.toml`, the cache and cross-compilation. `intl.md` is `Intl`
+boundaries. `test-runner.md` and `cli.md` are `ferrits test` and the command
+line with `ferrits.toml`, the cache and cross-compilation. `intl.md` is `Intl`
 over ICU4C sliced per program, and `temporal.md` is Temporal as a library
 behind a global with the time zone database read off the machine. `raylib.md` and
-`tui.md` are the two `tsllvm:` surfaces that are libraries under `lib/`,
+`tui.md` are the two `ferrits:` surfaces that are libraries under `lib/`,
 `audio.md` is Web Audio over an engine held to Chrome's own, `media.md` is
 WebCodecs and the media surfaces held the same way, and `wasm.md` is
 WebAssembly compiled to LLVM.
@@ -54,7 +54,7 @@ counts in `docs/roadmap.md`, and the `ledger` group in `just ready` fails when
 the committed JSON stops being what the compiler answers. That is Linux's;
 node's surface differs by OS, so any other system writes and checks
 `site/src/data/ledger.<os>.json` instead. Read the ledger
-rather than trusting a number in prose. A grep over `crates/tsllvm/src/api/`
+rather than trusting a number in prose. A grep over `crates/ferrits/src/api/`
 is not the same question and gets it wrong in both directions.
 
 ## Type checking is a stage of this compiler
@@ -81,7 +81,7 @@ The pipeline is four stages, and each owns one question:
 - **load** (`loader.rs`): which files, parsed, and what each specifier names.
 - **check** (`crates/checker`): what every node, symbol and signature is, as
   `tsc` types it, narrowing included.
-- **infer** (`crates/tsllvm/src/infer/`): how each checked type is held. It
+- **infer** (`crates/ferrits/src/infer/`): how each checked type is held. It
   lowers a checked type to `ty::Ty` and decides layouts, integer or double,
   escape, bounds checks and the surfaces only this compiler has, and it makes
   the contract's refusals: a type with no representation is a compile error
@@ -113,7 +113,7 @@ Read `docs/design/runtime.md` before adding any runtime code.
   surface that is a data structure, state machine, option parser, formatter,
   iterator, or wrapper over existing primitives MUST be written in TypeScript
   under `lib/node/` (`NODE_SOURCES` or `NODE_OVERLAYS` over
-  `tsllvm:internal/<mod>`) or `lib/global/` (`GLOBAL_SOURCES`), **not** in C.
+  `ferrits:internal/<mod>`) or `lib/global/` (`GLOBAL_SOURCES`), **not** in C.
 - **Native C (`runtime/*.c`) is strictly Tier 1**: allocator/RC, event loop,
   pthreads/atomics, unwinding, thin OS syscall wrappers, hot SIMD/byte kernels
   (`text`, `json`, `http_parser`, `bytes`, `collections`, `regexp`, `bigint`),
@@ -121,7 +121,7 @@ Read `docs/design/runtime.md` before adding any runtime code.
 - **Thin-syscall + TS overlay**: when a surface needs an OS syscall, expose
   only the minimal raw primitive in C and shape JS objects, discriminated
   unions, option validation, and errors in `lib/node/<mod>.ts`.
-- **Enforced by `just abi`**: `crates/tsllvm/src/abi.rs` verifies every `lib/`
+- **Enforced by `just abi`**: `crates/ferrits/src/abi.rs` verifies every `lib/`
   entry exists, rejects orphaned `runtime/*.c` files, and ratchets
   `MAX_RUNTIME_C_UNITS` down as C units migrate to `lib/`.
 
@@ -171,7 +171,7 @@ never an approximation.
 
 ## The API surface is one table
 
-Every method, static, global and node module is declared in `crates/tsllvm/src/api/`, one
+Every method, static, global and node module is declared in `crates/ferrits/src/api/`, one
 file per service, and `infer/` and `build/` both read it. A member is a
 line carrying its signature and how it lowers, so the two cannot disagree about
 arity, which they used to and which produced IR that verified and then
@@ -188,7 +188,7 @@ The four ways most members lower:
   length, or pass a constant the source never wrote. Most members are this.
 - **`Intrinsic`** is an LLVM intrinsic over doubles, which folds for a constant
   argument and is one instruction otherwise. `Math` is all of these.
-- **`Custom`** names the function that lowers it, in `crates/tsllvm/src/build/lower/`, for
+- **`Custom`** names the function that lowers it, in `crates/ferrits/src/build/lower/`, for
   the ones that are control flow: `push` growing a payload, `Map.set` storing
   through an interior pointer with the counting either side. The line reads
   `Custom(lower::array::method)`, so a member with nothing behind it and a
@@ -224,9 +224,9 @@ a gap is a sentence naming it rather than a member that silently is not there,
 it makes what is left countable, and it keeps the contract: the alternative to
 a divergence is stopping, never an approximation.
 
-`just abi` is what holds the ends together, which is `crates/tsllvm/src/abi.rs`
+`just abi` is what holds the ends together, which is `crates/ferrits/src/abi.rs`
 run by the gate in-process: a runtime function whose name starts `ts_` must be
-in `crates/tsllvm/src/rt/`'s table with a matching signature, anything internal to
+in `crates/ferrits/src/rt/`'s table with a matching signature, anything internal to
 the runtime starts `tsi_` instead, and every member's `Rt` lowering must name
 a helper that exists and pass it the number of arguments it takes.
 
@@ -237,11 +237,11 @@ Three sizes of change, and the first is nearly all of them.
 **A member on a surface that exists**, which is also what turning a `Todo` into
 a built member is:
 
-1. The line in `crates/tsllvm/src/api/<service>.rs`, carrying the signature and the lowering.
+1. The line in `crates/ferrits/src/api/<service>.rs`, carrying the signature and the lowering.
 2. If it calls a helper the runtime does not have, the helper in `runtime/` and
-   its line in `crates/tsllvm/src/rt/<service>.rs`, which sits beside the api file on purpose.
+   its line in `crates/ferrits/src/rt/<service>.rs`, which sits beside the api file on purpose.
 3. If its lowering is control flow rather than a call, the function in
-   `crates/tsllvm/src/build/lower/<service>.rs`, named by the member:
+   `crates/ferrits/src/build/lower/<service>.rs`, named by the member:
    `Custom(crate::build::lower::array::method)`.
 
 Nothing else, and in particular no dispatch: a member the table names is found
@@ -251,11 +251,11 @@ arguments the member passes it.
 **A whole new surface** is three files carrying its name, and nothing
 else:
 
-- `crates/tsllvm/src/api/<x>.rs`, whose `members!` is its table
-- `crates/tsllvm/src/rt/<x>.rs`, whose `MEMBERS` is its helpers
-- `crates/tsllvm/src/build/lower/<x>.rs` for whatever is `Custom`
+- `crates/ferrits/src/api/<x>.rs`, whose `members!` is its table
+- `crates/ferrits/src/rt/<x>.rs`, whose `MEMBERS` is its helpers
+- `crates/ferrits/src/build/lower/<x>.rs` for whatever is `Custom`
 
-`crates/tsllvm/build.rs` reads the three directories and writes the `mod`
+`crates/ferrits/build.rs` reads the three directories and writes the `mod`
 lines and the `TABLES` each `mod.rs` includes, so a file is a surface the
 moment it exists and there is no list to forget. A file with no table, the
 way `api/record.rs` and `api/libs.rs` are helpers beside the surfaces, is
@@ -266,11 +266,11 @@ and `Immediate` are files rather than modules inside `globals.rs`.
 A surface a program can `import` is also a line in `MODULES`, which stays a
 hand-kept list because half its entries are specifiers with no file behind
 them. A new `runtime/<x>.c` is a line in `RUNTIME_UNITS` in
-`crates/tsllvm/src/runtime/units.rs`, whose length is written out beside it.
+`crates/ferrits/src/runtime/units.rs`, whose length is written out beside it.
 
-**A surface of this project's own** goes under the `tsllvm:` prefix, and the
-prefix is part of its name in `MODULES`: `normalise` answers `tsllvm:tui` for
-`tsllvm:tui` and nothing at all for `tui`. That asymmetry with `node:` is
+**A surface of this project's own** goes under the `ferrits:` prefix, and the
+prefix is part of its name in `MODULES`: `normalise` answers `ferrits:tui` for
+`ferrits:tui` and nothing at all for `tui`. That asymmetry with `node:` is
 deliberate. node resolves `fs` as well as `node:fs`, so this compiler must too;
 nothing obliges the same of a namespace this project invented, and claiming the
 bare name would shadow whatever a program had at `./tui.ts` or in
@@ -302,25 +302,25 @@ in one is emitted `thread_local`. A worker's file may be handed over as a
 value. `docs/design/threads.md` has the rest.
 
 **A surface that is TypeScript rather than a table** lives under `lib/`, which
-`crates/tsllvm/build.rs` packs into the binary beside `runtime/`, and it is one
-of two things. `lib/@tsllvm/<name>/` is a **package**: an npm package with a
-`package.json` whose `exports` names its entry points, and `tsllvm:<name>` is
-how a program spells `@tsllvm/<name>`. The loader hands that to the resolver
+`crates/ferrits/build.rs` packs into the binary beside `runtime/`, and it is one
+of two things. `lib/@ferrits/<name>/` is a **package**: an npm package with a
+`package.json` whose `exports` names its entry points, and `ferrits:<name>` is
+how a program spells `@ferrits/<name>`. The loader hands that to the resolver
 like any bare name, with the unpacked `lib/` as one more `modules` directory
 after the project's own `node_modules`, so a program that installed
-`@tsllvm/tui`, published or linked from a workspace, gets that copy by the
+`@ferrits/tui`, published or linked from a workspace, gets that copy by the
 ordinary rules and one that installed nothing gets the embedded one. There is
 no path through the loader only these take; an entry point is a line in the
-package's `exports` and nothing in `crates/tsllvm/src/api/`. A name no package
-answers falls through to the table, which is what `tsllvm:parallel` and
-`tsllvm:raylib/raw/*` are. That is the right shape wherever the surface is a data
-structure and not a syscall: `@tsllvm/tui` is a widget tree, which as a table
+package's `exports` and nothing in `crates/ferrits/src/api/`. A name no package
+answers falls through to the table, which is what `ferrits:parallel` and
+`ferrits:raylib/raw/*` are. That is the right shape wherever the surface is a data
+structure and not a syscall: `@ferrits/tui` is a widget tree, which as a table
 would have been a line per method and a call boundary in the middle of every
 render pass.
 
 `lib/node/` and `lib/global/` are **not packages**. They are the source behind
 builtins that happen to be written in TypeScript, and `NODE_SOURCES` and
-`GLOBAL_SOURCES` in `crates/tsllvm/src/api/libs.rs` say which: `node:test`,
+`GLOBAL_SOURCES` in `crates/ferrits/src/api/libs.rs` say which: `node:test`,
 where a suite is a tree of closures and a run is a walk over it,
 `node:timers/promises`, `node:stream/consumers`, and the `Temporal` global. A
 `node:` name never reaches the resolver, the same as `node:fs` does not; node
@@ -351,23 +351,23 @@ export and the name itself is not a value. A file that exports a binding of
 the global's *own* name is the other shape, and the global is that binding, so
 `GPUBufferUsage.STORAGE` reads a property of an object, `x instanceof
 GPUValidationError` names a class and `const d: GPUDevice` names a type.
-`bind_globals` in `crates/tsllvm/src/infer/decl.rs` binds the export exactly
+`bind_globals` in `crates/ferrits/src/infer/decl.rs` binds the export exactly
 as an `import` of the name would; nothing in the program wrote one, so the
 reference resolves to no symbol of its own and `Analysis::global_values` is
 where the exporting file's is.
 
 `Temporal` gets no specifier at all. It is ECMAScript's name rather than this
-project's, so a `tsllvm:temporal` would be claiming one of the standard's
+project's, so a `ferrits:temporal` would be claiming one of the standard's
 names under a prefix that means the opposite, and it would be a second spelling
 for a thing node has one of. The dependency is filed under a key no program can
 write, and a program that binds the name shadows the global as it does for
 every other global here. WebGPU has both: the globals are the specification's
-names and `tsllvm:webgpu` is this project's package under them, one
+names and `ferrits:webgpu` is this project's package under them, one
 implementation with two spellings rather than two of anything.
 
 The library is the surface and the table is what has been decided and not
 built: `namespace_of` asks the module for a name first and falls through to
-`crates/tsllvm/src/api/` for one it does not export. `Temporal` has nothing left in the
+`crates/ferrits/src/api/` for one it does not export. `Temporal` has nothing left in the
 table, all nine classes being built, so the fall-through is there for the next
 global rather than for this one. It is at the namespace level and does not
 reach an instance member, so a class the library exports carries its whole
@@ -379,8 +379,8 @@ on all eight classes that have instances. Five format through
 **A member of a library's surface may live on another one**, and it is not a
 row here. `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`,
 which is an ordinary program class with no `ty::BUILTINS` row and no `t!` arm,
-so no line in `crates/tsllvm/src/api/` can spell its type. What can is TypeScript, and
-`crates/tsllvm/src/infer/extend.rs` is already the mechanism for a member declared and
+so no line in `crates/ferrits/src/api/` can spell its type. What can is TypeScript, and
+`crates/ferrits/src/infer/extend.rs` is already the mechanism for a member declared and
 defined in a program over a surface this compiler laid out: `lib/global/temporal/`
 carries both halves in `extend.ts` and the two tables carry nothing.
 
@@ -397,8 +397,8 @@ three siblings: node has them under `bigint: true` only, and here the plain
 is one row in `ty::BUILTINS` holding its surface, its `dup`/`drop` pair and its
 element operations, plus:
 
-- the variant in `crates/tsllvm/src/ty.rs`
-- an arm in the `t!` macro in `crates/tsllvm/src/api/mod.rs`, so the table can spell it
+- the variant in `crates/ferrits/src/ty.rs`
+- an arm in the `t!` macro in `crates/ferrits/src/api/mod.rs`, so the table can spell it
 - an arm in `Display` and one in `mir::rc_managed`
 
 Those last two are exhaustive matches, so the compiler refuses to build until
@@ -415,7 +415,7 @@ in that table and still costs an arm in each of the five.
 
 A build that cannot resolve a bare specifier runs the project's own package
 manager, once, and asks again. That is `cargo build`'s shape and it is the
-whole of it: `crates/tsllvm/src/loader.rs::install_once` is reached only where a resolution
+whole of it: `crates/ferrits/src/loader.rs::install_once` is reached only where a resolution
 has already failed, so a build with everything installed pays nothing. Which
 manager is the project's own comes from its lockfile, `bun.lock` and the four
 others, because that is the file that says which one made `node_modules`; with
@@ -423,23 +423,23 @@ none, the first of them on `PATH`.
 
 **Resolution, fetching, the store, the lockfile and the `node_modules` layout
 are a package manager's job.** This compiler had one embedded, `aube`, behind
-`tsllvm install` and `tsllvm add`, and removing it took the tree from 577
+`ferrits install` and `ferrits add`, and removing it took the tree from 577
 crates to 121 and the binary from 41.1 MB to 20.5. Both subcommands are refused
 by name now and say that a build already does it. Adding a dependency is
 `bun add` or its equivalent; nothing here writes a manifest.
 
 ## What a program is told, and where
 
-`tsllvm.toml`, the first one at or above the entry, is what this compiler is
+`ferrits.toml`, the first one at or above the entry, is what this compiler is
 told about a program that the program's own source cannot say.
-`crates/tsllvm/src/config.rs` is the reader, every key it may hold is named in `KEYS` there
+`crates/ferrits/src/config.rs` is the reader, every key it may hold is named in `KEYS` there
 so a misspelling is an error naming it, and paths in it are relative to the
 file that named them. There is no `extends` chain: `tsconfig.json` has one
 because its ecosystem layers presets, and nothing layers this.
 
 **It is a file of this project's own and not a key in `tsconfig.json`**, which
-is the `tsllvm:` rule one level up. A surface this project invented goes under
-a name it owns; `tsc` does take a `"tsllvm"` key beside `compilerOptions` and
+is the `ferrits:` rule one level up. A surface this project invented goes under
+a name it owns; `tsc` does take a `"ferrits"` key beside `compilerOptions` and
 exit 0, so the key was possible and was never ours. `tsconfig.json` stays
 TypeScript's and is still read for `types` and `typeRoots`, which are.
 
@@ -462,12 +462,12 @@ member of its own rather than a block. `sqlcheck` holds the sqlite that
 prepares a program's statements while it compiles, and `pgcheck` holds
 postgres's own parser, extracted as `libpg_query`, which does the same for
 postgres as far as a parser can: it resolves no name, so the binder that reads
-names and types out of its tree is `crates/tsllvm/src/infer/pgbind.rs`. Every pointer stays
+names and types out of its tree is `crates/ferrits/src/infer/pgbind.rs`. Every pointer stays
 in each crate's `.c`, so what crosses into Rust is a length, a small integer
 and bytes copied into a buffer the caller owns.
 
 That is the compiler's own boundary and not the runtime's. `runtime/` is C the
-*program* links and has no Rust in it at all, and `crates/tsllvm/build.rs` packs every `.c`
+*program* links and has no Rust in it at all, and `crates/ferrits/build.rs` packs every `.c`
 and `.h` under it into the binary. So what the *compiler* links lives beside
 the crate that links it, `crates/pgcheck/vendor/`, and not under `runtime/vendor/`:
 nine megabytes of postgres headers inside every binary would be nine megabytes
@@ -475,10 +475,10 @@ nothing reads.
 
 ## WebAssembly is compiled, not interpreted
 
-`crates/tsllvm/src/wasm/` is its own mechanism and does not go through the API table. A
+`crates/ferrits/src/wasm/` is its own mechanism and does not go through the API table. A
 `.wasm` file is a `Dep::Wasm` in the loader, its type section becomes the
 signatures `infer` reads, and each function becomes an LLVM function
-`crates/tsllvm/src/wasm/emit.rs` writes directly, exactly as `crates/tsllvm/src/regex/` writes a matcher.
+`crates/ferrits/src/wasm/emit.rs` writes directly, exactly as `crates/ferrits/src/regex/` writes a matcher.
 Going through the MIR would carry every wasm number as this compiler's
 `number`, which is an `i64` or a `double`, and pay a truncation on every
 `i32.add`.
@@ -504,8 +504,8 @@ compiler declines stops the build; it never runs approximately.
 
 ## A program may add to the surface, and that is not the table
 
-`crates/tsllvm/src/infer/extend.rs` is where a member the *program* declares lives, and it is
-deliberately not `crates/tsllvm/src/api/`. A `Member` is `'static` data whose signature is
+`crates/ferrits/src/infer/extend.rs` is where a member the *program* declares lives, and it is
+deliberately not `crates/ferrits/src/api/`. A `Member` is `'static` data whose signature is
 two bare function pointers, so a signature that exists for one compilation has
 nowhere to live in it. There are two stores and one question: `api::method`
 first, then `Analysis::extension`, under `api::surfaces_for`'s order, which is
@@ -520,7 +520,7 @@ another module's export. `tests/types/merge_*.ts` pins all of it and
 `docs/design/extend.md` is why each is the way it is.
 
 **A constructor is still not a member.** `new X(...)` is an arm in `tc_new`
-(`crates/tsllvm/src/infer/call.rs`) and in `new_expr` (`crates/tsllvm/src/build/new.rs`), so those two
+(`crates/ferrits/src/infer/call.rs`) and in `new_expr` (`crates/ferrits/src/build/new.rs`), so those two
 halves are written by hand and can disagree. What the table can say is that it
 knows the name and has not built it, which `has_surface` is for. `Array.from`
 is the other one left: it has no static surface at all.

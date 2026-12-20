@@ -9,10 +9,10 @@ const root = dirname(fileURLToPath(import.meta.url));
 const { values } = parseArgs({ options: {
   "reference-only": { type: "boolean", default: false },
   sanitize: { type: "boolean", default: false },
-  compiler: { type: "string", default: resolve(root, "../../../../target/release/tsllvm") }
+  compiler: { type: "string", default: resolve(root, "../../../../target/release/ferrits") }
 } });
 const expected = JSON.parse(readFileSync(join(root, "expected.json"), "utf8"));
-const logs = mkdtempSync(join(tmpdir(), "tsllvm-effect-extended-"));
+const logs = mkdtempSync(join(tmpdir(), "ferrits-effect-extended-"));
 let failures = 0;
 let nativePassed = 0;
 

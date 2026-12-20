@@ -79,7 +79,7 @@ typedef struct {
 #undef GPU_MEMBER
 } TsiGpuProcs;
 
-// Dawn's entry points, loaded once from the library `TSLLVM_DAWN_LIBRARY`
+// Dawn's entry points, loaded once from the library `FERRITS_DAWN_LIBRARY`
 // names.
 extern TsiGpuProcs tsi_gpu;
 

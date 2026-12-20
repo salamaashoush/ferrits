@@ -2,27 +2,27 @@
 //
 // A WebAssembly module reaches JavaScript only through its imports, so
 // everything the runtime and raylib's platform need of a page is a function
-// declared here under the module `tsllvm`, and `tsllvm.js` supplies each.
+// declared here under the module `ferrits`, and `ferrits.js` supplies each.
 // The other direction is an export: the page delivers a key, a frame or a
 // resize by calling one. Both are named at the boundary rather than by the C
-// symbol, so the JavaScript reads `tsllvm.canvas_init` and never a mangled
+// symbol, so the JavaScript reads `ferrits.canvas_init` and never a mangled
 // name.
 
 #pragma once
 
 #include <stdint.h>
 
-#define TS_WEB_IMPORT(name) __attribute__((import_module("tsllvm"), import_name(name)))
+#define TS_WEB_IMPORT(name) __attribute__((import_module("ferrits"), import_name(name)))
 // `used` is what keeps an export through the release link: LTO internalises
 // a definition nothing in the module names before the backend reads
-// `export_name`, and a page then finds no `tsllvm_frame` to call. Naming
+// `export_name`, and a page then finds no `ferrits_frame` to call. Naming
 // them to the linker instead extracts the archive member that defines each,
 // so a program with no window linked raylib's platform for the sake of a
 // key event it can never get.
 #define TS_WEB_EXPORT(name) __attribute__((export_name(name), used))
 
 // The loop. `request_frame` asks for one animation frame, which the page
-// answers by calling `tsllvm_frame`; `exit` is `proc_exit` with the
+// answers by calling `ferrits_frame`; `exit` is `proc_exit` with the
 // standard streams flushed first.
 TS_WEB_IMPORT("request_frame") void tsi_web_request_frame(double id, int32_t owner, int32_t *error);
 TS_WEB_IMPORT("cancel_frame") void tsi_web_cancel_frame(double id, int32_t *error);

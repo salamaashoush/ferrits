@@ -2,10 +2,10 @@
 // standard DNS error codes, default result ordering, `resolve`/`resolveAny`,
 // and the `Resolver` class.
 
-import * as binding from "tsllvm:internal/dns/promises";
+import * as binding from "ferrits:internal/dns/promises";
 import { invalidArgValue } from "../internal/errors.ts";
 
-export * from "tsllvm:internal/dns/promises";
+export * from "ferrits:internal/dns/promises";
 
 export const NODATA = "ENODATA";
 export const FORMERR = "EFORMERR";

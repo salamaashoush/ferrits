@@ -1,7 +1,7 @@
 // A union told apart by a discriminant, one member of which reaches itself,
 // built and let go of every turn through an array of the union.
 //
-//   ./target/release/tsllvm --stats tests/leaks/union_of_traced_members.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/union_of_traced_members.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
-const dir = "/tmp/tsllvm-readmany-bench";
+const dir = "/tmp/ferrits-readmany-bench";
 
 if (!existsSync(dir + "/f199.txt")) {
   mkdirSync(dir);

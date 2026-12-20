@@ -22,7 +22,7 @@
 // same tree and sorts each directory and does nothing else, is 28 ms.
 import { existsSync, mkdirSync, writeFileSync, globSync } from "node:fs";
 
-const T = "/tmp/tsllvm-glob-bench";
+const T = "/tmp/ferrits-glob-bench";
 
 if (!existsSync(T)) {
   for (let i = 1; i <= 40; i++) {

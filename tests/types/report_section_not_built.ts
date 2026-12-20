@@ -1,4 +1,4 @@
-// tsllvm-refuses: `sharedObjects` is in node's answer and is not built
+// ferrits-refuses: `sharedObjects` is in node's answer and is not built
 //
 // node types its diagnostic report as `object`, so a program reads one through
 // an assertion, and an assertion may name a section this compiler does not

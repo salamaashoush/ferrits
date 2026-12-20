@@ -1,18 +1,17 @@
 #!/bin/sh
-# Installs tsllvm from its GitHub releases.
+# Installs ferrits (self-contained compiler + prebuilt modular sysroot) from GitHub Releases.
 #
-#   curl -fsSL https://tsllvm.dev/install.sh | sh
-#   curl -fsSL https://tsllvm.dev/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferrits/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/salamaashoush/ferrits/main/install.sh | sh -s -- --version v0.1.0
 #
-# POSIX sh rather than bash, because the smallest container image a person
-# pipes this into does not have bash. Everything it does is: work out the
-# platform, fetch one tarball, check its digest, and put one binary on the
-# path.
+# POSIX sh rather than bash so minimal containers work out of the box.
+# Installs a rustc-style toolchain tree under ~/.ferrits (bin/ferrits + lib/ferrits/)
+# with embedded LLVM, LLD, and prebuilt runtime archives — no clang required.
 set -eu
 
-REPO="salamaashoush/tsllvm"
+REPO="salamaashoush/ferrits"
 VERSION="latest"
-INSTALL_DIR="${TSLLVM_INSTALL:-$HOME/.tsllvm}"
+INSTALL_DIR="${FERRITS_INSTALL:-$HOME/.ferrits}"
 
 say() { printf '%s\n' "$*"; }
 err() { printf 'install: %s\n' "$*" >&2; exit 1; }
@@ -33,8 +32,6 @@ need uname
 need mkdir
 need tar
 
-# Both are quiet about a 404: this script says which target and tag was missed,
-# which is more use than the transport's own wording.
 if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL "$1" -o "$2" 2>/dev/null; }
   fetch_stdout() { curl -fsSL "$1" 2>/dev/null; }
@@ -65,7 +62,7 @@ else
   base="https://github.com/$REPO/releases/download/$VERSION"
 fi
 
-name="tsllvm-$target"
+name="ferrits-$target"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
@@ -73,9 +70,6 @@ say "Fetching $name ($VERSION)"
 fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz" \
   || err "no build for $target at $VERSION; see https://github.com/$REPO/releases"
 
-# The digest is published beside the tarball. A release without one is a
-# release built before this script, so a missing digest is skipped rather than
-# treated as a failure; a digest that is present and wrong is fatal.
 if fetch_stdout "$base/$name.tar.gz.sha256" > "$tmp/want" 2>/dev/null && [ -s "$tmp/want" ]; then
   if command -v shasum >/dev/null 2>&1; then
     got=$(shasum -a 256 "$tmp/$name.tar.gz" | awk '{print $1}')
@@ -93,26 +87,23 @@ fi
 
 tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 mkdir -p "$INSTALL_DIR/bin"
-mv "$tmp/$name/tsllvm" "$INSTALL_DIR/bin/tsllvm"
-chmod +x "$INSTALL_DIR/bin/tsllvm"
+
+if [ -f "$tmp/$name/bin/ferrits" ]; then
+  mv "$tmp/$name/bin/ferrits" "$INSTALL_DIR/bin/ferrits"
+else
+  mv "$tmp/$name/ferrits" "$INSTALL_DIR/bin/ferrits"
+fi
+chmod +x "$INSTALL_DIR/bin/ferrits"
+
+if [ -d "$tmp/$name/lib/ferrits" ]; then
+  rm -rf "$INSTALL_DIR/lib/ferrits"
+  mkdir -p "$INSTALL_DIR/lib"
+  mv "$tmp/$name/lib/ferrits" "$INSTALL_DIR/lib/ferrits"
+fi
 
 say ""
-say "tsllvm installed to $INSTALL_DIR/bin/tsllvm"
-"$INSTALL_DIR/bin/tsllvm" --version || true
-
-# The compiler emits LLVM IR and hands it to clang, which also compiles the C
-# runtime it links in, so clang is a real dependency of building a program and
-# not of installing the compiler. Saying so here beats a linker error later.
-if ! command -v clang >/dev/null 2>&1; then
-  say ""
-  say "Note: clang was not found on PATH. tsllvm compiles through it, so"
-  say "building a program needs one:"
-  say "  Debian, Ubuntu   sudo apt install clang"
-  say "  Fedora           sudo dnf install clang"
-  say "  Arch             sudo pacman -S clang"
-  say "  macOS            xcode-select --install"
-  say "Set TSLLVM_CLANG to point at one somewhere else."
-fi
+say "ferrits installed to $INSTALL_DIR/bin/ferrits"
+"$INSTALL_DIR/bin/ferrits" --version || true
 
 case ":$PATH:" in
   *":$INSTALL_DIR/bin:"*) ;;
@@ -124,4 +115,4 @@ case ":$PATH:" in
 esac
 
 say ""
-say "Then: tsllvm build app.ts --release -o app"
+say "Then: ferrits build app.ts --release -o app"

@@ -1,6 +1,6 @@
 // A loop delay histogram made, switched on and let go every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/event_loop_delay.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/event_loop_delay.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. A histogram is

@@ -369,7 +369,7 @@ show("empty");
 
 // The same stream behind the other consumers: a pipe, both `pipeline`s'
 // promise form, and the web stream node's adapter makes by listening.
-const base = mkdtempSync(join(tmpdir(), "tsllvm-from-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-from-"));
 
 await new Promise<void>((resolve) => {
   const out = Readable.from(bytes()).pipe(createWriteStream(join(base, "a.txt")));

@@ -12,7 +12,7 @@
 # compile and for an engine is a load and a run. `graph` is that minus the same
 # engine on a one-file program that prints the same answer, which is what the
 # graph itself cost: our own comes from the compiler's own clock under
-# `TSLLVM_PHASES` and needs no subtraction.
+# `FERRITS_PHASES` and needs no subtraction.
 #
 #   RUNS=7 ./benchmarks/modules/run.sh
 # Every number here is front-end time, which `check` measures and no build flag
@@ -31,7 +31,7 @@ NODE=$(node_bin) || NODE=node
 RUNS=${RUNS:-7}
 SIZES=${SIZES:-"16 64 256 1024"}
 cargo build --release --quiet || exit 1
-T=./target/release/tsllvm
+T=./target/release/ferrits
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 # The floor: one file, no graph, printing a number. Subtracting it is what
@@ -61,7 +61,7 @@ PY
 load_ms() {
   local f=$1 r=() i
   for i in $(seq "$RUNS"); do
-    r+=("$(TSLLVM_PHASES=1 "$T" check "$f" 2>&1 |
+    r+=("$(FERRITS_PHASES=1 "$T" check "$f" 2>&1 |
            sed -n 's/^load: \([0-9.]*\) ms.*/\1/p')")
   done
   python3 -c "import sys;v=sorted(float(x) for x in sys.argv[1:] if x);print(f'{v[len(v)//2]:.1f}' if v else '-')" "${r[@]}"
@@ -74,17 +74,17 @@ have_bun=0; command -v bun >/dev/null && have_bun=1
 f_node=$(wall "$NODE" "$work/floor/one.mjs")
 f_nodets=$(wall "$NODE" "$work/floor/one.ts")
 f_bun="-"; [ $have_bun = 1 ] && f_bun=$(wall bun "$work/floor/one.ts")
-f_tsllvm=$(wall "$T" check "$work/floor/one.ts")
+f_ferrits=$(wall "$T" check "$work/floor/one.ts")
 
 printf "%6s %7s %8s %9s %8s %9s %8s %9s %8s %9s\n" \
-  files specs "tsllvm" "graph" "node" "graph" "node.ts" "graph" "bun" "graph"
+  files specs "ferrits" "graph" "node" "graph" "node.ts" "graph" "bun" "graph"
 printf "%6s %7s %8s %9s %8s %9s %8s %9s %8s %9s\n" \
-  1 0 "$f_tsllvm" "-" "$f_node" "-" "$f_nodets" "-" "$f_bun" "-"
+  1 0 "$f_ferrits" "-" "$f_node" "-" "$f_nodets" "-" "$f_bun" "-"
 
 for n in $SIZES; do
   python3 benchmarks/modules/gen.py "$work/g$n" "$n" || exit 1
   ts="$work/g$n/ts/main.ts"; mjs="$work/g$n/mjs/main.mjs"
-  specs=$(TSLLVM_PHASES=1 "$T" check "$ts" 2>&1 | sed -n 's/.* \([0-9]*\) specifiers.*/\1/p')
+  specs=$(FERRITS_PHASES=1 "$T" check "$ts" 2>&1 | sed -n 's/.* \([0-9]*\) specifiers.*/\1/p')
   a=$(wall "$T" check "$ts");   ag=$(load_ms "$ts")
   b=$(wall "$NODE" "$mjs");     bg=$(sub "$b" "$f_node")
   c=$(wall "$NODE" "$ts");      cg=$(sub "$c" "$f_nodets")
@@ -96,4 +96,4 @@ done
 
 echo
 echo "where the load went, at the largest size:"
-TSLLVM_PHASES=1 "$T" check "$work/g${SIZES##* }/ts/main.ts" 2>&1 | sed -n '1,2p'
+FERRITS_PHASES=1 "$T" check "$work/g${SIZES##* }/ts/main.ts" 2>&1 | sed -n '1,2p'

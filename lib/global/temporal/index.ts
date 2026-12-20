@@ -8,11 +8,11 @@
 // `t!`, `Display` or `mir::rc_managed` arm.
 //
 // A program reaches it as the global node has, `Temporal.PlainDate.from(...)`,
-// which is `GLOBAL_LIBRARIES` in `crates/tsllvm/src/api/mod.rs`: the loader makes this file
+// which is `GLOBAL_LIBRARIES` in `crates/ferrits/src/api/mod.rs`: the loader makes this file
 // a dependency of any file naming `Temporal` and the name resolves to this
 // module's namespace. There is no specifier for it and deliberately so:
 // `GLOBAL_LIBRARIES` and `NEXT-TEMPORAL.md` both say why, which is that
-// claiming `tsllvm:temporal` would be a second name for a surface the standard
+// claiming `ferrits:temporal` would be a second name for a surface the standard
 // gives one.
 //
 // **The calendar is ISO 8601 and nothing else.** Every other calendar is a

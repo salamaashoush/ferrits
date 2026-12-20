@@ -27,7 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The codecs, as `lib/@tsllvm/webcodecs/` numbers them.
+// The codecs, as `lib/@ferrits/webcodecs/` numbers them.
 enum {
   CODEC_OPUS = 1,
   CODEC_AAC,

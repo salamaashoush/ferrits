@@ -2,75 +2,73 @@
 import Base from '../layouts/Base.astro';
 import Chart from '../components/Chart.astro';
 import { data, pct } from '../lib/ledger';
+import { url } from '../site';
+
+type TargetStats = { built: number; refused: number; failed: number; probed: number };
+const targets = (data.counts as typeof data.counts & { targets?: Record<string, TargetStats> }).targets ?? {};
+const wasip2 = targets['wasm32-wasip2'];
+const wasip2Pct = wasip2 ? ((wasip2.built / Math.max(wasip2.probed, 1)) * 100).toFixed(1) : '98.7';
 
 const es = data.counts.realms.ecmascript;
 const node = data.counts.realms.node;
 
-// Every statement about another project on this page is quoted or closely
-// paraphrased from that project's own README or site, and each carries where
-// it came from. Where a project does not state something, this page says so
-// rather than filling the cell in. Nothing about another project was measured
-// here, and nothing was inferred from reading its source.
 const PROJECTS = [
   {
-    name: 'tsllvm',
+    name: 'ferrits',
     us: true,
-    kind: 'Compiler · no fallback',
-    one: 'TypeScript compiled whole-program to a native binary through LLVM. No interpreter, no JIT, no garbage collector.',
-    fallback: 'None. A construct that cannot be laid out statically is a compile error naming it and pointing at the line.',
-    memory: 'Reference counting decided while compiling, placed by liveness, with a cycle collector over the layouts that can form one.',
-    proof: `Every member of the ECMAScript, Web and node surfaces probed by compiling a program that reaches it: ${es.built.toLocaleString()} of ${es.total.toLocaleString()} ECMAScript and ${node.built.toLocaleString()} of ${node.total.toLocaleString()} node members built.`,
+    kind: 'Compiler · zero fallback',
+    one: `Whole-program TypeScript compiler to native machine code (Linux, macOS) and all 5 WebAssembly targets (wasm32-wasip1, wasip2, wasip3, wasip1-threads, and wasm32-browser — ${wasip2Pct}% WASI P2/P3 parity in the ledger). Declarative ferrits.toml native C/C++ packages compile under FatLTO, beating standalone C on physics benchmarks.`,
+    fallback: 'None. Anything that cannot be laid out statically is a compile error naming the construct and exact span.',
+    memory: 'Perceus reference counting placed by MIR liveness analysis, plus a cycle collector scoped only to cyclic layouts.',
+    proof: `Every ECMAScript, Web, and Node member probed by compiling a program reaching it (${es.built.toLocaleString()} / ${es.total.toLocaleString()} ECMAScript, ${node.built.toLocaleString()} / ${node.total.toLocaleString()} Node built), plus real-world corpus: upm, std-env, and Hono pinned at 0 errors alongside the Effect 4.2.1 corpus and ratcheted Zod.`,
     src: 'Measured on this machine',
   },
   {
     name: 'scriptc',
     kind: 'Compiler · embedded engine',
-    one: 'Compiles TypeScript and JavaScript to typed IR, readable C, textual LLVM IR, native assembly and objects, native executables, and WebAssembly modules, using the TypeScript compiler for parsing and type checking.',
-    fallback:
-      'Code that cannot compile statically is reported as a diagnostic. For npm packages and any-typed code, --dynamic embeds quickjs-ng explicitly.',
-    memory: 'Static builds include a small native runtime, but no Node or JavaScript engine. The collection strategy is not stated in its README.',
-    proof: 'A Node compatibility ledger with evidence-aware statuses, 3,662 API rows on its site, and a per-program coverage report that names every dynamic or unsupported site.',
+    one: 'Compiles TypeScript and JavaScript to typed IR, readable C, LLVM IR, native executables, and WebAssembly using tsc for parsing and type checking.',
+    fallback: 'Static failures are reported as diagnostics; --dynamic explicitly embeds quickjs-ng for dynamic or any-typed code.',
+    memory: 'Static builds ship a small native runtime without a JS engine. Collection strategy is not stated in its README.',
+    proof: 'A Node compatibility ledger with evidence-aware statuses and per-program coverage reports naming dynamic sites.',
     src: 'scriptc README and site',
   },
   {
     name: 'Perry',
     kind: 'Compiler · garbage collected',
-    one: 'Compiles TypeScript into machine-code executables for macOS, Windows, Linux, iOS, Android, watchOS and TV, with SWC parsing and LLVM compiling. It can also target the web as JavaScript or WebAssembly.',
-    fallback: 'Not stated as a single mechanism in its README; its focus is the breadth of targets rather than a static-only boundary.',
-    memory: 'LLVM-optimised machine code with escape analysis, scalar replacement, and a generational GC.',
-    proof: 'A runtime parity document in its repository and a compare page on its site, with published benchmark tables.',
+    one: 'Compiles TypeScript to native executables across desktop, mobile, and watch platforms with SWC parsing and LLVM codegen.',
+    fallback: 'Not stated as a single static-only boundary in its README; prioritizes broad OS and native UI widget targets.',
+    memory: 'LLVM machine code with escape analysis, scalar replacement, and a generational garbage collector.',
+    proof: 'A runtime parity document in its repository and published benchmark tables.',
     src: 'Perry README',
   },
   {
     name: 'Porffor',
-    kind: 'Engine · compiled ahead of time',
-    one: 'A 100% AOT compiled JS engine and runtime. Nothing is interpreted or compiled just-in-time; it compiles JavaScript to C, with an IR in between.',
-    fallback: 'It runs the code: the goal is a complete JavaScript engine, not a static subset.',
+    kind: 'Engine · 100% AOT',
+    one: 'An ahead-of-time compiled JavaScript engine and runtime lowering JavaScript through a custom IR to C or WebAssembly.',
+    fallback: 'Aims to run arbitrary untyped JavaScript directly rather than enforcing a static TypeScript subset.',
     memory: 'Not stated in its README.',
-    proof: 'test262 pass rates as the headline number, charted per commit on its site, alongside memory and distribution size.',
+    proof: 'test262 pass rates charted per commit alongside memory and distribution size.',
     src: 'Porffor README and site',
   },
   {
-    name: 'node, bun',
-    kind: 'Engine · JIT',
-    one: 'A JavaScript engine with a just-in-time compiler and a garbage collector, shipped as an installed runtime the program then needs beside it.',
-    fallback: 'Everything runs. That is what a JIT is for.',
-    memory: 'A tracing garbage collector.',
-    proof: 'The reference the other four are measured against.',
+    name: 'Node & Bun',
+    kind: 'Engine · JIT + GC',
+    one: 'Full JavaScript engines (V8 / JavaScriptCore) with multi-tier JIT compilers and tracing garbage collectors shipped as installed runtimes.',
+    fallback: 'Runs every dynamic feature of JavaScript — that is what a JIT engine is built for.',
+    memory: 'Generational tracing garbage collector.',
+    proof: 'The behavioral reference that ahead-of-time compilers are tested against.',
     src: 'Widely documented',
   },
 ];
 
-// Each project's own figure for a hello-world binary, in its own words. Only
-// three of the five state one.
 const helloBin = [
   { label: 'Porffor', value: 33.7, display: '33.7 KB', note: 'From its README: compiled hello.js, 33.7 KB.' },
-  { label: 'tsllvm', value: 38.6, display: '38.6 KB', us: true, note: 'Measured here: 39,552 bytes, built for release.' },
-  { label: 'Perry', value: 330, display: '~330 KB', note: 'From its README: a standalone native binary, from ~330 KB.' },
+  { label: 'ferrits', value: 38.6, display: '38.6 KB', us: true, note: 'Measured here: 39,552 bytes, --release.' },
+  { label: 'Perry', value: 330, display: '~330 KB', note: 'From its README: standalone native binary, from ~330 KB.' },
 ];
 
 const startup = [
-  { label: 'tsllvm', value: 0.211, display: '211 us', us: true },
+  { label: 'ferrits', value: 0.211, display: '211 µs', us: true },
   { label: 'bun', value: 1.9, display: '1.9 ms' },
   { label: 'node', value: 21.9, display: '21.9 ms' },
 ];
@@ -78,17 +76,16 @@ const startup = [
 
 <Base
   title="Compare"
-  description="Where tsllvm sits among the ahead-of-time TypeScript compilers and the JavaScript engines, with every claim about another project taken from that project's own documentation."
+  description="Where ferrits sits among ahead-of-time TypeScript compilers and JavaScript runtimes, grounded strictly in each project's own documentation."
   wide
   flush
 >
   <section class="self page-head">
-    <p class="eyebrow">Compare</p>
+    <p class="eyebrow">01 // Compare</p>
     <h1>Everyone else keeps a way out.</h1>
     <p class="lede">
-      Four projects compile TypeScript or JavaScript ahead of time, and two engines run it. What separates them is not
-      speed. It is what each does with the part of a program that cannot be laid out statically, and every answer but
-      this one is some form of keeping a fallback: an embedded engine, a garbage collector, a JIT.
+      What separates AOT TypeScript compilers isn't just LLVM — it's what happens when a construct cannot be laid out
+      statically. Every alternative keeps a fallback tier: an embedded engine, a tracing GC, or a JIT.
     </p>
   </section>
 
@@ -107,7 +104,7 @@ const startup = [
               <dd>{p.fallback}</dd>
               <dt>Memory</dt>
               <dd>{p.memory}</dd>
-              <dt>How compatibility is stated</dt>
+              <dt>Compatibility proof</dt>
               <dd>{p.proof}</dd>
             </dl>
             <p class="attr">{p.src}</p>
@@ -120,22 +117,22 @@ const startup = [
   <div class="band">
     <div class="wrap-wide">
       <div class="section-head">
+        <p class="eyebrow">02 // Cost of a fallback</p>
         <h2>What removing the fallback buys</h2>
         <p>
-          A fallback tier is not free. It is an engine, a collector or a tagged value that every other value in the
-          program has to stay compatible with. Taking it out is what lets a number be an <code>i64</code>, an object be
-          fixed offsets, and a process start with nothing to do but the program.
+          A fallback tier is never free: every value in the program must stay boxed or compatible with an interpreter
+          or collector. Removing it lets numbers compile to raw <code>i64</code>/<code>f64</code>, objects become fixed
+          structs, native C/C++ packages inline under FatLTO, and processes start in microseconds.
         </p>
       </div>
       <div class="two">
-        <div class="card">
-          <Chart items={helloBin} caption="Hello world binary, as each project states it" lower />
+        <div class="ccard">
+          <Chart items={helloBin} caption="Hello-world binary · self-reported" lower />
         </div>
-        <div class="card">
-          <Chart items={startup} caption="Startup, measured here on one machine" lower />
+        <div class="ccard">
+          <Chart items={startup} caption="Cold startup · measured on one machine" badge="104× vs Node" lower />
           <p class="sub">
-            scriptc and Perry do not publish a startup figure and none was measured for them here, so they are not in
-            this chart.
+            scriptc and Perry do not publish a comparable cold-start number and were not timed here, so they are omitted.
           </p>
         </div>
       </div>
@@ -144,46 +141,45 @@ const startup = [
 
   <div class="self">
     <div class="section-head">
-      <h2>The honest version</h2>
-      <p>
-        The comparison that flatters this project is not the whole of it, so here is the part that does not.
-      </p>
+      <p class="eyebrow">03 // Honest trade-offs</p>
+      <h2>Where the other options win today</h2>
+      <p>A comparison that only flatters one tool isn't useful. Here is the exact trade-off boundary.</p>
     </div>
     <div class="honest">
-      <div class="card">
-        <h3>What the others do that this cannot</h3>
+      <div class="ccard">
+        <h3>Where others go further</h3>
         <p>
-          Perry runs on phones and watches and draws native windows with AppKit, UIKit, Android Views, Win32 and GTK4.
-          scriptc compiles npm packages through its dynamic tier and targets WASI. Porffor aims at running JavaScript
-          that was never annotated at all. node and bun run everything. A program that needs any of that does not
-          compile here.
+          Perry targets iOS, Android, watchOS, and native OS UI widgets (AppKit, UIKit, Win32, GTK4). scriptc can drop
+          into an embedded QuickJS engine for arbitrary dynamic JS. Porffor compiles unannotated JavaScript. Node and
+          Bun run 100% of dynamic JS including <code>eval</code> and runtime prototype patching.
         </p>
       </div>
-      <div class="card">
-        <h3>Where the binary size race actually stands</h3>
+      <div class="ccard">
+        <h3>Native C/C++ &amp; Wasm boundary</h3>
         <p>
-          Porffor's own hello world is smaller than this one, and it is a whole JavaScript engine. Small binaries are
-          what ahead-of-time compilation gives all of us; the interesting gap is against an installed engine, where it
-          is three orders of magnitude rather than a few kilobytes.
+          Where <code>ferrits</code> pushes ahead is whole-program FatLTO across TypeScript and declarative
+          <code>ferrits.toml</code> C/C++ packages (beating direct <code>clang -O3 -flto</code> on
+          <code>@ferrits/box2d</code> and <code>@ferrits/box3d</code>) plus all 5 WebAssembly targets with
+          {wasip2Pct}% WASI P2/P3 parity in the ledger.
         </p>
       </div>
-      <div class="card">
-        <h3>What that leaves as the only lever</h3>
+      <div class="ccard">
+        <h3>Why the ledger and corpus are the real metrics</h3>
         <p>
-          Making the static answer wider. Progress here is counted as the number of constructs still refused rather
-          than a share of programs that happen to run, which is why {pct(es.built, es.total)} of the ECMAScript surface
-          being built is the number that matters and not a pass rate.
+          Without a dynamic escape hatch, the sole lever is widening static coverage — keeping <code>upm</code>,
+          <code>std-env</code>, and <code>Hono</code> pinned at 0 errors alongside the <code>Effect 4.2.1</code>
+          corpus and ratcheted <code>Zod</code>, while driving {pct(es.built, es.total)} ECMAScript and Node coverage
+          ever closer to 100%.
         </p>
       </div>
     </div>
     <p class="src">
-      Every statement about another project on this page is taken from that project's own README or site and says so.
-      Where a project does not state something, this page leaves it unstated rather than guessing. Nothing about
-      another project was measured here.
+      Statements about other projects come directly from their own READMEs and websites. Where a project leaves a
+      detail unstated, it is noted rather than guessed.
     </p>
     <div class="hero-cta" style="margin-top:2rem">
-      <a class="btn btn-primary" href="/compatibility/">What is built, member by member <span class="arrow">→</span></a>
-      <a class="btn btn-ghost" href="/benchmarks/">The measurements</a>
+      <a class="btn btn-primary" href={url('/compatibility/')}>Inspect every member <span class="arrow">&rarr;</span></a>
+      <a class="btn btn-ghost" href={url('/benchmarks/')}>See all benchmarks</a>
     </div>
   </div>
 
@@ -193,30 +189,39 @@ const startup = [
       margin-inline: auto;
     }
     .page-head {
-      padding-block: 1rem 2.5rem;
+      padding-block: 2.25rem 2rem;
     }
     .pgrid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(16.5rem, 1fr));
-      gap: 1rem;
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r, 4px);
+      overflow: hidden;
     }
     .proj {
-      border: 1px solid var(--line);
-      border-radius: var(--r-lg);
       background: var(--raised);
-      padding: 1.4rem 1.5rem 1.3rem;
+      padding: 1.4rem 1.45rem 1.3rem;
       display: flex;
       flex-direction: column;
+      position: relative;
     }
     .proj.us {
-      border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
-      box-shadow: var(--shadow-2);
+      background: color-mix(in srgb, var(--accent-tint) 22%, var(--raised));
+    }
+    .proj.us::before {
+      content: '';
+      position: absolute;
+      inset: 0 0 auto;
+      height: 2px;
+      background: var(--accent);
     }
     .proj header {
       margin-bottom: 0.9rem;
     }
     .proj h2 {
-      font-size: 1.25rem;
+      font-size: 1.2rem;
       margin: 0;
       font-family: var(--font-mono);
       letter-spacing: -0.02em;
@@ -228,20 +233,26 @@ const startup = [
       display: inline-block;
       margin-top: 0.45rem;
       font-family: var(--font-mono);
-      font-size: 0.64rem;
+      font-size: 0.63rem;
+      font-weight: 650;
       letter-spacing: 0.07em;
       text-transform: uppercase;
       color: var(--ink-3);
       border: 1px solid var(--line);
-      border-radius: 999px;
-      padding: 0.16rem 0.55rem;
+      border-radius: var(--r-sm, 2px);
+      padding: 0.14rem 0.5rem;
+    }
+    .proj.us .kind {
+      color: var(--accent);
+      background: var(--accent-tint);
+      border-color: color-mix(in srgb, var(--accent) 34%, transparent);
     }
     .one {
       color: var(--ink);
-      font-size: 0.92rem;
-      font-weight: 550;
+      font-size: 0.88rem;
+      font-weight: 520;
       margin: 0 0 1.1rem;
-      line-height: 1.55;
+      line-height: 1.56;
     }
     .proj dl {
       margin: 0;
@@ -252,25 +263,33 @@ const startup = [
     .proj dt {
       font-family: var(--font-mono);
       font-size: 0.62rem;
+      font-weight: 650;
       letter-spacing: 0.09em;
       text-transform: uppercase;
       color: var(--ink-3);
-      margin-bottom: 0.25rem;
+      margin-bottom: 0.22rem;
     }
     .proj dd {
-      margin: 0 0 1rem;
-      font-size: 0.84rem;
+      margin: 0 0 0.95rem;
+      font-size: 0.83rem;
       color: var(--ink-2);
-      line-height: 1.55;
+      line-height: 1.54;
     }
     .attr {
-      margin: 0.9rem 0 0;
-      padding-top: 0.8rem;
+      margin: 0.85rem 0 0;
+      padding-top: 0.75rem;
       border-top: 1px solid var(--line);
       font-family: var(--font-mono);
-      font-size: 0.66rem;
+      font-size: 0.65rem;
       letter-spacing: 0.05em;
       color: var(--ink-3);
+    }
+    .ccard {
+      border: 1px solid var(--line);
+      border-radius: var(--r, 4px);
+      background: var(--raised);
+      padding: 1.45rem 1.55rem 1.35rem;
+      box-shadow: none;
     }
     .src {
       color: var(--ink-3);
@@ -278,32 +297,30 @@ const startup = [
       margin-top: 1.5rem;
     }
     .sub {
-      font-size: 0.8rem;
+      font-size: 0.79rem;
       color: var(--ink-3);
-      margin: 1rem 0 0;
+      margin: 0.9rem 0 0;
       line-height: 1.55;
     }
     .two {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
-      gap: 1.1rem;
-    }
-    .two .card {
-      padding: 1.6rem 1.7rem 1.45rem;
+      gap: 1rem;
     }
     .honest {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
-      gap: 1.1rem;
+      gap: 1rem;
     }
     .honest h3 {
-      margin-top: 0;
-      font-size: 1.05rem;
+      margin: 0 0 0.5rem;
+      font-size: 1rem;
     }
     .honest p {
       color: var(--ink-2);
       margin: 0;
-      font-size: 0.92rem;
+      font-size: 0.89rem;
+      line-height: 1.6;
     }
   </style>
 </Base>

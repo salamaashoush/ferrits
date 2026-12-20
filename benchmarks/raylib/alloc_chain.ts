@@ -1,4 +1,4 @@
-// The measurement the chaining API in `lib/@tsllvm/math/` rests on.
+// The measurement the chaining API in `lib/@ferrits/math/` rests on.
 //
 // `Vector2` and `Color` are ordinary TypeScript classes rather than rows in
 // `ty::BUILTINS`, and the reason is that the escape analysis puts every
@@ -18,8 +18,8 @@
 // the chaining below leaves it at 26. Pushing one into an array does *not*,
 // because `ts_array_push_slot` stores a value class inline; that is a property
 // worth knowing and not a hole in the measurement.
-import { Vector2 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Vector2 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 
 let sx = 0;
 let sy = 0;

@@ -1,10 +1,10 @@
-// Public C/C++ Native Package SDK (`<tsllvm.h>`): synchronous core.
+// Public C/C++ Native Package SDK (`<ferrits.h>`): synchronous core.
 //
 // Deliberately kept free of event-loop / poller / threadpool references so a
 // program linking a synchronous native package never pulls in `async.c`.
 // Asynchronous SDK primitives live in `runtime/sdk_async.c`.
 
-#include "include/tsllvm.h"
+#include "include/ferrits.h"
 
 #include "arraybuffer.h"
 #include "collections.h"
@@ -19,7 +19,7 @@
 
 // ------------------------------------------------------------------ Version
 
-uint32_t tsllvm_abi_version(void) { return TSLLVM_ABI_VERSION; }
+uint32_t ferrits_abi_version(void) { return FERRITS_ABI_VERSION; }
 
 // ------------------------------------------------------------------ Strings
 
@@ -31,39 +31,39 @@ static TsString sdk_empty_str = {
     .data = "",
 };
 
-static inline TsString *as_str(tsllvm_str s) {
+static inline TsString *as_str(ferrits_str s) {
   return (TsString *)(void *)s;
 }
 
-static inline tsllvm_str from_str(TsString *s) {
-  return (tsllvm_str)(void *)s;
+static inline ferrits_str from_str(TsString *s) {
+  return (ferrits_str)(void *)s;
 }
 
-tsllvm_str_view tsllvm_str_as_view(tsllvm_str s) {
+ferrits_str_view ferrits_str_as_view(ferrits_str s) {
   TsString *ts = as_str(s);
   if (!ts || ts->len == 0) {
-    return (tsllvm_str_view){.ptr = "", .len = 0};
+    return (ferrits_str_view){.ptr = "", .len = 0};
   }
   const char *d = tsi_bytes(ts);
-  return (tsllvm_str_view){.ptr = d, .len = (size_t)ts->len};
+  return (ferrits_str_view){.ptr = d, .len = (size_t)ts->len};
 }
 
-tsllvm_str_view tsllvm_str_as_utf8(tsllvm_str s) {
+ferrits_str_view ferrits_str_as_utf8(ferrits_str s) {
   TsString *ts = as_str(s);
   if (!ts || ts->len == 0) {
-    return (tsllvm_str_view){.ptr = "", .len = 0};
+    return (ferrits_str_view){.ptr = "", .len = 0};
   }
   const char *d = tsi_utf8(ts);
-  return (tsllvm_str_view){.ptr = d, .len = (size_t)ts->len};
+  return (ferrits_str_view){.ptr = d, .len = (size_t)ts->len};
 }
 
-const char *tsllvm_str_cstr(tsllvm_str s) {
+const char *ferrits_str_cstr(ferrits_str s) {
   TsString *ts = as_str(s);
   if (!ts || ts->len == 0) return "";
   return tsi_cstr(ts);
 }
 
-// Non-mutating rope copy so `tsllvm_cstr_acquire` never writes to a shared
+// Non-mutating rope copy so `ferrits_cstr_acquire` never writes to a shared
 // (`rc < 0`) `TsString` under `--tsan`.
 __attribute__((noinline, cold))
 static void sdk_copy_rope(const TsString *root, char *dst) {
@@ -102,7 +102,7 @@ static void sdk_copy_rope(const TsString *root, char *dst) {
 }
 
 __attribute__((noinline, cold))
-static const char *sdk_cstr_acquire_slow(const TsString *ts, tsllvm_cstr_buf *buf) {
+static const char *sdk_cstr_acquire_slow(const TsString *ts, ferrits_cstr_buf *buf) {
   size_t len = (size_t)ts->len;
   char *dst;
   if (len < sizeof(buf->inline_)) {
@@ -124,7 +124,7 @@ static const char *sdk_cstr_acquire_slow(const TsString *ts, tsllvm_cstr_buf *bu
   return dst;
 }
 
-const char *tsllvm_cstr_acquire(tsllvm_str s, tsllvm_cstr_buf *buf) {
+const char *ferrits_cstr_acquire(ferrits_str s, ferrits_cstr_buf *buf) {
   TsString *ts = as_str(s);
   if (!ts || ts->len == 0) {
     buf->ptr = "";
@@ -133,7 +133,7 @@ const char *tsllvm_cstr_acquire(tsllvm_str s, tsllvm_cstr_buf *buf) {
     return "";
   }
   const char *d = ts->data;
-  if (TSLLVM_LIKELY(d != NULL && d[ts->len] == '\0')) {
+  if (FERRITS_LIKELY(d != NULL && d[ts->len] == '\0')) {
     buf->ptr = d;
     buf->len = (size_t)ts->len;
     buf->owned_ = NULL;
@@ -142,20 +142,20 @@ const char *tsllvm_cstr_acquire(tsllvm_str s, tsllvm_cstr_buf *buf) {
   return sdk_cstr_acquire_slow(ts, buf);
 }
 
-void tsllvm_cstr_release(tsllvm_cstr_buf *buf) {
+void ferrits_cstr_release(ferrits_cstr_buf *buf) {
   if (buf && buf->owned_) {
     free(buf->owned_);
     buf->owned_ = NULL;
   }
 }
 
-tsllvm_str tsllvm_str_new(const char *utf8, size_t len) {
+ferrits_str ferrits_str_new(const char *utf8, size_t len) {
   if (!utf8 || len == 0) return from_str(&sdk_empty_str);
   if (len == 1 && (unsigned char)utf8[0] < 128) {
     return from_str(&tsi_ascii_strs[(unsigned char)utf8[0]]);
   }
   int64_t u16 = tsi_utf8_measure(utf8, len);
-  if (TSLLVM_LIKELY(u16 >= 0)) {
+  if (FERRITS_LIKELY(u16 >= 0)) {
     if (len < TS_NUM_BUF) {
       char *buf = NULL;
       TsString *s = tsi_str_inline(&buf);
@@ -176,59 +176,59 @@ tsllvm_str tsllvm_str_new(const char *utf8, size_t len) {
   return from_str(tsi_str_known(repaired, (int64_t)out_n, out_u16));
 }
 
-tsllvm_str tsllvm_str_from_cstr(const char *cstr) {
+ferrits_str ferrits_str_from_cstr(const char *cstr) {
   if (!cstr || cstr[0] == '\0') return from_str(&sdk_empty_str);
-  return tsllvm_str_new(cstr, strlen(cstr));
+  return ferrits_str_new(cstr, strlen(cstr));
 }
 
-tsllvm_str tsllvm_str_from_owned_cstr(char *cstr, void (*free_fn)(void *)) {
+ferrits_str ferrits_str_from_owned_cstr(char *cstr, void (*free_fn)(void *)) {
   if (!cstr) return from_str(&sdk_empty_str);
-  tsllvm_str out = tsllvm_str_from_cstr(cstr);
+  ferrits_str out = ferrits_str_from_cstr(cstr);
   if (free_fn) free_fn(cstr);
   return out;
 }
 
-void tsllvm_str_retain(tsllvm_str s) {
+void ferrits_str_retain(ferrits_str s) {
   if (s) ts_str_dup(as_str(s));
 }
 
-void tsllvm_str_release(tsllvm_str s) {
+void ferrits_str_release(ferrits_str s) {
   if (s) ts_str_drop(as_str(s));
 }
 
 // ---------------------------------------------------- TypedArrays & Buffers
 
-static inline TsArray *as_arr(struct tsllvm_array_s *a) {
+static inline TsArray *as_arr(struct ferrits_array_s *a) {
   return (TsArray *)(void *)a;
 }
 
-static inline struct tsllvm_array_s *from_arr(TsArray *a) {
-  return (struct tsllvm_array_s *)(void *)a;
+static inline struct ferrits_array_s *from_arr(TsArray *a) {
+  return (struct ferrits_array_s *)(void *)a;
 }
 
 #define SDK_IMPL_TYPED_ARRAY(PREFIX, T)                                        \
-  tsllvm_##PREFIX##_slice tsllvm_##PREFIX##_array_slice(                       \
-      tsllvm_##PREFIX##_array a) {                                             \
+  ferrits_##PREFIX##_slice ferrits_##PREFIX##_array_slice(                       \
+      ferrits_##PREFIX##_array a) {                                             \
     TsArray *ta = as_arr(a);                                                   \
     if (!ta || ta->len <= 0) {                                                 \
-      return (tsllvm_##PREFIX##_slice){.ptr = NULL, .len = 0};                 \
+      return (ferrits_##PREFIX##_slice){.ptr = NULL, .len = 0};                 \
     }                                                                          \
-    return (tsllvm_##PREFIX##_slice){                                          \
+    return (ferrits_##PREFIX##_slice){                                          \
         .ptr = (T *)(void *)ta->data, .len = (size_t)ta->len};                 \
   }                                                                            \
-  tsllvm_##PREFIX##_array tsllvm_##PREFIX##_array_alloc(size_t len,            \
+  ferrits_##PREFIX##_array ferrits_##PREFIX##_array_alloc(size_t len,            \
                                                         T **out) {             \
     TsArray *ta = ts_array_new((int64_t)sizeof(T), (int64_t)len, NULL);        \
     if (out) *out = len > 0 ? (T *)(void *)ta->data : NULL;                    \
     return from_arr(ta);                                                       \
   }                                                                            \
-  tsllvm_##PREFIX##_array tsllvm_##PREFIX##_array_alloc_uninit(size_t len,     \
+  ferrits_##PREFIX##_array ferrits_##PREFIX##_array_alloc_uninit(size_t len,     \
                                                                T **out) {      \
     TsArray *ta = tsi_array_uninit((int64_t)sizeof(T), (int64_t)len, NULL);    \
     if (out) *out = len > 0 ? (T *)(void *)ta->data : NULL;                    \
     return from_arr(ta);                                                       \
   }                                                                            \
-  tsllvm_##PREFIX##_array tsllvm_##PREFIX##_array_copy(const T *src,           \
+  ferrits_##PREFIX##_array ferrits_##PREFIX##_array_copy(const T *src,           \
                                                        size_t len) {           \
     TsArray *ta = tsi_array_uninit((int64_t)sizeof(T), (int64_t)len, NULL);    \
     if (len > 0 && src) memcpy(ta->data, src, len * sizeof(T));                \
@@ -247,33 +247,33 @@ SDK_IMPL_TYPED_ARRAY(f32, float)
 SDK_IMPL_TYPED_ARRAY(f64, double)
 #undef SDK_IMPL_TYPED_ARRAY
 
-tsllvm_u8_slice tsllvm_arraybuffer_slice(tsllvm_arraybuffer buf) {
+ferrits_u8_slice ferrits_arraybuffer_slice(ferrits_arraybuffer buf) {
   TsBuffer *b = (TsBuffer *)(void *)buf;
   if (!b || b->detached || b->len <= 0) {
-    return (tsllvm_u8_slice){.ptr = NULL, .len = 0};
+    return (ferrits_u8_slice){.ptr = NULL, .len = 0};
   }
-  return (tsllvm_u8_slice){.ptr = (uint8_t *)(void *)b->data, .len = (size_t)b->len};
+  return (ferrits_u8_slice){.ptr = (uint8_t *)(void *)b->data, .len = (size_t)b->len};
 }
 
-tsllvm_arraybuffer tsllvm_arraybuffer_alloc(size_t byte_len, uint8_t **out) {
+ferrits_arraybuffer ferrits_arraybuffer_alloc(size_t byte_len, uint8_t **out) {
   TsBuffer *b = ts_buffer_new((double)byte_len, 0.0, 0);
   if (out) *out = (byte_len > 0 && b->data) ? (uint8_t *)(void *)b->data : NULL;
-  return (tsllvm_arraybuffer)(void *)b;
+  return (ferrits_arraybuffer)(void *)b;
 }
 
-tsllvm_arraybuffer tsllvm_arraybuffer_copy(const void *src, size_t byte_len) {
+ferrits_arraybuffer ferrits_arraybuffer_copy(const void *src, size_t byte_len) {
   TsBuffer *b = tsi_buffer_of(src, (int64_t)byte_len);
-  return (tsllvm_arraybuffer)(void *)b;
+  return (ferrits_arraybuffer)(void *)b;
 }
 
-tsllvm_arraybuffer tsllvm_arraybuffer_external(void *data, size_t byte_len,
+ferrits_arraybuffer ferrits_arraybuffer_external(void *data, size_t byte_len,
                                                void (*finalize)(void *ctx),
                                                void *ctx) {
   TsBuffer *b = tsi_buffer_external(data, (int64_t)byte_len, finalize, ctx, NULL);
-  return (tsllvm_arraybuffer)(void *)b;
+  return (ferrits_arraybuffer)(void *)b;
 }
 
-tsllvm_u8_array tsllvm_u8_array_from_buffer(tsllvm_arraybuffer buf,
+ferrits_u8_array ferrits_u8_array_from_buffer(ferrits_arraybuffer buf,
                                             size_t byte_offset, size_t len) {
   TsBuffer *b = (TsBuffer *)(void *)buf;
   if (!b || b->detached || byte_offset > (size_t)b->len ||
@@ -284,30 +284,30 @@ tsllvm_u8_array tsllvm_u8_array_from_buffer(tsllvm_arraybuffer buf,
   return from_arr(a);
 }
 
-void tsllvm_array_retain(struct tsllvm_array_s *a) {
+void ferrits_array_retain(struct ferrits_array_s *a) {
   if (a) ts_array_dup(as_arr(a));
 }
 
-void tsllvm_array_release(struct tsllvm_array_s *a) {
+void ferrits_array_release(struct ferrits_array_s *a) {
   if (a) ts_array_drop(as_arr(a));
 }
 
-void tsllvm_arraybuffer_retain(tsllvm_arraybuffer b) {
+void ferrits_arraybuffer_retain(ferrits_arraybuffer b) {
   if (b) ts_buffer_dup((TsBuffer *)(void *)b);
 }
 
-void tsllvm_arraybuffer_release(tsllvm_arraybuffer b) {
+void ferrits_arraybuffer_release(ferrits_arraybuffer b) {
   if (b) ts_buffer_drop((TsBuffer *)(void *)b);
 }
 
 // ----------------------------------------------------- JS Arrays (In / Out)
 
-size_t tsllvm_str_array_len(tsllvm_str_array a) {
+size_t ferrits_str_array_len(ferrits_str_array a) {
   TsArray *ta = as_arr(a);
   return (ta && ta->len > 0) ? (size_t)ta->len : 0;
 }
 
-tsllvm_str tsllvm_str_array_get(tsllvm_str_array a, size_t index) {
+ferrits_str ferrits_str_array_get(ferrits_str_array a, size_t index) {
   TsArray *ta = as_arr(a);
   if (!ta || index >= (size_t)ta->len) {
     tsi_throw_named("RangeError", "string array index out of bounds");
@@ -317,13 +317,13 @@ tsllvm_str tsllvm_str_array_get(tsllvm_str_array a, size_t index) {
   return from_str(elem);
 }
 
-tsllvm_str_array tsllvm_str_array_new(size_t reserve_cap) {
+ferrits_str_array ferrits_str_array_new(size_t reserve_cap) {
   TsArray *ta = ts_array_new((int64_t)sizeof(TsString *), 0, &ts_elem_str);
   if (reserve_cap > 0) tsi_array_reserve(ta, (int64_t)reserve_cap);
   return from_arr(ta);
 }
 
-void tsllvm_str_array_push_owned(tsllvm_str_array a, tsllvm_str s) {
+void ferrits_str_array_push_owned(ferrits_str_array a, ferrits_str s) {
   TsArray *ta = as_arr(a);
   if (!ta) tsi_throw_named("TypeError", "null string array");
   TsString *elem = s ? as_str(s) : &sdk_empty_str;
@@ -331,20 +331,20 @@ void tsllvm_str_array_push_owned(tsllvm_str_array a, tsllvm_str s) {
   memcpy(slot, &elem, sizeof(elem));
 }
 
-void tsllvm_str_array_push_utf8(tsllvm_str_array a, const char *s, size_t len) {
-  tsllvm_str_array_push_owned(a, tsllvm_str_new(s, len));
+void ferrits_str_array_push_utf8(ferrits_str_array a, const char *s, size_t len) {
+  ferrits_str_array_push_owned(a, ferrits_str_new(s, len));
 }
 
-void tsllvm_str_array_push_cstr(tsllvm_str_array a, const char *cstr) {
-  tsllvm_str_array_push_owned(a, tsllvm_str_from_cstr(cstr));
+void ferrits_str_array_push_cstr(ferrits_str_array a, const char *cstr) {
+  ferrits_str_array_push_owned(a, ferrits_str_from_cstr(cstr));
 }
 
-size_t tsllvm_num_array_len(tsllvm_num_array a) {
+size_t ferrits_num_array_len(ferrits_num_array a) {
   TsArray *ta = as_arr(a);
   return (ta && ta->len > 0) ? (size_t)ta->len : 0;
 }
 
-double tsllvm_num_array_get(tsllvm_num_array a, size_t index) {
+double ferrits_num_array_get(ferrits_num_array a, size_t index) {
   TsArray *ta = as_arr(a);
   if (!ta || index >= (size_t)ta->len) {
     tsi_throw_named("RangeError", "number array index out of bounds");
@@ -354,19 +354,19 @@ double tsllvm_num_array_get(tsllvm_num_array a, size_t index) {
   return val;
 }
 
-tsllvm_num_array tsllvm_num_array_new(size_t reserve_cap) {
+ferrits_num_array ferrits_num_array_new(size_t reserve_cap) {
   TsArray *ta = ts_array_new((int64_t)sizeof(double), 0, &ts_elem_f64);
   if (reserve_cap > 0) tsi_array_reserve(ta, (int64_t)reserve_cap);
   return from_arr(ta);
 }
 
-tsllvm_num_array tsllvm_num_array_alloc(size_t len, double **out) {
+ferrits_num_array ferrits_num_array_alloc(size_t len, double **out) {
   TsArray *ta = ts_array_new((int64_t)sizeof(double), (int64_t)len, &ts_elem_f64);
   if (out) *out = len > 0 ? (double *)(void *)ta->data : NULL;
   return from_arr(ta);
 }
 
-void tsllvm_num_array_push(tsllvm_num_array a, double value) {
+void ferrits_num_array_push(ferrits_num_array a, double value) {
   TsArray *ta = as_arr(a);
   if (!ta) tsi_throw_named("TypeError", "null number array");
   void *slot = ts_array_push_slot(ta);
@@ -376,27 +376,27 @@ void tsllvm_num_array_push(tsllvm_num_array a, double value) {
 // ------------------------------------------------------------------- Errors
 
 __attribute__((cold))
-TSLLVM_NORETURN void tsllvm_throw_error(const char *msg) {
+FERRITS_NORETURN void ferrits_throw_error(const char *msg) {
   tsi_throw_message(msg ? msg : "");
 }
 
 __attribute__((cold))
-TSLLVM_NORETURN void tsllvm_throw_type_error(const char *msg) {
+FERRITS_NORETURN void ferrits_throw_type_error(const char *msg) {
   tsi_throw_named("TypeError", msg ? msg : "");
 }
 
 __attribute__((cold))
-TSLLVM_NORETURN void tsllvm_throw_range_error(const char *msg) {
+FERRITS_NORETURN void ferrits_throw_range_error(const char *msg) {
   tsi_throw_named("RangeError", msg ? msg : "");
 }
 
 __attribute__((cold))
-TSLLVM_NORETURN void tsllvm_throw_named(const char *name, const char *msg) {
+FERRITS_NORETURN void ferrits_throw_named(const char *name, const char *msg) {
   tsi_throw_named(name ? name : "Error", msg ? msg : "");
 }
 
 __attribute__((cold))
-TSLLVM_NORETURN void tsllvm_throw_errorf(const char *fmt, ...) {
+FERRITS_NORETURN void ferrits_throw_errorf(const char *fmt, ...) {
   if (!fmt) tsi_throw_message("");
   char buf[512];
   va_list ap;
@@ -406,7 +406,7 @@ TSLLVM_NORETURN void tsllvm_throw_errorf(const char *fmt, ...) {
   tsi_throw_message(buf);
 }
 
-void tsllvm_protect(void (*body)(void *ctx), void (*cleanup)(void *ctx), void *ctx) {
+void ferrits_protect(void (*body)(void *ctx), void (*cleanup)(void *ctx), void *ctx) {
   tsi_protected(body, cleanup, ctx);
 }
 
@@ -415,16 +415,16 @@ void tsllvm_protect(void (*body)(void *ctx), void (*cleanup)(void *ctx), void *c
 typedef struct TsExternal {
   int32_t rc;
   int32_t kind;
-  const tsllvm_type_tag *tag;
+  const ferrits_type_tag *tag;
   void *ptr;
-  tsllvm_finalizer finalize;
+  ferrits_finalizer finalize;
   void *hint;
   uint64_t alloc_bytes;
 } TsExternal;
 
 static_assert(sizeof(TsExternal) % 8 == 0, "TsExternal inline payload must be 8-byte aligned");
 
-static inline TsExternal *as_ext(tsllvm_ext h) {
+static inline TsExternal *as_ext(ferrits_ext h) {
   return (TsExternal *)(void *)h;
 }
 
@@ -442,7 +442,7 @@ static void sdk_ext_drop(TsExternal *e) {
   if ((e->kind & TS_KIND_MASK) != TS_OBJ_EXTERNAL) rc_fail("drop of invalid external handle", e);
 #endif
   if (!tsi_rc_release(&e->rc)) return;
-  tsllvm_finalizer fin = e->finalize;
+  ferrits_finalizer fin = e->finalize;
   void *ptr = e->ptr;
   void *hint = e->hint;
   size_t sz = e->alloc_bytes;
@@ -460,8 +460,8 @@ void ts_ext_dup(void *e) { sdk_ext_dup((TsExternal *)e); }
 void ts_ext_drop(void *e) { sdk_ext_drop((TsExternal *)e); }
 TS_ELEM_OPS(ts_elem_ext, TsExternal, sdk_ext_dup, sdk_ext_drop);
 
-tsllvm_ext tsllvm_ext_new(void *ptr, const tsllvm_type_tag *tag,
-                          tsllvm_finalizer finalize, void *hint) {
+ferrits_ext ferrits_ext_new(void *ptr, const ferrits_type_tag *tag,
+                          ferrits_finalizer finalize, void *hint) {
   TsExternal *e = tsi_bump_k(sizeof(TsExternal), TS_K_MISC);
   e->rc = 1;
   e->kind = TS_OBJ_EXTERNAL;
@@ -470,11 +470,11 @@ tsllvm_ext tsllvm_ext_new(void *ptr, const tsllvm_type_tag *tag,
   e->finalize = finalize;
   e->hint = hint;
   e->alloc_bytes = sizeof(TsExternal);
-  return (tsllvm_ext)(void *)e;
+  return (ferrits_ext)(void *)e;
 }
 
-tsllvm_ext tsllvm_ext_alloc(size_t bytes, const tsllvm_type_tag *tag,
-                            tsllvm_finalizer finalize, void *hint, void **out_ptr) {
+ferrits_ext ferrits_ext_alloc(size_t bytes, const ferrits_type_tag *tag,
+                            ferrits_finalizer finalize, void *hint, void **out_ptr) {
   size_t total = sizeof(TsExternal) + bytes;
   TsExternal *e = tsi_bump_k(total, TS_K_MISC);
   e->rc = 1;
@@ -485,31 +485,31 @@ tsllvm_ext tsllvm_ext_alloc(size_t bytes, const tsllvm_type_tag *tag,
   e->hint = hint;
   e->alloc_bytes = total;
   if (out_ptr) *out_ptr = e->ptr;
-  return (tsllvm_ext)(void *)e;
+  return (ferrits_ext)(void *)e;
 }
 
-void *tsllvm_ext_get(tsllvm_ext h, const tsllvm_type_tag *expected_tag) {
+void *ferrits_ext_get(ferrits_ext h, const ferrits_type_tag *expected_tag) {
   TsExternal *e = as_ext(h);
   if (!e) return NULL;
 #ifdef TS_RC_CHECK
   if ((e->kind & TS_KIND_MASK) != TS_OBJ_EXTERNAL) rc_fail("use of invalid external handle", e);
 #endif
   if (expected_tag && e->tag != expected_tag) {
-    tsllvm_throw_errorf("TypeError: expected native handle '%s', got '%s'",
+    ferrits_throw_errorf("TypeError: expected native handle '%s', got '%s'",
                         expected_tag->name ? expected_tag->name : "unknown",
                         (e->tag && e->tag->name) ? e->tag->name : "unknown");
   }
   return e->ptr;
 }
 
-void *tsllvm_ext_detach(tsllvm_ext h, const tsllvm_type_tag *expected_tag) {
+void *ferrits_ext_detach(ferrits_ext h, const ferrits_type_tag *expected_tag) {
   TsExternal *e = as_ext(h);
   if (!e) return NULL;
 #ifdef TS_RC_CHECK
   if ((e->kind & TS_KIND_MASK) != TS_OBJ_EXTERNAL) rc_fail("detach of invalid external handle", e);
 #endif
   if (expected_tag && e->tag != expected_tag) {
-    tsllvm_throw_errorf("TypeError: expected native handle '%s', got '%s'",
+    ferrits_throw_errorf("TypeError: expected native handle '%s', got '%s'",
                         expected_tag->name ? expected_tag->name : "unknown",
                         (e->tag && e->tag->name) ? e->tag->name : "unknown");
   }
@@ -519,8 +519,8 @@ void *tsllvm_ext_detach(tsllvm_ext h, const tsllvm_type_tag *expected_tag) {
   return ptr;
 }
 
-void tsllvm_ext_retain(tsllvm_ext h) { sdk_ext_dup(as_ext(h)); }
-void tsllvm_ext_release(tsllvm_ext h) { sdk_ext_drop(as_ext(h)); }
+void ferrits_ext_retain(ferrits_ext h) { sdk_ext_dup(as_ext(h)); }
+void ferrits_ext_release(ferrits_ext h) { sdk_ext_drop(as_ext(h)); }
 
 // Compiler-emitted bridges for `raw_ptr` (`bigint | null` <-> `void *`) so
 // both 32-bit (`wasm32`) and 64-bit targets handle `tsi_null` without branching

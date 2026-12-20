@@ -1,8 +1,8 @@
 {
-  "name": "@tsllvm/lz4",
+  "name": "@ferrits/lz4",
   "version": "1.10.0",
   "private": true,
-  "description": "LZ4 v1.10.0 ultra-fast lossless compression packaged as a native tsllvm package.",
+  "description": "LZ4 v1.10.0 ultra-fast lossless compression packaged as a native ferrits package.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

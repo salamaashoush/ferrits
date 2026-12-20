@@ -1,6 +1,6 @@
-import { Matrix, Vector2, Vector3 } from "../../lib/@tsllvm/math/linear.ts";
+import { Matrix, Vector2, Vector3 } from "../../lib/@ferrits/math/linear.ts";
 import { Bounds3, Ray3, RayInterval, closestPointOnSegment2, closestPointOnSegment3,
-  squaredDistanceToSegment2, squaredDistanceToSegment3, orient2d } from "../../lib/@tsllvm/math/geometry.ts";
+  squaredDistanceToSegment2, squaredDistanceToSegment3, orient2d } from "../../lib/@ferrits/math/geometry.ts";
 
 let checks = 0;
 function check(value: boolean, label: string): void {

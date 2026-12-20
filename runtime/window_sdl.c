@@ -423,43 +423,43 @@ bool tsi_window_poll(TsiWindow *window, SDL_Event *event) {
   return true;
 }
 
-// Public host SDK surface (`<tsllvm/window.h>`).
-#include "include/tsllvm/window.h"
+// Public host SDK surface (`<ferrits/window.h>`).
+#include "include/ferrits/window.h"
 
-bool tsllvm_window_init(void) { return tsi_window_init(); }
-bool tsllvm_window_gamepads(void) { return tsi_window_gamepads(); }
-tsllvm_window *tsllvm_window_open(const char *title, int width, int height, SDL_WindowFlags flags) {
-  return (tsllvm_window *)(void *)tsi_window_open(title, width, height, flags);
+bool ferrits_window_init(void) { return tsi_window_init(); }
+bool ferrits_window_gamepads(void) { return tsi_window_gamepads(); }
+ferrits_window *ferrits_window_open(const char *title, int width, int height, SDL_WindowFlags flags) {
+  return (ferrits_window *)(void *)tsi_window_open(title, width, height, flags);
 }
-SDL_Window *tsllvm_window_sdl(tsllvm_window *window) {
+SDL_Window *ferrits_window_sdl(ferrits_window *window) {
   return tsi_window_sdl((TsiWindow *)(void *)window);
 }
-bool tsllvm_window_acquire(tsllvm_window *window) {
+bool ferrits_window_acquire(ferrits_window *window) {
   return tsi_window_acquire((TsiWindow *)(void *)window);
 }
-void tsllvm_window_release(tsllvm_window *window) {
+void ferrits_window_release(ferrits_window *window) {
   tsi_window_release((TsiWindow *)(void *)window);
 }
-bool tsllvm_window_claim_renderer(tsllvm_window *window, const void *owner) {
+bool ferrits_window_claim_renderer(ferrits_window *window, const void *owner) {
   return tsi_window_claim_renderer((TsiWindow *)(void *)window, owner);
 }
-void tsllvm_window_unclaim_renderer(tsllvm_window *window, const void *owner) {
+void ferrits_window_unclaim_renderer(ferrits_window *window, const void *owner) {
   tsi_window_unclaim_renderer((TsiWindow *)(void *)window, owner);
 }
-void tsllvm_window_close(tsllvm_window *window) {
+void ferrits_window_close(ferrits_window *window) {
   tsi_window_close((TsiWindow *)(void *)window);
 }
-bool tsllvm_window_is_open(const tsllvm_window *window) {
+bool ferrits_window_is_open(const ferrits_window *window) {
   return tsi_window_is_open((const TsiWindow *)(const void *)window);
 }
-uint64_t tsllvm_window_pixels(const tsllvm_window *window) {
+uint64_t ferrits_window_pixels(const ferrits_window *window) {
   return tsi_window_pixels((const TsiWindow *)(const void *)window);
 }
-bool tsllvm_window_set_cursor(tsllvm_window *window, SDL_SystemCursor kind, bool visible) {
+bool ferrits_window_set_cursor(ferrits_window *window, SDL_SystemCursor kind, bool visible) {
   return tsi_window_set_cursor((TsiWindow *)(void *)window, kind, visible);
 }
-bool tsllvm_window_pump(void) { return tsi_window_pump(); }
-bool tsllvm_window_wait(void) { return tsi_window_wait(); }
-bool tsllvm_window_poll(tsllvm_window *window, SDL_Event *event) {
+bool ferrits_window_pump(void) { return tsi_window_pump(); }
+bool ferrits_window_wait(void) { return tsi_window_wait(); }
+bool ferrits_window_poll(ferrits_window *window, SDL_Event *event) {
   return tsi_window_poll((TsiWindow *)(void *)window, event);
 }

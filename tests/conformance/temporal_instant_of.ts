@@ -5,7 +5,7 @@
 // The point of this file is what it does *not* write. `Temporal` never appears
 // in it, so the unresolved-reference scan that carries `lib/global/temporal/` finds no
 // reason to; what carries it is the member name, which is
-// `GLOBAL_LIBRARY_MEMBERS` in `crates/tsllvm/src/api/mod.rs`. A row in `crates/tsllvm/src/api/date.rs`
+// `GLOBAL_LIBRARY_MEMBERS` in `crates/ferrits/src/api/mod.rs`. A row in `crates/ferrits/src/api/date.rs`
 // could not have declared these: an `Instant` is an ordinary program class in
 // a `lib/` module, with no `ty::BUILTINS` row and no `t!` arm to spell its
 // type, so the declaration and the body are both in `lib/global/temporal/extend.ts`
@@ -31,7 +31,7 @@ try {
 // 1970. The times are set here rather than taken from the clock so the digits
 // below the millisecond are a fact about the file rather than about when the
 // program ran, which is what makes them comparable at all.
-const path = "/tmp/tsllvm-temporal-instant.txt";
+const path = "/tmp/ferrits-temporal-instant.txt";
 writeFileSync(path, "x");
 utimesSync(path, 1234567890.123456789, 1700000000.987654321);
 const s = statSync(path);

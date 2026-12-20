@@ -1,14 +1,16 @@
 //! Safe Rust API over the in-process LLVM codegen and LLD linking bridge.
 //!
 //! All `unsafe` FFI calls into `libLLVM` and `liblld` are encapsulated in this
-//! crate so `crates/tsllvm` keeps `unsafe_code = "forbid"`.
+//! crate so `crates/ferrits` keeps `unsafe_code = "forbid"`.
 
+#[cfg(ferrits_has_llvm)]
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 
 pub mod elf_link;
-#[cfg(tsllvm_has_llvm)]
+#[cfg(ferrits_has_llvm)]
 pub mod ir;
+pub mod macho_link;
 
 /// Per-stage timing breakdown returned by LLVM codegen calls (in microseconds).
 #[repr(C)]
@@ -43,6 +45,7 @@ impl OptLevel {
         }
     }
 
+    #[cfg(ferrits_has_llvm)]
     fn as_i32(self) -> i32 {
         match self {
             Self::O0 => 0,
@@ -66,6 +69,7 @@ pub enum LtoMode {
     Fat,
 }
 
+#[cfg(ferrits_has_llvm)]
 impl LtoMode {
     fn as_i32(self) -> i32 {
         match self {
@@ -96,36 +100,36 @@ pub struct CodegenOpts {
 
 /// Whether this compiler binary was built with the in-process LLVM backend.
 pub const fn available() -> bool {
-    cfg!(tsllvm_has_llvm)
+    cfg!(ferrits_has_llvm)
 }
 
 /// Whether this compiler binary was built with in-process LLD ELF linking.
 pub const fn has_lld() -> bool {
-    cfg!(tsllvm_has_lld)
+    cfg!(ferrits_has_lld)
 }
 
 /// Whether this compiler binary was built with in-process LLD Wasm linking.
 pub const fn has_lld_wasm() -> bool {
-    cfg!(tsllvm_has_lld_wasm)
+    cfg!(ferrits_has_lld_wasm)
 }
 
 /// Whether this compiler binary was built with in-process LLD Mach-O linking.
 pub const fn has_lld_macho() -> bool {
-    cfg!(tsllvm_has_lld_macho)
+    cfg!(ferrits_has_lld_macho)
 }
 
 /// The linked LLVM version string (e.g. `"23.1.5"`), or `"none"` if unavailable.
 pub const fn llvm_version() -> &'static str {
-    env!("TSLLVM_LLVM_VERSION")
+    env!("FERRITS_LLVM_VERSION")
 }
 
-#[cfg(tsllvm_has_llvm)]
+#[cfg(ferrits_has_llvm)]
 unsafe extern "C" {
-    fn tsllvm_free_cstr(p: *mut c_char);
-    fn tsllvm_backend_init();
-    fn tsllvm_default_triple() -> *mut c_char;
-    fn tsllvm_host_cpu_name() -> *mut c_char;
-    fn tsllvm_compile_ir(
+    fn ferrits_free_cstr(p: *mut c_char);
+    fn ferrits_backend_init();
+    fn ferrits_default_triple() -> *mut c_char;
+    fn ferrits_host_cpu_name() -> *mut c_char;
+    fn ferrits_compile_ir(
         ir_ptr: *const c_char,
         ir_len: usize,
         out_path: *const c_char,
@@ -141,7 +145,7 @@ unsafe extern "C" {
         stats_out: *mut CompileStats,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn tsllvm_emit_data_object(
+    fn ferrits_emit_data_object(
         symbol_cstr: *const c_char,
         data_ptr: *const u8,
         data_len: usize,
@@ -150,15 +154,15 @@ unsafe extern "C" {
         triple_cstr: *const c_char,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn tsllvm_link_elf(
+    fn ferrits_link_elf(
         argc: i32,
         argv: *const *const c_char,
         o3_extra_tuning: i32,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn tsllvm_link_wasm(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
-    fn tsllvm_link_macho(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
-    fn tsllvm_write_archive(
+    fn ferrits_link_wasm(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
+    fn ferrits_link_macho(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
+    fn ferrits_write_archive(
         out_path: *const c_char,
         members: *const *const c_char,
         count: usize,
@@ -167,7 +171,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[cfg(tsllvm_has_llvm)]
+#[cfg(ferrits_has_llvm)]
 fn take_owned_cstr(ptr: *mut c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -176,28 +180,28 @@ fn take_owned_cstr(ptr: *mut c_char) -> String {
     // C++ bridge; we copy its bytes to an owned `String` and free it once.
     let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
     // SAFETY: `ptr` came from `dup_cstr` in `cpp/backend.cpp` and has not been freed.
-    unsafe { tsllvm_free_cstr(ptr) };
+    unsafe { ferrits_free_cstr(ptr) };
     s
 }
 
 /// Initialises LLVM targets once (safe to call from any thread).
 pub fn init() {
-    #[cfg(tsllvm_has_llvm)]
-    // SAFETY: `tsllvm_backend_init` synchronises via `std::call_once`.
+    #[cfg(ferrits_has_llvm)]
+    // SAFETY: `ferrits_backend_init` synchronises via `std::call_once`.
     unsafe {
-        tsllvm_backend_init();
+        ferrits_backend_init();
     }
 }
 
 /// Returns the host default target triple reported by LLVM.
 pub fn default_triple() -> Option<String> {
-    #[cfg(tsllvm_has_llvm)]
+    #[cfg(ferrits_has_llvm)]
     {
-        // SAFETY: `tsllvm_default_triple` returns a freshly malloc'd NUL-terminated string.
-        let p = unsafe { tsllvm_default_triple() };
+        // SAFETY: `ferrits_default_triple` returns a freshly malloc'd NUL-terminated string.
+        let p = unsafe { ferrits_default_triple() };
         Some(take_owned_cstr(p))
     }
-    #[cfg(not(tsllvm_has_llvm))]
+    #[cfg(not(ferrits_has_llvm))]
     {
         None
     }
@@ -205,13 +209,13 @@ pub fn default_triple() -> Option<String> {
 
 /// Returns the host CPU name reported by LLVM.
 pub fn host_cpu_name() -> Option<String> {
-    #[cfg(tsllvm_has_llvm)]
+    #[cfg(ferrits_has_llvm)]
     {
-        // SAFETY: `tsllvm_host_cpu_name` returns a freshly malloc'd NUL-terminated string.
-        let p = unsafe { tsllvm_host_cpu_name() };
+        // SAFETY: `ferrits_host_cpu_name` returns a freshly malloc'd NUL-terminated string.
+        let p = unsafe { ferrits_host_cpu_name() };
         Some(take_owned_cstr(p))
     }
-    #[cfg(not(tsllvm_has_llvm))]
+    #[cfg(not(ferrits_has_llvm))]
     {
         None
     }
@@ -228,7 +232,7 @@ pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), S
 
 /// Like [`compile_ir`], returning per-stage `parse`/`opt`/`emit` microseconds.
 pub fn compile_ir_timed(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<CompileStats, String> {
-    #[cfg(tsllvm_has_llvm)]
+    #[cfg(ferrits_has_llvm)]
     {
         let out_c = CString::new(out_path.to_string_lossy().as_bytes())
             .map_err(|_| format!("output path contains NUL byte: {}", out_path.display()))?;
@@ -244,7 +248,7 @@ pub fn compile_ir_timed(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result
         // NUL-terminated pointers; `err_ptr` is initialized to null and freed
         // below if populated by the C++ bridge.
         let rc = unsafe {
-            tsllvm_compile_ir(
+            ferrits_compile_ir(
                 ir.as_ptr().cast::<c_char>(),
                 ir.len(),
                 out_c.as_ptr(),
@@ -271,10 +275,10 @@ pub fn compile_ir_timed(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result
             Err(if msg.is_empty() { format!("LLVM codegen failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(tsllvm_has_llvm))]
+    #[cfg(not(ferrits_has_llvm))]
     {
         let _ = (ir, out_path, opts);
-        Err("tsllvm was built without in-process LLVM backend support".to_string())
+        Err("ferrits was built without in-process LLVM backend support".to_string())
     }
 }
 
@@ -288,7 +292,7 @@ pub fn emit_data_object(
     out_path: &Path,
     triple: &str,
 ) -> Result<(), String> {
-    #[cfg(tsllvm_has_llvm)]
+    #[cfg(ferrits_has_llvm)]
     {
         let sym_c = CString::new(symbol.as_bytes())
             .map_err(|_| format!("symbol contains NUL byte: {symbol:?}"))?;
@@ -300,7 +304,7 @@ pub fn emit_data_object(
         // SAFETY: `data` bytes remain valid for the duration of the call; all
         // C strings are NUL-terminated; `err_ptr` is freed if non-null.
         let rc = unsafe {
-            tsllvm_emit_data_object(
+            ferrits_emit_data_object(
                 sym_c.as_ptr(),
                 data.as_ptr(),
                 data.len(),
@@ -320,10 +324,10 @@ pub fn emit_data_object(
             Err(if msg.is_empty() { format!("LLVM data object emit failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(tsllvm_has_llvm))]
+    #[cfg(not(ferrits_has_llvm))]
     {
         let _ = (symbol, data, align, out_path, triple);
-        Err("tsllvm was built without in-process LLVM backend support".to_string())
+        Err("ferrits was built without in-process LLVM backend support".to_string())
     }
 }
 
@@ -331,7 +335,7 @@ pub fn emit_data_object(
 ///
 /// `args` are the linker flags without `argv[0]` (this function prepends `"ld.lld"`).
 pub fn link_elf(args: &[String], o3_extra_tuning: bool) -> Result<(), String> {
-    #[cfg(all(tsllvm_has_llvm, tsllvm_has_lld))]
+    #[cfg(all(ferrits_has_llvm, ferrits_has_lld))]
     {
         let mut cstrings: Vec<CString> = Vec::with_capacity(args.len() + 1);
         cstrings.push(CString::new("ld.lld").expect("static string has no NUL"));
@@ -345,9 +349,9 @@ pub fn link_elf(args: &[String], o3_extra_tuning: bool) -> Result<(), String> {
         let argc = i32::try_from(ptrs.len()).map_err(|_| "too many linker arguments".to_string())?;
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `ptrs` references valid NUL-terminated strings kept alive in
-        // `cstrings` for the full call; `tsllvm_link_elf` serialises access via
+        // `cstrings` for the full call; `ferrits_link_elf` serialises access via
         // an internal mutex and allocates `err_ptr` on failure.
-        let rc = unsafe { tsllvm_link_elf(argc, ptrs.as_ptr(), i32::from(o3_extra_tuning), &mut err_ptr) };
+        let rc = unsafe { ferrits_link_elf(argc, ptrs.as_ptr(), i32::from(o3_extra_tuning), &mut err_ptr) };
         if rc == 0 {
             if !err_ptr.is_null() {
                 let _ = take_owned_cstr(err_ptr);
@@ -358,16 +362,16 @@ pub fn link_elf(args: &[String], o3_extra_tuning: bool) -> Result<(), String> {
             Err(if msg.is_empty() { format!("LLD ELF link failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(all(tsllvm_has_llvm, tsllvm_has_lld)))]
+    #[cfg(not(all(ferrits_has_llvm, ferrits_has_lld)))]
     {
         let _ = (args, o3_extra_tuning);
-        Err("tsllvm was built without in-process LLD support".to_string())
+        Err("ferrits was built without in-process LLD support".to_string())
     }
 }
 
 /// Links a WebAssembly module in-process using LLD (`wasm-ld`).
 pub fn link_wasm(args: &[String]) -> Result<(), String> {
-    #[cfg(all(tsllvm_has_llvm, tsllvm_has_lld_wasm))]
+    #[cfg(all(ferrits_has_llvm, ferrits_has_lld_wasm))]
     {
         let mut cstrings: Vec<CString> = Vec::with_capacity(args.len() + 1);
         cstrings.push(CString::new("wasm-ld").expect("static string has no NUL"));
@@ -381,8 +385,8 @@ pub fn link_wasm(args: &[String]) -> Result<(), String> {
         let argc = i32::try_from(ptrs.len()).map_err(|_| "too many linker arguments".to_string())?;
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `ptrs` references valid NUL-terminated strings kept alive in
-        // `cstrings`; `tsllvm_link_wasm` serialises via an internal mutex.
-        let rc = unsafe { tsllvm_link_wasm(argc, ptrs.as_ptr(), &mut err_ptr) };
+        // `cstrings`; `ferrits_link_wasm` serialises via an internal mutex.
+        let rc = unsafe { ferrits_link_wasm(argc, ptrs.as_ptr(), &mut err_ptr) };
         if rc == 0 {
             if !err_ptr.is_null() {
                 let _ = take_owned_cstr(err_ptr);
@@ -393,16 +397,16 @@ pub fn link_wasm(args: &[String]) -> Result<(), String> {
             Err(if msg.is_empty() { format!("LLD Wasm link failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(all(tsllvm_has_llvm, tsllvm_has_lld_wasm)))]
+    #[cfg(not(all(ferrits_has_llvm, ferrits_has_lld_wasm)))]
     {
         let _ = args;
-        Err("tsllvm was built without in-process LLD Wasm support".to_string())
+        Err("ferrits was built without in-process LLD Wasm support".to_string())
     }
 }
 
 /// Links a Mach-O executable in-process using LLD (`ld64.lld`).
 pub fn link_macho(args: &[String]) -> Result<(), String> {
-    #[cfg(all(tsllvm_has_llvm, tsllvm_has_lld_macho))]
+    #[cfg(all(ferrits_has_llvm, ferrits_has_lld_macho))]
     {
         let mut cstrings: Vec<CString> = Vec::with_capacity(args.len() + 1);
         cstrings.push(CString::new("ld64.lld").expect("static string has no NUL"));
@@ -416,8 +420,8 @@ pub fn link_macho(args: &[String]) -> Result<(), String> {
         let argc = i32::try_from(ptrs.len()).map_err(|_| "too many linker arguments".to_string())?;
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `ptrs` references valid NUL-terminated strings kept alive in
-        // `cstrings`; `tsllvm_link_macho` serialises via an internal mutex.
-        let rc = unsafe { tsllvm_link_macho(argc, ptrs.as_ptr(), &mut err_ptr) };
+        // `cstrings`; `ferrits_link_macho` serialises via an internal mutex.
+        let rc = unsafe { ferrits_link_macho(argc, ptrs.as_ptr(), &mut err_ptr) };
         if rc == 0 {
             if !err_ptr.is_null() {
                 let _ = take_owned_cstr(err_ptr);
@@ -428,10 +432,10 @@ pub fn link_macho(args: &[String]) -> Result<(), String> {
             Err(if msg.is_empty() { format!("LLD Mach-O link failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(all(tsllvm_has_llvm, tsllvm_has_lld_macho)))]
+    #[cfg(not(all(ferrits_has_llvm, ferrits_has_lld_macho)))]
     {
         let _ = args;
-        Err("tsllvm was built without in-process LLD Mach-O support".to_string())
+        Err("ferrits was built without in-process LLD Mach-O support".to_string())
     }
 }
 
@@ -451,7 +455,7 @@ pub fn write_archive(
     members: &[std::path::PathBuf],
     kind: ArchiveKind,
 ) -> Result<(), String> {
-    #[cfg(tsllvm_has_llvm)]
+    #[cfg(ferrits_has_llvm)]
     {
         let out_c = CString::new(out_path.to_string_lossy().as_bytes())
             .map_err(|_| format!("archive path contains NUL byte: {}", out_path.display()))?;
@@ -467,7 +471,7 @@ pub fn write_archive(
         // SAFETY: `out_c` and `ptrs` remain valid NUL-terminated C strings for
         // the full call; `err_ptr` is initialized to null and freed if non-null.
         let rc = unsafe {
-            tsllvm_write_archive(
+            ferrits_write_archive(
                 out_c.as_ptr(),
                 ptrs.as_ptr(),
                 ptrs.len(),
@@ -485,10 +489,10 @@ pub fn write_archive(
             Err(if msg.is_empty() { format!("LLVM writeArchive failed with code {rc}") } else { msg })
         }
     }
-    #[cfg(not(tsllvm_has_llvm))]
+    #[cfg(not(ferrits_has_llvm))]
     {
         let _ = (out_path, members, kind);
-        Err("tsllvm was built without in-process LLVM backend support".to_string())
+        Err("ferrits was built without in-process LLVM backend support".to_string())
     }
 }
 
@@ -509,7 +513,7 @@ entry:
   ret i32 %r
 }
 "#;
-        let dir = std::env::temp_dir().join(format!("tsllvm_backend_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits_backend_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         for (name, opt, lto) in [
             ("o1.o", OptLevel::O1, LtoMode::Off),
@@ -552,7 +556,7 @@ entry:
   ret i32 42
 }
 "#;
-        let dir = std::env::temp_dir().join(format!("tsllvm_lld_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits_lld_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let obj = dir.join("main.o");
         let exe = dir.join("main_bin");
@@ -608,7 +612,7 @@ entry:
   ret i32 %r
 }
 "#;
-        let dir = std::env::temp_dir().join(format!("tsllvm_cross_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits_cross_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
 
         // Cross-compile to AArch64 ELF object (e_machine = EM_AARCH64 = 183 = 0xB7).

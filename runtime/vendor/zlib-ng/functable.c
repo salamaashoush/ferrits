@@ -271,7 +271,7 @@ static int init_functable(void) {
         ft.adler32 = &adler32_neon;
         ft.adler32_copy = &adler32_copy_neon;
         ft.chunkmemset_safe = &chunkmemset_safe_neon;
-        /* tsllvm: the match finder stays the portable one, whose 64-bit
+        /* ferrits: the match finder stays the portable one, whose 64-bit
          * compare and count of trailing zeros beat NEON's vector compare on
          * Apple's cores: 894 MB/s deflating at level 1 against 742, and the
          * same at 6 and 9. `runtime/vendor/NOTICE` has the table. */
@@ -466,7 +466,7 @@ static int init_functable(void) {
     return Z_OK;
 }
 
-/* tsllvm: upstream fills the table from a constructor as well. The stubs
+/* ferrits: upstream fills the table from a constructor as well. The stubs
  * below fill it on first use, so the constructor is only an earlier start, and
  * as a constructor it held every implementation in every program that links
  * the library, whether or not it compresses. */

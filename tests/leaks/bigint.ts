@@ -1,6 +1,6 @@
 // A `bigint` allocated and dropped every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/bigint.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/bigint.ts -o /tmp/t
 //   /tmp/t 20000 && /tmp/t 40000
 //
 // `live=` on the last line has to be the same at both sizes. Every operator

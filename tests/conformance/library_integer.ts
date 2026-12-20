@@ -1,7 +1,7 @@
 import {
   bitLength, ceilDivide, euclideanModulo, floorDivide, gcd, isPowerOfTwo,
   lcm, modPow, nextPowerOfTwo,
-} from "../../lib/@tsllvm/math/integer.ts";
+} from "../../lib/@ferrits/math/integer.ts";
 
 let checks = 0;
 function check(value: boolean, label: string): void {

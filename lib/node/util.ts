@@ -1,9 +1,9 @@
-// `node:util`: the table under `tsllvm:internal/util`, plus the utilities
+// `node:util`: the table under `ferrits:internal/util`, plus the utilities
 // written in TypeScript over it.
 
 import { NodeTypeError } from "./internal/errors.ts";
 
-export * from "tsllvm:internal/util";
+export * from "ferrits:internal/util";
 
 export function aborted(signal: AbortSignal, _resource?: unknown): Promise<void> {
   if (signal.aborted) return Promise.resolve();

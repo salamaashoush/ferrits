@@ -265,7 +265,7 @@ int32_t ts_coder_ignore_bom(TsCoder *c) { return c->ignore_bom; }
 
 // A string here is already UTF-8, so encoding it is the copy and nothing else.
 // What `TextEncoder.encodeInto` answers. Alphabetical, which is the layout
-// order; `crates/tsllvm/src/api/record.rs` carries the same two and `abi-check` compares
+// order; `crates/ferrits/src/api/record.rs` carries the same two and `abi-check` compares
 // them.
 typedef struct {
   double read;

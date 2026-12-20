@@ -1,11 +1,11 @@
 # The command line
 
-`tsllvm` has five commands over one pipeline. `crates/tsllvm/src/driver.rs` is
+`ferrits` has five commands over one pipeline. `crates/ferrits/src/driver.rs` is
 the pipeline, in the order a build goes through it: load, check, build the
 module, link it, run it. A command is a composition of those stages and nothing
 more: `check` stops after the module, `build` links it, `run` runs what was
 linked, and `test` is `build` pointed at a generated entry with the run at the
-end replaced. `crates/tsllvm/src/main.rs` is the thin binary that parses the
+end replaced. `crates/ferrits/src/main.rs` is the thin binary that parses the
 flags into one `Options` and hands them down, so nothing below it reads
 `--release` for itself. The central decision is that the default build is the
 development one, `-O1` with the runtime linked as objects, and `--release` is
@@ -14,20 +14,20 @@ link-time optimisation exists for. Everything a build makes lives in one cache
 the build owns, so there is no install step, nothing to warm and one command to
 empty it.
 
-`./target/release/tsllvm --help` and each command's `--help` are the authority
+`./target/release/ferrits --help` and each command's `--help` are the authority
 for what follows; nothing here names a flag they do not print.
 
 ## The five commands
 
 ```
-tsllvm build app.ts -o app        # compile to a native executable
-tsllvm run   app.ts a b c         # compile and run; everything after the file is the program's
-tsllvm check app.ts               # type check only
-tsllvm test                       # compile every test found and run it, in shards
-tsllvm clean                      # remove everything the cache holds
+ferrits build app.ts -o app        # compile to a native executable
+ferrits run   app.ts a b c         # compile and run; everything after the file is the program's
+ferrits check app.ts               # type check only
+ferrits test                       # compile every test found and run it, in shards
+ferrits clean                      # remove everything the cache holds
 
-tsllvm app.ts                     # same as `build`
-tsllvm --release app.ts -o app    # the build's flags go before the file
+ferrits app.ts                     # same as `build`
+ferrits --release app.ts -o app    # the build's flags go before the file
 ```
 
 **`build`** compiles a program to an executable. Without `-o` the binary goes
@@ -37,11 +37,11 @@ module as the backend sees it and `mir` the mid-level representation after
 every pass, to stdout or to `-o`.
 
 **`run`** compiles and runs. Everything after the file belongs to the program,
-flags included, the way it does under node, so `tsllvm run app.ts --port 80`
+flags included, the way it does under node, so `ferrits run app.ts --port 80`
 hands `--port 80` to `app.ts` and the build's own flags go before the file. The
 binary is kept in the cache rather than beside the source, under the cache
 root's `run/` directory, and that directory is swept on a day. A binary there
-is one `tsllvm run`, and the next run of the same file writes over it, so
+is one `ferrits run`, and the next run of the same file writes over it, so
 nothing answers from one; unswept they were 1,282 binaries and 549 MB.
 
 **`check`** type-checks and builds nothing. Every pass up to the backend runs,
@@ -67,7 +67,7 @@ directory, with entries and bytes; `--dry-run` says what would go and removes
 nothing. Every build after it starts cold, which is about fifteen seconds to
 compile the runtime once, and nothing else is lost.
 
-`tsllvm <file>` is `tsllvm build <file>`, and so is `tsllvm --release <file>`:
+`ferrits <file>` is `ferrits build <file>`, and so is `ferrits --release <file>`:
 a first word that is not a command is `build`'s, wherever the flags sit around
 it, and the rewritten line goes through the same parser. A bare word that
 names no file is refused as a command this compiler does not have rather than
@@ -152,7 +152,7 @@ debug number wearing a release label.
 `--lto thin` is for iterating on a `--release` build. Relinking
 `tests/conformance/url.ts` after an edit is 37 ms with `lld` and 91 with the
 default linker, against 1,670 for fat. What it costs was measured on this
-machine with `just bench --with <a second tsllvm>`, which answers the same
+machine with `just bench --with <a second ferrits>`, which answers the same
 question for any pair: 18 to 19% more instructions retired on the dispatch
 benchmarks, 3 to 4% on objects and loops, and 5% fewer on allocation, which is
 why fat is what `--release` ships. Thin LTO's cache is what makes it thin, a
@@ -161,10 +161,10 @@ it lives under the cache root's `thinlto/` directory with a 4 GB policy. The
 option is the linker's own and the linkers spell it two ways: `lld` and Apple's
 as their own flag, `bfd`, `gold` and `mold` through the plugin.
 
-## `tsllvm.toml`
+## `ferrits.toml`
 
-`tsllvm.toml` is what this compiler is told about a program that the program's
-own source cannot say. `crates/tsllvm/src/config.rs` reads the first one at or
+`ferrits.toml` is what this compiler is told about a program that the program's
+own source cannot say. `crates/ferrits/src/config.rs` reads the first one at or
 above the entry and stops there; paths in it are relative to the file that
 named them, which is the only reading that survives the file being moved.
 There is no `extends` chain: `tsconfig.json` has one because its ecosystem
@@ -175,9 +175,9 @@ A config that decides whether a program's SQL is checked at all is the last
 place to accept a key and ignore it.
 
 It is a file of this project's own and not a key in `tsconfig.json`, by the
-same rule that puts a surface this project invented under `tsllvm:`: a name
+same rule that puts a surface this project invented under `ferrits:`: a name
 this project owns rather than one in somebody else's namespace. `tsc` 7.0.2
-does take a `"tsllvm"` key beside `compilerOptions` and exits 0 with nothing to
+does take a `"ferrits"` key beside `compilerOptions` and exits 0 with nothing to
 say, so the key was possible; it was never ours. `tsconfig.json` stays
 TypeScript's and is still read for `types` and `typeRoots`, which are. Two
 more things the file buys: TOML has comments, and every key here is one whose
@@ -254,17 +254,17 @@ setup code and merging them declares every table twice.
 
 ## The cache
 
-Everything a build makes lives under one root. `TSLLVM_CACHE_DIR` names it
-outright; otherwise it is `$XDG_CACHE_HOME/tsllvm`, then `~/.cache/tsllvm`, and
+Everything a build makes lives under one root. `FERRITS_CACHE_DIR` names it
+outright; otherwise it is `$XDG_CACHE_HOME/ferrits`, then `~/.cache/ferrits`, and
 the temporary directory only when there is no home to put it in. It used to be
 the temporary directory, and on a machine where `/tmp` is a tmpfs that held the
 object cache in RAM, 12 GB across 5,592 entries in a day, and wiped it on every
 reboot so every session paid the cold build again. A cache that cannot survive
 a reboot is not a cache, so it goes where cargo and ccache put theirs.
-`crates/tsllvm/src/cache.rs` is the root, the bounds and the locks;
-`crates/tsllvm/src/runtime/objects.rs` and `pack.rs` are what fills it.
+`crates/ferrits/src/cache.rs` is the root, the bounds and the locks;
+`crates/ferrits/src/runtime/objects.rs` and `pack.rs` are what fills it.
 
-The root holds eight directories, and `tsllvm clean` names each with its
+The root holds eight directories, and `ferrits clean` names each with its
 count and size before removing them. `runtime/` is `runtime/` and `lib/`
 unpacked from the compiler binary, one tree per pack key, where the pack key
 is a hash of the packed bytes, so the directory's name stands for every file
@@ -345,7 +345,7 @@ every loaded file wrote, so a program importing one member of `node:test` was
 handed the runner, the four reporters and the snapshot store as well. They are
 external symbols, so nothing downstream took them out and the backend had to
 generate code for each one first. `mir::reachable_bodies` in
-`crates/tsllvm/src/mir.rs` is a fixpoint over `Body` operands, over operands
+`crates/ferrits/src/mir.rs` is a fixpoint over `Body` operands, over operands
 rather than over syntax because a reference is as often an argument as a
 callee: a lifted lambda is a `Const::FnRef` inside a `Closure`, a coroutine
 body is one inside the call its spawner makes to `ts_spawn`, and a matcher is
@@ -383,9 +383,9 @@ measuring the same as the one they replaced.
 
 ```
                                           before    after
-tsllvm test, warm                           3 ms     3 ms
-tsllvm test, after an edit                452 ms   302 ms
-tsllvm test, edit that emits the same          -    71 ms
+ferrits test, warm                           3 ms     3 ms
+ferrits test, after an edit                452 ms   302 ms
+ferrits test, edit that emits the same          -    71 ms
 examples/raylib/tetris.ts                   1118 ms   311 ms
 benchmarks/tui/scenes/vt.ts              1535 ms   344 ms
 benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
@@ -395,7 +395,7 @@ benchmarks/tui/scenes/one_frame.ts        927 ms   239 ms
 the test module puts machine code generation at 61.4% of its time and
 instruction selection alone at 19.8%, and that work is per function, so it is
 the one part of a build with nothing in the way of doing it in parallel.
-`crates/tsllvm/src/shard.rs` splits the emitted module into pieces that are
+`crates/ferrits/src/shard.rs` splits the emitted module into pieces that are
 assembled independently and linked together: 236 ms whole against 41 ms in
 eight pieces, measured on the twenty-file suite's module. Every pass has run by
 the time the split happens, so it is over text rather than over the program;
@@ -482,7 +482,7 @@ the compiler, and BoringSSL's 123 assembly files cross-compile too, guarding
 themselves and producing empty objects where they do not apply. What clang
 cannot do is link, carrying one platform's headers and libc. `zig cc` carries
 every platform it knows in one download, so `--target` selects it and no
-target keeps clang; `crates/tsllvm/src/toolchain.rs` is the selection. It is
+target keeps clang; `crates/ferrits/src/toolchain.rs` is the selection. It is
 not the default and is not faster: measured on the same module at `-O1`,
 clang 22 assembles it in 249 ms and zig's clang 21 in 330, so without
 `--target` nothing changes and the gates measure the faster of the two.
@@ -513,8 +513,8 @@ wasmtime, node's `node:wasi`, a browser shim, or this compiler's own
 reader; the next two write a component with the network in it, which
 wasmtime runs. The fourth writes a module with a shared memory and threads,
 which wasmtime 37 to 46 run. The last writes the module a page hosts, with
-`tsllvm.js` and a page beside it, and is the one that carries `tsllvm:raylib`.
-`tsllvm run` under the first four runs it with wasmtime, and under the
+`ferrits.js` and a page beside it, and is the one that carries `ferrits:raylib`.
+`ferrits run` under the first four runs it with wasmtime, and under the
 last serves it to Chrome. Everything below this paragraph is about the
 Linux triples.
 
@@ -545,7 +545,7 @@ triple is refused because the raylib units need the macOS SDK's frameworks,
 which no compiler bundles. A Windows triple is refused because `statx`,
 `arc4random_buf` and the poller are POSIX and there is no win32 arm behind
 them. Any other triple is refused as one this compiler has not built for. And
-`tsllvm:raylib` is refused for every target, its raylib units reaching the window
+`ferrits:raylib` is refused for every target, its raylib units reaching the window
 system's own headers, which belong to a machine rather than to a compiler: they
 leave a cross build's archive entirely, and `driver::link` stops a program that
 reaches one while it is still the subject, before 449 translation units are
@@ -555,7 +555,7 @@ and says so.
 ## There is no install step
 
 A build that cannot resolve a bare specifier runs the project's own package
-manager, once, and asks again. `install_once` in `crates/tsllvm/src/loader.rs`
+manager, once, and asks again. `install_once` in `crates/ferrits/src/loader.rs`
 is reached only where a resolution has already failed, so a build with
 everything installed pays nothing, which is every build but the first. Which
 manager is the project's own comes from its lockfile, `bun.lock` and the four
@@ -585,7 +585,7 @@ The checks are one group each in `crates/gate/`, the Rust runner behind
 `cargo gate`, and `crates/gate/README.md` is its design. `abi` holds the
 runtime's C surface against the table the emitter declares from.
 `conformance` is every program's output and exit status against node's and
-every example clean under `tsc`. `gfx` is the pixel gate for `tsllvm:raylib` and
+every example clean under `tsc`. `gfx` is the pixel gate for `ferrits:raylib` and
 skips with no display. `ir` runs the IR through the LLVM verifier at `-O0`,
 `-O2` and `-O3`. `leaks` checks live bytes at exit are flat in the turn count.
 `linux` compiles and runs the same runtime in a container. `napi` links an
@@ -595,7 +595,7 @@ program twice, once with `--rc-check`. `reproducible` compiles the same source
 twice and expects the same module and the same binary. `runtime` is the C
 tests for the runtime's memory operations. `sanitize` is every example under
 the address and undefined behaviour sanitisers, `tsan` every threaded example
-under the thread sanitiser. `testrunner` is `node:test` and `tsllvm test`
+under the thread sanitiser. `testrunner` is `node:test` and `ferrits test`
 against node running the same files. `tui` is the terminal's golden escape
 streams, and `tui-update` rewrites them. `types` is each type-system construct
 against `tsc`. `unit` is every `#[test]` in the workspace. `values` checks that
@@ -605,7 +605,7 @@ built for `wasm32-wasip1`, run under wasmtime and again hosted by the
 compiler's own WebAssembly reader, then built for `wasm32-wasip2` and
 `wasm32-wasip3` and run under wasmtime with the network, held to node each
 time. Every threaded program is also built for `wasm32-wasip1-threads` and
-held to node under the wasmtime `TSLLVM_WASMTIME_THREADS` names. The group
+held to node under the wasmtime `FERRITS_WASMTIME_THREADS` names. The group
 skips with a sentence where wasmtime or wasi-sdk is missing.
 
 `check` is the inner loop, every check with programs built `-O1`, and `ready`
@@ -624,7 +624,7 @@ exit against bun and node; `soak`, the API under sustained load; and
 `--target` builds Linux and WebAssembly and nothing else. A macOS target waits on the raylib
 units, which want that SDK's frameworks, and a Windows target on a win32 arm
 behind the poller and behind `statx` and `arc4random_buf`; neither is planned
-against this area alone. `tsllvm:raylib` under any target is refused for the same
+against this area alone. `ferrits:raylib` under any target is refused for the same
 reason macOS is and stays refused until a cross build can carry the window
 system's headers. Compiling `lib/` once, separately from the program that
 imports it, was measured and declined for the three reasons above and is a

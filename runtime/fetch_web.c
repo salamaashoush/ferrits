@@ -9,7 +9,7 @@
 //
 // So the request crosses in pieces, one import per part, and the response
 // comes back through exports: a head, then chunks, then an end or a failure.
-// The bytes travel through a buffer this file hands out, `tsllvm_fetch_room`,
+// The bytes travel through a buffer this file hands out, `ferrits_fetch_room`,
 // because a page may not allocate in the module's memory. The `Response` is
 // `message.c`'s, the same object a server hands a handler and the same
 // `text()`, `json()` and `body` over it, so nothing here is a second one.
@@ -219,7 +219,7 @@ static void web_aborted(void *ctx) {
 // of body or the text of a failure. One buffer per request, grown to the
 // largest part and freed with it, and what is in it is read before anything
 // else runs.
-TS_WEB_EXPORT("tsllvm_fetch_room") char *tsi_web_fetch_room(int32_t id, int32_t len) {
+TS_WEB_EXPORT("ferrits_fetch_room") char *tsi_web_fetch_room(int32_t id, int32_t len) {
   WebFetch *r = web_of(id);
   if (!r || len < 0) return NULL;
   if ((int64_t)len > r->room_cap || !r->room) {
@@ -263,7 +263,7 @@ static void web_head_line(TsMessage *res, const char *line, size_t n, int32_t wh
 // The response's head, which is where `fetch`'s promise settles. From here
 // the body is still arriving and the message says so, which is what lets
 // `text()` park and `body` stream.
-TS_WEB_EXPORT("tsllvm_fetch_head")
+TS_WEB_EXPORT("ferrits_fetch_head")
 void tsi_web_fetch_head(int32_t id, int32_t status, int32_t head_len, int32_t redirected) {
   WebFetch *r = web_of(id);
   if (!r || !r->out) return;
@@ -292,14 +292,14 @@ void tsi_web_fetch_head(int32_t id, int32_t status, int32_t head_len, int32_t re
   r->out = NULL;
 }
 
-TS_WEB_EXPORT("tsllvm_fetch_chunk") void tsi_web_fetch_chunk(int32_t id, int32_t len) {
+TS_WEB_EXPORT("ferrits_fetch_chunk") void tsi_web_fetch_chunk(int32_t id, int32_t len) {
   WebFetch *r = web_of(id);
   if (!r || !r->res || len <= 0) return;
   int want = tsi_msg_body_push(r->res, r->room, (int64_t)len);
   if (!want) tsi_web_fetch_pull(id, 0);
 }
 
-TS_WEB_EXPORT("tsllvm_fetch_end") void tsi_web_fetch_end(int32_t id) {
+TS_WEB_EXPORT("ferrits_fetch_end") void tsi_web_fetch_end(int32_t id) {
   WebFetch *r = web_of(id);
   if (!r || !r->res) return;
   TsMessage *res = r->res;
@@ -316,7 +316,7 @@ TS_WEB_EXPORT("tsllvm_fetch_end") void tsi_web_fetch_end(int32_t id) {
 // page will not fetch, or a policy that stopped it. The text is the browser's
 // because the reason is the browser's, and there is nothing here that could
 // say it better.
-TS_WEB_EXPORT("tsllvm_fetch_failed") void tsi_web_fetch_failed(int32_t id, int32_t len) {
+TS_WEB_EXPORT("ferrits_fetch_failed") void tsi_web_fetch_failed(int32_t id, int32_t len) {
   WebFetch *r = web_of(id);
   if (!r) return;
   char why[256];

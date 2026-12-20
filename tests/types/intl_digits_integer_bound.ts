@@ -1,4 +1,4 @@
-// tsllvm-refuses: `minimumIntegerDigits` is 0, and the standard takes 1 to 21
+// ferrits-refuses: `minimumIntegerDigits` is 0, and the standard takes 1 to 21
 //
 // The digit options are written at the call, so a range the standard refuses
 // is known before the program runs. Node answers a `RangeError` when the

@@ -28,7 +28,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-3}
 TOTAL=${TOTAL:-200000}
 PORT=${PORT:-8532}
@@ -36,7 +36,7 @@ work=$(mktemp -d); trap 'rm -rf "$work"; kill $(jobs -p) 2>/dev/null' EXIT
 
 $T benchmarks/http2/load.ts -o "$work/load" >"$work/err" 2>&1 \
   || { echo "could not build the load generator"; sed -n 1,3p "$work/err"; exit 1; }
-$T benchmarks/http2/hello.tsllvm.ts -o "$work/srv" >"$work/err" 2>&1 \
+$T benchmarks/http2/hello.ferrits.ts -o "$work/srv" >"$work/err" 2>&1 \
   || { echo "could not build the server"; sed -n 1,3p "$work/err"; exit 1; }
 
 med() { python3 -c "import sys;v=sorted(int(x) for x in sys.argv[1:] if x);print(v[len(v)//2] if v else '-')" "$@"; }
@@ -78,7 +78,7 @@ measure() { # <label> <start-cmd...>
 }
 
 printf "%-10s %10s %10s %10s   %s\n" engine "depth 1" "depth 8" "depth 64" checksum
-measure tsllvm "$work/srv"
+measure ferrits "$work/srv"
 command -v bun >/dev/null && measure bun bun benchmarks/http2/hello.node.ts
 command -v "$NODE" >/dev/null && measure node "$NODE" --no-warnings benchmarks/http2/hello.node.ts
 echo

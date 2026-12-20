@@ -1,12 +1,12 @@
 // The string hash, held against the copy the compiler keeps.
 //
-// `crates/tsllvm/src/emit.rs::str_hash` computes this for a literal at compile time and
+// `crates/ferrits/src/emit.rs::str_hash` computes this for a literal at compile time and
 // everything else computes `hash_bytes` at run time. A table cannot have two
 // opinions about where a key lives, so the two have to answer the same number
 // for the same bytes, and nothing else looks at both.
 //
 // The vectors below are the answers. `str_hash_agrees_with_the_runtime` in
-// `crates/tsllvm/src/emit.rs` asserts the same list, so a change to either implementation
+// `crates/ferrits/src/emit.rs` asserts the same list, so a change to either implementation
 // fails one of the two.
 
 #include <stdint.h>

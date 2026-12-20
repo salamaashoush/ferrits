@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use tsllvm::target::{Wasi, Wasm};
+use ferrits::target::{Wasi, Wasm};
 
 use crate::build::{self, RunSpec};
 use crate::ctx::Ctx;
@@ -90,19 +90,19 @@ fn tools(ctx: &Ctx, w: &Wasm) -> Result<PathBuf, Outcome> {
     if w.threads {
         let Some(engine) = &ctx.wasmtime_threads else {
             return Err(Outcome::Skip(format!(
-                "no wasmtime that runs wasi-threads and compiles the exceptions proposal, which is {} to {}: on the path as `wasmtime44` or named by TSLLVM_WASMTIME_THREADS",
-                tsllvm::toolchain::WASMTIME_EXCEPTIONS,
-                tsllvm::toolchain::WASMTIME_THREADS_WARNS - 1
+                "no wasmtime that runs wasi-threads and compiles the exceptions proposal, which is {} to {}: on the path as `wasmtime44` or named by FERRITS_WASMTIME_THREADS",
+                ferrits::toolchain::WASMTIME_EXCEPTIONS,
+                ferrits::toolchain::WASMTIME_THREADS_WARNS - 1
             )));
         };
         // 45 and 46 run a threaded module and say so on stderr on every run,
         // which a comparison of merged output would read as the program's.
-        if major_of(engine) >= tsllvm::toolchain::WASMTIME_THREADS_WARNS {
+        if major_of(engine) >= ferrits::toolchain::WASMTIME_THREADS_WARNS {
             return Err(Outcome::Skip(format!(
                 "{} warns on stderr on every threaded run; the threaded checks want {} to {}",
                 engine.version,
-                tsllvm::toolchain::WASMTIME_EXCEPTIONS,
-                tsllvm::toolchain::WASMTIME_THREADS_WARNS - 1
+                ferrits::toolchain::WASMTIME_EXCEPTIONS,
+                ferrits::toolchain::WASMTIME_THREADS_WARNS - 1
             )));
         }
         return Ok(engine.path.clone());
@@ -165,7 +165,7 @@ fn build_wasm(ctx: &Ctx, p: &Program, w: &Wasm) -> Result<build::Artifact, Outco
     }
 }
 
-/// What the module can see of the machine, which is what `tsllvm run`
+/// What the module can see of the machine, which is what `ferrits run`
 /// hands it.
 ///
 /// The working directory, `/tmp`, the zone database with the host's own
@@ -173,13 +173,13 @@ fn build_wasm(ctx: &Ctx, p: &Program, w: &Wasm) -> Result<build::Artifact, Outco
 /// network.
 fn launcher(wasmtime: &Path, w: &Wasm) -> Vec<String> {
     let mut v = vec![wasmtime.display().to_string()];
-    v.extend(tsllvm::driver::wasmtime_args(w));
+    v.extend(ferrits::driver::wasmtime_args(w));
     // WASI has no way to ask how many processors there are and wasi-libc
-    // answers one, which would run every `tsllvm:parallel` program on the
+    // answers one, which would run every `ferrits:parallel` program on the
     // calling thread; eight is what `benchmarks/threads/run.sh` pins the
     // native pool to, and what makes these checks the threaded ones.
     if w.threads {
-        v.push("--env=TSLLVM_PAR_THREADS=8".into());
+        v.push("--env=FERRITS_PAR_THREADS=8".into());
     }
     v
 }
@@ -210,7 +210,7 @@ fn under_wasmtime(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
     let ef = p.engine_file().to_path_buf();
     if w.threads && !node_answers(ctx, p) {
         // The threaded corpus is the `tsan` group's, and two of its programs
-        // have no answer from node: a leak fixture over `tsllvm:parallel`,
+        // have no answer from node: a leak fixture over `ferrits:parallel`,
         // which node cannot run, and a divergence the conformance group
         // names, which node answers differently by design. Both are held
         // natively by their own groups, so the native build is what the
@@ -238,7 +238,7 @@ fn node_answers(ctx: &Ctx, p: &Program) -> bool {
     if p.path.starts_with(ctx.root.join("tests/divergent")) {
         return false;
     }
-    p.reference.is_some() || !std::fs::read_to_string(&p.path).is_ok_and(|s| s.contains("\"tsllvm:"))
+    p.reference.is_some() || !std::fs::read_to_string(&p.path).is_ok_and(|s| s.contains("\"ferrits:"))
 }
 
 fn compare(ctx: &Ctx, p: &Program, mine: &crate::proc::Output, theirs: &crate::proc::Output, ef: &Path, who: &str) -> Outcome {
@@ -292,9 +292,9 @@ fn hosted(ctx: &Ctx, p: &Program, w: Wasm) -> Outcome {
     if let Err(e) = std::fs::copy(&art.exe, &module) {
         return Outcome::Fail(format!("copying the module: {e}"));
     }
-    let zone = tsllvm::toolchain::host_zone().unwrap_or_default();
+    let zone = ferrits::toolchain::host_zone().unwrap_or_default();
     // The pool eight wide for a threaded module, as the wasmtime run has it.
-    let threads = if w.threads { ", TSLLVM_PAR_THREADS: \"8\"" } else { "" };
+    let threads = if w.threads { ", FERRITS_PAR_THREADS: \"8\"" } else { "" };
     let host = format!(
         "import {{ WASI }} from \"node:wasi\";\nimport * as prog from \"./guest.wasm\";\n\
          const wasi = new WASI({{ version: \"preview1\", args: [\"{}\"], env: {{ TZ: \"{zone}\"{threads} }}, \

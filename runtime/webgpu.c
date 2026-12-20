@@ -21,10 +21,10 @@ static pthread_once_t gpu_once = PTHREAD_ONCE_INIT;
 static const char *gpu_load_error;
 
 static void load_gpu(void) {
-  const char *path = getenv("TSLLVM_DAWN_LIBRARY");
+  const char *path = getenv("FERRITS_DAWN_LIBRARY");
   void *library = dlopen(path && *path ? path : "libwebgpu_dawn.so", RTLD_NOW | RTLD_LOCAL);
   if (!library) {
-    gpu_load_error = "Cannot load Dawn; set TSLLVM_DAWN_LIBRARY to the pinned libwebgpu_dawn.so";
+    gpu_load_error = "Cannot load Dawn; set FERRITS_DAWN_LIBRARY to the pinned libwebgpu_dawn.so";
     return;
   }
   void *address = dlsym(library, "wgpuGetProcAddress");
@@ -246,7 +246,7 @@ static double poll_gpu(void *context) {
 
 /// Dawn loaded, or why it could not be. The Skia shim names Dawn's library
 /// as a dependency without a path to it, so loading Dawn first, from where
-/// `TSLLVM_DAWN_LIBRARY` says it is, is what lets the shim's load find it.
+/// `FERRITS_DAWN_LIBRARY` says it is, is what lets the shim's load find it.
 const char *tsi_gpu_load(void) {
   pthread_once(&gpu_once, load_gpu);
   return gpu_load_error;

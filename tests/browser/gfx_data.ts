@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { computeSHA256 } from "@tsllvm/raylib/raylib";
+import { computeSHA256 } from "@ferrits/raylib/raylib";
 
 let failures = 0;
 for (const size of [0, 1, 55, 56, 57, 58, 59, 60, 63, 64, 119, 120, 121, 122, 123, 124]) {

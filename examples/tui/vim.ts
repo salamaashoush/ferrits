@@ -1,9 +1,9 @@
 // An editor: splits, a file tree, syntax highlighting, modal editing, a menu
 // bar, a command line, and a shell in a pane.
 //
-//   tsllvm run examples/tui/vim.ts [file...]
+//   ferrits run examples/tui/vim.ts [file...]
 //
-// Everything below the file handling is `tsllvm:tui/editor`, which is where the
+// Everything below the file handling is `ferrits:tui/editor`, which is where the
 // modes, the panes, the tree and the terminal live. What is here is the part a
 // library has no business doing: reading and writing files, listing a
 // directory, and knowing what `$SHELL` is.
@@ -12,8 +12,8 @@
 // `:set nu`, `:%s/a/b/g`, `/pattern`. `ctrl-w` then `hjkl s v c o = e t`.
 // `alt-m` opens the menu bar.
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { Surface, Terminal } from "tsllvm:tui/widgets";
-import { Doc, Editor } from "tsllvm:tui/editor";
+import { Surface, Terminal } from "ferrits:tui/widgets";
+import { Doc, Editor } from "ferrits:tui/editor";
 
 const files = process.argv.slice(2);
 const docs: Doc[] = [];
@@ -48,7 +48,7 @@ editor.explorer.isDir = (path: string): boolean => {
 // A Nerd Font where the terminal says it has one. There is no way to ask, so
 // this is what the environment says and nothing more.
 const term = process.env.TERM_PROGRAM ?? "";
-if (process.env.TSLLVM_NERD_FONT === "1" || term === "WezTerm" || term === "ghostty") {
+if (process.env.FERRITS_NERD_FONT === "1" || term === "WezTerm" || term === "ghostty") {
   editor.explorer.useNerdFont(true);
 }
 

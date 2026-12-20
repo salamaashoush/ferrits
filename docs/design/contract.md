@@ -27,7 +27,7 @@ shorter route, the shorter route is taken; that is the project.
 **The surface may exceed node's.** An API node does not have is allowed, and so
 is a faster implementation of one it does have. A name node also has behaves
 the way node's does, and a surface of this project's own goes under the
-`tsllvm:` prefix, whose bare spelling nothing resolves.
+`ferrits:` prefix, whose bare spelling nothing resolves.
 
 **An unsupported construct is a compile error naming it.** The refusal is what
 makes the freedom above safe. The alternative to a divergence is stopping,
@@ -62,7 +62,7 @@ holding it to nothing. They are `stdin`, `exits`, `engines-only` (this compiler
 declines it and node runs it), `not-in-conformance` (no engine can be compared
 against), and `engine-lacks: node X` (node has not shipped the member). Then
 `tsc-diverges: TS2345`, where tsc reports this and the code must still fire, so
-a declaration cannot rot into a suppression; `tsllvm-refuses: <message>`,
+a declaration cannot rot into a suppression; `ferrits-refuses: <message>`,
 declined with the message pinned; `tsc-rejects: TS2322`, which tsc refuses and
 this compiler must too; and `output-diverges` and `irreconcilable`. Where node cannot run a program, a
 `.reference.ts` beside it is the same program in plain TypeScript with the
@@ -84,11 +84,11 @@ the counts.
 ## The table is the one surface
 
 Every method, static, global and node module is one line in
-`crates/tsllvm/src/api/`, carrying its signature and how it lowers, and the
+`crates/ferrits/src/api/`, carrying its signature and how it lowers, and the
 checker and the builder both read it, so the two cannot disagree about arity.
 There are five lowerings. `Rt` calls a runtime helper, naming its arguments by
 position. `Intrinsic` is an LLVM intrinsic over doubles. `Custom` names the
-function under `crates/tsllvm/src/build/lower/` that lowers a member whose
+function under `crates/ferrits/src/build/lower/` that lowers a member whose
 lowering is control flow, and `Args` is the same written against the member's
 arguments rather than the call that wrote them, which is what lets one
 function lower the call, the member held as a value and a module behind an
@@ -97,7 +97,7 @@ interface ([io.md](io.md)). And `Todo` is declared and not built, with
 whose sentence is what a program is told. `just abi` holds the table against the runtime's C
 surface in-process: a helper a member names must exist and take the number of
 arguments the member passes it. `AGENTS.md` is the how-to for adding a member,
-a surface, a `tsllvm:` module or a library under `lib/`.
+a surface, a `ferrits:` module or a library under `lib/`.
 
 ## Divergences, named
 
@@ -110,10 +110,10 @@ the answer.
 **The language and its values.**
 
 - Target and feature guards select source before semantic checking through
-  `Tsllvm.build` or `tsllvm:build`. An inactive branch still has to parse, but
+  `Ferrits.build` or `ferrits:build`. An inactive branch still has to parse, but
   its dependencies are not loaded and its expressions are not type-checked.
   Ordinary `tsc` checks both branches. [conditional-compilation.md](conditional-compilation.md)
-  describes this extension; `crates/tsllvm/tests/configuration.rs` holds
+  describes this extension; `crates/ferrits/tests/configuration.rs` holds
   exclusion, shadowing and short-circuit effects.
 
 - Integers beyond 2^53 are exact rather than rounded, being held in `i64`.
@@ -478,7 +478,7 @@ the answer.
   the tree was being walked, where node's array holds `null` in its place. A
   pattern whose regular expression will not compile is a `SyntaxError` carrying
   this engine's reason rather than V8's.
-- `process.versions` carries `node` beside `tsllvm`, because bun and deno do
+- `process.versions` carries `node` beside `ferrits`, because bun and deno do
   the same and the field is asked whether the node API surface is present.
   `process.version` is that node version too, as theirs is: it is what a
   package's `engines` range is tested against.
@@ -508,7 +508,7 @@ the answer.
   A resampled `decodeAudioData` is Chrome 155's: 152 and 153 resample with
   Blink's own resampler and differ in the last few dozen outputs, and 154
   differs where the source index lands on an exact integer.
-- `navigator.userAgent` is `tsllvm/<version>` where node's is `Node.js/26`,
+- `navigator.userAgent` is `ferrits/<version>` where node's is `Node.js/26`,
   as bun and deno name themselves there. `language`, `languages`, `platform` and
   `hardwareConcurrency` are node's, derived the way node derives them.
 
@@ -545,8 +545,8 @@ the host's and a module has none of it ([wasm.md](wasm.md)):
 - `Atomics.wait` with a timeout sleeps it out and answers `timed-out`, there
   being no second thread to notify it; `wasm32-wasip1-threads` has one and
   answers what node answers.
-- `tsllvm:parallel`'s pool is one wide under `wasm32-wasip1-threads` unless
-  `TSLLVM_PAR_THREADS` says otherwise, WASI having no way to ask how many
+- `ferrits:parallel`'s pool is one wide under `wasm32-wasip1-threads` unless
+  `FERRITS_PAR_THREADS` says otherwise, WASI having no way to ask how many
   processors there are and wasi-libc answering one.
 
 **Under `--target wasm32-browser`**, where `fetch` is the page's own and the
@@ -561,7 +561,7 @@ browser's rules are the page's ([wasm.md](wasm.md)):
   with a body among them. A browser also keeps `set-cookie` out of a
   response's headers. A relative URL, which every other target refuses,
   resolves against the page.
-- `tsllvm:dom` hands the same node over as a new handle each time, so
+- `ferrits:dom` hands the same node over as a new handle each time, so
   `===` on two handles to one node is false; `isSameNode` is the answer.
   A program's exception thrown inside a listener the program itself
   dispatched synchronously is swallowed by the browser's `dispatchEvent`,
@@ -606,7 +606,7 @@ const b: B = { a: "AYE", z: "ZED" };
 const list: A[] = [b];
 ```
 
-`tsllvm run --rc-check` answered `block was allocated as 24 bytes (object) and
+`ferrits run --rc-check` answered `block was allocated as 24 bytes (object) and
 is being freed as 16`, and the fields past the prefix were never dropped. A
 class in the same position was always safe, because a polymorphic one carries
 a vtable whose slot zero is its exact release; a shape has no such word, and
@@ -687,9 +687,9 @@ is not approximated. `SSL_set1_host` on an address literal matches nothing;
 both sides.
 
 **The build.** The compiler carries its runtime and `lib/` inside it, packed by
-`crates/tsllvm/build.rs`, so a change to a `.c` or a `.ts` under either needs
+`crates/ferrits/build.rs`, so a change to a `.c` or a `.ts` under either needs
 `cargo build`, and a stale packed runtime is what a mysterious hang usually is.
-A new unit is a line in `RUNTIME_UNITS` in `crates/tsllvm/src/runtime/units.rs`.
+A new unit is a line in `RUNTIME_UNITS` in `crates/ferrits/src/runtime/units.rs`.
 A generated entry in a directory named for the process is a new path every
 run, so a build keyed on that graph never hits. Measure at `--release` on a
 quiet machine, with `perf stat -e cycles,instructions` rather than a stopwatch

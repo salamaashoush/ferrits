@@ -15,7 +15,7 @@
         0.396,
         0.392
       ],
-      "tsllvm": [
+      "ferrits": [
         0.392,
         0.396,
         0.393,
@@ -29,9 +29,9 @@
     },
     "median_ms": {
       "rust": 0.393,
-      "tsllvm": 0.393
+      "ferrits": 0.393
     },
-    "tsllvm_over_rust": 1.0,
+    "ferrits_over_rust": 1.0,
     "checksum": "4749055696392159232",
     "accepted": true
   },
@@ -51,7 +51,7 @@
         1.088,
         1.118
       ],
-      "tsllvm": [
+      "ferrits": [
         0.761,
         0.766,
         0.788,
@@ -65,9 +65,9 @@
     },
     "median_ms": {
       "rust": 1.094,
-      "tsllvm": 0.766
+      "ferrits": 0.766
     },
-    "tsllvm_over_rust": 0.7001828153564899,
+    "ferrits_over_rust": 0.7001828153564899,
     "checksum": "4685902744064622592",
     "accepted": true
   },
@@ -87,7 +87,7 @@
         1.093,
         1.089
       ],
-      "tsllvm": [
+      "ferrits": [
         0.762,
         0.767,
         0.786,
@@ -101,9 +101,9 @@
     },
     "median_ms": {
       "rust": 1.092,
-      "tsllvm": 0.766
+      "ferrits": 0.766
     },
-    "tsllvm_over_rust": 0.7014652014652014,
+    "ferrits_over_rust": 0.7014652014652014,
     "checksum": "4745845642973151232",
     "accepted": true
   },
@@ -123,7 +123,7 @@
         2.085,
         2.078
       ],
-      "tsllvm": [
+      "ferrits": [
         1.602,
         1.582,
         1.578,
@@ -137,9 +137,9 @@
     },
     "median_ms": {
       "rust": 2.085,
-      "tsllvm": 1.589
+      "ferrits": 1.589
     },
-    "tsllvm_over_rust": 0.7621103117505995,
+    "ferrits_over_rust": 0.7621103117505995,
     "checksum": "4784759691894250214",
     "accepted": true
   },
@@ -159,7 +159,7 @@
         2.105,
         2.103
       ],
-      "tsllvm": [
+      "ferrits": [
         1.596,
         1.572,
         1.579,
@@ -173,9 +173,9 @@
     },
     "median_ms": {
       "rust": 2.107,
-      "tsllvm": 1.575
+      "ferrits": 1.575
     },
-    "tsllvm_over_rust": 0.7475083056478404,
+    "ferrits_over_rust": 0.7475083056478404,
     "checksum": "4863462348271473558",
     "accepted": true
   },
@@ -195,7 +195,7 @@
         2.13,
         2.141
       ],
-      "tsllvm": [
+      "ferrits": [
         1.596,
         1.618,
         1.614,
@@ -209,9 +209,9 @@
     },
     "median_ms": {
       "rust": 2.132,
-      "tsllvm": 1.606
+      "ferrits": 1.606
     },
-    "tsllvm_over_rust": 0.7532833020637899,
+    "ferrits_over_rust": 0.7532833020637899,
     "checksum": "4714053590135347826",
     "accepted": true
   },
@@ -231,7 +231,7 @@
         13.517,
         13.501
       ],
-      "tsllvm": [
+      "ferrits": [
         7.872,
         7.882,
         7.883,
@@ -245,9 +245,9 @@
     },
     "median_ms": {
       "rust": 13.515,
-      "tsllvm": 7.87
+      "ferrits": 7.87
     },
-    "tsllvm_over_rust": 0.5823159452460229,
+    "ferrits_over_rust": 0.5823159452460229,
     "checksum": "4772925927521935232",
     "accepted": true
   },
@@ -267,7 +267,7 @@
         2.312,
         2.304
       ],
-      "tsllvm": [
+      "ferrits": [
         1.693,
         1.673,
         1.663,
@@ -281,9 +281,9 @@
     },
     "median_ms": {
       "rust": 2.289,
-      "tsllvm": 1.668
+      "ferrits": 1.668
     },
-    "tsllvm_over_rust": 0.72870249017038,
+    "ferrits_over_rust": 0.72870249017038,
     "checksum": "4740515215168775564",
     "accepted": true
   },
@@ -303,7 +303,7 @@
         2.297,
         2.331
       ],
-      "tsllvm": [
+      "ferrits": [
         1.678,
         1.674,
         1.675,
@@ -317,9 +317,9 @@
     },
     "median_ms": {
       "rust": 2.31,
-      "tsllvm": 1.678
+      "ferrits": 1.678
     },
-    "tsllvm_over_rust": 0.7264069264069264,
+    "ferrits_over_rust": 0.7264069264069264,
     "checksum": "4777910043578662912",
     "accepted": true
   },
@@ -339,7 +339,7 @@
         2.81,
         2.804
       ],
-      "tsllvm": [
+      "ferrits": [
         1.805,
         1.831,
         1.807,
@@ -353,9 +353,9 @@
     },
     "median_ms": {
       "rust": 2.81,
-      "tsllvm": 1.807
+      "ferrits": 1.807
     },
-    "tsllvm_over_rust": 0.6430604982206405,
+    "ferrits_over_rust": 0.6430604982206405,
     "checksum": "4780258640709417124",
     "accepted": true
   }

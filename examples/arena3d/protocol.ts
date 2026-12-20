@@ -1,5 +1,5 @@
 // Shared binary wire protocol + LZ4-framed snapshot codec for the
-// Multiplayer 3D Physics Arena (`@tsllvm/lz4`).
+// Multiplayer 3D Physics Arena (`@ferrits/lz4`).
 //
 // Wire framing (all little-endian):
 //   MSG_WELCOME (12 bytes):
@@ -181,7 +181,7 @@ export function decodeInputInto(packet: Uint8Array, out: InputState): boolean {
   return true;
 }
 
-/** Compress raw snapshot bytes into a framed `MSG_SNAPSHOT` wire packet using `@tsllvm/lz4`. */
+/** Compress raw snapshot bytes into a framed `MSG_SNAPSHOT` wire packet using `@ferrits/lz4`. */
 export function encodeSnapshot(rawSnapshot: Uint8Array): Uint8Array {
   const lz4Frame = compressFrame(rawSnapshot);
   const packet = new Uint8Array(WIRE_HEADER_BYTES + lz4Frame.length);

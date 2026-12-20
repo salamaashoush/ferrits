@@ -854,7 +854,7 @@ void *ts_clone_unknown(void *v, void *memo) {
 
 // ---------------------------------------------------------------- publish
 //
-// `tsllvm:threads`' `publish`: every object a value reaches becomes immortal
+// `ferrits:threads`' `publish`: every object a value reaches becomes immortal
 // and immutable, and from then on it crosses a port as the pointer it is.
 //
 // Immortal is the count encoding's zero, so a dup or a release of a published

@@ -7,27 +7,27 @@
 // which is the shape a two-dimensional renderer wants and is why there is no
 // texture and no depth buffer here.
 //
-//     tsllvm run --release examples/webgpu/tetris.ts
+//     ferrits run --release examples/webgpu/tetris.ts
 //
 // Arrow keys move and soft-drop, `Up` or `X` turns clockwise and `Z` widdershins,
 // `Space` is a hard drop, `C` holds, `P` pauses, `Escape` or `q` quits.
 //
-// `TSLLVM_FRAMES` is how many frames to run before it closes, `TSLLVM_SEED`
+// `FERRITS_FRAMES` is how many frames to run before it closes, `FERRITS_SEED`
 // fixes the bag order so the same seed plays the same game, and
-// `TSLLVM_LEVEL` starts it above the first, which is the speed rather than
-// the scoring: every version of this game offers it. `TSLLVM_TETRIS_DEMO=1`
+// `FERRITS_LEVEL` starts it above the first, which is the speed rather than
+// the scoring: every version of this game offers it. `FERRITS_TETRIS_DEMO=1`
 // plays it, which is the attract mode and what a run with nobody at the
 // keyboard needs to clear a line.
 
-import { Window } from "tsllvm:window";
-import { gpu, GPUBufferUsage, type GPUTextureFormat } from "tsllvm:webgpu";
+import { Window } from "ferrits:window";
+import { gpu, GPUBufferUsage, type GPUTextureFormat } from "ferrits:webgpu";
 
-const FRAMES = Number(process.env["TSLLVM_FRAMES"] ?? "100000");
-const SEED = Number(process.env["TSLLVM_SEED"] ?? "20260921");
-const START = Math.max(1, Number(process.env["TSLLVM_LEVEL"] ?? "1"));
+const FRAMES = Number(process.env["FERRITS_FRAMES"] ?? "100000");
+const SEED = Number(process.env["FERRITS_SEED"] ?? "20260921");
+const START = Math.max(1, Number(process.env["FERRITS_LEVEL"] ?? "1"));
 // An attract mode, which is also the only way a run with nobody at the
 // keyboard clears a line.
-const DEMO = process.env["TSLLVM_TETRIS_DEMO"] === "1";
+const DEMO = process.env["FERRITS_TETRIS_DEMO"] === "1";
 
 const COLUMNS = 10;
 const ROWS = 20;
@@ -431,7 +431,7 @@ function layout(): void {
 const adapter = await gpu.requestAdapter();
 if (adapter === null) throw new Error("WebGPU adapter required");
 const device = await adapter.requestDevice({ label: "tetris" });
-const window = new Window({ width: WIDTH, height: HEIGHT, title: "tsllvm tetris" });
+const window = new Window({ width: WIDTH, height: HEIGHT, title: "ferrits tetris" });
 const context = gpu.getContext(window);
 const format: GPUTextureFormat = gpu.getPreferredCanvasFormat();
 context.configure({ device, format, alphaMode: "opaque" });

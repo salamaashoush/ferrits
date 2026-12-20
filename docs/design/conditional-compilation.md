@@ -8,10 +8,10 @@ lowering read the graph's immutable context.
 ## Public surface
 
 Use ordinary TypeScript expressions over a compiler-owned module or its
-equivalent `Tsllvm.build` namespace:
+equivalent `Ferrits.build` namespace:
 
 ```ts
-import { target, feature } from "tsllvm:build";
+import { target, feature } from "ferrits:build";
 
 if (target.environment === "browser") {
   const { installInput } = await import("./platform/browser.ts");
@@ -30,25 +30,25 @@ if (feature("physics")) {
 The global spelling reads the same configuration:
 
 ```ts
-if (Tsllvm.build.target.environment === "browser") {
+if (Ferrits.build.target.environment === "browser") {
   const { installInput } = await import("./platform/browser.ts");
   installInput();
 }
 
-if (Tsllvm.build.feature("physics")) {
+if (Ferrits.build.feature("physics")) {
   const { startPhysics } = await import("./physics.ts");
   startPhysics();
 }
 ```
 
-`Tsllvm.build.target` aliases the module's `target` namespace, and
-`Tsllvm.build.feature` aliases its `feature` query. Neither spelling gets its
+`Ferrits.build.target` aliases the module's `target` namespace, and
+`Ferrits.build.feature` aliases its `feature` query. Neither spelling gets its
 own member declarations, target values, feature validation or lowering.
 The syntax resolver identifies the same API-table entry before evaluation.
 Type declarations for both spellings share the module types in
 `lib/types/build.d.ts`. TypeScript projects can include that declaration file
-for editor support. `Tsllvm` is a compiler-owned global namespace. A local binding named
-`Tsllvm` shadows it normally. Configuration lives under `build`, leaving the
+for editor support. `Ferrits` is a compiler-owned global namespace. A local binding named
+`Ferrits` shadows it normally. Configuration lives under `build`, leaving the
 root available for other services without mixing runtime APIs with build
 inputs. Existing `import.meta` properties are unrelated to configuration.
 
@@ -88,7 +88,7 @@ distinguishes a browser from a WASI host without changing that contract.
 `os.platform()` and `os.arch()` must agree with those properties.
 
 Build mode and application features are compile-time inputs too. Features
-are declared in `tsllvm.toml`, can enable other declared features, and have
+are declared in `ferrits.toml`, can enable other declared features, and have
 an explicit default set. Command-line selection can add features or disable
 the defaults. Duplicate selections are harmless, dependency cycles terminate,
 and unknown names are errors both in configuration and at a source query.
@@ -102,31 +102,31 @@ multiplayer = ["physics"]
 ```
 
 ```sh
-tsllvm run game.ts
-tsllvm build --target wasm32-browser --features multiplayer game.ts
-tsllvm build --no-default-features game.ts
+ferrits run game.ts
+ferrits build --target wasm32-browser --features multiplayer game.ts
+ferrits build --no-default-features game.ts
 ```
 
-`Tsllvm.build.debug` and the module's `debug` export are true without
+`Ferrits.build.debug` and the module's `debug` export are true without
 `--release`. `target.threads` describes the target's thread support: native
 builds and threaded WASI enable it, while the current browser target does not.
-`tsllvm test` resolves project settings from its first discovered test file,
+`ferrits test` resolves project settings from its first discovered test file,
 not its generated cache entry; a test invocation belongs to one project.
 The configuration file participates in dependency watching, and effective
 configuration and backend settings separate cached test executables.
 
 ## CPU instruction features
 
-`target.hasFeature("avx2")` and `Tsllvm.build.target.hasFeature("avx2")`
+`target.hasFeature("avx2")` and `Ferrits.build.target.hasFeature("avx2")`
 query the instruction features enabled for the output. The argument must be
 one string literal. Unknown backend feature names are errors. These queries
 select source at `-O0` and emit constants, with no runtime CPU detection.
 
 ```sh
-tsllvm build --target-cpu=x86-64-v3 game.ts
-tsllvm build --target-features=+avx2,-fma game.ts
-tsllvm build --target=wasm32-browser --target-features=-simd128 game.ts
-tsllvm config --target=wasm32-browser game.ts
+ferrits build --target-cpu=x86-64-v3 game.ts
+ferrits build --target-features=+avx2,-fma game.ts
+ferrits build --target=wasm32-browser --target-features=-simd128 game.ts
+ferrits config --target=wasm32-browser game.ts
 ```
 
 The corresponding project settings are:
@@ -194,7 +194,7 @@ acme-network = { features = ["test-support"] }
 ```
 
 Each package declares its own features and dependency annotations in its own
-`tsllvm.toml`. A query reads the source file's package, never the application's
+`ferrits.toml`. A query reads the source file's package, never the application's
 feature set. Packages using feature queries must be reachable through these
 annotations, including intervening feature-aware packages. A missing package
 configuration produces a diagnostic rather than inheriting application features.
@@ -215,7 +215,7 @@ Resolution follows Cargo's additive feature rules:
   `--no-default-features` controls only the root package's default request.
 - `environments` restricts an edge to `native`, `browser`, or `wasi`. Inactive
   edges neither resolve packages nor contribute features.
-- Root `dev-dependencies` contribute during `tsllvm test`. Dependencies' own
+- Root `dev-dependencies` contribute during `ferrits test`. Dependencies' own
   development dependencies do not contribute to the application's graph.
 
 `--features` accepts comma-separated or whitespace-separated names and direct
@@ -232,7 +232,7 @@ uses the existing resolver and install-on-miss path; reading metadata does not
 require a package to export its root or its `package.json`. Source imports
 still obey package exports and the target's conditions.
 
-`tsllvm config [build options] entry.ts` prints JSON containing the effective
+`ferrits config [build options] entry.ts` prints JSON containing the effective
 target, CPU and instruction features, build mode, package feature sets, and
 resolved dependency edges. Package manifests and compiler configuration files
 participate in test caching and watching, including creation of a previously
@@ -265,7 +265,7 @@ The configuration is resolved through these boundaries:
 
 1. The driver combines the invocation, project configuration and supported
    toolchain description into one immutable context.
-2. Source bindings and `Tsllvm.build` accesses resolve to canonical API members.
+2. Source bindings and `Ferrits.build` accesses resolve to canonical API members.
 3. The evaluator reads those members from the context and determines which
    branches and module dependencies are active.
 4. Checking and lowering consume the same context and selection rules.
@@ -289,7 +289,7 @@ be folded only where initialization and dominance are established; a
 forward reference or a captured binding must not lose temporal-dead-zone
 behavior. Renaming a direct import needs no such inference. Configuration propagation
 through local variable aliases, re-exported facades and user functions is not
-implemented; use a direct builtin import or `Tsllvm.build` for source guards.
+implemented; use a direct builtin import or `Ferrits.build` for source guards.
 
 General compile-time execution is outside this mechanism. It does not run
 user JavaScript, inspect arbitrary files, or make network requests while
@@ -318,7 +318,7 @@ Editors running ordinary `tsc` can still inspect both branches; declaration
 files describe the API without pretending that `tsc` performs this compiler's
 source selection.
 
-Package `exports` selection must receive the same environment. Keep `tsllvm`
+Package `exports` selection must receive the same environment. Keep `ferrits`
 and `source` conditions, add `browser` for browser builds, and retain `node`
 for the Node-compatible native and WASI environments. Code and declaration
 resolution use the same environment conditions, with `types` added only to
@@ -349,7 +349,7 @@ Linux ABIs, browser, WASI previews and threaded WASI need descriptor coverage.
 Compiler-level fixtures must also cover:
 
 - Renamed and namespace imports, shadowed names, and unrelated lookalike APIs.
-- Equivalent module and `Tsllvm.build` queries, including identical errors,
+- Equivalent module and `Ferrits.build` queries, including identical errors,
   excluded dependencies and emitted constants.
 - Selected branches with unavailable modules in the inactive branch.
 - Literal values used as ordinary data, agreeing with conditions and runtime OS queries.

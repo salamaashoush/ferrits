@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // A window tree over one document. What this pins is the arithmetic nobody can
 // check by looking: which cells each pane got, where the separators are, and
@@ -11,7 +11,7 @@
 // exactly that row.
 import {
   Color, Dir, Rect, Splits, Style, Surface, Terminal, TextBuffer, View,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const out = process.stdout;

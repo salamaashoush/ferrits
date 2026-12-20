@@ -6,7 +6,7 @@ Reinking, Xie, de Moura and Leijen (*Perceus: Garbage Free Reference Counting
 with Reuse*, the scheme Koka and Lean 4 ship): ownership is passed rather than
 shared, a value read for the last time is moved into whatever consumes it, and
 liveness over the MIR is the whole analysis. The passes are under
-`crates/tsllvm/src/own/`: `storage.rs` decides where each allocation lives
+`crates/ferrits/src/own/`: `storage.rs` decides where each allocation lives
 (the frame, a caller's answer slot, a region, or the heap), `scalar.rs` takes
 apart records that never leave a body's locals, `count.rs` places the counts
 for what is left, and `cycles.rs` with `runtime/cycle.c` is the collector for
@@ -88,7 +88,7 @@ hands a value on and leaves the local live behind it increments first. `const e
 increment the catch releases what it was handed, and the local's own release
 then gives back a block that has already gone.
 
-Every body is checked by `crates/tsllvm/src/verify.rs` on the way into the pass
+Every body is checked by `crates/ferrits/src/verify.rs` on the way into the pass
 and on the way out. The verifier is deliberately cheap and structural: edges
 land on blocks that exist, places name locals that exist, counting is only
 applied to counted types, and no statement reads a local before every path has
@@ -158,7 +158,7 @@ and a relaxed atomic increment from two threads is a lost update that no
 sanitiser calls a race. Keeping it plain is what keeps `--tsan` able to say so.
 
 The negative half is what lets a value reach a second thread. A string crosses
-a `MessagePort` by being *shared* rather than copied, and a `tsllvm:parallel`
+a `MessagePort` by being *shared* rather than copied, and a `ferrits:parallel`
 call hands every counted module binding its body reads to the pool before it
 wakes it: the emitter writes a share walk per type, the mirror of its clone
 walk, and `ts_share_mark` and `ts_share_head` flip each count on the way down.
@@ -334,7 +334,7 @@ and no read of the value but as the base of a field, since anything else could
 hand it on. On `dispatch/alloc` that was 15 of the 51 instructions each `new`
 cost.
 
-`TSLLVM_RC_STATS=1` prints, per body, the dups and drops emitted and the bodies
+`FERRITS_RC_STATS=1` prints, per body, the dups and drops emitted and the bodies
 devirtualised (`rc <name>: N dup, N drop, N cancelled, N devirtualised`). The
 `cancelled` column is `Report::cancelled`, the pairs `cancel_pairs` deleted; a
 move and a store hand-over avoid writing a pair at all and are not in it.
@@ -397,7 +397,7 @@ because nothing appeared to keep it, and the store took no reference, so the
 caller's release left the field pointing at freed memory. Both read it now,
 and a re-tag into a *local* is still a view, which `mark_sum_borrows` answers.
 
-Both were found by `lib/@tsllvm/canvas/`, whose `fillStyle` is
+Both were found by `lib/@ferrits/canvas/`, whose `fillStyle` is
 `string | CanvasGradient | CanvasPattern` and is the first surface in the tree
 to store one union into a field of another. `tests/canvas/paint.ts` is the
 fixture; neither shape existed in `tests/` before.
@@ -434,7 +434,7 @@ inlines into its caller, the caller inherits the claim, and LLVM deletes the
 unwind edge of every `invoke` reaching it. The runtime is compiled
 `-fexceptions` with `uwtable`, and the emitter computes which bodies can unwind
 as a fixed point rather than asserting it. And a helper that calls the
-program's own code can throw, and its line in `crates/tsllvm/src/rt/` has to
+program's own code can throw, and its line in `crates/ferrits/src/rt/` has to
 say so: `ts_array_sort` calls the comparator through `qsort` and was once
 marked `nounwind`, so a `try` around a `sort` got no landing pad and the throw
 walked out of the process. `tests/conformance/unwinding.ts` pins it. The
@@ -443,7 +443,7 @@ handler body are in [unwinding.md](unwinding.md).
 
 A coroutine frame is counted, because a coroutine owns no stack. An `async`
 body is split at each `await` into a state machine, and
-`crates/tsllvm/src/coro.rs` computes what is live across each split and gives
+`crates/ferrits/src/coro.rs` computes what is live across each split and gives
 it a frame slot. The spill is an ordinary field store the release pass sees as
 one, and the frame is an ordinary counted object (`FieldOwner::Frame`) whose
 release `ts_spawn` is handed, so a task that ends releases what it was holding.
@@ -538,7 +538,7 @@ that captured the object it was registered on is the shape every emitter makes.
 The plan at one point was an unannotated cycle as a compile error naming the
 field that closes it, which the closed world made possible. What was built
 instead is Bacon and Rajan's synchronous cycle collection, in
-`runtime/cycle.c`, over a graph `crates/tsllvm/src/own/cycles.rs` computes
+`runtime/cycle.c`, over a graph `crates/ferrits/src/own/cycles.rs` computes
 while compiling. The shapes that close a cycle are node's own idioms, and refusing
 them would refuse the programs the compatibility contract is for.
 
@@ -788,7 +788,7 @@ compiles the runtime with `TS_RC_CHECK`, which does four things. A freed block
 is filled with `0xDD` before it goes back on the free list, so a read through a
 stale pointer cannot be mistaken for a live value. Every `dup` and `drop`
 checks the block's `kind` against what its type allows, so a count on a freed
-block traps with `tsllvm: reference counting bug: ...`. Every block carries the
+block traps with `ferrits: reference counting bug: ...`. Every block carries the
 size it was asked for, the kind that asked and the allocation site in four
 words in front of the payload, so a free by a different measure than the
 allocation prints both and a backtrace and aborts. Two of those reached the
@@ -800,7 +800,7 @@ And the collector asserts that only a traceable value is ever buffered. What
 thread-local count; `--tsan` is what holds that claim, and `--sanitize` is the
 address and undefined behaviour sanitisers for everything else.
 
-`--stats` compiles the runtime with `TS_STATS` and prints at exit `tsllvm-stats
+`--stats` compiles the runtime with `TS_STATS` and prints at exit `ferrits-stats
 allocs= bytes= reserved= peak= live=` and a line per allocation kind. `bytes`
 is what the program asked for, `reserved` is what was taken from the OS, which
 bump chunks make much larger for small objects and which is the number a
@@ -816,7 +816,7 @@ as a leak.
 
 Where `--stats` counts a leak, `--rc-check` can name it. Every block already
 carries its allocation site there, so the allocator also keeps a count of live
-blocks per site, kind and size, and `TSLLVM_LIVE_SITES=1` prints the sites
+blocks per site, kind and size, and `FERRITS_LIVE_SITES=1` prints the sites
 still holding any at exit, most bytes first. A block the compiler laid out
 names `ts_alloc`, so its size is what says which layout it is. Diffing that
 list between a run that leaked and one that did not is what found the pooled

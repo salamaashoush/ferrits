@@ -1,4 +1,4 @@
-/* shim.c — Zero-overhead C17 binding shim for `@tsllvm/box3d` (Box3D v0.2.0). */
+/* shim.c — Zero-overhead C17 binding shim for `@ferrits/box3d` (Box3D v0.2.0). */
 
 #include "box3d_abi.h"
 
@@ -19,7 +19,7 @@ typedef struct {
   bool      destroyed;
 } b3w_world;
 
-static const tsllvm_type_tag B3W_WORLD_TAG = { "box3d.World" };
+static const ferrits_type_tag B3W_WORLD_TAG = { "box3d.World" };
 static _Atomic int32_t       b3w_live_worlds = 0;
 
 /* Direct table of live b3World pointers indexed by world0 (0..B3_MAX_WORLDS-1). */
@@ -85,12 +85,12 @@ static inline const b3BodySim *b3w_lookup_body_sim(int64_t packed) {
   uint32_t world0 = (uint32_t)((u >> 30) & 0x7Fu);
   uint16_t gen = (uint16_t)(u >> 37);
   b3World *world = atomic_load_explicit(&b3w_world_ptrs[world0], memory_order_relaxed);
-  if (TSLLVM_UNLIKELY(world == NULL || idx0 >= (uint32_t)world->bodies.count)) {
+  if (FERRITS_UNLIKELY(world == NULL || idx0 >= (uint32_t)world->bodies.count)) {
     return NULL;
   }
   const b3Body *body = world->bodies.data + idx0;
   int32_t set_idx = body->setIndex;
-  if (TSLLVM_UNLIKELY(set_idx == B3_NULL_INDEX || body->generation != gen)) {
+  if (FERRITS_UNLIKELY(set_idx == B3_NULL_INDEX || body->generation != gen)) {
     return NULL;
   }
   const b3SolverSet *set = b3GetSolverSet(world, set_idx);
@@ -113,18 +113,18 @@ static void b3w_world_finalize(void *ptr, void *hint) {
   }
 }
 
-static b3w_world *b3w_require_world(tsllvm_ext handle) {
-  b3w_world *w = (b3w_world *)tsllvm_ext_get(handle, &B3W_WORLD_TAG);
-  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed || !b3World_IsValid(w->id))) {
-    tsllvm_throw_error("box3d: world has already been destroyed");
+static b3w_world *b3w_require_world(ferrits_ext handle) {
+  b3w_world *w = (b3w_world *)ferrits_ext_get(handle, &B3W_WORLD_TAG);
+  if (FERRITS_UNLIKELY(w == NULL || w->destroyed || !b3World_IsValid(w->id))) {
+    ferrits_throw_error("box3d: world has already been destroyed");
   }
   return w;
 }
 
 static b3BodyId b3w_require_body(int64_t raw_id) {
   b3BodyId id = b3w_unpack_body(raw_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) {
-    tsllvm_throw_error("box3d: invalid or destroyed body handle");
+  if (FERRITS_UNLIKELY(!b3Body_IsValid(id))) {
+    ferrits_throw_error("box3d: invalid or destroyed body handle");
   }
   return id;
 }
@@ -146,11 +146,11 @@ static b3Quat b3w_make_quat(float qx, float qy, float qz, float qw) {
 
 /* ----------------------------------------------------- Diagnostics & version */
 
-tsllvm_str b3w_version(void) {
+ferrits_str b3w_version(void) {
   b3Version v = b3GetVersion();
   char buf[48];
   int n = snprintf(buf, sizeof(buf), "%d.%d.%d", v.major, v.minor, v.revision);
-  return tsllvm_str_new(buf, n > 0 ? (size_t)n : 0);
+  return ferrits_str_new(buf, n > 0 ? (size_t)n : 0);
 }
 
 int32_t b3w_simd_width(void) {
@@ -163,7 +163,7 @@ int32_t b3w_alive_worlds(void) {
 
 /* ---------------------------------------------------------- World lifecycle */
 
-tsllvm_ext b3w_world_create(float gx, float gy, float gz, int32_t worker_count) {
+ferrits_ext b3w_world_create(float gx, float gy, float gz, int32_t worker_count) {
   b3WorldDef def = b3DefaultWorldDef();
   def.gravity = (b3Vec3){ gx, gy, gz };
   if (worker_count > 0) {
@@ -171,7 +171,7 @@ tsllvm_ext b3w_world_create(float gx, float gy, float gz, int32_t worker_count) 
   }
 
   void *storage = NULL;
-  tsllvm_ext ext = tsllvm_ext_alloc(sizeof(b3w_world), &B3W_WORLD_TAG,
+  ferrits_ext ext = ferrits_ext_alloc(sizeof(b3w_world), &B3W_WORLD_TAG,
                                     b3w_world_finalize, NULL, &storage);
   b3w_world *w = (b3w_world *)storage;
   w->id = b3CreateWorld(&def);
@@ -184,16 +184,16 @@ tsllvm_ext b3w_world_create(float gx, float gy, float gz, int32_t worker_count) 
   return ext;
 }
 
-uint32_t b3w_world_get_id(tsllvm_ext world) {
-  b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
-  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed)) {
+uint32_t b3w_world_get_id(ferrits_ext world) {
+  b3w_world *w = (b3w_world *)ferrits_ext_get(world, &B3W_WORLD_TAG);
+  if (FERRITS_UNLIKELY(w == NULL || w->destroyed)) {
     return 0;
   }
   return b3StoreWorldId(w->id);
 }
 
-void b3w_world_destroy(tsllvm_ext world) {
-  b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
+void b3w_world_destroy(ferrits_ext world) {
+  b3w_world *w = (b3w_world *)ferrits_ext_get(world, &B3W_WORLD_TAG);
   if (w != NULL && !w->destroyed) {
     w->destroyed = true;
     uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
@@ -207,12 +207,12 @@ void b3w_world_destroy(tsllvm_ext world) {
   }
 }
 
-bool b3w_world_is_valid(tsllvm_ext world) {
-  b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
+bool b3w_world_is_valid(ferrits_ext world) {
+  b3w_world *w = (b3w_world *)ferrits_ext_get(world, &B3W_WORLD_TAG);
   return w != NULL && !w->destroyed && b3World_IsValid(w->id);
 }
 
-void b3w_world_step(tsllvm_ext world, float time_step, int32_t sub_step_count) {
+void b3w_world_step(ferrits_ext world, float time_step, int32_t sub_step_count) {
   b3w_world *w = b3w_require_world(world);
   if (sub_step_count < 1) {
     sub_step_count = 1;
@@ -220,15 +220,15 @@ void b3w_world_step(tsllvm_ext world, float time_step, int32_t sub_step_count) {
   b3World_Step(w->id, time_step, sub_step_count);
 }
 
-void b3w_world_set_gravity(tsllvm_ext world, float gx, float gy, float gz) {
+void b3w_world_set_gravity(ferrits_ext world, float gx, float gy, float gz) {
   b3w_world *w = b3w_require_world(world);
   b3World_SetGravity(w->id, (b3Vec3){ gx, gy, gz });
 }
 
-void b3w_world_get_gravity(tsllvm_ext world, float * restrict out_xyz, size_t out_xyz_len) {
+void b3w_world_get_gravity(ferrits_ext world, float * restrict out_xyz, size_t out_xyz_len) {
   b3w_world *w = b3w_require_world(world);
-  if (TSLLVM_UNLIKELY(out_xyz_len < 3 || out_xyz == NULL)) {
-    tsllvm_throw_range_error("box3d: getGravity output slice requires length >= 3");
+  if (FERRITS_UNLIKELY(out_xyz_len < 3 || out_xyz == NULL)) {
+    ferrits_throw_range_error("box3d: getGravity output slice requires length >= 3");
   }
   b3Vec3 g = b3World_GetGravity(w->id);
   out_xyz[0] = g.x;
@@ -242,11 +242,11 @@ int64_t b3w_world_cast_ray_closest(uint32_t world_id,
                                    float * restrict out7, size_t out7_len) {
   b3WorldId wid = b3LoadWorldId(world_id);
   uint32_t idx0 = (uint32_t)wid.index1 - 1u;
-  if (TSLLVM_UNLIKELY(idx0 >= B3_MAX_WORLDS || out7_len < 7 || out7 == NULL)) {
+  if (FERRITS_UNLIKELY(idx0 >= B3_MAX_WORLDS || out7_len < 7 || out7 == NULL)) {
     return 0;
   }
   b3World *w = atomic_load_explicit(&b3w_world_ptrs[idx0], memory_order_relaxed);
-  if (TSLLVM_UNLIKELY(w == NULL || w->generation != wid.generation)) {
+  if (FERRITS_UNLIKELY(w == NULL || w->generation != wid.generation)) {
     return 0;
   }
   b3QueryFilter filter = b3DefaultQueryFilter();
@@ -268,7 +268,7 @@ int64_t b3w_world_cast_ray_closest(uint32_t world_id,
 
 /* ------------------------------------------------------------------- Bodies */
 
-int64_t b3w_body_create(tsllvm_ext world,
+int64_t b3w_body_create(ferrits_ext world,
                         int32_t body_type,
                         float x, float y, float z,
                         float qx, float qy, float qz, float qw,
@@ -278,8 +278,8 @@ int64_t b3w_body_create(tsllvm_ext world,
                         float gravity_scale,
                         bool is_bullet) {
   b3w_world *w = b3w_require_world(world);
-  if (TSLLVM_UNLIKELY(body_type < 0 || body_type >= b3_bodyTypeCount)) {
-    tsllvm_throw_range_error("box3d: invalid BodyType");
+  if (FERRITS_UNLIKELY(body_type < 0 || body_type >= b3_bodyTypeCount)) {
+    ferrits_throw_range_error("box3d: invalid BodyType");
   }
   b3BodyDef def = b3DefaultBodyDef();
   def.type = (b3BodyType)body_type;
@@ -307,42 +307,42 @@ bool b3w_body_is_valid(int64_t body_id) {
 
 bool b3w_body_is_awake(int64_t body_id) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) return false;
+  if (FERRITS_UNLIKELY(!b3Body_IsValid(id))) return false;
   return b3Body_IsAwake(id);
 }
 
 void b3w_body_set_awake(int64_t body_id, bool awake) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_SetAwake(id, awake);
   }
 }
 
 float b3w_body_get_mass(int64_t body_id) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) return 0.0f;
+  if (FERRITS_UNLIKELY(!b3Body_IsValid(id))) return 0.0f;
   return b3Body_GetMass(id);
 }
 
 float b3w_body_get_x(int64_t body_id) {
   const b3BodySim *sim = b3w_lookup_body_sim(body_id);
-  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.x : 0.0f;
+  return FERRITS_LIKELY(sim != NULL) ? (float)sim->transform.p.x : 0.0f;
 }
 
 float b3w_body_get_y(int64_t body_id) {
   const b3BodySim *sim = b3w_lookup_body_sim(body_id);
-  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.y : 0.0f;
+  return FERRITS_LIKELY(sim != NULL) ? (float)sim->transform.p.y : 0.0f;
 }
 
 float b3w_body_get_z(int64_t body_id) {
   const b3BodySim *sim = b3w_lookup_body_sim(body_id);
-  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.z : 0.0f;
+  return FERRITS_LIKELY(sim != NULL) ? (float)sim->transform.p.z : 0.0f;
 }
 
 void b3w_body_get_position(int64_t body_id, float * restrict out3, size_t out3_len) {
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL)) return;
+  if (FERRITS_UNLIKELY(out3_len < 3 || out3 == NULL)) return;
   const b3BodySim *sim = b3w_lookup_body_sim(body_id);
-  if (TSLLVM_LIKELY(sim != NULL)) {
+  if (FERRITS_LIKELY(sim != NULL)) {
     out3[0] = (float)sim->transform.p.x;
     out3[1] = (float)sim->transform.p.y;
     out3[2] = (float)sim->transform.p.z;
@@ -350,9 +350,9 @@ void b3w_body_get_position(int64_t body_id, float * restrict out3, size_t out3_l
 }
 
 void b3w_body_get_transform(int64_t body_id, float * restrict out7, size_t out7_len) {
-  if (TSLLVM_UNLIKELY(out7_len < 7 || out7 == NULL)) return;
+  if (FERRITS_UNLIKELY(out7_len < 7 || out7 == NULL)) return;
   const b3BodySim *sim = b3w_lookup_body_sim(body_id);
-  if (TSLLVM_LIKELY(sim != NULL)) {
+  if (FERRITS_LIKELY(sim != NULL)) {
     out7[0] = (float)sim->transform.p.x;
     out7[1] = (float)sim->transform.p.y;
     out7[2] = (float)sim->transform.p.z;
@@ -367,14 +367,14 @@ void b3w_body_set_transform(int64_t body_id,
                             float x, float y, float z,
                             float qx, float qy, float qz, float qw) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_SetTransform(id, (b3Pos){ x, y, z }, b3w_make_quat(qx, qy, qz, qw));
   }
 }
 
 void b3w_body_get_linear_velocity(int64_t body_id, float * restrict out3, size_t out3_len) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
+  if (FERRITS_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
   b3Vec3 v = b3Body_GetLinearVelocity(id);
   out3[0] = v.x;
   out3[1] = v.y;
@@ -383,14 +383,14 @@ void b3w_body_get_linear_velocity(int64_t body_id, float * restrict out3, size_t
 
 void b3w_body_set_linear_velocity(int64_t body_id, float vx, float vy, float vz) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_SetLinearVelocity(id, (b3Vec3){ vx, vy, vz });
   }
 }
 
 void b3w_body_get_angular_velocity(int64_t body_id, float * restrict out3, size_t out3_len) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
+  if (FERRITS_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
   b3Vec3 w = b3Body_GetAngularVelocity(id);
   out3[0] = w.x;
   out3[1] = w.y;
@@ -399,21 +399,21 @@ void b3w_body_get_angular_velocity(int64_t body_id, float * restrict out3, size_
 
 void b3w_body_set_angular_velocity(int64_t body_id, float wx, float wy, float wz) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_SetAngularVelocity(id, (b3Vec3){ wx, wy, wz });
   }
 }
 
 void b3w_body_apply_force_to_center(int64_t body_id, float fx, float fy, float fz, bool wake) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_ApplyForceToCenter(id, (b3Vec3){ fx, fy, fz }, wake);
   }
 }
 
 void b3w_body_apply_linear_impulse_to_center(int64_t body_id, float ix, float iy, float iz, bool wake) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_ApplyLinearImpulseToCenter(id, (b3Vec3){ ix, iy, iz }, wake);
   }
 }
@@ -423,14 +423,14 @@ void b3w_body_apply_linear_impulse(int64_t body_id,
                                    float px, float py, float pz,
                                    bool wake) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_ApplyLinearImpulse(id, (b3Vec3){ ix, iy, iz }, (b3Pos){ px, py, pz }, wake);
   }
 }
 
 void b3w_body_apply_torque(int64_t body_id, float tx, float ty, float tz, bool wake) {
   b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_LIKELY(b3Body_IsValid(id))) {
+  if (FERRITS_LIKELY(b3Body_IsValid(id))) {
     b3Body_ApplyTorque(id, (b3Vec3){ tx, ty, tz }, wake);
   }
 }
@@ -483,14 +483,14 @@ int64_t b3w_shape_add_convex_hull(int64_t body_id,
                                   bool is_sensor) {
   b3BodyId bid = b3w_require_body(body_id);
   size_t count = points_xyz_len / 3;
-  if (TSLLVM_UNLIKELY(count < 4 || points_xyz == NULL)) {
-    tsllvm_throw_range_error("box3d: convex hull requires at least 4 xyz points (12 floats)");
+  if (FERRITS_UNLIKELY(count < 4 || points_xyz == NULL)) {
+    ferrits_throw_range_error("box3d: convex hull requires at least 4 xyz points (12 floats)");
   }
   _Static_assert(sizeof(b3Vec3) == 3 * sizeof(float), "b3Vec3 layout");
   int max_v = max_vertices > 0 ? (int)max_vertices : B3_MAX_HULL_VERTICES;
   b3HullData *hull = b3CreateHull((const b3Vec3 *)points_xyz, (int)count, max_v);
-  if (TSLLVM_UNLIKELY(hull == NULL)) {
-    tsllvm_throw_error("box3d: degenerate convex hull point cloud");
+  if (FERRITS_UNLIKELY(hull == NULL)) {
+    ferrits_throw_error("box3d: degenerate convex hull point cloud");
   }
   b3ShapeDef def = b3w_make_shape_def(density, friction, restitution, is_sensor);
   b3ShapeId sid = b3CreateHullShape(bid, &def, hull);
@@ -507,7 +507,7 @@ void b3w_shape_destroy(int64_t shape_id, bool update_body_mass) {
 
 /* ------------------------------------------------------------------- Joints */
 
-int64_t b3w_joint_create_distance(tsllvm_ext world,
+int64_t b3w_joint_create_distance(ferrits_ext world,
                                   int64_t body_a, int64_t body_b,
                                   float ax, float ay, float az,
                                   float bx, float by, float bz,
@@ -529,7 +529,7 @@ int64_t b3w_joint_create_distance(tsllvm_ext world,
   return b3w_pack_joint(jid);
 }
 
-int64_t b3w_joint_create_spherical(tsllvm_ext world,
+int64_t b3w_joint_create_spherical(ferrits_ext world,
                                    int64_t body_a, int64_t body_b,
                                    float ax, float ay, float az,
                                    float bx, float by, float bz,
@@ -570,7 +570,7 @@ int32_t b3w_read_positions(const double * restrict body_ids, size_t body_ids_len
   int32_t written = 0;
   for (size_t i = 0; i < count; ++i) {
     const b3BodySim *sim = b3w_lookup_body_sim((int64_t)body_ids[i]);
-    if (TSLLVM_UNLIKELY(sim == NULL)) {
+    if (FERRITS_UNLIKELY(sim == NULL)) {
       continue;
     }
     size_t base = (size_t)written * 3;
@@ -595,7 +595,7 @@ int32_t b3w_read_transforms(const double * restrict body_ids, size_t body_ids_le
   int32_t written = 0;
   for (size_t i = 0; i < count; ++i) {
     const b3BodySim *sim = b3w_lookup_body_sim((int64_t)body_ids[i]);
-    if (TSLLVM_UNLIKELY(sim == NULL)) {
+    if (FERRITS_UNLIKELY(sim == NULL)) {
       continue;
     }
     size_t base = (size_t)written * 7;

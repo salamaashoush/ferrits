@@ -1,4 +1,4 @@
-import { gpu, GPUBufferUsage, type GPUFeatureName } from "tsllvm:webgpu";
+import { gpu, GPUBufferUsage, type GPUFeatureName } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

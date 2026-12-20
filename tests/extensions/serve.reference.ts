@@ -1,5 +1,5 @@
 // engines-only: `node:http`'s `createServer` and `node:net` are declared and
-// not built here, so this compiles under the engines and not under tsllvm.
+// not built here, so this compiles under the engines and not under ferrits.
 // `serve.ts` beside it is the same service.
 //
 // The same service written against node's own `http` and `net`, and the

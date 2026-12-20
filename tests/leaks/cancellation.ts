@@ -1,7 +1,7 @@
 // Cancelling a task mid-flight, in a loop, so that anything the cancelled
 // frame was holding shows up as a `live=` that grows with the turn count.
 //
-//   ./target/release/tsllvm --stats tests/leaks/cancellation.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/cancellation.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `just conformance` runs this at both sizes and fails when the two disagree.

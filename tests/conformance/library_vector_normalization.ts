@@ -1,5 +1,5 @@
 import { strictEqual } from "node:assert";
-import { Vector2, Vector3, Vector4 } from "../../lib/@tsllvm/math/linear.ts";
+import { Vector2, Vector3, Vector4 } from "../../lib/@ferrits/math/linear.ts";
 
 let checks = 0;
 function unit(length: number): void {

@@ -11,7 +11,7 @@ run-time question about what `T` is.
 
 ## What a type parameter becomes at run time
 
-`crates/tsllvm/src/infer/generic.rs` holds the pieces. `instantiate_class`
+`crates/ferrits/src/infer/generic.rs` holds the pieces. `instantiate_class`
 makes the class and queues its bodies, `drain_class_instances` types them,
 and the scope on each instance is what keeps two readings of one piece of
 syntax apart. The representation fixpoint walks each instantiation under its
@@ -272,7 +272,7 @@ code that walks it. `benchmarks/objects/` has the same walk over five million
 particles laid out three ways, inner-loop milliseconds and peak RSS:
 
 ```
-                                          tsllvm    bun   node   peak RSS
+                                          ferrits    bun   node   peak RSS
 millions   pointers, allocation order         17     20     56     187 MB
 scattered  pointers, any other order          84    157    303     187 MB
 values     one array per field, no pointers    8     11     11      82 MB
@@ -291,7 +291,7 @@ The other half is what the code costs, measured against the same programs in
 C compiled with the same clang, because beating the engines says nothing
 about how much is left:
 
-| | tsllvm | clang C |
+| | ferrits | clang C |
 |---|---|---|
 | an entity update loop over two million objects, twenty passes | 57 ms | 56 ms |
 | one array per field, five million elements, four passes | 8 ms | 8 ms |

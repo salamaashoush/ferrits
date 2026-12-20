@@ -207,7 +207,7 @@ int main(void) {
 }
 C
 
-cc=${TSLLVM_CLANG:-clang}
+cc=${FERRITS_CLANG:-clang}
 "$cc" -std=c23 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O1 \
     -Wall -Wextra "$work/probe.c" -o "$work/probe"
 "$work/probe"

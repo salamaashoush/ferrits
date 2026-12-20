@@ -1,6 +1,6 @@
 // A promise per timer, at two sizes.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/timers_promises.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/timers_promises.ts -o /tmp/t
 //   /tmp/t 300 && /tmp/t 600
 //
 // `live=` on the last line has to be the same at both sizes. Every one of

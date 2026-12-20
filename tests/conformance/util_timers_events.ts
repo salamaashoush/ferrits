@@ -44,7 +44,7 @@ async function main() {
   console.log("aborted ok");
 
   // 4. util.debuglog (disabled check; avoids pid mismatch vs Node)
-  const d = debuglog("tsllvm_unlikely_section_xyz");
+  const d = debuglog("ferrits_unlikely_section_xyz");
   console.log("debuglog disabled:", d.enabled);
   d("ignored %s", "msg");
 

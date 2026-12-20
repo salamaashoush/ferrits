@@ -1,4 +1,4 @@
-// The same parallel map as `map.ts`, written with `tsllvm:parallel` instead of
+// The same parallel map as `map.ts`, written with `ferrits:parallel` instead of
 // with workers.
 //
 // `map.ts` is thirty lines: a second file, `workerData` wiring, slot numbers
@@ -10,7 +10,7 @@
 //
 // The same eight million doubles and the same twenty-four `Math.sqrt` steps,
 // so the checksum is `map.ts`'s and rayon's.
-import { parMap } from "tsllvm:parallel";
+import { parMap } from "ferrits:parallel";
 
 const N = 8_000_000;
 

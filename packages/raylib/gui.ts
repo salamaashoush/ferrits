@@ -20,8 +20,8 @@
 // finished, return a small record saying both.
 
 import * as raw from "./raw/gui";
-import { Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { Font } from "./assets";
 
 // The out-parameters, one each, reused. Nothing here is re-entrant, which is
@@ -114,7 +114,7 @@ class Gui {
 
   /// One property of one control class, which is how raygui is themed.
   /// `control` `0` is every control at once. The constants are raygui's own
-  /// and are in `tsllvm:raylib/raylib`.
+  /// and are in `ferrits:raylib/raylib`.
   setStyle(control: number, property: number, value: number): void {
     raw.guiSetStyle(control, property, value);
   }

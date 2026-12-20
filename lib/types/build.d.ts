@@ -1,4 +1,4 @@
-declare module "tsllvm:build" {
+declare module "ferrits:build" {
   export namespace target {
     const arch: "x86_64" | "aarch64" | "wasm32";
     const os: "linux" | "macos" | "wasi" | "none";
@@ -14,6 +14,6 @@ declare module "tsllvm:build" {
   export function feature(name: string): boolean;
 }
 
-declare namespace Tsllvm {
-  const build: typeof import("tsllvm:build");
+declare namespace Ferrits {
+  const build: typeof import("ferrits:build");
 }

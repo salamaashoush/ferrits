@@ -1,6 +1,6 @@
 # Graphics: raylib bound whole
 
-`tsllvm:raylib` is raylib 6.1, rlgl and raygui, vendored and bound: windowing,
+`ferrits:raylib` is raylib 6.1, rlgl and raygui, vendored and bound: windowing,
 input, 2D and 3D drawing, textures, fonts, models, audio, shaders and 61
 immediate-mode UI controls. The binding is generated from the three C headers
 rather than written, and the generator is the one file to change. Three
@@ -8,9 +8,9 @@ layers sit over the generated table, and which one a program reaches for is
 the whole of the design:
 
 ```
-tsllvm:raylib            lib/@tsllvm/raylib/*.ts                 the shape: texture.draw(at)
-tsllvm:raylib/raylib     lib/@tsllvm/raylib/raylib.ts            raylib's own names: drawTexturePro(...)
-tsllvm:raylib/raw/core   crates/tsllvm/src/api/raylib/core.rs    the table: doubles and i64 handles
+ferrits:raylib            lib/@ferrits/raylib/*.ts                 the shape: texture.draw(at)
+ferrits:raylib/raylib     lib/@ferrits/raylib/raylib.ts            raylib's own names: drawTexturePro(...)
+ferrits:raylib/raw/core   crates/ferrits/src/api/raylib/core.rs    the table: doubles and i64 handles
 ```
 
 Nothing is hidden. A binding whose lower half a program may not reach is one
@@ -30,10 +30,10 @@ once and writes five halves from that one parse:
 
 ```
 runtime/gfx_<module>.c                 the C wrappers
-crates/tsllvm/src/rt/raylib/<module>.rs   what the compiler may call
-crates/tsllvm/src/api/raylib/<module>.rs  what a program may call, and how it lowers
-lib/@tsllvm/raylib/raw/<module>.ts        the TypeScript over the table
-lib/@tsllvm/raylib/all.ts                 every generated name, re-exported
+crates/ferrits/src/rt/raylib/<module>.rs   what the compiler may call
+crates/ferrits/src/api/raylib/<module>.rs  what a program may call, and how it lowers
+lib/@ferrits/raylib/raw/<module>.ts        the TypeScript over the table
+lib/@ferrits/raylib/all.ts                 every generated name, re-exported
 ```
 
 It prints its tally on every run, and the tally at this writing is 843 entry
@@ -43,7 +43,7 @@ each. `just abi` proves the halves agree about arity, 3,158 members against
 3,161 helpers, and with a table that size it is the only thing standing between
 an edit and IR that verifies and then miscompiles. Regenerating is
 `python3 runtime/vendor/raylib/genshim.py` followed by `cargo build`, because
-`lib/` is packed into the compiler binary by `crates/tsllvm/build.rs` and a
+`lib/` is packed into the compiler binary by `crates/ferrits/build.rs` and a
 TypeScript edit that is not followed by a build is not in the next program
 compiled.
 
@@ -78,13 +78,13 @@ borrowed interior pointer is a read outside the allocation.
 reason in the table so a program reaching one is told by name. The audio
 callbacks, because miniaudio calls them on its own thread and a closure here is
 counted by a scheduler that is not thread-safe; `Stream` in
-`lib/@tsllvm/raylib/sound.ts` is the same capability pull-shaped, `stream.wants`
+`lib/@ferrits/raylib/sound.ts` is the same capability pull-shaped, `stream.wants`
 and `stream.write` on the thread everything else runs on. Every `Unload*`
 whose argument this runtime already owns, since `unloadFileText` would hand
 `free` a pointer into a `TsString`. A non-const `char *` parameter, refused by
 type so the next output buffer raylib adds cannot be handed an immutable
 string; raygui's `GuiTextBox` takes a `Uint8Array` instead, and `TextBuffer`
-in `lib/@tsllvm/raylib/gui.ts` is how one is kept. `GetWindowHandle`, `MemAlloc`,
+in `lib/@ferrits/raylib/gui.ts` is how one is kept. `GetWindowHandle`, `MemAlloc`,
 `MemRealloc`, `MemFree` and `rlGetProcAddress`, which answer or take a raw
 pointer. And the six `char *` answers the caller must free are on an `OWNED`
 list written down by hand, because `const` does not say which (`TextJoin`
@@ -93,7 +93,7 @@ is survivable and freeing a static buffer is not.
 
 ## The frame loop
 
-`lib/@tsllvm/raylib/loop.ts` retains raylib's callback queue and begin/end drawing.
+`lib/@ferrits/raylib/loop.ts` retains raylib's callback queue and begin/end drawing.
 Its `frameGap` now uses `runtime/frame.c`, the same one-shot provider as the
 shared Window API. Native waits are asynchronous fractional deadlines on the
 existing scheduler; browser waits use the actual animation-frame provider.
@@ -122,7 +122,7 @@ answered that in a frame.
 
 ## What the shaped layer settled
 
-`lib/@tsllvm/raylib/scene.ts` carries `Model`, `Mesh`, `Material` and
+`lib/@ferrits/raylib/scene.ts` carries `Model`, `Mesh`, `Material` and
 `Animation`; `assets.ts` carries `Texture`, `Image`, `Canvas`, `Font` and
 `Shader`; `gl.ts` is rlgl's 162 entry points under the same shape. The noun
 comes first (`texture.draw(at)`, `window.width`, `music.playing`) and what
@@ -157,7 +157,7 @@ then. Every setter on `gl` calls `rlDrawRenderBatchActive` first, which is what
 raylib's own `BeginBlendMode` does.
 
 `Vector2`, `Vector3`, `Matrix`, `Color` and `Rectangle` are ordinary
-TypeScript classes in `@tsllvm/math/linear` and `@tsllvm/math/colors`, shared
+TypeScript classes in `@ferrits/math/linear` and `@ferrits/math/colors`, shared
 with non-graphics programs. Graphics consumers import these classes directly;
 the graphics package does not duplicate or re-export them. The math is a port
 of raymath rather than a binding, measured rather than assumed. Five million iterations,
@@ -243,7 +243,7 @@ Every
 `SUPPORT_FILEFORMAT_*` is on, deliberately: those formats are code already
 vendored, and a game whose textures happen to be JPEG should not meet a
 refusal that exists only because raylib's default build is sized for a demo.
-`tsllvm:raylib` is refused under every `--target` but one until native target
+`ferrits:raylib` is refused under every `--target` but one until native target
 SDL3/GL SDK selection is implemented. The one supported cross target is
 `wasm32-browser`, where the page is the window system, WebGL 2 the driver
 and Web Audio the sound card. [wasm.md](wasm.md) under *The browser* is how
@@ -255,13 +255,13 @@ once. `pace.ts` in a page is 214,814 bytes of module and 50,030 of host
 against 913,288 native.
 
 Not bound, and to stay that way: raymath, whose operations belong to the shared
-`@tsllvm/math` package; and
+`@ferrits/math` package; and
 rpng, rini and rres, whose jobs `node:fs`, `node:zlib` and `JSON` already do.
 
 **The shaped layer costs nothing over the table**, and that is measured
 rather than promised. `benchmarks/raylib/overhead_shaped.ts` draws a frame of
 2,000 sprites, 500 circles, 300 rectangles and 100 labels through
-`tsllvm:raylib`, `overhead_raw.ts` draws the same frame through raylib's own
+`ferrits:raylib`, `overhead_raw.ts` draws the same frame through raylib's own
 names in raylib's own loop, and a third twin draws it through raylib's names
 inside `frame()`, which is what separates the loop from the calls.
 Instructions retired over 100 frames, `perf stat -e instructions:u` pinned

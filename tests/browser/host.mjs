@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-const source = await readFile(new URL("../../runtime/browser/tsllvm.js", import.meta.url), "utf8");
+const source = await readFile(new URL("../../runtime/browser/ferrits.js", import.meta.url), "utf8");
 const { Host, ExitStatus } = await import("data:text/javascript;base64," + Buffer.from(
-  source + "\nexport { Host, ExitStatus };\n//# sourceURL=tsllvm-host-under-test.js",
+  source + "\nexport { Host, ExitStatus };\n//# sourceURL=ferrits-host-under-test.js",
 ).toString("base64"));
 const rlSource = await readFile(new URL("../../packages/raylib/browser/raylib-host.js", import.meta.url), "utf8");
 const { RaylibHost } = await import("data:text/javascript;base64," + Buffer.from(
@@ -30,18 +30,18 @@ function host(options = {}) {
   h.calls = new Map();
   let nextCall = 0;
   h.exports = {
-    tsllvm_dom_forget: (id) => h.forgotten.push(id),
-    tsllvm_dom_prepare: (id, value) => {
+    ferrits_dom_forget: (id) => h.forgotten.push(id),
+    ferrits_dom_prepare: (id, value) => {
       const token = ++nextCall;
       h.calls.set(token, { id, value });
       return token;
     },
-    tsllvm_dom_release: (token) => {
+    ferrits_dom_release: (token) => {
       assert.ok(h.calls.has(token), "an invocation is released once");
       h.release(h.calls.get(token).value);
       h.calls.delete(token);
     },
-    tsllvm_turn: () => -1,
+    ferrits_turn: () => -1,
   };
   h.syncExports = h.exports;
   h.post = () => {};
@@ -187,7 +187,7 @@ function packetHost() {
   const h = host();
   h.memory = new WebAssembly.Memory({ initial: 1 });
   h.room = 1024;
-  h.exports.tsllvm_dom_room = () => h.room;
+  h.exports.ferrits_dom_room = () => h.room;
   h.packet = length => {
     const view = new DataView(h.memory.buffer, h.room, length);
     const count = view.getInt32(0, true);
@@ -208,7 +208,7 @@ function packetHost() {
 function windowHost() {
   const h = packetHost();
   h.ready = 0;
-  h.exports.tsllvm_window_ready = () => h.ready++;
+  h.exports.ferrits_window_ready = () => h.ready++;
   return h;
 }
 
@@ -247,7 +247,7 @@ test("stream output batches a burst without losing bytes before exit", (t) => {
     h.write(1, bytes);
   }
   h.finish(7);
-  assert.equal(posts.at(-1).path, "/tsllvm/exit?code=7");
+  assert.equal(posts.at(-1).path, "/ferrits/exit?code=7");
   const output = posts.slice(0, -1);
   assert.ok(output.length < 100, "output must not require a request per write");
   assert.deepEqual(Buffer.concat(output.map(p => p.bytes)), Buffer.concat(expected));
@@ -265,9 +265,9 @@ test("stream switches retain order and an open page flushes each turn", async (t
   h.write(1, new Uint8Array([68]));
   await Promise.resolve();
   assert.deepEqual(posts, [
-    ["/tsllvm/out?fd=1", [65, 66]],
-    ["/tsllvm/out?fd=2", [67]],
-    ["/tsllvm/out?fd=1", [68]],
+    ["/ferrits/out?fd=1", [65, 66]],
+    ["/ferrits/out?fd=2", [67]],
+    ["/ferrits/out?fd=1", [68]],
   ]);
 });
 
@@ -276,7 +276,7 @@ test("a once listener unregisters before invoking a synchronous callback", () =>
   const target = new EventTarget();
   let calls = 0;
   h.depth = 1;
-  h.syncExports = { tsllvm_dom_fire: () => {
+  h.syncExports = { ferrits_dom_fire: () => {
     assert.equal(h.depth, 2);
     assert.equal(h.listeners.size, 0);
     calls++;
@@ -293,7 +293,7 @@ test("synchronous exceptions return to dispatchEvent without a rejected promisin
   const h = host();
   const error = new Error("callback threw");
   h.depth = 1;
-  h.syncExports = { tsllvm_dom_fire: () => { throw error; } };
+  h.syncExports = { ferrits_dom_fire: () => { throw error; } };
   h.listen(h.hold(new EventTarget()), "ping", 1, false);
   assert.throws(() => h.listeners.get(1).f(new Event("ping")), (e) => e === error);
   assert.equal(h.depth, 1);
@@ -305,7 +305,7 @@ test("a listener keeps an idle page callable until removed", () => {
   const h = host();
   const target = new EventTarget();
   let calls = 0;
-  h.exports.tsllvm_dom_fire = () => { calls++; };
+  h.exports.ferrits_dom_fire = () => { calls++; };
   h.listen(h.hold(target), "ping", 1, false);
   h.schedule(-1);
   assert.equal(h.finished, false);
@@ -320,8 +320,8 @@ test("a listener keeps an idle page callable until removed", () => {
 test("a suspended callback owns its invocation until rejection", async () => {
   const h = host();
   let reject;
-  h.exports.tsllvm_dom_fire = () => new Promise((_resolve, fail) => { reject = fail; });
-  const running = h.domCall("tsllvm_dom_fire", 1, h.hold({}));
+  h.exports.ferrits_dom_fire = () => new Promise((_resolve, fail) => { reject = fail; });
+  const running = h.domCall("ferrits_dom_fire", 1, h.hold({}));
   assert.equal(h.calls.size, 1);
   await Promise.resolve();
   assert.equal(h.calls.size, 1);
@@ -373,7 +373,7 @@ test("observations survive delivery and unobserving a different target", () => {
     ResizeObserver_disconnect() {},
   });
   h.giveValues = () => 0;
-  h.exports.tsllvm_dom_notify = () => {};
+  h.exports.ferrits_dom_notify = () => {};
   imports.ResizeObserver_observe(self, a);
   imports.ResizeObserver_observe(self, b);
   h.notify(1, [], obj);
@@ -406,7 +406,7 @@ test("disposing an observer releases its callback once and stops future observat
 test("exit removes listeners and ignores subsequent events", () => {
   const h = host();
   const target = new EventTarget();
-  h.exports.tsllvm_dom_fire = () => assert.fail("a listener fired after exit");
+  h.exports.ferrits_dom_fire = () => assert.fail("a listener fired after exit");
   h.listen(h.hold(target), "ping", 1, false);
   h.finish(0);
   target.dispatchEvent(new Event("ping"));
@@ -425,13 +425,13 @@ test("closing a backpressured fetch releases the parked reader and pending work"
     },
   })));
   h.fetchGive = () => {};
-  h.exports.tsllvm_fetch_head = () => {};
-  h.exports.tsllvm_fetch_chunk = (id) => { h.fetchPull(id, false); delivered(); };
+  h.exports.ferrits_fetch_head = () => {};
+  h.exports.ferrits_fetch_chunk = (id) => { h.fetchPull(id, false); delivered(); };
   h.fetchBegin(1, "https://example.com/stream", "GET", true);
   const sending = h.fetchSend(1);
   await chunk;
   assert.equal(h.pending, 1);
-  h.tsllvm().fetch_close(1);
+  h.ferrits().fetch_close(1);
   let timer;
   try {
     await Promise.race([sending, new Promise((_resolve, reject) => {
@@ -448,7 +448,7 @@ test("input arriving during a promising turn does not lose the next turn", async
   const h = host();
   let answer;
   let calls = 0;
-  h.exports.tsllvm_turn = () => {
+  h.exports.ferrits_turn = () => {
     calls++;
     return calls === 1 ? new Promise((resolve) => { answer = resolve; }) : -1;
   };
@@ -567,7 +567,7 @@ test("plain canvas creation owns its node without choosing a renderer", (t) => {
 test("foreign canvases survive close and peer listeners retain their capture options", (t) => {
   const p = page(t);
   const foreign = new p.Canvas();
-  foreign.id = "tsllvm";
+  foreign.id = "ferrits";
   p.document.body.append(foreign);
   const h = host();
   const first = h.openCanvas(100, 80, 1);
@@ -698,8 +698,8 @@ test("failed WebGL creation releases ownership and reopening does not duplicate 
   foreign.rejectContext = true;
   const h = host({ canvas: foreign });
   let keys = 0;
-  h.exports.tsllvm_key = () => keys++;
-  h.exports.tsllvm_char = () => {};
+  h.exports.ferrits_key = () => keys++;
+  h.exports.ferrits_char = () => {};
   assert.equal(h.canvasInit(100, 80, 1), false);
   assert.equal(h.gfxOwner, null);
   assert.equal(h.canvases.size, 0);
@@ -734,8 +734,8 @@ test("an old file drop cannot deliver into a reopened graphics owner", async (t)
     const writes = [];
     const deliveries = [];
     h.putFile = (...args) => writes.push(args);
-    h.exports.tsllvm_drop_room = () => { deliveries.push("room"); return 16; };
-    h.exports.tsllvm_drop = () => deliveries.push("drop");
+    h.exports.ferrits_drop_room = () => { deliveries.push("room"); return 16; };
+    h.exports.ferrits_drop = () => deliveries.push("drop");
     assert.equal(h.canvasInit(100, 80, 1), true);
     const previous = h.gfxOwner;
     previous.canvas.dispatchEvent(Object.assign(new Event("drop", { cancelable: true }), {
@@ -786,8 +786,8 @@ test("closing or unrefing the last canvas exits before an unresolved file read c
     const writes = [];
     let deliveries = 0;
     h.putFile = (...args) => writes.push(args);
-    h.exports.tsllvm_drop_room = () => { deliveries++; return 16; };
-    h.exports.tsllvm_drop = () => { deliveries++; };
+    h.exports.ferrits_drop_room = () => { deliveries++; return 16; };
+    h.exports.ferrits_drop = () => { deliveries++; };
     assert.equal(h.canvasInit(100, 80, 1), true);
     const owner = h.gfxOwner;
     owner.canvas.dispatchEvent(Object.assign(new Event("drop", { cancelable: true }), {
@@ -1028,8 +1028,8 @@ test("a mousedown focus callback may reopen graphics without delivering stale in
   page(t);
   const h = host();
   const motion = [], buttons = [];
-  h.exports.tsllvm_mouse_move = (...args) => motion.push(args);
-  h.exports.tsllvm_mouse_button = (...args) => buttons.push(args);
+  h.exports.ferrits_mouse_move = (...args) => motion.push(args);
+  h.exports.ferrits_mouse_button = (...args) => buttons.push(args);
   assert.equal(h.canvasInit(100, 80, 1), true);
   const old = h.gfxOwner;
   t.mock.method(old.canvas, "focus", () => {
@@ -1257,7 +1257,7 @@ test("a queued mode reversal cannot replace an element activated during the pend
     const foreign = new p.Canvas();
     p.document.body.append(foreign);
     p.document[property] = foreign;
-    const rejected = assert.rejects(pending, { message: `tsllvm: another element owns ${property}` });
+    const rejected = assert.rejects(pending, { message: `ferrits: another element owns ${property}` });
     finishExit();
     await rejected;
     assert.equal(requests, 0);
@@ -1301,7 +1301,7 @@ test("checked imports preserve long binary-safe error fields after memory grows"
   const h = packetHost();
   const old = h.view();
   const failure = { name: "Type\0Name\n\u{10348}", message: "salama\0line\n" + "\u00e9\u{10348}".repeat(700) };
-  h.exports.tsllvm_dom_room = size => {
+  h.exports.ferrits_dom_room = size => {
     assert.ok(size > 512);
     h.memory.grow(1);
     h.room = 65536;
@@ -1378,7 +1378,7 @@ test("failed checked listener operations retain retryable bookkeeping", (t) => {
   assert.equal(p.window.registrations.length, 1);
   let calls = 0;
   h.depth = 1;
-  h.syncExports.tsllvm_dom_fire = () => calls++;
+  h.syncExports.ferrits_dom_fire = () => calls++;
   p.window.dispatchEvent(new Event("ping"));
   assert.equal(calls, 1);
   h.view().setInt32(16, 0, true);
@@ -1423,7 +1423,7 @@ test("failed checked animation requests and cancellation preserve pending counts
   const callback = p.frames.get(handle);
   p.frames.delete(handle);
   const times = [];
-  h.exports.tsllvm_dom_frame = (_call, time) => times.push(time);
+  h.exports.ferrits_dom_frame = (_call, time) => times.push(time);
   callback(15.5);
   assert.deepEqual(times, [15.5]);
   assert.equal(h.pending, 0);
@@ -1437,10 +1437,10 @@ test("runtime frames share owned registration and report relative display timest
   const owner = h.openCanvas(100, 80, 1);
   owner.windowHandle = h.hold(owner);
   const calls = [];
-  h.exports.tsllvm_frame = (id, delta) => calls.push([id, delta]);
+  h.exports.ferrits_frame = (id, delta) => calls.push([id, delta]);
   h.turn = () => calls.push("turn");
   t.mock.method(performance, "now", () => 100);
-  const api = h.tsllvm();
+  const api = h.ferrits();
   api.request_frame(7, 0, 16);
   api.request_frame(8, owner.windowHandle, 16);
   assert.equal(h.view().getInt32(16, true), 0);
@@ -1462,9 +1462,9 @@ test("runtime cancellation removes failed requests and rejects stale callbacks a
   const p = page(t);
   const h = packetHost();
   const calls = [];
-  h.exports.tsllvm_frame = id => calls.push(id);
+  h.exports.ferrits_frame = id => calls.push(id);
   h.turn = () => {};
-  const api = h.tsllvm();
+  const api = h.ferrits();
   t.mock.method(globalThis, "requestAnimationFrame", () => { throw new Error("runtime frame denied"); }, { times: 1 });
   assert.equal(api.request_frame(7, 0, 16), 0);
   assert.deepEqual(h.packet(h.view().getInt32(16, true)), ["Error", "Error", "runtime frame denied"]);
@@ -1507,7 +1507,7 @@ test("window close and host finish remove runtime frames without forgetting DOM 
   const peer = h.openCanvas(80, 60, 1);
   owner.windowHandle = h.hold(owner);
   peer.windowHandle = h.hold(peer);
-  const api = h.tsllvm();
+  const api = h.ferrits();
   api.request_frame(1, owner.windowHandle, 16);
   api.request_frame(2, peer.windowHandle, 16);
   api.request_frame(3, 0, 16);
@@ -1532,7 +1532,7 @@ test("runtime frame requests reject closed or foreign owners without registratio
   const h = packetHost();
   const other = packetHost();
   const foreign = other.openCanvas(80, 60, 1);
-  const api = h.tsllvm();
+  const api = h.ferrits();
   for (const handle of [999, h.hold(foreign)]) {
     h.view().setInt32(16, 0, true);
     assert.equal(api.request_frame(1, handle, 16), 0);
@@ -1554,7 +1554,7 @@ test("promise rejection packets distinguish null and undefined from fulfillment 
     [long, ["Error", long.name, long.message]]]) {
     const h = packetHost();
     const settled = [];
-    h.exports.tsllvm_dom_settle = (id, ok, value, number) => {
+    h.exports.ferrits_dom_settle = (id, ok, value, number) => {
       settled.push({ id, ok, value, number, strings: ok === 0 ? h.packet(value) : null });
     };
     const id = h.promise(Promise.reject(reason), "str");
@@ -1569,7 +1569,7 @@ test("promise rejection packets distinguish null and undefined from fulfillment 
   }
   const h = packetHost();
   const settled = [];
-  h.exports.tsllvm_dom_settle = (...args) => settled.push(args);
+  h.exports.ferrits_dom_settle = (...args) => settled.push(args);
   const id = h.promise(Promise.resolve(null), "str");
   await new Promise(setImmediate);
   assert.deepEqual(settled, [[id, 1, -1, 0]]);
@@ -1595,7 +1595,7 @@ test("throwing promise constructor and species accessors leave no pending regist
   for (const species of [false, true]) {
     const h = packetHost();
     const settled = [];
-    h.exports.tsllvm_dom_settle = (...args) => settled.push(args);
+    h.exports.ferrits_dom_settle = (...args) => settled.push(args);
     const promise = Promise.resolve(73);
     const failure = new Error(species ? "species lookup failed" : "constructor lookup failed");
     let reads = 0;
@@ -1619,7 +1619,7 @@ test("throwing promise constructor and species accessors leave no pending regist
 test("native promise registration ignores an instance then override and settles asynchronously once", async () => {
   const h = packetHost();
   const settled = [];
-  h.exports.tsllvm_dom_settle = (...args) => settled.push(args);
+  h.exports.ferrits_dom_settle = (...args) => settled.push(args);
   const promise = Promise.resolve(73);
   let overrides = 0;
   promise.then = fulfilled => { overrides++; fulfilled(999); throw new Error("instance then must not run"); };
@@ -1706,7 +1706,7 @@ test("typed event wire preserves all numeric slots, signed IDs and string fields
     code: "KeyA", deltaUnit: "pixel", key: "\u00e9", text: "salama\0\n\u{10348}",
     candidates: ["one", "\u{10348}"] });
   const old = h.memory.buffer;
-  h.exports.tsllvm_dom_room = () => { h.memory.grow(1); h.room = 65536; return h.room; };
+  h.exports.ferrits_dom_room = () => { h.memory.grow(1); h.room = 65536; return h.room; };
   const actual = readWindow(h, owner);
   assert.equal(old.byteLength, 0);
   assert.deepEqual(actual.strings, ["KeyA", "pixel", "\u00e9", "salama\0\n\u{10348}", "penMove", "one", "\u{10348}"]);
@@ -1830,7 +1830,7 @@ test("typed browser monitor metadata distinguishes unavailable coordinates and s
   assert.deepEqual(read(), [0, 0, 0, 1920, 1080, 0, 0, 0, 0, 1.5, 0, 1, 0, 0]);
   Object.assign(screen, { left: -1920, top: 120, availLeft: -1920, availTop: 150, availWidth: 1920, availHeight: 1050 });
   const old = h.memory.buffer;
-  h.exports.tsllvm_dom_room = () => { h.memory.grow(1); h.room = 65536; return h.room; };
+  h.exports.ferrits_dom_room = () => { h.memory.grow(1); h.room = 65536; return h.room; };
   assert.deepEqual(read(), [0, -1920, 120, 1920, 1080, -1920, 150, 1920, 1050, 1.5, 0, 1, 1, 1]);
   assert.equal(old.byteLength, 0);
   Object.assign(screen, { left: Infinity, availHeight: NaN });
@@ -1977,7 +1977,7 @@ test("typed clipboard promises retain named browser failures and release pending
   const handle = h.windowOpen(1, 100, 80, "salama clipboard", 2);
   const imports = h.windowImports();
   const settled = [];
-  h.exports.tsllvm_dom_settle = (id, ok, value, number) => settled.push({ id, ok, number,
+  h.exports.ferrits_dom_settle = (id, ok, value, number) => settled.push({ id, ok, number,
     value: ok === 0 ? h.packet(value) : new TextDecoder().decode(new Uint8Array(h.memory.buffer, h.room, value)) });
   p.navigator.clipboard = { readText: () => Promise.reject(new DOMException("read denied", "NotAllowedError")) };
   const denied = imports.window_clipboard(handle, 0, -1);
@@ -2104,8 +2104,8 @@ test("typed readiness and loop wakes are deferred and coalesced outside active i
   const b = h.value(h.windowOpen(2, 60, 40, "salama import peer", 2));
   const calls = [];
   let wakes = 0;
-  h.exports.tsllvm_window_ready = () => calls.push("ready");
-  h.exports.tsllvm_turn = () => { calls.push("turn"); return -1; };
+  h.exports.ferrits_window_ready = () => calls.push("ready");
+  h.exports.ferrits_turn = () => { calls.push("turn"); return -1; };
   h.wake = () => wakes++;
   h.depth = 1;
   const entries = h.entries;

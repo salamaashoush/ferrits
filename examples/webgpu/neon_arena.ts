@@ -1,4 +1,4 @@
-// Neon Arena — Flagship Web-Standard Native Game Showcase for tsllvm.
+// Neon Arena — Flagship Web-Standard Native Game Showcase for ferrits.
 //
 // Combines the full graphics, audio, media, and input stack in one native AOT
 // executable:
@@ -10,13 +10,13 @@
 //   - Optional live audio recording via `MediaStreamAudioDestinationNode` + `MediaRecorder`
 //
 // Run:
-//     tsllvm run --release examples/webgpu/neon_arena.ts
+//     ferrits run --release examples/webgpu/neon_arena.ts
 //
 // Environment variables:
-//   TSLLVM_FRAMES=<n>   Stop after N frames (default: run until closed)
-//   TSLLVM_RECORD=1     Capture spatial Web Audio into an in-memory WebM Blob
+//   FERRITS_FRAMES=<n>   Stop after N frames (default: run until closed)
+//   FERRITS_RECORD=1     Capture spatial Web Audio into an in-memory WebM Blob
 
-import { Window } from "tsllvm:window";
+import { Window } from "ferrits:window";
 import {
   gpu,
   GPUBufferUsage,
@@ -24,13 +24,13 @@ import {
   type GPUDevice,
   type GPUTexture,
   type GPUTextureView,
-} from "tsllvm:webgpu";
-import { canvasDevice, createOverlay } from "tsllvm:canvas";
-import { AudioContext } from "tsllvm:audio";
-import { MediaRecorder, type BlobEvent } from "tsllvm:media";
+} from "ferrits:webgpu";
+import { canvasDevice, createOverlay } from "ferrits:canvas";
+import { AudioContext } from "ferrits:audio";
+import { MediaRecorder, type BlobEvent } from "ferrits:media";
 
-const MAX_FRAMES = Number(process.env["TSLLVM_FRAMES"] ?? "0");
-const RECORD_AUDIO = process.env["TSLLVM_RECORD"] === "1";
+const MAX_FRAMES = Number(process.env["FERRITS_FRAMES"] ?? "0");
+const RECORD_AUDIO = process.env["FERRITS_RECORD"] === "1";
 
 const MAX_ENTITIES = 512;
 const INSTANCE_FLOATS = 8; // vec4(x, y, z, scale), vec4(r, g, b, emissive)
@@ -237,7 +237,7 @@ async function main(): Promise<void> {
   const window = new Window({
     width: 1280,
     height: 720,
-    title: "Neon Arena — tsllvm WebGPU + Skia HUD + Spatial Audio",
+    title: "Neon Arena — ferrits WebGPU + Skia HUD + Spatial Audio",
     gamepads: true,
   });
   window.setMinSize(640, 360);

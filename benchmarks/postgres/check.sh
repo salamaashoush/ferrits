@@ -2,9 +2,9 @@
 #
 # What this compiler refuses about a program's postgres, and what it accepts.
 #
-# A gate of its own for the reason `tsllvm:tui` has one. `just types` holds every
+# A gate of its own for the reason `ferrits:tui` has one. `just types` holds every
 # probe to `tsc --strict` first, so a failure there is always this compiler's;
-# `tsc` cannot resolve `tsllvm:sql` at all, so a probe importing it would fail
+# `tsc` cannot resolve `ferrits:sql` at all, so a probe importing it would fail
 # that check for a reason that says nothing about the type system. And
 # `just conformance` runs a program against node and bun, neither of which has
 # this surface.
@@ -17,8 +17,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
-TSLLVM=${TSLLVM:-./target/release/tsllvm}
-[ -x "$TSLLVM" ] || { echo "no $TSLLVM: run \`just build\`" >&2; exit 1; }
+FERRITS=${FERRITS:-./target/release/ferrits}
+[ -x "$FERRITS" ] || { echo "no $FERRITS: run \`just build\`" >&2; exit 1; }
 
 pass=0 fail=0
 
@@ -27,18 +27,18 @@ pass=0 fail=0
 # refusal is pinned to its message and both directions fail. A refusal that
 # stops firing is a line to delete rather than a silent pass.
 for f in tests/sql/refused/*.ts tests/sql/refused/*/main.ts; do
-  # The directory where one carries a `tsllvm.toml` of its own, which is the
+  # The directory where one carries a `ferrits.toml` of its own, which is the
   # only way to hold a configuration error to its message: a config applies to
   # every program at or below it, so a bad one needs a directory nobody else
   # compiles from.
   base=$(basename "$(dirname "$f")")/$(basename "$f" .ts)
-  want=$(sed -n 's|^// tsllvm-refuses: ||p' "$f" | head -1)
+  want=$(sed -n 's|^// ferrits-refuses: ||p' "$f" | head -1)
   if [ -z "$want" ]; then
-    echo "FAIL  $base: no \`// tsllvm-refuses:\` line, so it pins nothing"
+    echo "FAIL  $base: no \`// ferrits-refuses:\` line, so it pins nothing"
     fail=$((fail + 1))
     continue
   fi
-  got=$("$TSLLVM" check "$f" 2>&1)
+  got=$("$FERRITS" check "$f" 2>&1)
   if [ $? -eq 0 ]; then
     echo "FAIL  $base: compiles, and declares that it does not"
     echo "        wants: $want"
@@ -58,7 +58,7 @@ done
 # everything would pass the loop above.
 for f in tests/sql/*.ts tests/sql/schema/*.ts; do
   base=$(basename "$f" .ts)
-  if ! out=$("$TSLLVM" check "$f" 2>&1); then
+  if ! out=$("$FERRITS" check "$f" 2>&1); then
     echo "FAIL  $base: does not compile"
     echo "$out" | head -3 | sed 's/^/        /'
     fail=$((fail + 1))

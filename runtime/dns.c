@@ -21,7 +21,7 @@
 // The one thing the runtime never learns is which shape it built. A shape's id
 // is interning order and varies per program, so the counting operations arrive
 // as an argument that the compiler emitted at the call, and this file treats
-// them as an opaque pointer to hand the promise. `crates/tsllvm/src/api/record.rs` is the
+// them as an opaque pointer to hand the promise. `crates/ferrits/src/api/record.rs` is the
 // other half, and `abi-check` compares the two layouts rather than trusting
 // either: the fields are ordered alphabetically and not in the order either
 // side writes them, which is the mistake that would otherwise be silent memory
@@ -79,7 +79,7 @@ static void *lookup_record(TsString *address, int32_t family) {
 }
 
 // What the compiler says about a call beside its arguments, as one word.
-// `crates/tsllvm/src/build/lower/dns.rs` writes these and nothing checks the
+// `crates/ferrits/src/build/lower/dns.rs` writes these and nothing checks the
 // two against each other, so they change together.
 enum {
   // Node's `DNS_ORDER_*`: the resolver's own order, or one family's addresses
@@ -1053,7 +1053,7 @@ static void each_txt(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
 // the compiler gives the shape and is not the order node enumerates them in.
 // `Srv` is where the two visibly differ: node prints `name, port, priority,
 // weight, type` and `type` sits fourth here. `abi-check` compares these
-// against `crates/tsllvm/src/api/record.rs` rather than trusting either side, because
+// against `crates/ferrits/src/api/record.rs` rather than trusting either side, because
 // writing one of them in the printed order is silent memory corruption.
 //
 // The counting operations arrive as an argument. A shape's id is interning

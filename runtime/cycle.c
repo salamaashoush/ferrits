@@ -12,7 +12,7 @@
 // Three things keep it cheap here, and all three come from the compiler knowing
 // the whole program.
 //
-// **Nearly nothing is a candidate.** `crates/tsllvm/src/cycle.rs` works out which layouts can
+// **Nearly nothing is a candidate.** `crates/ferrits/src/cycle.rs` works out which layouts can
 // reach themselves at all. A `Particle { x: number; y: number }` cannot, so its
 // release is exactly what it was and it never comes here. Of the two hundred
 // and twenty-one programs in `examples/` and `benchmarks/`, four have a layout
@@ -318,7 +318,7 @@ int32_t tsi_doomed(TsCounted *h) { return doomed(h); }
 static void check_traceable(const TsCounted *h) {
   if (!traceable(h)) {
     fprintf(stderr,
-            "tsllvm: an untraceable value was buffered: kind=%08x rc=%d\n",
+            "ferrits: an untraceable value was buffered: kind=%08x rc=%d\n",
             (unsigned)h->kind, h->rc);
     abort();
   }
@@ -393,7 +393,7 @@ __attribute__((noinline, cold)) static void trace_grow(TsTrace *t) {
   size_t want = t->cap ? t->cap * 2 : 1024;
   TsCounted **grown = realloc(t->data, want * sizeof *grown);
   if (!grown) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     abort();
   }
   t->data = grown;
@@ -447,7 +447,7 @@ __attribute__((noinline, cold)) static void cycle_check_limit(struct Collector *
 
 // A release that did not reach zero, on a value whose layout can reach itself.
 // This is the whole of what the hot path pays, and only the layouts
-// `crates/tsllvm/src/cycle.rs` named ever reach it.
+// `crates/ferrits/src/cycle.rs` named ever reach it.
 // Registered the first time anything is buffered rather than at start-up, so a
 // program with no cyclic layout has no handler at all. It runs before the leak
 // checker's, `atexit` being last in first out and this one registered from
@@ -733,7 +733,7 @@ static void doom(struct Collector *k, TsCounted *h) {
     size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
     TsCounted **grown = realloc(k->doomed, want * sizeof *grown);
     if (!grown) {
-      fputs("tsllvm: out of memory\n", stderr);
+      fputs("ferrits: out of memory\n", stderr);
       abort();
     }
     k->doomed = grown;

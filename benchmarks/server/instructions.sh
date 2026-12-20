@@ -22,8 +22,8 @@ CONNS=${CONNS:-32}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
 cargo build --release --quiet || exit 1
-./target/release/tsllvm build --release benchmarks/server/node_http.ts -o "$work/tsllvm" > /dev/null || exit 1
-builds=(tsllvm)
+./target/release/ferrits build --release benchmarks/server/node_http.ts -o "$work/ferrits" > /dev/null || exit 1
+builds=(ferrits)
 if [ -n "${SCRIPTC:-}" ] && "$SCRIPTC" build benchmarks/server/node_http.ts -o "$work/scriptc" > /dev/null; then
   builds+=(scriptc)
 fi

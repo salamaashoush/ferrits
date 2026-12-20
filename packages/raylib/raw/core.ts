@@ -5,8 +5,8 @@
 import * as raw from "./native_core";
 import * as T from "./types";
 
-import { Matrix, Vector2, Vector3 } from "@tsllvm/math/linear";
-import { Color } from "@tsllvm/math/colors";
+import { Matrix, Vector2, Vector3 } from "@ferrits/math/linear";
+import { Color } from "@ferrits/math/colors";
 import { AutomationEvent, AutomationEventList, Camera2D, Camera3D, FilePathList, Image, Ray, RenderTexture, Shader, Texture, VrDeviceInfo, VrStereoConfig } from "./types";
 
 const W0 = new Float64Array(80);
@@ -855,7 +855,7 @@ export function traceLogMessage(logLevel: number, text: string): void { raw.trac
 
 export function isWindowOpen(): boolean { return raw.isWindowOpen(); }
 
-import { pumpLoop as _pumpLoop, frameGap as _frameGap } from "tsllvm:loop";
+import { pumpLoop as _pumpLoop, frameGap as _frameGap } from "ferrits:loop";
 export function pumpLoop(ms: number): void { _pumpLoop(ms); }
 export function frameGap(ms: number): Promise<void> { return _frameGap(ms); }
 

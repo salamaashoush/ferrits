@@ -1,0 +1,947 @@
+---
+import { Code } from 'astro:components';
+
+interface TermLine {
+  cmd?: string;
+  out?: string;
+  ok?: boolean;
+}
+
+interface Scenario {
+  id: string;
+  tab: string;
+  file: string;
+  badge: string;
+  metric: string;
+  source: string;
+  mir: string;
+  llvm: string;
+  output: TermLine[];
+  outputRaw: string;
+}
+
+const SCENARIOS: Scenario[] = [
+  {
+    id: 'http',
+    tab: 'HTTP server',
+    file: 'server.ts',
+    badge: 'ELF x86_64 · 343 KB · O3+LTO',
+    metric: '469,034 req/s vs Rust Axum 346,125',
+    source: `import { createServer } from "node:http";
+
+const todos = [{ id: 1, title: "ship native ts" }];
+
+createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify(todos));
+}).listen(3000, () => console.log("listening on :3000"));`,
+    mir: `; PASS: own/count.rs (Perceus liveness) · 0 heap clones on response path
+fn @http_handler(borrow _req: ptr, borrow _res: ptr, borrow _todos: ptr) -> void {
+bb0:
+  _1: i64 = const 200
+  _2: ptr = const_str "content-type"
+  _3: ptr = const_str "application/json"
+  call @ts_http_res_write_head(_res, _1, _2, _3)
+  ; schema-specialized JSON walk over fixed layout { id: i64, title: ptr }
+  _4: ptr = call @json_stringify_todo_arr(borrow _todos)  ; owns _4 (rc = 1)
+  call @ts_http_res_end_str(_res, move _4)                ; transfers ownership
+  ; drop(_4) elided: consumed by move into socket write buffer
+  ret void
+}`,
+    llvm: `; clang -O3 -flto=full · target x86_64-unknown-linux-gnu
+%struct.Todo = type { i64, ptr }
+
+define internal void @http_handler(ptr nocapture readonly %req,
+                                   ptr %res,
+                                   ptr nocapture readonly %todos) nounwind {
+entry:
+  tail call void @ts_http_res_write_head_json(ptr %res, i64 200)
+  %buf = tail call ptr @json_stringify_todo_arr(ptr readonly %todos)
+  tail call void @ts_http_res_end_owned(ptr %res, ptr %buf)
+  ret void
+}`,
+    output: [
+      { cmd: 'ferrits build server.ts --release -o server' },
+      { out: 'wrote server  ·  343,480 bytes (ELF x86_64 · O3 + FatLTO)' },
+      { cmd: './server &' },
+      { out: 'listening on :3000' },
+      { cmd: 'curl -s localhost:3000' },
+      { out: '[{"id":1,"title":"ship native ts"}]' },
+      { out: '469,034 req/s on 3-route JSON API (1.36× Rust Axum’s 346,125)', ok: true },
+    ],
+    outputRaw: `$ ferrits build server.ts --release -o server
+wrote server  ·  343,480 bytes (ELF x86_64 · O3 + FatLTO)
+$ ./server &
+listening on :3000
+$ curl -s localhost:3000
+[{"id":1,"title":"ship native ts"}]
+469,034 req/s on 3-route JSON API (1.36× Rust Axum's 346,125)`,
+  },
+  {
+    id: 'box2d',
+    tab: 'Box2D C/C++',
+    file: 'physics.ts',
+    badge: 'FatLTO · 14.05 ms vs C 15.12 ms',
+    metric: 'Zero FFI trampoline · C inlined across FatLTO',
+    source: `import { World, BodyType } from "@ferrits/box2d";
+
+const world = new World({ gravity: { x: 0, y: -9.81 } });
+const ground = world.createBody({ type: BodyType.Static, x: 0, y: -1 });
+ground.addBox(20, 1);
+
+const box = world.createBody({ type: BodyType.Dynamic, x: 0, y: 4 });
+box.addBox(0.5, 0.5, { density: 1, friction: 0.4 });
+
+const pos = new Float32Array(2);
+for (let i = 0; i < 60; i++) world.step(1 / 60, 4);
+box.getPositionInto(pos);
+console.log(pos[0]!.toFixed(2), pos[1]!.toFixed(2));`,
+    mir: `; PASS: own/storage.rs + own/count.rs · stack Float32Array, 0 RC in step loop
+fn @main() -> i64 {
+bb0:
+  _world: i32  = call @b2_create_world(0.0_f32, -9.81_f32)
+  _box:   i64  = call @b2_create_dynamic_box(_world, 0.0_f32, 4.0_f32, 0.5_f32, 0.5_f32)
+  _pos:   [f32; 2] = stack_alloc                 ; non-escaping buffer on stack
+  _i:     i64  = const 0
+  br bb1
+bb1:                                             ; 0 dup / 0 drop inside hot loop
+  _cond:  i1   = icmp slt _i, 60
+  br _cond, bb2, bb3
+bb2:
+  call @b2World_Step(_world, 0.01666667_f32, 4_i32)
+  _i = add nsw _i, 1
+  br bb1
+bb3:
+  call @b2_body_get_pos_into(_box, borrow _pos)
+  call @ts_console_log_f64_2(_pos[0], _pos[1])
+  ret 0
+}`,
+    llvm: `; FatLTO merges TypeScript IR + box2d C bitcode before backend codegen
+define i32 @main() nounwind {
+entry:
+  %pos = alloca [2 x float], align 8
+  %world = tail call i32 @b2CreateWorld(ptr nonnull @.gravity_def)
+  %box = tail call i64 @b2CreateBody(i32 %world, ptr nonnull @.box_def)
+  br label %step.loop
+
+step.loop:                                        ; preds = %step.loop, %entry
+  %i = phi i64 [ 0, %entry ], [ %i.next, %step.loop ]
+  ; direct cross-language call into box2d bitcode (inlined across FatLTO)
+  tail call void @b2World_Step(i32 %world, float 0x3F91111120000000, i32 4)
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, 60
+  br i1 %done, label %exit, label %step.loop
+
+exit:
+  %xy = tail call <2 x float> @b2Body_GetPosition(i64 %box)
+  store <2 x float> %xy, ptr %pos, align 8
+  ret i32 0
+}`,
+    output: [
+      { cmd: 'ferrits build physics.ts --release -o physics' },
+      { out: 'compiled @ferrits/box2d (C23, FatLTO bitcode)  ·  wrote physics' },
+      { cmd: './physics' },
+      { out: '0.00 0.50' },
+      { out: '14.05 ms on 300-step Box2D benchmark vs direct C (-O3 -flto) 15.12 ms', ok: true },
+    ],
+    outputRaw: `$ ferrits build physics.ts --release -o physics
+compiled @ferrits/box2d (C23, FatLTO bitcode)  ·  wrote physics
+$ ./physics
+0.00 0.50
+14.05 ms on 300-step Box2D benchmark vs direct C (-O3 -flto) 15.12 ms`,
+  },
+  {
+    id: 'par',
+    tab: '8-core parallel',
+    file: 'par.ts',
+    badge: '80 KB · 21 ms vs Rayon 20 ms',
+    metric: 'Callbacks lifted into native pthread entry points',
+    source: `import { parMap, parReduce } from "ferrits:parallel";
+
+const data = new Float64Array(8_000_000);
+for (let i = 0; i < data.length; i++) data[i] = i;
+
+const out = parMap(data, (x) => {
+  let y = x;
+  for (let k = 0; k < 24; k++) y = Math.sqrt(y + 1.0) * 1.5;
+  return y;
+});
+
+const sum = parReduce(out, 0, (a, b) => a + b);
+console.log(Math.round(sum));`,
+    mir: `; PASS: threads/lift.rs + own/count.rs · worker slice has 0 RC, 0 bounds checks
+fn @par_map_worker_0(borrow _src: ptr<f64>, borrow _dst: ptr<f64>,
+                     _lo: i64, _hi: i64) -> void {
+bb0:
+  _i: i64 = copy _lo
+  br bb1
+bb1:                                             ; range [_lo, _hi) proven in-bounds
+  _cond: i1 = icmp slt _i, _hi
+  br _cond, bb2, bb4
+bb2:
+  _y: f64 = load_unchecked _src[_i]              ; unboxed f64
+  _k: i64 = const 0
+  br bb3
+bb3:                                             ; inner 24x sqrt loop
+  _y = fmul (call @llvm.sqrt.f64(fadd _y, 1.0)), 1.5
+  _k = add nsw _k, 1
+  br (icmp slt _k, 24), bb3, bb_store
+bb_store:
+  store_unchecked _dst[_i], _y
+  _i = add nsw _i, 1
+  br bb1
+bb4:
+  ret void
+}`,
+    llvm: `; Persistent threadpool slice · auto-vectorised AVX2 <4 x double>
+define internal void @par_map_worker_0(ptr noalias nocapture readonly %src,
+                                       ptr noalias nocapture writeonly %dst,
+                                       i64 %lo, i64 %hi) nounwind {
+vector.body:
+  %idx = phi i64 [ %lo, %vector.ph ], [ %idx.next, %vector.body ]
+  %p.in = getelementptr inbounds double, ptr %src, i64 %idx
+  %v0 = load <4 x double>, ptr %p.in, align 8
+  ; 24x unrolled SIMD sqrt + scale (zero bounds checks, zero GC barriers)
+  %s1 = fadd <4 x double> %v0, splat (double 1.000000e+00)
+  %r1 = tail call <4 x double> @llvm.sqrt.v4f64(<4 x double> %s1)
+  %v1 = fmul <4 x double> %r1, splat (double 1.500000e+00)
+  ; ... 23 remaining iterations ...
+  %p.out = getelementptr inbounds double, ptr %dst, i64 %idx
+  store <4 x double> %v24, ptr %p.out, align 8
+  %idx.next = add nuw nsw i64 %idx, 4
+  %cmp = icmp eq i64 %idx.next, %n.vec
+  br i1 %cmp, label %middle.block, label %vector.body
+}`,
+    output: [
+      { cmd: 'ferrits build par.ts --release -o par' },
+      { out: 'wrote par  ·  80,760 bytes (persistent pthread pool, AVX2 SIMD)' },
+      { cmd: './par' },
+      { out: '25372692' },
+      { out: '21 ms across 8 cores vs Rust + rayon 20 ms (Node 77 ms, Bun 55 ms)', ok: true },
+    ],
+    outputRaw: `$ ferrits build par.ts --release -o par
+wrote par  ·  80,760 bytes (persistent pthread pool, AVX2 SIMD)
+$ ./par
+25372692
+21 ms across 8 cores vs Rust + rayon 20 ms (Node 77 ms, Bun 55 ms)`,
+  },
+  {
+    id: 'sql',
+    tab: 'Typed SQL',
+    file: 'db.ts',
+    badge: '90 ns/row · beats C libpq',
+    metric: 'SQL parsed & bound at build time by libpg_query 17',
+    source: `import { SQL } from "ferrits:sql";
+
+const db = new SQL(process.env.PGURL!);
+db.exec("CREATE TABLE items (id integer NOT NULL, name text NOT NULL, v double precision NOT NULL)");
+
+const ins = db.prepare("INSERT INTO items (id, name, v) VALUES ($1, $2, $3)");
+ins.runMany([[1, "alpha", 1.5], [2, "beta", 3.0]]);
+
+const rows = db.prepare("SELECT id, name, v FROM items WHERE v > $1").all(1.0);
+for (const r of rows) console.log(r.id, r.name, r.v);
+db.close();`,
+    mir: `; PASS: sql/bind.rs (libpg_query 17) -> fixed Row struct { id: i64, name: ptr, v: f64 }
+fn @decode_select_0(borrow _wire: ptr, _len: i64) -> ptr<Row$items> {
+bb0:
+  ; schema proven at compile time against CREATE TABLE items
+  _row: ptr<Row$items> = alloc_struct Row$items  ; rc = 1, 24 bytes
+  _row.id   = call @pg_read_i32_be(_wire, 0)     ; offset +0 (no hash map)
+  _row.name = call @pg_read_text_owned(_wire, 1) ; offset +8 (rc = 1)
+  _row.v    = call @pg_read_f64_be(_wire, 2)     ; offset +16
+  ret move _row
+}
+; ins.runMany pipelines every Bind + Execute onto the socket before Flush`,
+    llvm: `; Zero dynamic column lookup: r.id, r.name, r.v are direct GEP loads
+%struct.Row.items = type { i64, ptr, double }
+
+define internal void @print_rows(ptr nocapture readonly %arr, i64 %len) nounwind {
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %row.ptr = getelementptr inbounds ptr, ptr %arr, i64 %i
+  %row = load ptr, ptr %row.ptr, align 8
+  %id  = load i64,    ptr %row, align 8
+  %p.n = getelementptr inbounds %struct.Row.items, ptr %row, i64 0, i32 1
+  %nam = load ptr,    ptr %p.n, align 8
+  %p.v = getelementptr inbounds %struct.Row.items, ptr %row, i64 0, i32 2
+  %val = load double, ptr %p.v, align 8
+  tail call void @ts_console_log_i64_str_f64(i64 %id, ptr readonly %nam, double %val)
+  %i.next = add nuw nsw i64 %i, 1
+  %done = icmp eq i64 %i.next, %len
+  br i1 %done, label %exit, label %loop
+}`,
+    output: [
+      { cmd: 'ferrits build db.ts --release -o db' },
+      { out: 'verified 3 SQL statements via libpg_query 17  ·  wrote db' },
+      { cmd: './db' },
+      { out: '1 alpha 1.5' },
+      { out: '2 beta 3' },
+      { out: '90 ns/row SELECT · 1.7 µs/row pipelined runMany (beats C libpq 1.9 µs, Bun 6.1 µs)', ok: true },
+    ],
+    outputRaw: `$ ferrits build db.ts --release -o db
+verified 3 SQL statements via libpg_query 17  ·  wrote db
+$ ./db
+1 alpha 1.5
+2 beta 3
+90 ns/row SELECT · 1.7 µs/row pipelined runMany (beats C libpq 1.9 µs, Bun 6.1 µs)`,
+  },
+  {
+    id: 'wc',
+    tab: 'CLI & fs',
+    file: 'wc.ts',
+    badge: '105 KB · byte-identical to Node',
+    metric: 'Standard node:fs, Map, regex and sort · 0 runtime deps',
+    source: `import { readFileSync } from "node:fs";
+
+const lines = readFileSync(process.argv[2]!, "utf8").split("\\n");
+const counts = new Map<string, number>();
+for (const line of lines) {
+  for (const word of line.split(/\\s+/)) {
+    if (word) counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+}
+const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 3);
+console.log(top);`,
+    mir: `; PASS: own/count.rs (Perceus RC) · unboxed Map<ptr, i64> with interior ptr
+fn @count_word(borrow _counts: ptr<Map$str_i64>, borrow _word: ptr<str>) -> void {
+bb0:
+  _slot: ptr<i64> = call @ts_map_str_i64_entry(_counts, borrow _word)
+  ; existing key: no string dup needed; new key: dup(_word) once on insert
+  _prev: i64 = load _slot
+  _next: i64 = add nsw _prev, 1
+  store _slot, _next
+  ret void
+}
+; sort comparator (a, b) => b[1] - a[1] lowered directly to i64 sub`,
+    llvm: `; Specialized comparator for [string, i64] tuple sort — no boxed JS values
+%struct.Entry = type { ptr, i64 }
+
+define internal i32 @cmp_desc(ptr nocapture readonly %a,
+                              ptr nocapture readonly %b) nounwind readonly {
+entry:
+  %pa = getelementptr inbounds %struct.Entry, ptr %a, i64 0, i32 1
+  %pb = getelementptr inbounds %struct.Entry, ptr %b, i64 0, i32 1
+  %va = load i64, ptr %pa, align 8
+  %vb = load i64, ptr %pb, align 8
+  %gt = icmp sgt i64 %vb, %va
+  %lt = icmp slt i64 %vb, %va
+  %z1 = zext i1 %gt to i32
+  %z2 = zext i1 %lt to i32
+  %res = sub nsw i32 %z1, %z2
+  ret i32 %res
+}`,
+    output: [
+      { cmd: 'ferrits build wc.ts --release -o wc' },
+      { out: 'wrote wc  ·  105,344 bytes (static binary, stripped)' },
+      { cmd: './wc pride-and-prejudice.txt' },
+      { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
+      { cmd: 'node wc.ts pride-and-prejudice.txt' },
+      { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
+      { out: 'byte-identical to Node 26.8.1 · starts in 0.21 ms with no runtime installed', ok: true },
+    ],
+    outputRaw: `$ ferrits build wc.ts --release -o wc
+wrote wc  ·  105,344 bytes (static binary, stripped)
+$ ./wc pride-and-prejudice.txt
+[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]
+$ node wc.ts pride-and-prejudice.txt
+[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]
+byte-identical to Node 26.8.1 · starts in 0.21 ms with no runtime installed`,
+  },
+];
+
+const VIEWS = [
+  { id: 'source', label: 'Source', stage: 'STAGE 1/4 · oxc parse + tsc rules' },
+  { id: 'mir', label: 'MIR (RC)', stage: 'STAGE 2/4 · own/count.rs · Perceus RC' },
+  { id: 'llvm', label: 'LLVM IR', stage: 'STAGE 3/4 · clang -O3 -flto=full' },
+  { id: 'output', label: 'Output', stage: 'STAGE 4/4 · native ELF artifact' },
+] as const;
+
+const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark-dimmed' } as const;
+---
+
+<div class="wb" data-workbench data-active-example="http" data-active-view="source">
+  <!-- Scenario selector bar -->
+  <div class="wb-scenarios" role="tablist" aria-label="Compiler scenarios" data-wb-scenarios>
+    {
+      SCENARIOS.map((sc, i) => (
+        <button
+          type="button"
+          class="wb-stab"
+          role="tab"
+          id={`wb-stab-${sc.id}`}
+          aria-selected={i === 0 ? 'true' : 'false'}
+          tabindex={i === 0 ? 0 : -1}
+          data-wb-example={sc.id}
+          data-file={sc.file}
+          data-badge={sc.badge}
+          data-metric={sc.metric}
+        >
+          <span class="wb-sidx">0{i + 1}</span>
+          <span>{sc.tab}</span>
+        </button>
+      ))
+    }
+  </div>
+
+  <!-- Mechanical artifact frame -->
+  <div class="wb-frame">
+    <!-- Frame header: filename + telemetry badge on left; view switch + copy on right -->
+    <div class="wb-head">
+      <div class="wb-meta">
+        <span class="wb-fname" data-wb-fname>{SCENARIOS[0].file}</span>
+        <span class="wb-badge" data-wb-badge>{SCENARIOS[0].badge}</span>
+      </div>
+
+      <div class="wb-controls">
+        <div class="wb-views" role="tablist" aria-label="Compiler artifact view" data-wb-views>
+          {
+            VIEWS.map((v, i) => (
+              <button
+                type="button"
+                class="wb-vbtn"
+                role="tab"
+                aria-selected={i === 0 ? 'true' : 'false'}
+                tabindex={i === 0 ? 0 : -1}
+                data-wb-view={v.id}
+                data-stage={v.stage}
+              >
+                {v.label}
+              </button>
+            ))
+          }
+        </div>
+
+        <button type="button" class="wb-copy" data-wb-copy aria-label="Copy active view">
+          <svg class="i-copy" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1"></rect>
+            <path d="M10.5 3.2A1.7 1.7 0 0 0 8.8 2H4.2A2.2 2.2 0 0 0 2 4.2v4.6c0 .77.5 1.4 1.2 1.63" stroke-linecap="round"></path>
+          </svg>
+          <svg class="i-done" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="m3 8.5 3.2 3.2L13 5" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+          <span class="wb-copy-lbl" data-wb-copy-lbl>Copy</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Fixed-height viewport prevents any layout shift across all 20 panes -->
+    <div class="wb-viewport">
+      {
+        SCENARIOS.map((sc, sIdx) => (
+          <>
+            <div
+              class="wb-pane wb-pane-source"
+              data-pane-example={sc.id}
+              data-pane-view="source"
+              data-copy-text={sc.source}
+              hidden={sIdx !== 0}
+            >
+              <Code code={sc.source} lang="ts" themes={SHIKI_THEMES} defaultColor={false} />
+            </div>
+
+            <div
+              class="wb-pane wb-pane-mir"
+              data-pane-example={sc.id}
+              data-pane-view="mir"
+              data-copy-text={sc.mir}
+              hidden
+            >
+              <Code code={sc.mir} lang="plaintext" themes={SHIKI_THEMES} defaultColor={false} />
+            </div>
+
+            <div
+              class="wb-pane wb-pane-llvm"
+              data-pane-example={sc.id}
+              data-pane-view="llvm"
+              data-copy-text={sc.llvm}
+              hidden
+            >
+              <Code code={sc.llvm} lang="llvm" themes={SHIKI_THEMES} defaultColor={false} />
+            </div>
+
+            <div
+              class="wb-pane wb-pane-output"
+              data-pane-example={sc.id}
+              data-pane-view="output"
+              data-copy-text={sc.outputRaw}
+              hidden
+            >
+              <div class="wb-term" role="region" aria-label={`${sc.file} build and run output`}>
+                {sc.output.map((line) =>
+                  line.cmd ? (
+                    <div class="wb-tline">
+                      <span class="wb-prompt">$</span>
+                      <span class="wb-cmd">{line.cmd}</span>
+                    </div>
+                  ) : line.ok ? (
+                    <div class="wb-tline wb-tok">
+                      <span class="wb-check" aria-hidden="true">✓</span>
+                      <span>{line.out}</span>
+                    </div>
+                  ) : (
+                    <div class="wb-tline wb-tout">{line.out}</div>
+                  ),
+                )}
+              </div>
+            </div>
+          </>
+        ))
+      }
+    </div>
+
+    <!-- Bottom telemetry strip -->
+    <div class="wb-foot">
+      <span class="wb-stage" data-wb-stage>{VIEWS[0].stage}</span>
+      <span class="wb-metric" data-wb-metric>{SCENARIOS[0].metric}</span>
+    </div>
+  </div>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>('[data-workbench]')) {
+    const scenarioTabs = [...root.querySelectorAll<HTMLButtonElement>('[data-wb-example]')];
+    const viewTabs = [...root.querySelectorAll<HTMLButtonElement>('[data-wb-view]')];
+    const panes = [...root.querySelectorAll<HTMLElement>('[data-pane-example]')];
+    const fnameEl = root.querySelector<HTMLElement>('[data-wb-fname]');
+    const badgeEl = root.querySelector<HTMLElement>('[data-wb-badge]');
+    const stageEl = root.querySelector<HTMLElement>('[data-wb-stage]');
+    const metricEl = root.querySelector<HTMLElement>('[data-wb-metric]');
+    const copyBtn = root.querySelector<HTMLButtonElement>('[data-wb-copy]');
+    const copyLbl = root.querySelector<HTMLElement>('[data-wb-copy-lbl]');
+
+    let activeExample = root.dataset.activeExample ?? 'http';
+    let activeView = root.dataset.activeView ?? 'source';
+    let copyTimer: number | undefined;
+
+    const sync = () => {
+      root.dataset.activeExample = activeExample;
+      root.dataset.activeView = activeView;
+
+      for (const tab of scenarioTabs) {
+        const on = tab.dataset.wbExample === activeExample;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on) {
+          if (fnameEl) fnameEl.textContent = tab.dataset.file ?? '';
+          if (badgeEl) badgeEl.textContent = tab.dataset.badge ?? '';
+          if (metricEl) metricEl.textContent = tab.dataset.metric ?? '';
+        }
+      }
+
+      for (const tab of viewTabs) {
+        const on = tab.dataset.wbView === activeView;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on && stageEl) {
+          stageEl.textContent = tab.dataset.stage ?? '';
+        }
+      }
+
+      for (const pane of panes) {
+        const match =
+          pane.dataset.paneExample === activeExample && pane.dataset.paneView === activeView;
+        pane.hidden = !match;
+      }
+    };
+
+    const bindTablistKeyboard = (
+      list: HTMLElement | null,
+      buttons: HTMLButtonElement[],
+      onPick: (btn: HTMLButtonElement) => void,
+    ) => {
+      if (!list) return;
+      list.addEventListener('keydown', (e) => {
+        const key = (e as KeyboardEvent).key;
+        if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(key)) return;
+        e.preventDefault();
+        const cur = buttons.findIndex((b) => b.getAttribute('aria-selected') === 'true');
+        let nextIdx = cur;
+        if (key === 'ArrowRight') nextIdx = (cur + 1) % buttons.length;
+        else if (key === 'ArrowLeft') nextIdx = (cur - 1 + buttons.length) % buttons.length;
+        else if (key === 'Home') nextIdx = 0;
+        else if (key === 'End') nextIdx = buttons.length - 1;
+        const next = buttons[nextIdx];
+        if (next) {
+          onPick(next);
+          next.focus();
+        }
+      });
+    };
+
+    for (const tab of scenarioTabs) {
+      tab.addEventListener('click', () => {
+        activeExample = tab.dataset.wbExample ?? activeExample;
+        sync();
+      });
+    }
+
+    for (const tab of viewTabs) {
+      tab.addEventListener('click', () => {
+        activeView = tab.dataset.wbView ?? activeView;
+        sync();
+      });
+    }
+
+    bindTablistKeyboard(root.querySelector('[data-wb-scenarios]'), scenarioTabs, (btn) => {
+      activeExample = btn.dataset.wbExample ?? activeExample;
+      sync();
+    });
+
+    bindTablistKeyboard(root.querySelector('[data-wb-views]'), viewTabs, (btn) => {
+      activeView = btn.dataset.wbView ?? activeView;
+      sync();
+    });
+
+    copyBtn?.addEventListener('click', async () => {
+      const currentPane = panes.find(
+        (p) => p.dataset.paneExample === activeExample && p.dataset.paneView === activeView,
+      );
+      const text = currentPane?.dataset.copyText ?? '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.dataset.done = 'true';
+        if (copyLbl) copyLbl.textContent = 'Copied';
+        if (copyTimer) window.clearTimeout(copyTimer);
+        copyTimer = window.setTimeout(() => {
+          delete copyBtn.dataset.done;
+          if (copyLbl) copyLbl.textContent = 'Copy';
+        }, 1600);
+      } catch {
+        // Clipboard unavailable; code remains selectable in place.
+      }
+    });
+  }
+</script>
+
+<style>
+  .wb {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  /* Scenario selector tabs — mechanical segmented strip */
+  .wb-scenarios {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .wb-stab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--ink-3);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.34rem 0.65rem;
+    cursor: pointer;
+    transition:
+      color 0.14s var(--ease),
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .wb-stab:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+    background: var(--raised);
+  }
+
+  .wb-stab[aria-selected='true'] {
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  }
+
+  .wb-sidx {
+    font-size: 0.64rem;
+    color: var(--ink-3);
+    opacity: 0.75;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .wb-stab[aria-selected='true'] .wb-sidx {
+    color: var(--accent);
+    opacity: 1;
+  }
+
+  /* Artifact Frame */
+  .wb-frame {
+    border: 1px solid var(--line-strong);
+    border-radius: var(--r, 4px);
+    background: var(--sunken);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wb-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    padding: 0.5rem 0.75rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+
+  .wb-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .wb-fname {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .wb-badge {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    color: var(--steel, var(--ink-2));
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.12rem 0.45rem;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .wb-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-left: auto;
+  }
+
+  /* View Mode Segmented Switch */
+  .wb-views {
+    display: inline-flex;
+    background: var(--sunken);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .wb-vbtn {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm, 2px);
+    padding: 0.22rem 0.48rem;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      color 0.14s var(--ease),
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .wb-vbtn:hover {
+    color: var(--ink);
+  }
+
+  .wb-vbtn[aria-selected='true'] {
+    color: var(--ink);
+    background: var(--raised);
+    border-color: var(--line-strong);
+  }
+
+  .wb-vbtn[data-wb-view='llvm'][aria-selected='true'] {
+    color: var(--steel, var(--ink));
+    border-color: color-mix(in srgb, var(--steel, var(--accent)) 45%, var(--line));
+  }
+
+  .wb-vbtn[data-wb-view='output'][aria-selected='true'] {
+    color: var(--v-built);
+    border-color: color-mix(in srgb, var(--v-built) 45%, var(--line));
+  }
+
+  /* Copy Button */
+  .wb-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.24rem 0.5rem;
+    cursor: pointer;
+    transition:
+      color 0.14s var(--ease),
+      border-color 0.14s var(--ease),
+      background 0.14s var(--ease);
+  }
+
+  .wb-copy:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  .wb-copy .i-done {
+    display: none;
+    color: var(--v-built);
+  }
+
+  .wb-copy[data-done='true'] {
+    color: var(--v-built);
+    border-color: color-mix(in srgb, var(--v-built) 50%, var(--line));
+    background: var(--v-built-bg);
+  }
+
+  .wb-copy[data-done='true'] .i-copy {
+    display: none;
+  }
+
+  .wb-copy[data-done='true'] .i-done {
+    display: block;
+  }
+
+  /* Fixed-height viewport — zero layout shift */
+  .wb-viewport {
+    position: relative;
+    height: 17.5rem;
+    overflow: auto;
+    background: var(--sunken);
+    scrollbar-width: thin;
+  }
+
+  .wb-pane {
+    padding: 0.95rem 1.05rem;
+    min-height: 100%;
+  }
+
+  .wb-pane[hidden] {
+    display: none;
+  }
+
+  .wb-pane :global(.astro-code) {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent !important;
+    font-size: 0.775rem;
+    line-height: 1.58;
+    overflow: visible;
+  }
+
+  .wb-pane-mir :global(.astro-code) {
+    color: var(--ink-2) !important;
+  }
+
+  /* Terminal output pane */
+  .wb-term {
+    font-family: var(--font-mono);
+    font-size: 0.775rem;
+    line-height: 1.65;
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+  }
+
+  .wb-tline {
+    display: flex;
+    gap: 0.55rem;
+    word-break: break-word;
+  }
+
+  .wb-prompt {
+    color: var(--accent);
+    font-weight: 700;
+    user-select: none;
+    flex: none;
+  }
+
+  .wb-cmd {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .wb-tout {
+    color: var(--ink-2);
+    padding-left: 1.05rem;
+  }
+
+  .wb-tok {
+    margin-top: 0.55rem;
+    padding: 0.45rem 0.65rem;
+    border: 1px solid color-mix(in srgb, var(--v-built) 38%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    background: var(--v-built-bg);
+    color: var(--v-built);
+    font-weight: 600;
+    font-size: 0.74rem;
+    align-items: baseline;
+  }
+
+  .wb-check {
+    font-weight: 800;
+    flex: none;
+  }
+
+  /* Bottom telemetry bar */
+  .wb-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.4rem 1rem;
+    padding: 0.42rem 0.75rem;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    color: var(--ink-3);
+  }
+
+  .wb-stage {
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    font-weight: 600;
+  }
+
+  .wb-metric {
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  @media (max-width: 640px) {
+    .wb-controls {
+      width: 100%;
+      justify-content: space-between;
+      margin-left: 0;
+    }
+    .wb-copy-lbl {
+      display: none;
+    }
+    .wb-viewport {
+      height: 19.5rem;
+    }
+  }
+</style>

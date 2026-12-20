@@ -1,4 +1,4 @@
-// tsllvm-refuses: is a static method with type parameters of its own on a class written in a function
+// ferrits-refuses: is a static method with type parameters of its own on a class written in a function
 // A generic static is one body per set of type arguments, compiled as a
 // function of its own with no receiver. A class written in a function keeps
 // its captures and statics on the constructor each evaluation makes, which

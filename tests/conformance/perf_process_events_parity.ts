@@ -49,7 +49,7 @@ process.report.compact = true;
 console.log("report compact after set:", process.report.compact);
 process.report.compact = false;
 const prevCwd = process.cwd();
-const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "tsllvm-report-"));
+const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "ferrits-report-"));
 process.chdir(reportDir);
 const reportPath = "report.json";
 const written = process.report.writeReport(reportPath);

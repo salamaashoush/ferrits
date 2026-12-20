@@ -7,9 +7,9 @@
 // `{ style: "currency" }` answers three keys a decimal format does not have,
 // a `dateStyle` answers one where the field options answer six, and a
 // significant-digit bound takes the fraction pair away. So there is no record
-// for it in `crates/tsllvm/src/api/record.rs` and no fixed layout at all: the field list is
+// for it in `crates/ferrits/src/api/record.rs` and no fixed layout at all: the field list is
 // built where the options were written and interned per call site, exactly as
-// an object literal's is. `crates/tsllvm/src/intl.rs` is that rule.
+// an object literal's is. `crates/ferrits/src/intl.rs` is that rule.
 //
 // **Nearly every value is settled while compiling.** `style`, `notation`, the
 // digit bounds and the rest are constants the emitter stores. What ICU decides

@@ -67,8 +67,8 @@
     #include "SDL.h"
 #endif
 
-// Altered for tsllvm: one SDL owner routes events and retains shared windows.
-#include <tsllvm/window.h>
+// Altered for ferrits: one SDL owner routes events and retains shared windows.
+#include <ferrits/window.h>
 
 #if !defined(GRAPHICS_API_OPENGL_SOFTWARE)
   #if defined(GRAPHICS_API_OPENGL_ES2)
@@ -105,7 +105,7 @@
 // Types and Structures Definition
 //----------------------------------------------------------------------------------
 typedef struct {
-    tsllvm_window *sharedWindow;
+    ferrits_window *sharedWindow;
     SDL_Window *window;
     SDL_GLContext glContext;
 
@@ -1268,7 +1268,7 @@ Image GetClipboardImage(void)
 // Show mouse cursor
 void ShowCursor(void)
 {
-    if (!tsllvm_window_set_cursor(platform.sharedWindow,
+    if (!ferrits_window_set_cursor(platform.sharedWindow,
         (SDL_SystemCursor)CursorsLUT[CORE.Input.Mouse.cursor], true))
     {
         TRACELOG(LOG_WARNING, "WINDOW: Failed to show cursor: %s", SDL_GetError());
@@ -1280,7 +1280,7 @@ void ShowCursor(void)
 // Hide mouse cursor
 void HideCursor(void)
 {
-    if (!tsllvm_window_set_cursor(platform.sharedWindow,
+    if (!ferrits_window_set_cursor(platform.sharedWindow,
         (SDL_SystemCursor)CursorsLUT[CORE.Input.Mouse.cursor], false))
     {
         TRACELOG(LOG_WARNING, "WINDOW: Failed to hide cursor: %s", SDL_GetError());
@@ -1411,7 +1411,7 @@ void SetMouseCursor(int cursor)
         TRACELOG(LOG_WARNING, "WINDOW: Invalid mouse cursor");
         return;
     }
-    if (!tsllvm_window_set_cursor(platform.sharedWindow, (SDL_SystemCursor)CursorsLUT[cursor],
+    if (!ferrits_window_set_cursor(platform.sharedWindow, (SDL_SystemCursor)CursorsLUT[cursor],
         !CORE.Input.Mouse.cursorHidden))
     {
         TRACELOG(LOG_WARNING, "WINDOW: Failed to set cursor: %s", SDL_GetError());
@@ -1492,18 +1492,18 @@ void PollInputEvents(void)
 
     if ((CORE.Window.eventWaiting) || (FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_MINIMIZED) && !FLAG_IS_SET(CORE.Window.flags, FLAG_WINDOW_ALWAYS_RUN)))
     {
-        tsllvm_window_wait();
+        ferrits_window_wait();
         CORE.Time.previous = GetTime();
     }
 
     SDL_Event event = { 0 };
-    if (!tsllvm_window_pump())
+    if (!ferrits_window_pump())
     {
         TRACELOG(LOG_ERROR, "SDL: Failed to route window events: %s", SDL_GetError());
         CORE.Window.shouldClose = true;
         return;
     }
-    while (tsllvm_window_poll(platform.sharedWindow, &event))
+    while (ferrits_window_poll(platform.sharedWindow, &event))
     {
         // All input events can be processed after polling
         switch (event.type)
@@ -2029,7 +2029,7 @@ int InitPlatform(void)
 {
     // Initialize SDL internal global state, only required systems
     // NOTE: Not all systems need to be initialized, SDL_INIT_AUDIO is not required, managed by miniaudio
-    if (!tsllvm_window_init()) { TRACELOG(LOG_WARNING, "SDL: Failed to initialize SDL: %s", SDL_GetError()); return -1; }
+    if (!ferrits_window_init()) { TRACELOG(LOG_WARNING, "SDL: Failed to initialize SDL: %s", SDL_GetError()); return -1; }
 
     // Initialize graphic device: display/window and graphic context
     //----------------------------------------------------------------------------
@@ -2109,12 +2109,12 @@ int InitPlatform(void)
 
     // Init window
 #if defined(USING_VERSION_SDL3)
-    platform.sharedWindow = tsllvm_window_open(CORE.Window.title, CORE.Window.screen.width, CORE.Window.screen.height, flags);
-    platform.window = tsllvm_window_sdl(platform.sharedWindow);
+    platform.sharedWindow = ferrits_window_open(CORE.Window.title, CORE.Window.screen.width, CORE.Window.screen.height, flags);
+    platform.window = ferrits_window_sdl(platform.sharedWindow);
     if (platform.window == NULL) { TRACELOG(LOG_WARNING, "SDL: Failed to create window: %s", SDL_GetError()); return -1; }
-    if (!tsllvm_window_acquire(platform.sharedWindow))
+    if (!ferrits_window_acquire(platform.sharedWindow))
     {
-        tsllvm_window_close(platform.sharedWindow);
+        ferrits_window_close(platform.sharedWindow);
         platform.sharedWindow = NULL;
         platform.window = NULL;
         return -1;
@@ -2171,8 +2171,8 @@ int InitPlatform(void)
     }
     else
     {
-        tsllvm_window_close(platform.sharedWindow);
-        tsllvm_window_release(platform.sharedWindow);
+        ferrits_window_close(platform.sharedWindow);
+        ferrits_window_release(platform.sharedWindow);
         platform.sharedWindow = NULL;
         platform.window = NULL;
         TRACELOG(LOG_WARNING, "PLATFORM: Failed to initialize graphics device");
@@ -2266,8 +2266,8 @@ void ClosePlatform(void)
         if (platform.gamepad[i] != NULL) SDL_GameControllerClose(platform.gamepad[i]);
         platform.gamepad[i] = NULL;
     }
-    tsllvm_window_close(platform.sharedWindow);
-    tsllvm_window_release(platform.sharedWindow);
+    ferrits_window_close(platform.sharedWindow);
+    ferrits_window_release(platform.sharedWindow);
     platform.sharedWindow = NULL;
     platform.window = NULL;
     platform.glContext = NULL;

@@ -1,4 +1,4 @@
-import { Event, EventTarget } from "tsllvm:dom";
+import { Event, EventTarget } from "ferrits:dom";
 
 const count = Number(process.argv[2] ?? "1000000");
 const target = new EventTarget();

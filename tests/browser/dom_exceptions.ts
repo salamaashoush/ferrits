@@ -1,4 +1,4 @@
-import { document, Event, EventTarget, HTMLInputElement, IntersectionObserver, MutationObserver } from "tsllvm:dom";
+import { document, Event, EventTarget, HTMLInputElement, IntersectionObserver, MutationObserver } from "ferrits:dom";
 
 let caught = false;
 let cleaned = false;

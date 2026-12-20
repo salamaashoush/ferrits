@@ -5,14 +5,14 @@
 // pipelining needs: a response made while another is still being written
 // waits for the socket, and a socket whose answers have backed up past its
 // high-water mark stops being read until they drain.
-import * as uv from "tsllvm:internal/uv";
+import * as uv from "ferrits:internal/uv";
 import * as net from "../../net.ts";
 import type { Socket } from "../../net.ts";
 import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue } from "../errors.ts";
 import { HTTPParser, HTTPParserRequest, ParseError, allocParser, checkInvalidHeaderChar, freeParser } from "./common.ts";
 import { IncomingMessage } from "./incoming.ts";
 import { OutgoingMessage, validateHeaderName, validateHeaderValue, type OutgoingHttpHeader, type OutgoingHttpHeaders } from "./outgoing.ts";
-import { accept as acceptUpgrade, chain as chainUpgrade } from "tsllvm:internal/ws_upgrade";
+import { accept as acceptUpgrade, chain as chainUpgrade } from "ferrits:internal/ws_upgrade";
 
 export const STATUS_CODES: { [code: number]: string | undefined } = {
   100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",

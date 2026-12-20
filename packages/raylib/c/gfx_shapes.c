@@ -1,4 +1,4 @@
-// `tsllvm:raylib/shapes`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/shapes`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member

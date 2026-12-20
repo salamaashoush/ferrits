@@ -1,4 +1,4 @@
-// tsllvm-refuses: sqlite: ambiguous column name: id
+// ferrits-refuses: sqlite: ambiguous column name: id
 // A column name two tables of the join both have. Nothing about the text is
 // wrong and nothing about either table is: it is the pair that is, which is
 // why binding the statement rather than parsing it is what finds it.

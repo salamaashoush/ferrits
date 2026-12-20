@@ -56,21 +56,21 @@ SLICE=${SLICE:-30}
 LOAD="$work/load"
 cc -O2 -std=c11 benchmarks/server/load.c -o "$LOAD" 2>"$work/lerr" \
   || { echo "could not build benchmarks/server/load.c" >&2; sed -n 1,3p "$work/lerr"; exit 1; }
-./target/release/tsllvm --release --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
+./target/release/ferrits --release --unchecked-index benchmarks/todo/server.ts -o "$work/todo" \
   > "$work/err" 2>&1 || { echo "compile failed"; sed -n 1p "$work/err"; exit 1; }
 
 AXUM=""
 cargo build --release --quiet --manifest-path benchmarks/todo/axum/Cargo.toml 2>/dev/null \
   && AXUM=benchmarks/todo/axum/target/release/todo-reference
 
-engines=(tsllvm)
+engines=(ferrits)
 command -v bun >/dev/null && engines+=(bun)
 command -v "$NODE" >/dev/null && engines+=(node)
 [ -n "$AXUM" ] && engines+=(axum)
 
 start() { # <name> -> "pid port"
   case $1 in
-    tsllvm) "$work/todo" 0 > "$work/$1.out" 2>&1 & ;;
+    ferrits) "$work/todo" 0 > "$work/$1.out" 2>&1 & ;;
     bun)    bun benchmarks/todo/server.ts 0 > "$work/$1.out" 2>&1 & ;;
     node)   "$NODE" --no-warnings benchmarks/todo/server.ts 0 > "$work/$1.out" 2>&1 & ;;
     axum)   "$AXUM" 0 > "$work/$1.out" 2>&1 & ;;
@@ -162,9 +162,9 @@ for e in "${engines[@]}"; do
   # an observation about node, and a harness that exits non-zero for it is a
   # harness nobody can put in front of a change.
   awk -v a="$first" -v b="$last" 'BEGIN { exit !(a > 0 && b < a * 0.9) }' \
-    && { note=SLOWED; [ "$e" = tsllvm ] && fail=1; }
+    && { note=SLOWED; [ "$e" = ferrits ] && fail=1; }
   awk -v a="$rss0" -v b="$rsslast" 'BEGIN { exit !(a > 0 && b > a * 1.1 + 2048) }' \
-    && { note="$note GREW"; [ "$e" = tsllvm ] && fail=1; }
+    && { note="$note GREW"; [ "$e" = ferrits ] && fail=1; }
 
   printf "%-8s %10s %10s %8s %8s %9s %9s %9s %9s   %s\n" \
     "$e" "${first:--}" "${last:--}" "$drift" "$us" "${rss0:--}" "${rsslast:--}" \

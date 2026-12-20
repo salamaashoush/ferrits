@@ -13,7 +13,7 @@
 import { existsSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
-const path = "/tmp/tsllvm-readfile-bench.txt";
+const path = "/tmp/ferrits-readfile-bench.txt";
 
 if (!existsSync(path)) {
   let block = "";

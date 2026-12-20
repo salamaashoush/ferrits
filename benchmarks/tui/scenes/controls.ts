@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // The form controls, driven by the keys in `controls.keys` and then drawn, so
 // that both halves are pinned: what a keystroke does to the state, and what
@@ -12,7 +12,7 @@
 import {
   Block, BorderSet, Checkbox, Clear, Color, Constraint, Dialog, Input, Layout,
   Menu, MenuItem, RadioGroup, Rect, Select, Style, Surface, Terminal, TextArea,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const t = new Terminal().open("hover");
 const out = process.stdout;

@@ -1,4 +1,4 @@
-import { gpu, GPUUncapturedErrorEvent, GPUValidationError } from "tsllvm:webgpu";
+import { gpu, GPUUncapturedErrorEvent, GPUValidationError } from "ferrits:webgpu";
 const adapter = await gpu.requestAdapter();
 if (adapter === null) throw new Error("no adapter");
 const device = await adapter.requestDevice();

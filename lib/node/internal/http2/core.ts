@@ -1,4 +1,4 @@
-// node's `internal/http2/core.js` over `tsllvm:internal/http2_session`: the
+// node's `internal/http2/core.js` over `ferrits:internal/http2_session`: the
 // session reads every chunk its socket gives through nghttp2 and writes back
 // what nghttp2 answers, and a stream is a `Duplex` whose body nghttp2 pulls as
 // the flow-control windows allow.
@@ -10,7 +10,7 @@ import { EventEmitter } from "../../events.ts";
 import { Duplex } from "../../stream.ts";
 import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue } from "../errors.ts";
 import { checkIsHttpToken } from "../http/common.ts";
-import { create as createHandle, strerror } from "tsllvm:internal/http2_session";
+import { create as createHandle, strerror } from "ferrits:internal/http2_session";
 import { constants } from "./constants.ts";
 import { compatRequest } from "./compat.ts";
 import type { Http2ServerRequest, Http2ServerResponse } from "./compat.ts";

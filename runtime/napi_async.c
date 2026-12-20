@@ -101,7 +101,7 @@ napi_status napi_is_promise(napi_env e, napi_value value, bool *is_promise) {
 
 // The conversion the compiler emitted for what the declaration said the
 // promise carries. It answers the value's bits, which is how a promise holds
-// one either way: `crates/tsllvm/build.rs` unpacks them at the await.
+// one either way: `crates/ferrits/build.rs` unpacks them at the await.
 typedef uint64_t (*Conv)(napi_value, int64_t);
 
 // A settle that has not happened yet, and what to do when it does.

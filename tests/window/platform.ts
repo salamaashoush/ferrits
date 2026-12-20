@@ -1,4 +1,4 @@
-import { Window, type WindowCapability } from "tsllvm:window";
+import { Window, type WindowCapability } from "ferrits:window";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

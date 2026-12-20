@@ -17,7 +17,7 @@ writes `target/gate/refusals.txt`, every refused line under the rule that
 refused it. The app's `tsconfig.json` is `strict` alone, Hono's own setting,
 so `noUncheckedIndexedAccess` is off. Effect is the regression check on every
 change to infer: its `basic.ts` error census must not grow
-(`TSLLVM_NO_CHECKPOINT=1 TSLLVM_MAX_ERRORS=100000 tsllvm check
+(`FERRITS_NO_CHECKPOINT=1 FERRITS_MAX_ERRORS=100000 ferrits check
 tests/corpus/effect/basic.ts`). A census line that moves to a later line of
 the same function, because the call before it now types, is the census
 shrinking.

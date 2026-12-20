@@ -3,14 +3,14 @@
 // `interact.ts` drives the graphics through automation events, which never
 // touch the page's own input path, and that path was silently off for a
 // while: the host had two methods named `listen` and the DOM's won. This
-// dispatches a `mousedown` on the canvas through `tsllvm:dom`, as a person's
-// click would arrive, and reads it back through `tsllvm:raylib` on the next
+// dispatches a `mousedown` on the canvas through `ferrits:dom`, as a person's
+// click would arrive, and reads it back through `ferrits:raylib` on the next
 // frame, so the wiring from the page's event to `CORE.Input` is what is held.
 
-import { window as win, draw, frame, mouse } from "@tsllvm/raylib";
-import { Vector2 } from "@tsllvm/math/linear";
-import { RAYWHITE } from "@tsllvm/math/colors";
-import { document, HTMLCanvasElement, MouseEvent } from "tsllvm:dom";
+import { window as win, draw, frame, mouse } from "@ferrits/raylib";
+import { Vector2 } from "@ferrits/math/linear";
+import { RAYWHITE } from "@ferrits/math/colors";
+import { document, HTMLCanvasElement, MouseEvent } from "ferrits:dom";
 
 let failures = 0;
 
@@ -21,7 +21,7 @@ function check(name: string, got: string, want: string): void {
 }
 
 win.open(320, 200, "input");
-const canvas = HTMLCanvasElement.from(document.getElementById("tsllvm")!);
+const canvas = HTMLCanvasElement.from(document.getElementById("ferrits")!);
 check("the canvas is the window", `${canvas.width}x${canvas.height}`, "320x200");
 
 function press(type: string, x: number, y: number): void {

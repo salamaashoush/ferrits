@@ -18,7 +18,7 @@ const ed = generateKeyPairSync("ed25519");
 const pubPem = publicKey.export({ format: "pem", type: "spki" });
 const privPem = privateKey.export({ format: "pem", type: "pkcs8" });
 
-const msg = Buffer.from("hello RSA world from tsllvm!");
+const msg = Buffer.from("hello RSA world from ferrits!");
 
 // 1. Default OAEP-SHA1 with KeyObject
 const enc1 = publicEncrypt(publicKey, msg);

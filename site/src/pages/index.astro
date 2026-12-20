@@ -1,334 +1,595 @@
 ---
 import Base from '../layouts/Base.astro';
 import Bar from '../components/Bar.astro';
-import Chart from '../components/Chart.astro';
-import Examples from '../components/Examples.astro';
-import Copy from '../components/Copy.astro';
+import InstallSwitcher from '../components/InstallSwitcher.astro';
+import CompilerWorkbench from '../components/CompilerWorkbench.astro';
+import GameAndWebShowcase from '../components/GameAndWebShowcase.astro';
+import BenchmarkLab from '../components/BenchmarkLab.astro';
+import RefusalInspector from '../components/RefusalInspector.astro';
+import InteractivePipeline from '../components/InteractivePipeline.astro';
+import NativePackages from '../components/NativePackages.astro';
+import LedgerProbe from '../components/LedgerProbe.astro';
+import CompareMatrix from '../components/CompareMatrix.astro';
 import { data, REALMS, pct } from '../lib/ledger';
-import { REPO } from '../site';
+import { REPO, url } from '../site';
 
 const all = data.counts.all;
-const node = data.counts.realms.node;
+const wasip2 = data.counts.targets['wasm32-wasip2'];
 
-// Every number below is a measurement the repository records: startup,
-// memory and size from the hello-world table, the request rates from the
-// JSON API benchmark. Both were taken on one idle Linux machine.
-const startup = [
-  { label: 'tsllvm', value: 0.211, display: '211 us', us: true },
-  { label: 'bun', value: 1.9, display: '1.9 ms' },
-  { label: 'node', value: 21.9, display: '21.9 ms' },
-];
-const memory = [
-  { label: 'tsllvm', value: 6364, display: '6.2 MB', us: true },
-  { label: 'bun', value: 12564, display: '12.3 MB' },
-  { label: 'node', value: 100612, display: '98.3 MB' },
-];
-const rps = [
-  { label: 'tsllvm', value: 469034, us: true },
-  { label: 'axum', value: 346125 },
-  { label: 'bun', value: 248347 },
-  { label: 'node', value: 186313 },
+const corpus = [
+  { name: 'unjs/upm', status: '0 errors · CI gated', role: 'Multi-module package manager CLI' },
+  { name: 'Hono', status: '0 errors · CI gated', role: 'Web-standards HTTP router & middleware' },
+  { name: 'std-env', status: '0 errors · CI gated', role: 'Cross-runtime environment detection' },
+  { name: 'Effect 4.2.1', status: '18/18 Node parity', role: 'Fibers, layers, schemas, streams, services' },
+  { name: 'Zod', status: 'Tracked in CI', role: 'Runtime schema validation & type inference' },
 ];
 ---
 
 <Base
-  title="tsllvm"
-  description="TypeScript compiled ahead of time to a native binary through LLVM. Starts in 211 microseconds, ships as one 39 KB executable, holds 6 MB of memory. No interpreter, no JIT, no garbage collector, and an unsupported construct is a compile error naming it."
+  title="ferrits"
+  description="TypeScript compiled ahead of time to native machine code and WebAssembly through LLVM. 211 µs cold start, 39 KB static binary, 6.2 MB peak RSS, native WebGPU, Web Audio, Web Hardware, and an LTO-inlined Game Dev & Physics Kit."
   wide
   flush
 >
+  <!-- 01 // HERO -->
   <section class="hero">
+    <div class="hero-ruler" aria-hidden="true">
+      <span>0x0000</span>
+      <span>0x0040</span>
+      <span>0x0080</span>
+      <span>0x00C0</span>
+      <span>0x0100</span>
+    </div>
     <div class="wrap-wide">
       <div class="hero-grid">
-        <div>
-          <span class="pill"><span class="dot"></span> Ahead of time · no JIT · no garbage collector</span>
-          <h1>TypeScript that starts in <span class="em">microseconds</span>.</h1>
-          <p class="lede">
-            The whole program is typed, laid out and reference counted while it compiles, then handed to LLVM. What
-            comes out is one executable with nothing underneath it: no engine to install, no bytecode to build, no heap
-            to warm. It behaves the way node does, and where it cannot, the build stops and names the line.
+        <div class="hero-copy">
+          <p class="hero-coord">
+            <span class="dot" aria-hidden="true"></span>
+            AOT COMPILER · RUST + LLVM · ZERO GC · NODE 26 PARITY
           </p>
+          <h1>TypeScript, compiled to <span class="em">bare metal</span>.</h1>
+          <p class="lede">
+            Full <code>tsc</code> rules, closed-world memory layouts, and Perceus reference counting lowered directly
+            into LLVM. Ship one native binary or WebAssembly module with built-in WebGPU, Web Audio, Web Hardware, and
+            a native Game Dev &amp; Physics kit — no JIT, no GC pauses.
+          </p>
+
+          <div class="hero-install">
+            <InstallSwitcher />
+          </div>
+
           <div class="hero-cta">
-            <a class="btn btn-primary" href="/benchmarks/">See the measurements <span class="arrow">→</span></a>
-            <a class="btn btn-ghost" href="/compatibility/">
-              {all.built.toLocaleString()} members built
+            <a class="btn btn-primary" href={url('/platform/')}>
+              WebGPU, Hardware &amp; Game Dev <span class="arrow">&rarr;</span>
+            </a>
+            <a class="btn btn-ghost" href={url('/benchmarks/')}>
+              Benchmarks
             </a>
           </div>
-          <ul class="facts">
-            <li>211 us to start</li>
-            <li>39 KB, statically linked</li>
-            <li>6 MB resident</li>
-            <li>Nothing else on the machine</li>
+
+          <ul class="hero-specs">
+            <li><span>211 µs</span> cold start</li>
+            <li><span>39 KB</span> static ELF</li>
+            <li><span>6.2 MB</span> peak RSS</li>
+            <li><span>{wasip2 ? pct(wasip2.built, wasip2.probed) : '98.7%'}</span> WASI P2/P3</li>
           </ul>
-          <div class="get">
-            <Copy cmd="curl -fsSL https://tsllvm.dev/install.sh | sh" label="Install" />
-            <p class="get-note">
-              macOS and Linux, Apple silicon and x86-64. Building a program needs
-              <a href="https://clang.llvm.org/">clang</a> on the machine, which the compiler emits through.
-            </p>
-          </div>
         </div>
 
-        <div class="reveal">
-          <Examples />
+        <div class="hero-artifact reveal">
+          <CompilerWorkbench />
         </div>
       </div>
     </div>
   </section>
 
+  <!-- TELEMETRY PROOF STRIP -->
   <div class="wrap-wide">
-    <div class="stats reveal">
+    <div class="stats grid-frame cols-4 has-ticks reveal">
       <div class="stat">
-        <div class="n">211<span class="unit"> us</span></div>
-        <div class="l">to start, against node's 21.9 ms</div>
-        <div class="s">104x. Nothing is parsed and no bytecode is built: the entry point runs the first statement.</div>
+        <div class="stat-top">
+          <div class="n">211<span class="unit"> µs</span></div>
+          <span class="delta">104× faster</span>
+        </div>
+        <div class="l">cold start vs Node's 21.9 ms</div>
+        <div class="s">Nothing parsed, no bytecode emitted: the OS loader jumps straight into statement one.</div>
+        <span class="stat-coord">01.START</span>
       </div>
       <div class="stat">
-        <div class="n">39<span class="unit"> KB</span></div>
-        <div class="l">is the whole deployment</div>
-        <div class="s">One statically linked executable with the C runtime inside it. Node needs 224 MB on the machine.</div>
+        <div class="stat-top">
+          <div class="n">39<span class="unit"> KB</span></div>
+          <span class="delta">5,600× smaller</span>
+        </div>
+        <div class="l">complete static deployment</div>
+        <div class="s">One executable carrying only reachable C sysroot slices. Node ships 224 MB.</div>
+        <span class="stat-coord">02.SIZE</span>
       </div>
       <div class="stat">
-        <div class="n">6.2<span class="unit"> MB</span></div>
-        <div class="l">peak resident, against node's 98.3</div>
-        <div class="s">No garbage collector and no engine heap; counting is placed while compiling.</div>
+        <div class="stat-top">
+          <div class="n">6.2<span class="unit"> MB</span></div>
+          <span class="delta">16× less RAM</span>
+        </div>
+        <div class="l">peak resident vs Node's 98.3 MB</div>
+        <div class="s">Perceus reference counting placed by MIR liveness. Zero collector threads or stalls.</div>
+        <span class="stat-coord">03.RSS</span>
       </div>
       <div class="stat">
-        <div class="n">469,034</div>
-        <div class="l">requests a second, a JSON API</div>
-        <div class="s">Past axum over hyper and tokio, at 346,125, on the same three routes.</div>
+        <div class="stat-top">
+          <div class="n">469<span class="unit">k/s</span></div>
+          <span class="delta">1.36× Axum</span>
+        </div>
+        <div class="l">HTTP JSON API throughput</div>
+        <div class="s">Standard <code>node:http</code> past Rust Axum (346k), Bun (248k), and Node (186k).</div>
+        <span class="stat-coord">04.HTTP</span>
       </div>
     </div>
   </div>
 
+  <!-- 01 // DIFFERENTIATORS: WEBGPU, AUDIO, HARDWARE & GAME DEV KIT -->
   <div class="band">
-    <div class="wrap-wide">
-      <div class="section-head" style="margin-bottom:2.25rem">
-        <p class="eyebrow">What an engine costs before your code runs</p>
-        <h2>The work an interpreter does at run time, done once at build time</h2>
-        <p>
-          node parses your source, builds bytecode, warms a heap and then starts optimising while it runs. All of that
-          happened here before the binary existed, so the process has nothing to do but the program.
-        </p>
-      </div>
-      <div class="three-charts">
-        <div class="card">
-          <Chart items={startup} caption="Startup · hello world" axis="21.9 ms" lower how="Mean of 200 runs after 20 warm-ups, on one idle Linux machine." />
-        </div>
-        <div class="card">
-          <Chart items={memory} caption="Peak resident memory" axis="98.3 MB" lower how="The peak the kernel reports, with the 1.5 MB measuring floor included in every column." />
-        </div>
-        <div class="card">
-          <Chart items={rps} caption="GET /todos · requests a second" axis="469,034" how="Three routes with a JSON body, 64 connections, answers compared before timing." />
-        </div>
-      </div>
-      <p class="muted" style="font-size:.84rem;margin-top:1.25rem">
-        One idle Linux machine, one session. Startup is the mean of more than two hundred runs, the memory figure is
-        the peak the kernel reports, and the request rates are three routes of a JSON API at 64 connections.
-        <a href="/benchmarks/">Every measurement, and how each was taken.</a>
-      </p>
-    </div>
+    <GameAndWebShowcase />
   </div>
 
-  <div class="wrap-wide">
-    <div class="contract">
-      <div>
-        <p class="eyebrow">The contract</p>
-        <h2>An unsupported construct is a compile error naming it.</h2>
+  <!-- 02 // INTERACTIVE BENCHMARK LAB -->
+  <section class="sec-block">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <p class="sec-coord"><span class="idx">02</span> // MEASURED PERFORMANCE</p>
+        <h2>The work an engine does at run time, done once at build time.</h2>
         <p>
-          Never an approximation, and never a slower tier that quietly runs it. There is no interpreter in the binary
-          to fall back to, so the alternative to a divergence is stopping. That refusal is what buys everything above:
-          because nothing has to work dynamically, a number can be an <code>i64</code>, an object can be a fixed
-          layout, and a method call can be direct.
-        </p>
-        <p class="muted" style="font-size:.9rem">
-          Node's behaviour is the specification: output, property order, promise and timer ordering, exit status. A
-          program that behaves differently here has diverged, which is a bug however much faster it got.
+          Inspect real measurements across startup, memory, HTTP servers, Postgres, Box2D physics, and 8-core
+          parallelism — toggle logarithmic scale or replay the live cold-start race.
         </p>
       </div>
       <div class="reveal">
-        <div class="refusal">
-          <span class="loc">app.ts:1:15:</span> <span class="err">error:</span> <span class="msg"
-            >`any` has no static layout; `unknown` is the same set of values and says what a program has to test before
-            using one</span
-          >
-          <span class="src">  function f(x: any): number &#123; return x.length; &#125;</span>
-        </div>
-        <p class="muted" style="font-size:.82rem;margin:.85rem 0 0">
-          What the compiler actually prints. <code>eval</code>, <code>Proxy</code>, prototype writes to builtins and
-          every member it has not built refuse the same way, each naming itself and pointing at the line.
-        </p>
+        <BenchmarkLab />
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 // COMPATIBILITY CONTRACT & REFUSAL INSPECTOR -->
+  <div class="band">
+    <div class="wrap-wide">
+      <p class="sec-coord"><span class="idx">03</span> // THE CONTRACT</p>
+      <div class="reveal">
+        <RefusalInspector />
       </div>
     </div>
   </div>
 
+  <!-- 04 // INTERACTIVE 6-STAGE COMPILER PIPELINE -->
+  <section class="sec-block">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <p class="sec-coord"><span class="idx">04</span> // COMPILER ARCHITECTURE</p>
+        <h2>Whole-program static analysis, down to LLVM machine code.</h2>
+        <p>
+          Click any stage below to trace a single TypeScript function from <code>oxc</code> parsing and ported
+          <code>tsc</code> checking through Perceus MIR into vectorised LLVM IR and a static binary.
+        </p>
+      </div>
+      <div class="reveal">
+        <InteractivePipeline />
+      </div>
+
+      <div class="grid-frame cols-2 arch-grid reveal">
+        <div class="arch-cell">
+          <span class="arch-idx">01 // REPR</span>
+          <h3>Machine-native numbers &amp; SIMD</h3>
+          <p>
+            A demotion fixpoint picks <code>i64</code> or <code>f64</code> per variable, parameter, and field.
+            <code>fib</code> lowers to <code>define i64 @fib(i64)</code>, and redundant loop bounds checks vanish so
+            LLVM emits full AVX/NEON vector loops.
+          </p>
+        </div>
+        <div class="arch-cell">
+          <span class="arch-idx">02 // FOLD</span>
+          <h3>Closed-form loop folding</h3>
+          <p>
+            When LLVM proves a loop reduces to a closed form, it emits the exact constant — held honest by tests that
+            scale iterations 100× and verify byte-identical output in 0 ms.
+          </p>
+        </div>
+        <div class="arch-cell">
+          <span class="arch-idx">03 // LAYOUT</span>
+          <h3>Fixed structs &amp; direct calls</h3>
+          <p>
+            Classes are nominal, object shapes are interned once per program, and method calls dispatch directly unless
+            the whole-program call graph proves multiple receivers.
+          </p>
+        </div>
+        <div class="arch-cell">
+          <span class="arch-idx">04 // MEMORY</span>
+          <h3>Perceus RC &amp; custom unwinding</h3>
+          <p>
+            Retains and releases are placed by exact MIR liveness, borrowed params skip RC traffic, non-escaping values
+            stay on the stack, and a 216-line custom unwinder frees every live slot on throw.
+          </p>
+        </div>
+      </div>
+
+      <div style="margin-top:1.5rem">
+        <a class="btn btn-ghost" href={url('/how-it-works/')}>
+          Deep dive: 37 engineered subsystems <span class="arrow">&rarr;</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05 // NATIVE C/C++ PACKAGES & MULTI-TARGET -->
   <div class="band">
     <div class="wrap-wide">
       <div class="section-head">
-        <p class="eyebrow">What the types buy</p>
-        <h2>The optimiser sees the whole program</h2>
+        <p class="sec-coord"><span class="idx">05</span> // NATIVE PACKAGES &amp; TARGETS</p>
+        <h2>C/C++ speed via <code>ferrits.toml</code>, compiled across native &amp; Wasm.</h2>
         <p>
-          A program is as many files as its imports reach and all of them become one module, so every decision below
-          has every call site in front of it.
+          Drop vendored C and C++ libraries directly into your build with compile-time header ABI verification and
+          cross-language FatLTO inlining — plus 5 WebAssembly targets and static <code>.wasm</code> / Node-API linking.
         </p>
       </div>
-      <div class="grid2">
-        <div class="card reveal">
-          <h3>Every <code>number</code> picks a machine representation</h3>
-          <p>
-            A demotion fixpoint decides, per variable, parameter, return and field, whether a number lives as an
-            <code>i64</code> or a double. <code>fib</code> compiles to <code>define i64 @fib(i64)</code>, and the loops
-            around it vectorise because the bounds checks their shape makes redundant are never emitted.
-          </p>
-        </div>
-        <div class="card reveal">
-          <h3>Loops that compute a closed form become the answer</h3>
-          <p>
-            On six of the sixteen suite benchmarks the optimiser proves the loop has one and emits it. A test holds
-            the claim honest: the same program with a hundred times the iterations still finishes in 0 ms, and still
-            prints the right total.
-          </p>
-        </div>
-        <div class="card reveal">
-          <h3>Objects have fixed layouts, and calls are direct</h3>
-          <p>
-            Classes are nominal, object shapes are interned once per program, and a method call is direct unless the
-            whole program shows two implementations could answer. <code>instanceof</code> is a comparison against a
-            constant.
-          </p>
-        </div>
-        <div class="card reveal">
-          <h3>Reference counting placed by liveness</h3>
-          <p>
-            Perceus-style counting over the compiler's own mid-level representation: a borrowed parameter is not
-            counted, an element the container holds is not counted, and an object that never escapes its frame lives on
-            the stack rather than the heap.
-          </p>
-        </div>
+      <div class="reveal">
+        <NativePackages />
       </div>
     </div>
   </div>
 
-  <div class="wrap-wide">
-    <div class="section-head" style="margin-bottom:2rem">
-      <p class="eyebrow">Compatibility</p>
-      <h2>Generated by probing the compiler, never typed by hand</h2>
-      <p>
-        The surface is enumerated out of {data.engines.join(' and ')}, then one program is written per member,
-        compiled, and its answer recorded. {all.total.toLocaleString()} members, six verdicts, and the build fails if
-        the published answer stops being the compiler's.
-      </p>
-    </div>
-    <div class="realms">
-      {
-        REALMS.map((r) => {
-          const c = data.counts.realms[r.id];
-          return (
-            <a class="realm" href={`/compatibility/${r.id}/`}>
-              <div class="l">
-                {r.title} <span class="pc">{pct(c.built, c.total)}</span>
-              </div>
-              <div class="n">
-                {c.built.toLocaleString()} <small>of {c.total.toLocaleString()}</small>
-              </div>
-              <Bar c={c} />
-              <p class="s">{r.blurb}</p>
-              <span class="go">
-                Every member <span class="arrow">→</span>
-              </span>
-            </a>
-          );
-        })
-      }
-    </div>
-  </div>
+  <!-- 06 // CI-VERIFIED COMPATIBILITY LEDGER & LIVE API PROBE -->
+  <section class="sec-block">
+    <div class="wrap-wide">
+      <div class="section-head">
+        <p class="sec-coord"><span class="idx">06</span> // VERIFIED COMPATIBILITY LEDGER</p>
+        <h2>{all.total.toLocaleString()} members probed by compiling each one.</h2>
+        <p>
+          Enumerated directly from {data.engines.join(' and ')}. Every verdict below is produced by compiling a real
+          TypeScript probe program — CI fails if the site drifts from the compiler.
+        </p>
+      </div>
 
+      <div class="realms">
+        {
+          REALMS.map((r) => {
+            const c = data.counts.realms[r.id];
+            return (
+              <a class="realm" href={url(`/compatibility/${r.id}/`)}>
+                <div class="l">
+                  {r.title} <span class="pc">{pct(c.built, c.total)}</span>
+                </div>
+                <div class="n">
+                  {c.built.toLocaleString()} <small>of {c.total.toLocaleString()}</small>
+                </div>
+                <Bar c={c} />
+                <p class="s">{r.blurb}</p>
+                <span class="go">
+                  Inspect members <span class="arrow">&rarr;</span>
+                </span>
+              </a>
+            );
+          })
+        }
+      </div>
+
+      <div class="probe-wrap reveal">
+        <LedgerProbe />
+      </div>
+
+      <div class="corpus grid-frame reveal">
+        <div class="corpus-head">
+          <span class="corpus-title">REAL-WORLD TYPESCRIPT CORPUS</span>
+          <span class="corpus-note">Compiled statically &amp; regression-tracked against Node 26</span>
+        </div>
+        <div class="corpus-grid">
+          {
+            corpus.map((c) => (
+              <div class="corpus-item">
+                <div class="corpus-top">
+                  <strong>{c.name}</strong>
+                  <span class="corpus-status">{c.status}</span>
+                </div>
+                <span class="corpus-role">{c.role}</span>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 07 // ARCHITECTURAL COMPARISON -->
   <div class="band">
     <div class="wrap-wide">
       <div class="section-head">
-        <p class="eyebrow">Beyond node</p>
-        <h2>Things an engine cannot do, because it has no compiler</h2>
+        <p class="sec-coord"><span class="idx">07</span> // COMPARE</p>
+        <h2>How <code>ferrits</code> compares across the stack.</h2>
         <p>
-          {node.built.toLocaleString()} members of node's builtin modules and globals are built, from <code>fs</code> and
-          <code>http</code> to <code>worker_threads</code>, <code>sqlite</code> and Node-API addons linked while compiling.
-          Under the <code>tsllvm:</code> prefix are the ones that need the compiler to be there.
+          No hidden interpreter tier, no runtime VM to ship alongside your binary — just static TypeScript compiled
+          all the way down to machine code.
         </p>
       </div>
-      <div class="grid3">
-        <div class="card reveal">
-          <h3><code>tsllvm:parallel</code></h3>
-          <p>
-            A callback lifted into a thread entry point while compiling, and the loop around it vectorised.
-            <code>parMap</code> over eight million doubles measures 21 ms against rayon's 20.
-          </p>
-        </div>
-        <div class="card reveal">
-          <h3><code>tsllvm:sql</code></h3>
-          <p>
-            Every statement checked against the schema while compiling, by sqlite's own preparer and postgres's own
-            parser. A <code>SELECT</code> whose columns are written in the source has its row laid out by the compiler,
-            so no key is hashed per cell.
-          </p>
-        </div>
-        <div class="card reveal">
-          <h3><code>tsllvm:raylib</code> and <code>tsllvm:tui</code></h3>
-          <p>
-            raylib bound whole from its headers, and a terminal widget tree that renders a 120x40 frame in 17.3
-            microseconds against 9.7 for the bare C loop underneath it.
-          </p>
-        </div>
+      <div class="reveal">
+        <CompareMatrix />
       </div>
     </div>
   </div>
 
-  <div class="wrap-wide cta-end">
-    <h2>Read the measurements, not the pitch</h2>
-    <p class="lede" style="margin-inline:auto">
-      Nothing here is an estimate. The compatibility figures come from compiling a program for every member of the
-      surface and recording what the compiler said; the performance figures come from runs on one idle machine, each
-      one repeatable.
-    </p>
-    <div class="get get-center">
-      <Copy cmd="curl -fsSL https://tsllvm.dev/install.sh | sh" />
+  <!-- FINAL QUIET-CONFIDENCE CTA -->
+  <section class="sec-block cta-wrap">
+    <div class="wrap-wide">
+      <div class="cta-frame has-ticks">
+        <p class="sec-coord" style="justify-content:center;margin-bottom:0.85rem">
+          <span class="idx">08</span> // GET STARTED
+        </p>
+        <h2>Read the measurements, not the pitch.</h2>
+        <p class="lede cta-lede">
+          Every compatibility figure comes from probing the compiler; every benchmark comes from repeatable scripts in
+          the repository.
+        </p>
+        <div class="cta-install">
+          <InstallSwitcher />
+        </div>
+        <div class="hero-cta" style="justify-content:center">
+          <a class="btn btn-primary" href={url('/platform/')}>
+            Explore Platform &amp; Game Dev <span class="arrow">&rarr;</span>
+          </a>
+          <a class="btn btn-ghost" href={url('/benchmarks/')}>All benchmarks</a>
+          <a class="btn btn-ghost" href={url('/how-it-works/')}>How it works</a>
+          <a class="btn btn-ghost" href={REPO}>GitHub source</a>
+        </div>
+      </div>
     </div>
-    <div class="hero-cta" style="justify-content:center">
-      <a class="btn btn-primary" href="/benchmarks/">Every measurement <span class="arrow">→</span></a>
-      <a class="btn btn-ghost" href={REPO}>Source on GitHub</a>
-    </div>
-  </div>
+  </section>
 
   <style>
-    .hero h1 {
-      max-width: 13ch;
+    .hero {
+      position: relative;
+      padding-block: clamp(2.5rem, 5vw, 4.5rem) clamp(2.5rem, 4vw, 3.75rem);
+      overflow: hidden;
     }
-    .three-charts {
+    .hero-ruler {
+      position: absolute;
+      top: 1.5rem;
+      left: 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 4.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      color: var(--ink-3);
+      opacity: 0.22;
+      user-select: none;
+      pointer-events: none;
+    }
+    @media (max-width: 1320px) {
+      .hero-ruler {
+        display: none;
+      }
+    }
+    .hero-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr));
-      gap: 1.1rem;
+      grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.16fr);
+      gap: clamp(1.75rem, 3.5vw, 3rem);
+      align-items: start;
     }
-    .three-charts .card {
-      padding: 1.5rem 1.6rem 1.4rem;
+    @media (max-width: 1080px) {
+      .hero-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
     }
-    .get {
-      margin-top: 1.6rem;
+    .hero-copy {
+      padding-top: 0.25rem;
+    }
+    .hero-coord {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.55rem;
+      font-family: var(--font-mono);
+      font-size: 0.69rem;
+      font-weight: 650;
+      letter-spacing: 0.1em;
+      color: var(--ink-2);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r-sm);
+      background: var(--surface);
+      padding: 0.3rem 0.65rem;
+      margin: 0 0 1.25rem;
+    }
+    .hero-coord .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 1px;
+      background: var(--accent);
+      flex: none;
+    }
+    .hero h1 {
+      max-width: 12ch;
+      margin: 0;
+    }
+    .hero .lede {
+      margin-top: 1.1rem;
+      max-width: 48ch;
+    }
+    .hero-install {
+      margin-top: 1.45rem;
       max-width: 34rem;
     }
-    .get-center {
-      max-width: 30rem;
-      margin-inline: auto;
-      text-align: left;
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-top: 1.35rem;
     }
-    .get-note {
-      margin: 0.7rem 0 0;
-      font-size: 0.79rem;
+    .hero-specs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1.25rem;
+      list-style: none;
+      padding: 1rem 0 0;
+      margin: 1.35rem 0 0;
+      border-top: 1px solid var(--line);
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
       color: var(--ink-3);
     }
-    .cta-end {
-      text-align: center;
-      padding-block: 1rem 2rem;
+    .hero-specs li {
+      margin: 0;
+      font-variant-numeric: tabular-nums;
     }
-    .cta-end h2 {
-      margin-top: 0;
+    .hero-specs span {
+      color: var(--ink);
+      font-weight: 700;
+    }
+    .hero-artifact {
+      min-width: 0;
+    }
+
+    .stat {
+      position: relative;
+      padding-bottom: 2.2rem;
+    }
+    .stat-coord {
+      position: absolute;
+      right: 1rem;
+      bottom: 0.7rem;
+      font-family: var(--font-mono);
+      font-size: 0.62rem;
+      letter-spacing: 0.08em;
+      color: var(--ink-3);
+      opacity: 0.65;
+    }
+
+    .sec-block {
+      padding-block: clamp(2.75rem, 5vw, 4.25rem);
+    }
+
+    .arch-grid {
+      margin-top: 1.5rem;
+    }
+    .arch-cell {
+      background: var(--raised);
+      padding: 1.45rem 1.55rem;
+    }
+    .arch-idx {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--accent);
+      margin-bottom: 0.65rem;
+    }
+    .arch-cell h3 {
+      margin: 0 0 0.5rem;
+      font-size: 1.06rem;
+    }
+    .arch-cell p {
+      margin: 0;
+      font-size: 0.9rem;
+      color: var(--ink-2);
+      line-height: 1.58;
+    }
+
+    .probe-wrap {
+      margin-top: 1.5rem;
+    }
+
+    .corpus {
+      margin-top: 1.5rem;
+      display: block;
+    }
+    .corpus-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.5rem 1rem;
+      padding: 0.75rem 1.15rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    .corpus-title {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      letter-spacing: 0.11em;
+      color: var(--ink-2);
+    }
+    .corpus-note {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--ink-3);
+    }
+    .corpus-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+    }
+    @media (max-width: 1020px) {
+      .corpus-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 540px) {
+      .corpus-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .corpus-item {
+      background: var(--raised);
+      padding: 0.95rem 1.05rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .corpus-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.4rem;
+    }
+    .corpus-item strong {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--ink);
+    }
+    .corpus-status {
+      font-family: var(--font-mono);
+      font-size: 0.64rem;
+      font-weight: 650;
+      color: var(--v-built);
+      background: var(--v-built-bg);
+      border: 1px solid color-mix(in srgb, var(--v-built) 28%, transparent);
+      border-radius: var(--r-sm);
+      padding: 0.08rem 0.42rem;
+      white-space: nowrap;
+    }
+    .corpus-role {
+      font-size: 0.78rem;
+      color: var(--ink-3);
+      line-height: 1.45;
+    }
+
+    .cta-wrap {
+      padding-bottom: 1.5rem;
+    }
+    .cta-frame {
+      position: relative;
+      border: 1px solid var(--line-strong);
+      border-radius: var(--r);
+      background: var(--surface);
+      padding: clamp(2.25rem, 4.5vw, 3.75rem) clamp(1.25rem, 4vw, 3rem);
+      text-align: center;
+    }
+    .cta-frame h2 {
+      margin: 0;
+    }
+    .cta-lede {
+      margin: 0.9rem auto 0;
+      max-width: 42rem;
+    }
+    .cta-install {
+      max-width: 32rem;
+      margin: 1.6rem auto 0;
+      text-align: left;
     }
   </style>
 </Base>

@@ -24,7 +24,7 @@ Four things decided against making it the source of types.
 - **The surface says more than TypeScript can.** A statement's row is read
   from the schema, a member's result can depend on a literal argument
   (`readdirSync(p, { withFileTypes: true })`, `process.on("exit", ...)`), a
-  port's message type is read from both ends, and `tsllvm:parallel` lifts
+  port's message type is read from both ends, and `ferrits:parallel` lifts
   callbacks. Behind `tsc` each would be a declaration and an override of its
   answer: two sources of truth for one node.
 - **One binary.** No second process, no second parse, no mapping offsets
@@ -77,7 +77,7 @@ each is refused for by the line of this compiler that refused it. A message
 is no unit to count in: `expected A, found B` is one rule however many types
 it is said about, and two programs never write the same types. The line that
 raised it is the rule. `infer::Error::origin` carries it,
-`TSLLVM_TRACK_DIAGNOSTICS` prints it under each error the way `rustc`'s
+`FERRITS_TRACK_DIAGNOSTICS` prints it under each error the way `rustc`'s
 `-Z track-diagnostics` does, and the report ranks the rules by how many
 programs each is in the way of. That order is the order of the work: a rule
 in the way of three programs wants a mechanism, and a rule that refuses one
@@ -86,7 +86,7 @@ are read one program at a time.
 
 Each program is checked by the built compiler in a process of its own, with
 its address space bounded and nothing installed into it
-(`TSLLVM_NO_INSTALL`), so a program the compiler dies on or allocates
+(`FERRITS_NO_INSTALL`), so a program the compiler dies on or allocates
 without end on is a row of the report. Both happen: the first run found an
 alias that holds itself through an intersection, itty-router's
 `IttyRouterType`, read as its own body once per member per level until the
@@ -102,7 +102,7 @@ back. A declaration is the exception, because what it would have bound is
 bound to nothing and every later statement in its list would be refused for
 reading a name that is not there; its refusal ends the list it is in, and
 the statement holding that list is one the walk steps over.
-`crates/tsllvm/tests/every_refusal.rs` pins seven refusals out of one run.
+`crates/ferrits/tests/every_refusal.rs` pins seven refusals out of one run.
 
 What is counted is what the compiler says first. A program whose
 declarations are refused is not read past them, a body typed over a refused
@@ -420,7 +420,7 @@ typed.
 **The standard library is `tsc`'s declarations.** `lib.es*.d.ts`, bundled in
 `crates/checker/libs/` from the Go source, is the type of `Array`, `Promise`
 and the rest, and `@types/node` is the type of a `node:` module. Both are read
-for types only: `crates/tsllvm/src/api/` still says how each member lowers,
+for types only: `crates/ferrits/src/api/` still says how each member lowers,
 and where the two disagree the table decides what is compiled and the
 declaration only what is checked.
 
@@ -458,7 +458,7 @@ everywhere and conditional types wherever infer's bindings reached the check
 stage, so both are read there now (`Infer::checked_type_node`) and infer's
 evaluators for them are deleted. Indexed access and `typeof` agreed least,
 47% and 49%, and both for one reason: the compiler's own surfaces
-(`crates/tsllvm/src/api/`) have no declarations the check stage can read, so
+(`crates/ferrits/src/api/`) have no declarations the check stage can read, so
 a type derived from one, `Parameters<typeof raw.createRenderPipeline>[1]`, is
 `unknown` there. Declaring the table to the check stage comes before infer's
 evaluator for those can go.

@@ -10,7 +10,7 @@ required and neither on its own**: `declare global { interface Array<T> {
 last(): T } }` gives the member its signature, `Array.prototype.last =
 function () { ... }` gives it a body, and a call is a direct call to a function
 whose first parameter is the receiver. There is no prototype object here to
-hang a body on, so the assignment emits nothing. `crates/tsllvm/src/infer/extend.rs`
+hang a body on, so the assignment emits nothing. `crates/ferrits/src/infer/extend.rs`
 is the mechanism and `tests/types/merge_*.ts` is what pins it.
 
 ## The four forms, and what each engine does with them
@@ -59,8 +59,8 @@ the same measurement: node answers `undefined` for `globalThis.x` and throws a
 
 The other dangling half keeps the message it always had. An assignment to
 `X.prototype.m` with no declaration anywhere is refused where it is written by
-`extension_write` in `crates/tsllvm/src/infer/expr.rs`, which names the file
-under `crates/tsllvm/src/api/` a built member would go in.
+`extension_write` in `crates/ferrits/src/infer/expr.rs`, which names the file
+under `crates/ferrits/src/api/` a built member would go in.
 
 `this` inside the function expression is the receiver, contextually typed from
 the interface member. `tsc --strict` accepts
@@ -220,17 +220,17 @@ compiled into the program at all.
 **A `lib/` module may contribute to the surface, and that is the useful
 case.** `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`, which
 is an ordinary program class with no `ty::BUILTINS` row and no `t!` arm, so no
-line in `crates/tsllvm/src/api/` can spell its type. TypeScript can, so
+line in `crates/ferrits/src/api/` can spell its type. TypeScript can, so
 `lib/global/temporal/extend.ts` carries the `declare global` and the write for
 it and for the four `Stats` instants, and the tables carry nothing. Naming
 `Temporal` is what puts that file in a program's graph, and a program writing
 `new Date(0).toTemporalInstant()` never writes `Temporal`, so
-`GLOBAL_LIBRARY_MEMBERS` in `crates/tsllvm/src/api/mod.rs` lists the five
+`GLOBAL_LIBRARY_MEMBERS` in `crates/ferrits/src/api/mod.rs` lists the five
 member names that carry the library as well. The mechanism was first tried with
 a `firstOrNull` on `Array` inside the `Temporal` library: a program naming
 `Temporal` had the member and one that did not was told `number[]` has no
 method `firstOrNull`. The other direction works the same way round: a program
-augmenting a `lib/` module's exported interface, `tsllvm:raylib/gui`'s
+augmenting a `lib/` module's exported interface, `ferrits:raylib/gui`'s
 `TextResult` with a field of its own, compiles and prints.
 [temporal.md](temporal.md) has why those members are in a library at all.
 
@@ -294,7 +294,7 @@ adds to) is refused naming which. `merge_augment_types.ts` and
 
 The other half, an augmentation that **adds an export**, is refused, and the
 refusal lives in the declaration pass rather than beside every other statement
-refusal. `refuse_augmentations` in `crates/tsllvm/src/infer/decl.rs` runs
+refusal. `refuse_augmentations` in `crates/ferrits/src/infer/decl.rs` runs
 there because imports are bound in the pass above the typecheck and that pass
 returns on its first error, so a refusal in `tc_stmt` never fires for a file
 whose import also failed. That ordering is what made `declare module` look as
@@ -407,7 +407,7 @@ rather than fixed.
 ## The gate
 
 `tests/types/merge_*.ts` under `just types`, one program per shape, where a
-refusal is a `// tsllvm-refuses:` line the fixture carries and a program that
+refusal is a `// ferrits-refuses:` line the fixture carries and a program that
 builds is checked against `tsc`. `just types` fails in both directions: a
 refusal that stops firing is a line to delete rather than a silent pass.
 `tests/modules/extension/` and `tests/modules/polyfill/` are the package shapes

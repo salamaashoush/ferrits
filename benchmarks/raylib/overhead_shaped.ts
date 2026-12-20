@@ -1,18 +1,18 @@
-// The shaped layer held to the table: this frame through `tsllvm:raylib`, and
+// The shaped layer held to the table: this frame through `ferrits:raylib`, and
 // the same frame through raylib's own names in `overhead_raw.ts`. The two
 // retire the same instructions and lower to the same calls, or the shape has
 // started charging for itself; `docs/design/raylib.md` has the numbers and
 // `golden.sh` holds the calls and the allocations.
 //
-//     tsllvm build --release benchmarks/raylib/overhead_shaped.ts
+//     ferrits build --release benchmarks/raylib/overhead_shaped.ts
 //     ./overhead_shaped               every kind of draw
 //     ./overhead_shaped tex           one kind: tex, circle, rect or text
 //     ./overhead_shaped empty         the loop alone
 //     ./overhead_shaped empty 200     the same, for that many frames
 
-import { window, draw, frame, setFps, Texture, Image } from "@tsllvm/raylib";
-import { Vector2, Rectangle } from "@tsllvm/math/linear";
-import { Color, RAYWHITE, RED, BLACK } from "@tsllvm/math/colors";
+import { window, draw, frame, setFps, Texture, Image } from "@ferrits/raylib";
+import { Vector2, Rectangle } from "@ferrits/math/linear";
+import { Color, RAYWHITE, RED, BLACK } from "@ferrits/math/colors";
 
 const kind = process.argv[2] ?? "all";
 const given = process.argv[3];

@@ -14,13 +14,13 @@ COLS=${COLS:-200}
 ROWS=${ROWS:-50}
 SECONDS_EACH=${SECONDS_EACH:-2}
 
-./target/release/tsllvm --release benchmarks/tui/fps.ts -o "$work/fps"
-./target/release/tsllvm --release benchmarks/tui/effects.ts -o "$work/effects"
+./target/release/ferrits --release benchmarks/tui/fps.ts -o "$work/fps"
+./target/release/ferrits --release benchmarks/tui/effects.ts -o "$work/effects"
 
 echo "${COLS}x${ROWS}, uncapped, ${SECONDS_EACH}s each"
 for mode in partial full plasma; do
-  python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" xterm-tsllvm-golden \
+  python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" xterm-ferrits-golden \
     "$work/fps" "$SECONDS_EACH" "$mode" >/dev/null
 done
-python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" xterm-tsllvm-golden \
+python3 benchmarks/tui/onpty.py "$COLS" "$ROWS" xterm-ferrits-golden \
   "$work/effects" "$SECONDS_EACH" >/dev/null

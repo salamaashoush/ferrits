@@ -86,7 +86,7 @@ pub fn chrome(ctx: &Ctx, program: &Program, file: &Path, script: &Path) -> Optio
         return Some(o);
     }
     let mut cmd = command(&ctx.node.tool.path);
-    cmd.current_dir(&ctx.root).arg(script).arg(file).env("TSLLVM_CHROME", &chrome);
+    cmd.current_dir(&ctx.root).arg(script).arg(file).env("FERRITS_CHROME", &chrome);
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(120));
     // The harness exits 0 whatever the page printed, so anything else is the
     // harness failing, and that is not an answer to keep for the next run.
@@ -168,7 +168,7 @@ pub fn tsc_verdict(ctx: &Ctx, tsc: &Tool, program: &Program, file: &Path) -> Res
     }
     let errors: Vec<&&String> = rest.iter().filter(|l| l.contains("error TS")).collect();
     if !errors.is_empty() {
-        problems.push(format!("tsc --strict reports {} error(s) that tsllvm accepted", errors.len()));
+        problems.push(format!("tsc --strict reports {} error(s) that ferrits accepted", errors.len()));
         for e in errors.iter().take(3) {
             problems.push(format!("  {e}"));
         }

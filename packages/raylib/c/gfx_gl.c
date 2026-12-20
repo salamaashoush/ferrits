@@ -1,4 +1,4 @@
-// `tsllvm:raylib/gl`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/gl`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member
@@ -497,7 +497,7 @@ void ts_gfx_rl_get_gl_texture_formats(int64_t format, uint32_t *glInternalFormat
     rlGetGlTextureFormats((int)(format), (unsigned int *)(void *)glInternalFormat, (unsigned int *)(void *)glFormat, (unsigned int *)(void *)glType);
 }
 
-tsllvm_str ts_gfx_rl_get_pixel_format_name(int64_t format) {
+ferrits_str ts_gfx_rl_get_pixel_format_name(int64_t format) {
     return tsi_gfx_str(rlGetPixelFormatName((unsigned int)(format)));
 }
 

@@ -4,9 +4,9 @@
 // is an index into a table the page keeps, and what this side holds is a
 // `TsJsValue`: a counted object with that index in it, whose drop tells the
 // page to forget the entry. That is the whole value model, and every call
-// under `tsllvm:dom` is a call over it. One type for every interface rather
+// under `ferrits:dom` is a call over it. One type for every interface rather
 // than one per interface: which interface a handle is, is the TypeScript over
-// it in `lib/@tsllvm/dom/`, where an `Element` is a class holding one of
+// it in `lib/@ferrits/dom/`, where an `Element` is a class holding one of
 // these, exactly as a `Texture` is a class holding raylib's handle.
 //
 // Three things cross beside a handle, and each has one rule.
@@ -14,7 +14,7 @@
 //   a string in    the bytes and their length, which the page decodes
 //   a string out   the page writes into the room below and answers its
 //                  length, or -1 for the `null` a nullable member may
-//                  answer; it calls `tsllvm_dom_room` from inside the
+//                  answer; it calls `ferrits_dom_room` from inside the
 //                  import, which is a module re-entered from a page and
 //                  is what wasm-bindgen's own allocator call is
 //   a listener     a closure this file keeps and the page calls back by
@@ -75,7 +75,7 @@ TS_ELEM_OPS(ts_elem_js, void, ts_js_dup, ts_js_drop);
 static char *dom_room;
 static int64_t dom_room_cap;
 
-TS_WEB_EXPORT("tsllvm_dom_room") char *tsi_web_dom_room(int32_t len) {
+TS_WEB_EXPORT("ferrits_dom_room") char *tsi_web_dom_room(int32_t len) {
   if (len < 0) return NULL;
   // A payload of no bytes still wants a pointer that is not null, which is
   // the page's test for "no room", so the room is never smaller than one.
@@ -148,7 +148,7 @@ int32_t tsi_dom_listener_new(void *closure) {
   return id;
 }
 
-TS_WEB_EXPORT("tsllvm_dom_forget") void tsi_web_dom_forget(int32_t id) {
+TS_WEB_EXPORT("ferrits_dom_forget") void tsi_web_dom_forget(int32_t id) {
   DomListener *l = dom_listener(id);
   if (!l) return;
   void *closure = l->closure;
@@ -163,7 +163,7 @@ typedef struct {
   TsArray *entries;
 } DomCall;
 
-TS_WEB_EXPORT("tsllvm_dom_release") void tsi_web_dom_release(DomCall *call) {
+TS_WEB_EXPORT("ferrits_dom_release") void tsi_web_dom_release(DomCall *call) {
   if (!call) return;
   ts_closure_drop(call->closure);
   ts_js_drop(call->value);
@@ -174,7 +174,7 @@ TS_WEB_EXPORT("tsllvm_dom_release") void tsi_web_dom_release(DomCall *call) {
 // JavaScript owns this invocation until its export returns or rejects. C's
 // cleanup attribute emits the Itanium landingpad form even under wasm EH;
 // the browser's try/finally also covers foreign throws and JSPI suspension.
-TS_WEB_EXPORT("tsllvm_dom_prepare") DomCall *tsi_web_dom_prepare(int32_t id, int32_t value,
+TS_WEB_EXPORT("ferrits_dom_prepare") DomCall *tsi_web_dom_prepare(int32_t id, int32_t value,
                                                                int32_t len, int32_t consume) {
   DomCall *call = ts_alloc(sizeof(*call));
   call->value = tsi_js_wrap(value);
@@ -190,7 +190,7 @@ TS_WEB_EXPORT("tsllvm_dom_prepare") DomCall *tsi_web_dom_prepare(int32_t id, int
   return call;
 }
 
-TS_WEB_EXPORT("tsllvm_dom_fire") void tsi_web_dom_fire(DomCall *call) {
+TS_WEB_EXPORT("ferrits_dom_fire") void tsi_web_dom_fire(DomCall *call) {
   TsClosureRef *c = call->closure;
   ((void (*)(void *, void *, int64_t))c->code)(c->env, call->value, 1);
 }
@@ -324,7 +324,7 @@ TsPromise *tsi_js_promise(int32_t id, int32_t kind) {
 }
 
 // Rejections share the synchronous import's length-delimited error packet.
-TS_WEB_EXPORT("tsllvm_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t ok, int32_t a, double b) {
+TS_WEB_EXPORT("ferrits_dom_settle") void tsi_web_dom_settle(int32_t id, int32_t ok, int32_t a, double b) {
   int32_t at = -1;
   for (int32_t i = 0; i < dom_promise_count; i++) {
     if (dom_promises[i].id == id) {
@@ -373,7 +373,7 @@ void ts_dom_cancel_frame(TsJsValue *target, double id) {
   tsi_web_dom_forget(at);
 }
 
-TS_WEB_EXPORT("tsllvm_dom_frame") void tsi_web_dom_frame(DomCall *call, double time) {
+TS_WEB_EXPORT("ferrits_dom_frame") void tsi_web_dom_frame(DomCall *call, double time) {
   TsClosureRef *c = call->closure;
   ((void (*)(void *, double, int64_t))c->code)(c->env, time, 1);
 }
@@ -386,7 +386,7 @@ void ts_dom_dispose_observer(TsJsValue *observer) {
   tsi_js_check(error);
 }
 
-TS_WEB_EXPORT("tsllvm_dom_notify") void tsi_web_dom_notify(DomCall *call) {
+TS_WEB_EXPORT("ferrits_dom_notify") void tsi_web_dom_notify(DomCall *call) {
   TsClosureRef *c = call->closure;
   ((void (*)(void *, void *, void *, int64_t))c->code)(c->env, call->entries, call->value, 2);
 }

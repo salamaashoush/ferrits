@@ -1,6 +1,6 @@
 // `Readable.from` and the two `toWeb`, at two sizes.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/stream_statics.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/stream_statics.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. Each of these

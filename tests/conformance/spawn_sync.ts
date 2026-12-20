@@ -25,7 +25,7 @@ console.log(fed.stdout);
 const killed = spawnSync("sh", ["-c", "kill -9 $$"], { encoding: "utf8" });
 console.log(killed.status, killed.signal);
 
-const missing = spawnSync("tsllvm-no-such-command", ["a"], { encoding: "utf8" });
+const missing = spawnSync("ferrits-no-such-command", ["a"], { encoding: "utf8" });
 console.log(Object.keys(missing), missing.status, missing.pid, missing.stdout, missing.output);
 console.log(missing.error instanceof Error, missing.error?.message);
 

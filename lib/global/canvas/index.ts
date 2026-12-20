@@ -4,7 +4,7 @@
 // `ImageData`, `Path2D` and `createImageBitmap` on the global object and
 // gives no module to import them from. This file is a dependency of a
 // program only where one of these names is unresolved in it, so a program
-// that never writes `OffscreenCanvas` links none of it. `tsllvm:canvas` is
+// that never writes `OffscreenCanvas` links none of it. `ferrits:canvas` is
 // the same surface under a specifier, one implementation spelt twice.
 
 export {
@@ -19,7 +19,7 @@ export {
   Path2D,
   TextMetrics,
   createImageBitmap,
-} from "tsllvm:canvas";
+} from "ferrits:canvas";
 
 export type {
   CanvasColorType,
@@ -63,4 +63,4 @@ export type {
   OffscreenRenderingContextId,
   PremultiplyAlpha,
   ResizeQuality,
-} from "tsllvm:canvas";
+} from "ferrits:canvas";

@@ -6,12 +6,12 @@
 // interval is the page's own `setTimeout`, so this is the loop hosted by the
 // page's schedulers and held to the same counts.
 //
-//     tsllvm run benchmarks/raylib/pace.ts
-//     tsllvm run --target wasm32-browser benchmarks/raylib/pace.ts
+//     ferrits run benchmarks/raylib/pace.ts
+//     ferrits run --target wasm32-browser benchmarks/raylib/pace.ts
 
-import { window, draw, frame } from "@tsllvm/raylib";
-import { Vector2 } from "@tsllvm/math/linear";
-import { RAYWHITE, DARKGRAY } from "@tsllvm/math/colors";
+import { window, draw, frame } from "@ferrits/raylib";
+import { Vector2 } from "@ferrits/math/linear";
+import { RAYWHITE, DARKGRAY } from "@ferrits/math/colors";
 
 let ticks = 0;
 const timer = setInterval(() => {

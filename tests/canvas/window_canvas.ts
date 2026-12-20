@@ -1,9 +1,9 @@
 // Real on-screen WindowCanvas backed by SDL3 desktop windows + Dawn Vulkan
 // swapchain for both `getContext("webgpu")` and `getContext("2d")`.
 
-import { Window } from "tsllvm:window";
-import { createWindowCanvas } from "tsllvm:canvas";
-import { gpu } from "tsllvm:webgpu";
+import { Window } from "ferrits:window";
+import { createWindowCanvas } from "ferrits:canvas";
+import { gpu } from "ferrits:webgpu";
 
 function assert(ok: boolean, msg: string): void {
   if (!ok) throw new Error(msg);

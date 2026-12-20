@@ -1,4 +1,4 @@
-// `tsllvm:raylib/gui`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/gui`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member
@@ -87,7 +87,7 @@ void ts_gfx_gui_set_tooltip(const char *tooltip) {
     GuiSetTooltip(tooltip);
 }
 
-tsllvm_str ts_gfx_gui_icon_text(int64_t iconId, const char *text) {
+ferrits_str ts_gfx_gui_icon_text(int64_t iconId, const char *text) {
     return tsi_gfx_str(GuiIconText((int)(iconId), text));
 }
 

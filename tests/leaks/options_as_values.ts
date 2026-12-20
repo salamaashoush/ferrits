@@ -1,7 +1,7 @@
 // Options held in values, a module's functions held as values, and a module
 // behind an interface, every turn.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/options_as_values.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/options_as_values.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. An options

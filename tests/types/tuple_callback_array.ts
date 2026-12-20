@@ -1,4 +1,4 @@
-// tsllvm-refuses: callback over a tuple taking the array itself is not supported
+// ferrits-refuses: callback over a tuple taking the array itself is not supported
 //
 // The array a callback is handed as its third parameter is the tuple in node,
 // so a write through it is a write to the tuple. Here the method runs on a

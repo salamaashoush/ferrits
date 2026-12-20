@@ -4,8 +4,8 @@
 // is filled, read back off the device and checked channel by channel, and
 // the same bytes go out again through `putImageData`.
 
-import { Window } from "tsllvm:window";
-import { getContext, ImageData, DOMMatrix, createImageBitmap, OffscreenCanvas } from "tsllvm:canvas";
+import { Window } from "ferrits:window";
+import { getContext, ImageData, DOMMatrix, createImageBitmap, OffscreenCanvas } from "ferrits:canvas";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

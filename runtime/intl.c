@@ -1126,7 +1126,7 @@ static TsString *tsi_canonical_str(TsString *tag) {
 // ------------------------------------------------------- supported values
 
 /// The units ECMA-402 sanctions, which is a closed list rather than anything
-/// ICU knows: `crates/tsllvm/src/build/lower/intl.rs` refuses a `unit` outside it while
+/// ICU knows: `crates/ferrits/src/build/lower/intl.rs` refuses a `unit` outside it while
 /// compiling, and this is the same forty-five in the order the standard writes
 /// them, which is sorted.
 static const char *const TSI_UNITS[] = {

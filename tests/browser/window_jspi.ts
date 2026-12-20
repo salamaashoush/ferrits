@@ -1,5 +1,5 @@
-import { Window } from "tsllvm:window";
-import { Event, EventTarget } from "tsllvm:dom";
+import { Window } from "ferrits:window";
+import { Event, EventTarget } from "ferrits:dom";
 
 const window = new Window({ width: 99, height: 79, highDpi: false });
 const target = new EventTarget();

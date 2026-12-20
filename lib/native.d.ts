@@ -1,5 +1,5 @@
-// Module form of `tsllvm:native` loaded by `tsllvm`'s module graph when native
-// `.d.ts` files write `import type { i32, f32, i53, cstr, ... } from "tsllvm:native"`.
+// Module form of `ferrits:native` loaded by `ferrits`'s module graph when native
+// `.d.ts` files write `import type { i32, f32, i53, cstr, ... } from "ferrits:native"`.
 
 export type i8 = number;
 export type u8 = number;
@@ -45,7 +45,7 @@ export type ts_str_array = string[];
 export type ts_num_array = number[];
 export type ts_arraybuffer = ArrayBuffer;
 export interface NativeHandle {
-  readonly __tsllvm_ext?: unique symbol;
+  readonly __ferrits_ext?: unique symbol;
 }
 export type ts_ext = NativeHandle;
 export type ts_promise<T> = Promise<T>;

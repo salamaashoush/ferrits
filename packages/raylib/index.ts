@@ -1,7 +1,7 @@
-// `tsllvm:raylib`: raylib, under TypeScript's own idioms.
+// `ferrits:raylib`: raylib, under TypeScript's own idioms.
 //
-//     import { window, draw, frame, input, Key } from "tsllvm:raylib";
-//     import { RED, RAYWHITE } from "@tsllvm/math/colors";
+//     import { window, draw, frame, input, Key } from "ferrits:raylib";
+//     import { RED, RAYWHITE } from "@ferrits/math/colors";
 //
 //     window.open(900, 560, "hello");
 //     let at = window.centre;
@@ -37,11 +37,11 @@
 //
 // ## The other two layers
 //
-// `tsllvm:raylib/raylib` is the same capability under raylib's own C names, one
+// `ferrits:raylib/raylib` is the same capability under raylib's own C names, one
 // function per entry point. That is what a raylib example ports onto, a line
 // at a time, and it is generated so it cannot fall behind.
 //
-// `tsllvm:raylib/raw/core` and its seven siblings are the table underneath both:
+// `ferrits:raylib/raw/core` and its seven siblings are the table underneath both:
 // doubles, packed colours, `Float64Array` windows and `i64` handles. Nothing
 // is hidden. A binding whose lower half a program may not reach is one it
 // cannot escape from when the upper half turns out to be wrong.

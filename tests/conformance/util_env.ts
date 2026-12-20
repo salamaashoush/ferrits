@@ -83,17 +83,17 @@ for (const c of cases) {
 // `process.loadEnvFile` is the same parser over a file, with each name put
 // into `process.env` that is not already there. A name the environment carries
 // wins, which is what makes a `.env` a default rather than an override.
-const base = mkdtempSync(join(tmpdir(), "tsllvm-env-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-env-"));
 const file = join(base, "one.env");
-process.env["TSLLVM_ALREADY"] = "set by the program";
+process.env["FERRITS_ALREADY"] = "set by the program";
 writeFileSync(
   file,
-  "TSLLVM_FROM_FILE=yes\nTSLLVM_NUM=7\n# a comment\nTSLLVM_ALREADY=from the file\n",
+  "FERRITS_FROM_FILE=yes\nFERRITS_NUM=7\n# a comment\nFERRITS_ALREADY=from the file\n",
 );
-console.log("before:", process.env["TSLLVM_FROM_FILE"]);
+console.log("before:", process.env["FERRITS_FROM_FILE"]);
 process.loadEnvFile(file);
-console.log("after:", process.env["TSLLVM_FROM_FILE"], process.env["TSLLVM_NUM"]);
-console.log("already set wins:", process.env["TSLLVM_ALREADY"]);
+console.log("after:", process.env["FERRITS_FROM_FILE"], process.env["FERRITS_NUM"]);
+console.log("already set wins:", process.env["FERRITS_ALREADY"]);
 try {
   process.loadEnvFile(join(base, "no-such.env"));
 } catch (e) {

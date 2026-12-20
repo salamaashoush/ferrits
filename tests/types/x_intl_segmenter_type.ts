@@ -1,4 +1,4 @@
-// tsllvm-refuses: carries its granularity in the type here
+// ferrits-refuses: carries its granularity in the type here
 //
 // `Intl.Segmenter` is the one of the nine that has no type to stand for. The
 // granularity decides the shape of what `segment` answers, a word segment

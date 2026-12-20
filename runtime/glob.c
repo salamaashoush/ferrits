@@ -2888,7 +2888,7 @@ static void walk_release(void *frame) {
 }
 
 // What the compiler says about a call beside its arguments, which
-// `crates/tsllvm/src/build/lower/fs.rs` names the same way. Nothing checks
+// `crates/ferrits/src/build/lower/fs.rs` names the same way. Nothing checks
 // the two against each other, so they change together.
 #define GLOB_MANY 1
 #define GLOB_TYPES 2

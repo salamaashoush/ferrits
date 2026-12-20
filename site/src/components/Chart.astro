@@ -1,7 +1,4 @@
 ---
-// A horizontal bar chart. The label and the value sit on one line and the bar
-// spans the full width beneath them, because a bar squeezed into a middle
-// column is too short to show the distance that is the whole point of it.
 export interface Item {
   label: string;
   value: number;
@@ -12,6 +9,7 @@ export interface Item {
 interface Props {
   items: Item[];
   caption?: string;
+  badge?: string;
   /** Lower is better, so the shortest bar is the winner. */
   lower?: boolean;
   max?: number;
@@ -20,13 +18,20 @@ interface Props {
   /** One line saying exactly how the numbers were produced. */
   how?: string;
 }
-const { items, caption, lower = false, max, axis, how } = Astro.props;
+const { items, caption, badge, lower = false, max, axis, how } = Astro.props;
 const top = max ?? Math.max(...items.map((i) => i.value), 1);
 const fmt = (n: number) => n.toLocaleString('en-US');
 ---
 
 <figure class="chart">
-  {caption && <figcaption class="eyebrow">{caption}</figcaption>}
+  {
+    (caption || badge) && (
+      <div class="chart-head">
+        {caption && <figcaption class="chart-cap">{caption}</figcaption>}
+        {badge && <span class="cbadge">{badge}</span>}
+      </div>
+    )
+  }
   <div class="rows">
     {
       items.map((it) => (
@@ -36,7 +41,7 @@ const fmt = (n: number) => n.toLocaleString('en-US');
             <span class="v">{it.display ?? fmt(it.value)}</span>
           </div>
           <div class="track">
-            <i style={`width:${Math.max((100 * it.value) / top, 1.2)}%`} />
+            <i style={`width:${Math.max((100 * it.value) / top, 1.4)}%`} />
           </div>
           {it.note && <p class="note">{it.note}</p>}
         </div>
@@ -46,13 +51,15 @@ const fmt = (n: number) => n.toLocaleString('en-US');
   {
     axis && (
       <div class="axis">
-        <span>0</span>
+        <span class="tick">0</span>
         <span class="rule" />
-        <span>{axis}</span>
+        <span class="tick">{axis}</span>
       </div>
     )
   }
-  <p class="dir">{lower ? 'Shorter is better' : 'Longer is better'}</p>
+  <div class="chart-foot">
+    <p class="dir">{lower ? 'Lower is better' : 'Higher is better'}</p>
+  </div>
   {how && <p class="how">{how}</p>}
 </figure>
 
@@ -60,24 +67,53 @@ const fmt = (n: number) => n.toLocaleString('en-US');
   .chart {
     margin: 0;
   }
-  .chart > .eyebrow {
-    margin-bottom: 1.1rem;
+  .chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding-bottom: 0.75rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .chart-cap {
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+    margin: 0;
+  }
+  .cbadge {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    background: var(--accent-tint);
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.14rem 0.48rem;
+    white-space: nowrap;
+    flex: none;
   }
   .rows {
     display: flex;
     flex-direction: column;
-    gap: 0.85rem;
+    gap: 0.8rem;
   }
   .line {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
     gap: 1rem;
-    margin-bottom: 0.3rem;
+    margin-bottom: 0.28rem;
   }
   .k {
     font-family: var(--font-mono);
-    font-size: 0.78rem;
+    font-size: 0.77rem;
     color: var(--ink-3);
     white-space: nowrap;
     overflow: hidden;
@@ -85,7 +121,7 @@ const fmt = (n: number) => n.toLocaleString('en-US');
   }
   .v {
     font-family: var(--font-mono);
-    font-size: 0.86rem;
+    font-size: 0.82rem;
     font-variant-numeric: tabular-nums;
     color: var(--ink-2);
     white-space: nowrap;
@@ -97,37 +133,43 @@ const fmt = (n: number) => n.toLocaleString('en-US');
   }
   .us .v {
     color: var(--accent);
-    font-weight: 700;
-    font-size: 0.95rem;
+    font-weight: 750;
+    font-size: 0.88rem;
   }
   .track {
-    height: 0.7rem;
-    border-radius: 999px;
+    height: 0.6rem;
+    border-radius: var(--r-sm, 2px);
     background: var(--sunken);
+    border: 1px solid var(--line);
     overflow: hidden;
-    transition: clip-path 0.9s var(--ease);
+    transition: clip-path 0.7s var(--ease);
+    will-change: clip-path;
   }
   .track i {
     display: block;
     height: 100%;
-    border-radius: 999px;
-    background: var(--v-unclear);
+    border-radius: 1px;
+    background: color-mix(in srgb, var(--steel, var(--ink-3)) 52%, transparent);
+  }
+  .us .track {
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
   }
   .us .track i {
-    background: var(--accent);
+    background: linear-gradient(90deg, var(--accent), var(--accent-hi));
   }
   .note {
-    font-size: 0.76rem;
+    font-size: 0.74rem;
     color: var(--ink-3);
-    margin: 0.4rem 0 0;
+    margin: 0.35rem 0 0;
+    line-height: 1.45;
   }
   .axis {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
-    margin-top: 0.9rem;
+    gap: 0.5rem;
+    margin-top: 0.85rem;
     font-family: var(--font-mono);
-    font-size: 0.66rem;
+    font-size: 0.65rem;
     color: var(--ink-3);
     font-variant-numeric: tabular-nums;
   }
@@ -135,19 +177,43 @@ const fmt = (n: number) => n.toLocaleString('en-US');
     flex: 1;
     height: 1px;
     background: var(--line-strong);
+    position: relative;
+  }
+  .axis .rule::before,
+  .axis .rule::after {
+    content: '';
+    position: absolute;
+    top: -3px;
+    width: 1px;
+    height: 7px;
+    background: var(--line-strong);
+  }
+  .axis .rule::before {
+    left: 0;
+  }
+  .axis .rule::after {
+    right: 0;
+  }
+  .chart-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 0.8rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--line);
   }
   .dir {
     font-family: var(--font-mono);
-    font-size: 0.66rem;
+    font-size: 0.62rem;
     letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--ink-3);
-    margin: 0.85rem 0 0;
+    margin: 0;
   }
   .how {
-    font-size: 0.76rem;
+    font-size: 0.75rem;
     color: var(--ink-3);
     line-height: 1.5;
-    margin: 0.7rem 0 0;
+    margin: 0.55rem 0 0;
   }
 </style>

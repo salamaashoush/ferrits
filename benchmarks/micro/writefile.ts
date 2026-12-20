@@ -7,7 +7,7 @@
 // already are, so nothing is moved at all.
 import { writeFile } from "node:fs/promises";
 
-const path = "/tmp/tsllvm-writefile-bench.txt";
+const path = "/tmp/ferrits-writefile-bench.txt";
 
 let block = "";
 for (let i = 0; i < 512; i++) block += "the quick brown fox jumps over it\n";

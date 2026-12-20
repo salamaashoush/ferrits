@@ -16,7 +16,7 @@ collector are replaced and deleted, not tuned.
 
 The old system is four mechanisms that grew one shape at a time.
 
-- `crates/tsllvm/src/rc.rs` and `rc/` (6,900 lines): Perceus-style liveness
+- `crates/ferrits/src/rc.rs` and `rc/` (6,900 lines): Perceus-style liveness
   placement of `Dup` and `Drop`, plus seventeen separate proofs that a local
   needs no count of its own (`mark_borrowed_params`, `mark_element_borrows`,
   `mark_slot_borrows`, `mark_frozen_field_borrows`, `mark_held_field_borrows`,
@@ -28,13 +28,13 @@ The old system is four mechanisms that grew one shape at a time.
   leak. They are the same question asked seventeen ways: is the thing this
   local was read out of kept alive, and left unchanged, for as long as the
   local is read?
-- `crates/tsllvm/src/plan.rs`: whole-program points-to over the MIR placing a
+- `crates/ferrits/src/plan.rs`: whole-program points-to over the MIR placing a
   `new` or an object literal in its frame. It covers only objects that live in
   one call frame and have one source.
-- `crates/tsllvm/src/infer/escape.rs` and the builder's `.out` bodies: an
+- `crates/ferrits/src/infer/escape.rs` and the builder's `.out` bodies: an
   AST-level escape analysis for frame objects, result slots and rest arrays,
   a second implementation of what `plan.rs` asks over the MIR.
-- `crates/tsllvm/src/cycle.rs` with `runtime/cycle.c`: Bacon and Rajan's trial
+- `crates/ferrits/src/cycle.rs` with `runtime/cycle.c`: Bacon and Rajan's trial
   deletion over every layout in a cycle of the layout graph, with one graph
   node for every closure in the program.
 
@@ -44,7 +44,7 @@ Runtime helper ownership is hard-coded by name in three places
 
 ### Measurements at `work/memory` 87cab566
 
-Instructions, tsllvm / scriptc / bun `--aot`, from
+Instructions, ferrits / scriptc / bun `--aot`, from
 `benchmarks/heap/instructions.sh` and `benchmarks/server/instructions.sh`:
 
 - trees: 274.5M / 246M / 216M. Callgrind: 47% is `ts.drop.C.Node` freeing
@@ -509,7 +509,7 @@ measured program gains.
   the call, region handles and frame objects included; a body's `nounwind`
   is computed as a fixed point (`mir::unwinding_bodies`), and a call that can
   throw keeps its edge.
-- **Workers and `tsllvm:parallel`**: anything handed to another thread is
+- **Workers and `ferrits:parallel`**: anything handed to another thread is
   `Out` and keeps the shared, atomic count; a region never crosses a thread.
   A parallel kernel's environment stays borrowed on the lowering's promise.
 - **FFI and N-API**: a foreign call borrows its arguments and returns an
@@ -582,7 +582,7 @@ final state.
 
 Measured against freshly pulled scriptc 0.4.7 and bun canary
 `1.4.4-canary.1+da867c60b` on 2026-10-31 and 2026-11-01. Instructions on the
-heap rows, tsllvm before the rewrite / now / scriptc / bun `--aot`:
+heap rows, ferrits before the rewrite / now / scriptc / bun `--aot`:
 
 - trees: 274.5M / 142.7M / 225.6M / 204.4M
 - parents: 575.0M / 63.6M / 513.8M / 76.5M

@@ -3,7 +3,7 @@ function fib(n: number): number {
   return fib(n - 1) + fib(n - 2);
 }
 
-const name: string = "tsllvm";
+const name: string = "ferrits";
 let total: number = 0;
 
 for (let i = 0; i < 10; i++) {

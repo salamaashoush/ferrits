@@ -149,7 +149,7 @@ void tsi_audio_wave_tables(const AudioWave *wave, float frequency, const float *
   *factor = range - (float)r1;
 }
 
-// ---- what `lib/@tsllvm/audio/` calls -------------------------------------------------------
+// ---- what `lib/@ferrits/audio/` calls -------------------------------------------------------
 
 TsAudioValue *ts_audio_wave_new(double rate, TsArray *real, TsArray *imag, int32_t normalize) {
   tsi_view_validate(real);

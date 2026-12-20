@@ -27,4 +27,4 @@ export {
   BluetoothRemoteGATTCharacteristic,
   BluetoothRemoteGATTDescriptor,
   BluetoothUUID,
-} from "tsllvm:hardware";
+} from "ferrits:hardware";

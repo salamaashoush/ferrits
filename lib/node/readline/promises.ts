@@ -1,7 +1,7 @@
 // `node:readline/promises` overlay: adds the `Readline` batched cursor helper class
 // beside `createInterface` and `Interface`.
 
-import * as internal from "tsllvm:internal/readline/promises";
+import * as internal from "ferrits:internal/readline/promises";
 
 interface ReadlineAction {
   kind: "clearLine" | "clearScreenDown" | "cursorTo" | "moveCursor";

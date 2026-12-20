@@ -1,7 +1,7 @@
 // A wasm module compiled rather than interpreted, against the engines that
 // JIT one.
 //
-//   ./target/release/tsllvm build benchmarks/micro/wasm.ts -o /tmp/w && /tmp/w
+//   ./target/release/ferrits build benchmarks/micro/wasm.ts -o /tmp/w && /tmp/w
 //   node benchmarks/micro/wasm.mjs
 //   bun  benchmarks/micro/wasm.mjs
 //

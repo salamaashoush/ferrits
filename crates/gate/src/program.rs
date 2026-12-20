@@ -23,7 +23,7 @@ use crate::cache::hash_bytes;
 ///   shipped, so it is not compared.
 /// - `tsc-diverges`: a diagnostic tsc reports that this compiler knowingly
 ///   does not; the code must still fire.
-/// - `tsllvm-refuses`: a program this compiler declines, with the message.
+/// - `ferrits-refuses`: a program this compiler declines, with the message.
 /// - `tsc-rejects`: a probe tsc refuses and this compiler must refuse too.
 /// - `output-diverges`: exit status compared, output only required non-empty.
 /// - `irreconcilable`: a divergent program no flag reconciles.
@@ -37,7 +37,7 @@ pub const DIRECTIVES: &[&str] = &[
     "not-in-conformance",
     "engine-lacks",
     "tsc-diverges",
-    "tsllvm-refuses",
+    "ferrits-refuses",
     "tsc-rejects",
     "output-diverges",
     "irreconcilable",
@@ -61,7 +61,7 @@ pub struct Header {
     /// `(engine, what it lacks)`.
     pub engine_lacks: Vec<(String, String)>,
     pub tsc_diverges: BTreeSet<String>,
-    pub tsllvm_refuses: Option<String>,
+    pub ferrits_refuses: Option<String>,
     pub tsc_rejects: Option<String>,
     pub output_diverges: bool,
     pub irreconcilable: bool,
@@ -109,7 +109,7 @@ pub fn header(source: &str) -> Header {
                     h.tsc_diverges.insert(code);
                 }
             }
-            "tsllvm-refuses" => h.tsllvm_refuses = Some(value.to_string()),
+            "ferrits-refuses" => h.ferrits_refuses = Some(value.to_string()),
             "tsc-rejects" => h.tsc_rejects = value.split_whitespace().next().map(str::to_string),
             "output-diverges" => h.output_diverges = true,
             "irreconcilable" => h.irreconcilable = true,
@@ -285,10 +285,10 @@ pub fn closure_hash(path: &Path, source: &str) -> u64 {
     {
         hash_tree(dir, &mut seen, &mut acc);
     }
-    // `tsconfig.json` and `tsllvm.toml` above the file are read by the
+    // `tsconfig.json` and `ferrits.toml` above the file are read by the
     // compiler, and the first is read by tsc.
     if let Some(dir) = path.parent() {
-        for cfg in ["tsconfig.json", "tsllvm.toml"] {
+        for cfg in ["tsconfig.json", "ferrits.toml"] {
             let p = dir.join(cfg);
             if p.is_file()
                 && seen.insert(p.clone())

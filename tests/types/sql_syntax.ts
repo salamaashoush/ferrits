@@ -1,4 +1,4 @@
-// tsllvm-refuses: sqlite: near "FROM": syntax error
+// ferrits-refuses: sqlite: near "FROM": syntax error
 // A statement that does not parse. sqlite's own parser is what says so, which
 // is a great deal more than a token walk could: the compiler links the same
 // amalgamation the program will.

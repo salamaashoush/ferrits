@@ -5,9 +5,9 @@
 //   3. Swapchain presentMode validation
 
 import { strictEqual } from "node:assert";
-import { GPUBufferUsage, GPUMapMode, GPUTextureUsage } from "tsllvm:webgpu";
-import { canvasDevice, createOverlay } from "tsllvm:canvas";
-import { VideoFrame } from "tsllvm:webcodecs";
+import { GPUBufferUsage, GPUMapMode, GPUTextureUsage } from "ferrits:webgpu";
+import { canvasDevice, createOverlay } from "ferrits:canvas";
+import { VideoFrame } from "ferrits:webcodecs";
 
 async function readPixel(device: ReturnType<typeof canvasDevice>, tex: GPUTexture, x: number, y: number): Promise<[number, number, number, number]> {
   const bytesPerRow = 256;

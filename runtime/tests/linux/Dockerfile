@@ -21,7 +21,7 @@ FROM debian:trixie-slim
 # version Debian is on. That is the whole point of vendoring it: a program's
 # output stopped being a function of the machine that built it.
 #
-# The X11 and GL headers, because `tsllvm:raylib` is raylib bound whole and its
+# The X11 and GL headers, because `ferrits:raylib` is raylib bound whole and its
 # units include them: they compile here as they do on the host and link
 # nowhere in this gate, no test opening a window.
 #

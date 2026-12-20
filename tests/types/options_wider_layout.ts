@@ -1,4 +1,4 @@
-// tsllvm-refuses: `mkdirSync` reads `recursive` off its options, and a `{ mode: number }` here may be a `{ mode: number; recursive: boolean }` held in its place
+// ferrits-refuses: `mkdirSync` reads `recursive` off its options, and a `{ mode: number }` here may be a `{ mode: number; recursive: boolean }` held in its place
 //
 // Options held in a value are read off the value's type, and a slot of one
 // layout may hold a wider one by the prefix rule. Node reads `recursive` off

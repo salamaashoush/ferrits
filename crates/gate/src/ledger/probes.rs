@@ -767,7 +767,7 @@ pub fn bare(recv: &str) -> bool {
 
 /// A member name no surface will ever have, which is what asks a static
 /// surface whether it exists without naming anything it might really hold.
-pub const ABSENT_MEMBER: &str = "__tsllvm_ledger_probe__";
+pub const ABSENT_MEMBER: &str = "__ferrits_ledger_probe__";
 
 /// The module a surface belongs to, for a `node:` surface, or `None`.
 pub fn module_of(surface: &str) -> Option<&str> {

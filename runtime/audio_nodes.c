@@ -3237,7 +3237,7 @@ void tsi_audio_ops_init(AudioNode *node, AudioEngine *e, const double *args) {
   }
 }
 
-// ---- what `lib/@tsllvm/audio/` calls ----------------------------------------------------------
+// ---- what `lib/@ferrits/audio/` calls ----------------------------------------------------------
 
 // `type`: one of the four shapes, whose tables the context makes once and
 // every oscillator on it shares.

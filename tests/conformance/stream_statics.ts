@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-statics-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-statics-"));
 const src = join(base, "src.bin");
 writeFileSync(src, Buffer.alloc(200000, 7));
 

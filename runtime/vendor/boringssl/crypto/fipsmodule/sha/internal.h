@@ -170,7 +170,7 @@ inline int sha512_avx_capable() {
 extern "C" void sha512_block_data_order_avx(uint64_t state[8],
                                             const uint8_t *data, size_t num);
 
-// tsllvm: OpenSSL's AVX2 and BMI2 rounds, which BoringSSL's copy of the script
+// ferrits: OpenSSL's AVX2 and BMI2 rounds, which BoringSSL's copy of the script
 // dropped. Its rotates are `rorx`, so it needs no SHLD and is the fast path on
 // AMD as well: 1,550 MB/s against 1,132 for the integer one on a Zen 5.
 #define SHA512_ASM_AVX2

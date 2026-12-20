@@ -5,8 +5,8 @@
 // meaning outside one. `just browser` runs it in headless Chrome and holds it
 // to the line at the end, the way it holds `golden.ts` to its own.
 //
-// The server behind the page is `tsllvm run`'s, which serves the module, the
-// host and the page itself, so `tsllvm.js` is a file every browser build has
+// The server behind the page is `ferrits run`'s, which serves the module, the
+// host and the page itself, so `ferrits.js` is a file every browser build has
 // beside it and is what there is to ask for.
 
 let failures = 0;
@@ -18,7 +18,7 @@ function check(name: string, got: string, want: string): void {
 }
 
 {
-  const res = await fetch("tsllvm.js");
+  const res = await fetch("ferrits.js");
   check("a page fetches what it was served", `${res.status} ${res.ok}`, "200 true");
   check("and the response is basic", res.type, "basic");
   check("with the headers the server sent",
@@ -38,7 +38,7 @@ function check(name: string, got: string, want: string): void {
 // A `Request` the program built, which is the other half of the same call:
 // everything is read off the message rather than out of an init.
 {
-  const req = new Request("tsllvm.js", { headers: { "x-asked-by": "the fixture" } });
+  const req = new Request("ferrits.js", { headers: { "x-asked-by": "the fixture" } });
   check("a request carries what it was built with",
         `${req.method} ${req.headers.get("x-asked-by")}`, "GET the fixture");
   const res = await fetch(req);
@@ -49,7 +49,7 @@ function check(name: string, got: string, want: string): void {
 // The body as a stream, which is the page's reader pushed through as it
 // arrives rather than a buffer handed over whole.
 {
-  const res = await fetch("tsllvm.js");
+  const res = await fetch("ferrits.js");
   const reader = res.body!.getReader();
   let chunks = 0;
   let bytes = 0;
@@ -60,7 +60,7 @@ function check(name: string, got: string, want: string): void {
     bytes += value!.length;
   }
   check("a body streams", `${chunks > 0}`, "true");
-  const whole = await (await fetch("tsllvm.js")).text();
+  const whole = await (await fetch("ferrits.js")).text();
   check("and the whole of it arrives", `${bytes === whole.length}`, "true");
 }
 
@@ -68,7 +68,7 @@ function check(name: string, got: string, want: string): void {
 // signal the program holds.
 {
   const control = new AbortController();
-  const promise = fetch("tsllvm.js", { signal: control.signal });
+  const promise = fetch("ferrits.js", { signal: control.signal });
   control.abort(new Error("the program stopped it"));
   let said = "";
   try {
@@ -85,7 +85,7 @@ function check(name: string, got: string, want: string): void {
   control.abort(new Error("never started"));
   let said = "";
   try {
-    await fetch("tsllvm.js", { signal: control.signal });
+    await fetch("ferrits.js", { signal: control.signal });
   } catch (e) {
     said = (e as Error).message;
   }

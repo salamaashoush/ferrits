@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface and node has
+// not-in-conformance: `ferrits:tui` is this compiler's own surface and node has
 // no such module. `golden.sh` is the gate for this file.
 //
 // Every widget at once, so that a change to one of them shows up as a changed
@@ -8,7 +8,7 @@ import {
   Align, Axis, Bar, BarChart, Block, BorderSet, Borders, Chart, Color, Constraint,
   Dataset, Gauge, Layout, Line, List, ListState, Paragraph, Rect, Row, Scrollbar,
   Span, Sparkline, Style, Table, Tabs, Terminal, centred, rgb,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const t = new Terminal().open("off");
 const list = new ListState();

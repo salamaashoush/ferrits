@@ -7,7 +7,7 @@
 // where.
 
 import * as raw from "./raw/core";
-import { Vector2 } from "@tsllvm/math/linear";
+import { Vector2 } from "@ferrits/math/linear";
 
 class Keyboard {
   /// Held right now. What movement is written against.
@@ -130,7 +130,7 @@ class Touch {
   /// frames.
   id(index: number): number { return raw.getTouchPointId(index); }
   /// The gesture recogniser raylib runs over the touch points: pinch, swipe,
-  /// tap, hold. `Gesture` in `tsllvm:raylib/raylib` has the values.
+  /// tap, hold. `Gesture` in `ferrits:raylib/raylib` has the values.
   get gesture(): number { return raw.getGestureDetected(); }
   get pinch(): Vector2 { return raw.getGesturePinchVector(); }
   get pinchAngle(): number { return raw.getGesturePinchAngle(); }

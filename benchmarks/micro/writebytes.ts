@@ -15,7 +15,7 @@
 // the sync half was given what the promise half already had.
 import { writeFileSync } from "node:fs";
 
-const path = "/tmp/tsllvm-writebytes-bench.bin";
+const path = "/tmp/ferrits-writebytes-bench.bin";
 
 // A little over 4 MB, filled once here rather than inside the loop.
 const payload = new Uint8Array(4 * 1024 * 1024);

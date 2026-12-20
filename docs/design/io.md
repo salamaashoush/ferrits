@@ -203,7 +203,7 @@ asks for POSIX 2008; glibc still guards `realpath` behind
 `__USE_XOPEN_EXTENDED`, which that does not set, so `_DEFAULT_SOURCE` is the
 Linux counterpart of `_DARWIN_C_SOURCE`, and `_XOPEN_SOURCE=700` is what
 `pty.c` needs beyond both. Those are one list, `C_FEATURE_MACROS` in
-`crates/tsllvm/src/runtime/objects.rs`, because they used to be literals in the
+`crates/ferrits/src/runtime/objects.rs`, because they used to be literals in the
 build path and absent from the ABI check, which is how the check could not
 compile `poll.c` on glibc while every other gate was green. The unopened-poller
 fallback had been added to the kqueue half twice and the epoll half not at all,
@@ -260,7 +260,7 @@ already watches. It has no equivalent on macOS and is not built.
 pieces: `ts_*_async` allocates a work item and copies its arguments into plain
 memory, `*_run` does the syscall on a pool thread and records an `errno`, and
 `*_done` runs on the loop thread and builds whatever the promise settles with.
-The synchronous half in `crates/tsllvm/src/api/fs.rs` is the same syscall run
+The synchronous half in `crates/ferrits/src/api/fs.rs` is the same syscall run
 on the thread that asked, reporting the same way, and the callback half is
 `readFile(path, cb)` and its neighbours, each of which is the promise half plus
 a continuation. That continuation is not a microtask: node's is a poll-phase
@@ -277,8 +277,8 @@ The surface is every export node has, each either built or declared and named.
 `open`, `chmod`, `chown`, `lchown`, `link`, `symlink`, `readlink`, `realpath`,
 `truncate`, `utimes`, `lutimes`, `mkdtemp`, `opendir` and `glob` are built. `Stats` and
 `FileHandle` are counted types built by the completion on the loop thread,
-declared in `crates/tsllvm/src/api/stats.rs` and
-`crates/tsllvm/src/api/filehandle.rs`, and neither needed a helper per member:
+declared in `crates/ferrits/src/api/stats.rs` and
+`crates/ferrits/src/api/filehandle.rs`, and neither needed a helper per member:
 a `Stats` is fourteen numbers behind one accessor and seven mode tests behind
 another, with the index and the `S_IFMT` value passed as constants by the
 table. `{ bigint: true }` on any `stat` answers node's second class, a
@@ -298,7 +298,7 @@ closes it too, so a program that forgets to close one does not leak a
 descriptor per call, which is the failure that takes a process down rather than
 growing it, and `tests/leaks/fs_promises.ts` opens one per turn and never
 closes it. Its `read`, `write`, `readv` and `writev` answer `{ bytesRead,
-buffer }` and its siblings through `crates/tsllvm/src/api/record.rs`, which
+buffer }` and its siblings through `crates/ferrits/src/api/record.rs`, which
 hands the runtime the counting operations for a layout it never names; that is
 how `statfs` answers eight numbers too. `opendir` answers a `Dir`, a builtin
 type rather than a layout, and `for await` over one is the same step pair a
@@ -387,7 +387,7 @@ where the bytes already are.
 
 An options object is a value like any other: written at the call, held in a
 variable, taken as a parameter, chosen by a condition, spread from another.
-`crates/tsllvm/src/build/options.rs` is the one reader every option of
+`crates/ferrits/src/build/options.rs` is the one reader every option of
 `node:fs` goes through, and how an option is read follows from where compiling
 can see it. Written out with every name written, it is read where it stands
 and no object is made, which is what a call has always lowered to. Held in a
@@ -504,7 +504,7 @@ milliseconds are medians of seven on macOS at a load average of 2.5, against
 the `mise.toml` pins:
 
 ```
-case         tsllvm    bun   node
+case         ferrits    bun   node
 readfile         60    126    106     100 reads of 8 MB, as text
 readmany         95    118    116     2000 reads of 2 KB
 writefile        61     64    134     100 writes of 4 MB
@@ -648,7 +648,7 @@ as an answer, the byte counting is a closure shared by handlers that run at
 times none of them chooses, and the order listeners were added in is part of
 the observable behaviour. That is the shape a JIT on one thread had no
 alternative to, and it is the opposite of what monomorphises. So the surface
-here is `node:net/promises`, in `crates/tsllvm/src/api/net.rs`, and the split
+here is `node:net/promises`, in `crates/ferrits/src/api/net.rs`, and the split
 is the one node itself drew between `fs` and `fs/promises`. Every name in it is
 ours, which is what makes `connect` free to answer a promise where node's
 answers a socket and fires an event later.
@@ -698,7 +698,7 @@ or a promise of one, the host defaults to loopback for the reason `net/promises`
 gives, and the `Server` has `port`, `address`, `done()`, which settles when the
 server is closed and is how a program stays up without spinning, and `close()`.
 `runtime/http.c` is the unit, and the benchmark was written before the server
-was, with node and bun measured in it while the `tsllvm` column still said
+was, with node and bun measured in it while the `ferrits` column still said
 `COMPILE`: a server written first and measured six weeks later is a server
 whose regressions nobody can date.
 
@@ -707,7 +707,7 @@ plaintext, 32 connections, five seconds, by `benchmarks/server/run.sh`:
 
 ```
 server        req/s d=1   req/s d=16    p99 ms      CPU per request
-tsllvm            52248       841690     0.727            1.11 us
+ferrits            52248       841690     0.727            1.11 us
 node:http         49789        66556     1.188           16.26 us
 Bun.serve         49000         6945     1.323          157.95 us
 a bare C server   53140       848107        --            0.92 us
@@ -821,7 +821,7 @@ client on the same machine is what runs out first at any thread count.
 
 The handler's type is `Awaitable<Response>`, spelled `Await<Response>` in the
 table, which means the value or a promise of it and exists only in
-`crates/tsllvm/src/api/`. No source syntax produces one, so it cannot leak into
+`crates/ferrits/src/api/`. No source syntax produces one, so it cannot leak into
 a program; what it buys is that a handler answering directly and one answering
 a promise are both assignable to the same parameter, which a general `A | B`
 would also give at far greater cost. Function return covariance is the other
@@ -1004,17 +1004,17 @@ both ways and why `new Response(bytes)` is a second helper rather than a flag.
 
 ### What a body cost, and what the cost was made of
 
-`benchmarks/server/body.tsllvm.ts` is the case, with node's and bun's beside
+`benchmarks/server/body.ferrits.ts` is the case, with node's and bun's beside
 it, and `load.c` grew an optional body so that the same batch of the same depth
 arrives the same way. The first number it produced said the work was not
 finished:
 
 ```
 case     engine      req/s d=1   req/s d=16    p99 ms
-body     tsllvm          54206        82054     0.702
+body     ferrits          54206        82054     0.702
 body     bun             49036        76169     0.747
 body     node            48978        59846     1.008
-hello    tsllvm          52808       849317     0.697
+hello    ferrits          52808       849317     0.697
 ```
 
 Ten times slower than the same server answering a constant, and 1.08 times
@@ -1032,10 +1032,10 @@ while more of the same batch is out, flushed before the loop sleeps, which took
 
 ```
 case     engine      req/s d=1   req/s d=16    p99 ms
-body     tsllvm          54584       758385     0.704
+body     ferrits          54584       758385     0.704
 body     bun             49247        76760     0.744
 body     node            49260        60575     0.918
-hello    tsllvm          52857       851028     0.697
+hello    ferrits          52857       851028     0.697
 ```
 
 Nine and a half times what it was, 9.9 times bun and 12.5 times node, and the
@@ -1069,7 +1069,7 @@ rather than merely returning one: `Request.body` and `Response.body`,
 `TextDecoderStream` and `TextEncoderStream`, `fetch`, and TC55's Sockets API,
 whose `Socket` is a `readable` and a `writable` and nothing else. Building it
 once is what stops four half-answers. `runtime/stream.c` is the unit,
-`crates/tsllvm/src/api/stream.rs` the table, and `tests/conformance/streams.ts`
+`crates/ferrits/src/api/stream.rs` the table, and `tests/conformance/streams.ts`
 and `stream_pipes.ts` hold the whole surface byte-identical under bun and node
 without a socket in either.
 
@@ -1079,7 +1079,7 @@ async generator's. They step alike and that is where it ends: a stream has
 to be a `ReadableStream` by name for a program that asks. What they share is
 the lowering. `for await (const v of x)` is two calls and a branch, a step
 answering a promise and a question about whether that promise was the end, and
-`for_of_async_generator` in `crates/tsllvm/src/build/stmt.rs` takes a
+`for_of_async_generator` in `crates/ferrits/src/build/stmt.rs` takes a
 `StepPair` naming those two, so a stream, a `Dir` and an async generator are
 arms in a match rather than three loops. `reader.read()` is the same
 argument: it answers `{ value, done }`, a layout rather than a type the table
@@ -1326,7 +1326,7 @@ zlib-ng, which [crypto.md](crypto.md) measured.
 
 An array of typed arrays released nothing it held until the writable sink's
 chunk operations asked for the pair by the outer type: `elem_ops_symbol` in
-`crates/tsllvm/src/emit.rs` has to track `rc::runtime_counts` exactly, and it
+`crates/ferrits/src/emit.rs` has to track `rc::runtime_counts` exactly, and it
 had no arm for `Ty::TypedArray`. An array of a new heap kind is the shape of
 that mistake and it is invisible in the output, which is why `just leaks` and
 not `cargo build` is the gate for a new type ([refcount.md](refcount.md)).
@@ -1363,7 +1363,7 @@ decoder with the chunked path turned on.
 
 ## `Uint8Array`, the widths, and the aliasing decision
 
-`crates/tsllvm/src/api/bytes.rs` declares the typed arrays and `runtime/bytes.c`
+`crates/ferrits/src/api/bytes.rs` declares the typed arrays and `runtime/bytes.c`
 is their unit. Every method is a `memset`, a `memcpy` or a `memchr` with its
 range clamped the way `Array.prototype.slice` clamps, including negative bounds
 and the `ToUint8` truncation, so the table can spell all of them and none needs
@@ -1380,7 +1380,7 @@ value is what was assigned and the payload is what was kept.
 `subarray` is the one with a decision in it, and the decision was taken. It
 answers a second view over the same bytes where `slice` answers a copy, which
 was the first aliasing this runtime had, and the TBAA metadata in
-`crates/tsllvm/src/emit.rs` had claimed an array's payload was unaliased.
+`crates/ferrits/src/emit.rs` had claimed an array's payload was unaliased.
 Every access through a view now shares one alias set, `ts.elem.view`, because
 two views over one buffer are the same bytes read at two widths and the
 metadata is a tree in which siblings are NoAlias rather than MayAlias, so a
@@ -1392,7 +1392,7 @@ and it is more precise than what it replaced: `number[]` at `Repr::F64` and
 [optimisations.md](optimisations.md) is the rest of what the alias sets buy.
 
 With that settled, the other widths are a `Prim` variant each in
-`crates/tsllvm/src/ty.rs` and a line of table, because the width is storage and
+`crates/ferrits/src/ty.rs` and a line of table, because the width is storage and
 the element is a `number` either way. That covers `Int8Array` through
 `Float64Array`, and `Uint8ClampedArray` as the same byte under a different
 store. node's `Buffer` is a width rather than a type of its own: its payload,
@@ -1653,7 +1653,7 @@ answering 500. Backpressure is bounded per connection and not across the loop.
 `statusText` in a response init. `formData()`. An options argument to `serve`,
 which is where a per-program body cap would go. `URLPattern`, which is on the
 required list and undeclared; a regular expression engine exists now under
-`crates/tsllvm/src/regex/`, so the reason it waited has changed.
+`crates/ferrits/src/regex/`, so the reason it waited has changed.
 
 Strings. A short-lived string on the frame rather than the heap, behind the
 three guards above, which wants its own change and its own gate.

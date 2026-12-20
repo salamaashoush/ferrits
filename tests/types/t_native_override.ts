@@ -1,4 +1,4 @@
-// tsllvm-refuses: `Loud.dispatchEvent` redeclares `EventTarget.dispatchEvent`
+// ferrits-refuses: `Loud.dispatchEvent` redeclares `EventTarget.dispatchEvent`
 // A class over `EventTarget` overriding one of its members. A call through a
 // value typed `EventTarget` goes to the runtime's own and never reaches this
 // one, where JavaScript dispatches to it, so the declaration is refused by

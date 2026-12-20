@@ -1,4 +1,4 @@
-// Direct in-process LLVM codegen and LLD linking bridge for tsllvm.
+// Direct in-process LLVM codegen and LLD linking bridge for ferrits.
 //
 // Exposes a tiny C ABI so Rust code in `crates/llvm-backend` can parse LLVM IR
 // directly from memory, run the New Pass Manager pipelines (`O0`..`O3`/`Os`/`Oz`
@@ -43,18 +43,18 @@
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
-#ifdef TSLLVM_HAS_LLD
+#ifdef FERRITS_HAS_LLD
 #include "lld/Common/Driver.h"
 LLD_HAS_DRIVER(elf)
 #endif
-#ifdef TSLLVM_HAS_LLD_WASM
-#ifndef TSLLVM_HAS_LLD
+#ifdef FERRITS_HAS_LLD_WASM
+#ifndef FERRITS_HAS_LLD
 #include "lld/Common/Driver.h"
 #endif
 LLD_HAS_DRIVER(wasm)
 #endif
-#ifdef TSLLVM_HAS_LLD_MACHO
-#if !defined(TSLLVM_HAS_LLD) && !defined(TSLLVM_HAS_LLD_WASM)
+#ifdef FERRITS_HAS_LLD_MACHO
+#if !defined(FERRITS_HAS_LLD) && !defined(FERRITS_HAS_LLD_WASM)
 #include "lld/Common/Driver.h"
 #endif
 LLD_HAS_DRIVER(macho)
@@ -151,7 +151,7 @@ std::string resolve_host_features() {
   return out;
 }
 
-struct TsllvmCompileStats {
+struct FerritsCompileStats {
   uint64_t parse_us;
   uint64_t opt_us;
   uint64_t emit_us;
@@ -169,7 +169,7 @@ int32_t compile_llvm_module(
     int32_t function_sections,
     int32_t data_sections,
     int32_t o3_extra_tuning,
-    TsllvmCompileStats *stats_out,
+    FerritsCompileStats *stats_out,
     char **err_out) {
   using Clock = std::chrono::steady_clock;
   init_targets_once();
@@ -320,19 +320,19 @@ int32_t compile_llvm_module(
 
 extern "C" {
 
-void tsllvm_free_cstr(char *p) {
+void ferrits_free_cstr(char *p) {
   std::free(p);
 }
 
-void tsllvm_backend_init(void) {
+void ferrits_backend_init(void) {
   init_targets_once();
 }
 
-char *tsllvm_default_triple(void) {
+char *ferrits_default_triple(void) {
   return dup_cstr(llvm::sys::getDefaultTargetTriple());
 }
 
-char *tsllvm_host_cpu_name(void) {
+char *ferrits_host_cpu_name(void) {
   return dup_cstr(llvm::sys::getHostCPUName().str());
 }
 
@@ -340,7 +340,7 @@ char *tsllvm_host_cpu_name(void) {
 // a ThinLTO bitcode object (`lto_mode == 1`), or a FatLTO bitcode object (`lto_mode == 2`).
 // Safe to invoke concurrently from multiple threads (each call owns its own LLVMContext).
 // Returns 0 on success, non-zero on failure with `*err_out` populated.
-int32_t tsllvm_compile_ir(
+int32_t ferrits_compile_ir(
     const char *ir_ptr,
     size_t ir_len,
     const char *out_path,
@@ -353,7 +353,7 @@ int32_t tsllvm_compile_ir(
     int32_t function_sections,
     int32_t data_sections,
     int32_t o3_extra_tuning,
-    TsllvmCompileStats *stats_out,
+    FerritsCompileStats *stats_out,
     char **err_out) {
   using Clock = std::chrono::steady_clock;
   if (stats_out) {
@@ -377,7 +377,7 @@ int32_t tsllvm_compile_ir(
   if (!mod) {
     std::string msg;
     llvm::raw_string_ostream os(msg);
-    diag.print("tsllvm", os);
+    diag.print("ferrits", os);
     set_err(err_out, msg);
     return 3;
   }
@@ -422,7 +422,7 @@ int32_t tsllvm_compile_ir(
 // Compiles an already-constructed `LLVMModuleRef` (built directly via LLVMBuilderRef)
 // through the exact same NewPM + TargetMachine pipeline without formatting or parsing
 // any textual `.ll`.
-int32_t tsllvm_compile_module(
+int32_t ferrits_compile_module(
     LLVMModuleRef mod_ref,
     const char *out_path,
     const char *triple_cstr,
@@ -434,7 +434,7 @@ int32_t tsllvm_compile_module(
     int32_t function_sections,
     int32_t data_sections,
     int32_t o3_extra_tuning,
-    TsllvmCompileStats *stats_out,
+    FerritsCompileStats *stats_out,
     char **err_out) {
   if (stats_out) {
     stats_out->parse_us = 0;
@@ -443,7 +443,7 @@ int32_t tsllvm_compile_module(
   }
   llvm::Module *mod = llvm::unwrap(mod_ref);
   if (!mod) {
-    set_err(err_out, "null LLVMModuleRef passed to tsllvm_compile_module");
+    set_err(err_out, "null LLVMModuleRef passed to ferrits_compile_module");
     return 3;
   }
   return compile_llvm_module(
@@ -464,7 +464,7 @@ int32_t tsllvm_compile_module(
 
 // Parses textual LLVM IR into `dst`'s context and links it into `dst` via `llvm::Linker`.
 // Enables incremental migration from textual IR emission to direct LLVMBuilderRef emission.
-int32_t tsllvm_link_ir_text(
+int32_t ferrits_link_ir_text(
     LLVMModuleRef dst_ref,
     const char *ir_ptr,
     size_t ir_len,
@@ -480,7 +480,7 @@ int32_t tsllvm_link_ir_text(
   if (!src) {
     std::string msg;
     llvm::raw_string_ostream os(msg);
-    diag.print("tsllvm", os);
+    diag.print("ferrits", os);
     set_err(err_out, msg);
     return 2;
   }
@@ -491,7 +491,7 @@ int32_t tsllvm_link_ir_text(
   return 0;
 }
 
-void tsllvm_attach_branch_weights(
+void ferrits_attach_branch_weights(
     LLVMValueRef inst_ref,
     const uint32_t *weights,
     size_t count) {
@@ -503,7 +503,7 @@ void tsllvm_attach_branch_weights(
   inst->setMetadata(llvm::LLVMContext::MD_prof, md);
 }
 
-void tsllvm_attach_range_md(
+void ferrits_attach_range_md(
     LLVMValueRef inst_ref,
     uint64_t lo,
     uint64_t hi,
@@ -516,7 +516,7 @@ void tsllvm_attach_range_md(
   inst->setMetadata(llvm::LLVMContext::MD_range, md);
 }
 
-void tsllvm_attach_tbaa(
+void ferrits_attach_tbaa(
     LLVMValueRef inst_ref,
     const char *root_name,
     const char *type_name,
@@ -535,7 +535,7 @@ void tsllvm_attach_tbaa(
 // Emits a native object file defining a single global read-only byte array
 // symbol (e.g. `icudt78_dat`, 16-byte aligned) directly from memory without
 // invoking an external assembler or C compiler.
-int32_t tsllvm_emit_data_object(
+int32_t ferrits_emit_data_object(
     const char *symbol_cstr,
     const uint8_t *data_ptr,
     size_t data_len,
@@ -615,8 +615,8 @@ int32_t tsllvm_emit_data_object(
   return 0;
 }
 
-int32_t tsllvm_has_lld(void) {
-#ifdef TSLLVM_HAS_LLD
+int32_t ferrits_has_lld(void) {
+#ifdef FERRITS_HAS_LLD
   return 1;
 #else
   return 0;
@@ -625,8 +625,8 @@ int32_t tsllvm_has_lld(void) {
 
 // Links an ELF binary in-process using LLD (`lld::lldMain` with the ELF driver).
 // `argv[0]` should be `"ld.lld"`. Returns 0 on success, non-zero on failure.
-int32_t tsllvm_link_elf(int32_t argc, const char *const *argv, int32_t o3_extra_tuning, char **err_out) {
-#ifdef TSLLVM_HAS_LLD
+int32_t ferrits_link_elf(int32_t argc, const char *const *argv, int32_t o3_extra_tuning, char **err_out) {
+#ifdef FERRITS_HAS_LLD
   init_targets_once();
   if (o3_extra_tuning != 0) {
     apply_o3_tuning_once();
@@ -649,14 +649,14 @@ int32_t tsllvm_link_elf(int32_t argc, const char *const *argv, int32_t o3_extra_
   (void)argc;
   (void)argv;
   (void)o3_extra_tuning;
-  set_err(err_out, "tsllvm was built without in-process LLD support");
+  set_err(err_out, "ferrits was built without in-process LLD support");
   return -1;
 #endif
 }
 
 // Links a WebAssembly module in-process using LLD (`wasm-ld`).
-int32_t tsllvm_link_wasm(int32_t argc, const char *const *argv, char **err_out) {
-#ifdef TSLLVM_HAS_LLD_WASM
+int32_t ferrits_link_wasm(int32_t argc, const char *const *argv, char **err_out) {
+#ifdef FERRITS_HAS_LLD_WASM
   init_targets_once();
   apply_wasm_eh_once();
   std::lock_guard<std::mutex> lock(g_lld_mutex);
@@ -676,14 +676,14 @@ int32_t tsllvm_link_wasm(int32_t argc, const char *const *argv, char **err_out) 
 #else
   (void)argc;
   (void)argv;
-  set_err(err_out, "tsllvm was built without in-process LLD Wasm support");
+  set_err(err_out, "ferrits was built without in-process LLD Wasm support");
   return -1;
 #endif
 }
 
 // Links a Mach-O executable in-process using LLD (`ld64.lld`).
-int32_t tsllvm_link_macho(int32_t argc, const char *const *argv, char **err_out) {
-#ifdef TSLLVM_HAS_LLD_MACHO
+int32_t ferrits_link_macho(int32_t argc, const char *const *argv, char **err_out) {
+#ifdef FERRITS_HAS_LLD_MACHO
   init_targets_once();
   std::lock_guard<std::mutex> lock(g_lld_mutex);
   std::string out_buf;
@@ -702,7 +702,7 @@ int32_t tsllvm_link_macho(int32_t argc, const char *const *argv, char **err_out)
 #else
   (void)argc;
   (void)argv;
-  set_err(err_out, "tsllvm was built without in-process LLD Mach-O support");
+  set_err(err_out, "ferrits was built without in-process LLD Mach-O support");
   return -1;
 #endif
 }
@@ -710,7 +710,7 @@ int32_t tsllvm_link_macho(int32_t argc, const char *const *argv, char **err_out)
 // Writes a deterministic static archive (`.a`) in-process using LLVM's
 // `writeArchive` (supports ELF `.o`, LTO bitcode `.bc`, Mach-O, and Wasm).
 // `kind`: 0 = GNU (ELF/Wasm), 1 = DARWIN (Mach-O).
-int32_t tsllvm_write_archive(
+int32_t ferrits_write_archive(
     const char *out_path,
     const char *const *members,
     size_t count,

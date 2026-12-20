@@ -98,19 +98,19 @@ fn stable(ctx: &Ctx, p: &Program, mode: &[&str]) -> Outcome {
 }
 
 /// Where the compiler keeps its own caches, which the seeded copy below
-/// borrows the runtime from. `TSLLVM_CACHE_DIR` is the root itself; the
-/// default is `~/.cache/tsllvm`.
+/// borrows the runtime from. `FERRITS_CACHE_DIR` is the root itself; the
+/// default is `~/.cache/ferrits`.
 fn compiler_cache() -> PathBuf {
-    if let Some(d) = std::env::var_os("TSLLVM_CACHE_DIR") {
+    if let Some(d) = std::env::var_os("FERRITS_CACHE_DIR") {
         return PathBuf::from(d);
     }
     if let Some(d) = std::env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
-        return PathBuf::from(d).join("tsllvm");
+        return PathBuf::from(d).join("ferrits");
     }
     if let Some(h) = std::env::var_os("HOME") {
-        return PathBuf::from(h).join(".cache").join("tsllvm");
+        return PathBuf::from(h).join(".cache").join("ferrits");
     }
-    std::env::temp_dir().join("tsllvm")
+    std::env::temp_dir().join("ferrits")
 }
 
 /// Two builds from an empty *module* cache must be the same bytes.
@@ -146,8 +146,8 @@ fn same_binary(ctx: &Ctx, p: &Program) -> Outcome {
         if let Err(e) = std::fs::create_dir_all(out.parent().unwrap_or(&dir)) {
             return Outcome::Fail(format!("creating {}: {e}", out.display()));
         }
-        let mut cmd = ctx.tsllvm(&[]);
-        cmd.env("TSLLVM_CACHE_DIR", &cache).arg(&p.path).arg("-o").arg(&out);
+        let mut cmd = ctx.ferrits(&[]);
+        cmd.env("FERRITS_CACHE_DIR", &cache).arg(&p.path).arg("-o").arg(&out);
         let r = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, std::time::Duration::from_secs(600));
         if !r.ok() {
             return Outcome::Fail(format!("build {}: {}", n + 1, build::head(&r.stdout_str(), 2)));

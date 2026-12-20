@@ -2,7 +2,7 @@
 // compiler cannot emit.
 //
 // Nothing here compares two values of known types. That walk is emitted where
-// the call is, in `crates/tsllvm/src/build/lower/assert.rs`, because the two types are known
+// the call is, in `crates/ferrits/src/build/lower/assert.rs`, because the two types are known
 // there and a comparison written from them asks nothing at run time. What is
 // left over is this file: the exact text node builds around a failure, and a
 // pair of values that describe themselves, whose shape is not known until they
@@ -603,7 +603,7 @@ static int32_t deep(void *av, void *bv, int32_t strict, int depth) {
 int32_t ts_assert_deep_unknown(void *a, void *b, int32_t strict) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_assert_deep_unknown` "
-         "needs `Flag::UNKNOWN` in `crates/tsllvm/src/rt/assert.rs`");
+         "needs `Flag::UNKNOWN` in `crates/ferrits/src/rt/assert.rs`");
   }
   return deep(a, b, strict, 0);
 }

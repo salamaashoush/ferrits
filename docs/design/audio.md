@@ -1,8 +1,8 @@
 # Web Audio
 
 The Web Audio API, the standard's interfaces as TypeScript in
-`lib/@tsllvm/audio/` over an engine in C in `runtime/audio*.c`. The globals a
-page has are `lib/global/webaudio/`, and `tsllvm:audio` is the same classes
+`lib/@ferrits/audio/` over an engine in C in `runtime/audio*.c`. The globals a
+page has are `lib/global/webaudio/`, and `ferrits:audio` is the same classes
 under a specifier. The pinned IDL is `runtime/vendor/w3c/webaudio.idl`.
 
 ## Held to Chrome, because node has none
@@ -323,7 +323,7 @@ is Chrome's: the promise answers whether the script was fetched.
 
 A file an `addModule` reached, and every file it imports, is in the worklet's
 realm. A name such a file leaves unresolved is looked up in `WORKLET_SOURCES`
-(`crates/tsllvm/src/api/libs.rs`) before `GLOBAL_SOURCES`, so `sampleRate`,
+(`crates/ferrits/src/api/libs.rs`) before `GLOBAL_SOURCES`, so `sampleRate`,
 `currentFrame`, `registerProcessor` and `AudioWorkletProcessor` are globals
 there and nowhere else, and `AudioWorkletNodeOptions` is the processor's
 half of the type in one realm and the node's in the other. The scope is
@@ -364,7 +364,7 @@ by `tests/audio/worklet_processor/`:
 
 A node's port and its processor's are the two ends of one conversation,
 and what crosses it is typed by the processor's name, the way a worker's is by
-its file (`crates/tsllvm/src/infer/ports.rs`). The node's end is `node.port`
+its file (`crates/ferrits/src/infer/ports.rs`). The node's end is `node.port`
 where `node` is a `const` a `new AudioWorkletNode(context, "name")` made, or
 any instance of a subclass whose constructor hands `super` the name; the
 processor's is `this.port` in a class `registerProcessor` names. Each end's

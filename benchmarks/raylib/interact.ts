@@ -14,11 +14,11 @@
 // things this program can do to itself, and what a control answers is then a
 // fact rather than a reading of raygui's source.
 //
-//     tsllvm run benchmarks/raylib/interact.ts
+//     ferrits run benchmarks/raylib/interact.ts
 
-import { window, draw, gui, TextBuffer, mouse, input, Key, AutomationEvent, playAutomationEvent, beginDrawing, endDrawing } from "@tsllvm/raylib";
-import { Rectangle, Vector2 } from "@tsllvm/math/linear";
-import { Color, RAYWHITE } from "@tsllvm/math/colors";
+import { window, draw, gui, TextBuffer, mouse, input, Key, AutomationEvent, playAutomationEvent, beginDrawing, endDrawing } from "@ferrits/raylib";
+import { Rectangle, Vector2 } from "@ferrits/math/linear";
+import { Color, RAYWHITE } from "@ferrits/math/colors";
 
 // From `AutomationEventType` in `rcore.c`, which raylib does not put in its
 // header. Held here rather than guessed: a wrong code plays a different event

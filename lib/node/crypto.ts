@@ -1,11 +1,11 @@
-// `node:crypto` overlay over `tsllvm:internal/crypto` (BoringSSL).
+// `node:crypto` overlay over `ferrits:internal/crypto` (BoringSSL).
 // Adds `constants`, `hkdf`/`hkdfSync`, `pbkdf2`, `randomUUIDv7`,
 // `randomFill`/`randomFillSync`, `generateKey`/`generateKeySync`,
 // `generateKeyPair`, `createMac`/`Mac`, `prng`/`rng`/`pseudoRandomBytes`,
 // `getHashes`, `getCiphers`, `getCurves`, `getMacs`, `getCipherInfo`,
 // `getFips`, `setFips`, `fips`, `secureHeapUsed`, and `webcrypto`.
 
-import * as internal from "tsllvm:internal/crypto";
+import * as internal from "ferrits:internal/crypto";
 import {
   NodeError,
   NodeRangeError,

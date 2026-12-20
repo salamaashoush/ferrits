@@ -1,4 +1,4 @@
-// `tsllvm:raylib/core`, one wrapper per raylib entry point in it.
+// `ferrits:raylib/core`, one wrapper per raylib entry point in it.
 //
 // Written by `runtime/vendor/raylib/genshim.py` from `raylib.h`, which is
 // the only place to change any of it: the same parse writes the member
@@ -725,7 +725,7 @@ void ts_gfx_get_window_scale_dpi(double *out, size_t out_len) {
     tsi_gfx_write_vector2(out, out_len, r);
 }
 
-tsllvm_str ts_gfx_get_monitor_name(int64_t monitor) {
+ferrits_str ts_gfx_get_monitor_name(int64_t monitor) {
     return tsi_gfx_str(GetMonitorName((int)(monitor)));
 }
 
@@ -733,7 +733,7 @@ void ts_gfx_set_clipboard_text(const char *text) {
     SetClipboardText(text);
 }
 
-tsllvm_str ts_gfx_get_clipboard_text(void) {
+ferrits_str ts_gfx_get_clipboard_text(void) {
     return tsi_gfx_str(GetClipboardText());
 }
 
@@ -1075,7 +1075,7 @@ bool ts_gfx_export_data_as_code(uint8_t *data, size_t data_len, int64_t dataSize
     return ExportDataAsCode((unsigned char *)(void *)data, (int)(dataSize), fileName);
 }
 
-tsllvm_str ts_gfx_load_file_text(const char *fileName) {
+ferrits_str ts_gfx_load_file_text(const char *fileName) {
     return tsi_gfx_str_owned(LoadFileText(fileName));
 }
 
@@ -1131,31 +1131,31 @@ int64_t ts_gfx_get_file_mod_time(const char *fileName) {
     return (int64_t)(GetFileModTime(fileName));
 }
 
-tsllvm_str ts_gfx_get_file_extension(const char *fileName) {
+ferrits_str ts_gfx_get_file_extension(const char *fileName) {
     return tsi_gfx_str(GetFileExtension(fileName));
 }
 
-tsllvm_str ts_gfx_get_file_name(const char *filePath) {
+ferrits_str ts_gfx_get_file_name(const char *filePath) {
     return tsi_gfx_str(GetFileName(filePath));
 }
 
-tsllvm_str ts_gfx_get_file_name_without_ext(const char *filePath) {
+ferrits_str ts_gfx_get_file_name_without_ext(const char *filePath) {
     return tsi_gfx_str(GetFileNameWithoutExt(filePath));
 }
 
-tsllvm_str ts_gfx_get_directory_path(const char *filePath) {
+ferrits_str ts_gfx_get_directory_path(const char *filePath) {
     return tsi_gfx_str(GetDirectoryPath(filePath));
 }
 
-tsllvm_str ts_gfx_get_prev_directory_path(const char *dirPath) {
+ferrits_str ts_gfx_get_prev_directory_path(const char *dirPath) {
     return tsi_gfx_str(GetPrevDirectoryPath(dirPath));
 }
 
-tsllvm_str ts_gfx_get_working_directory(void) {
+ferrits_str ts_gfx_get_working_directory(void) {
     return tsi_gfx_str(GetWorkingDirectory());
 }
 
-tsllvm_str ts_gfx_get_application_directory(void) {
+ferrits_str ts_gfx_get_application_directory(void) {
     return tsi_gfx_str(GetApplicationDirectory());
 }
 
@@ -1195,7 +1195,7 @@ int64_t ts_gfx_get_directory_file_count_ex(const char *basePath, const char *fil
     return (int64_t)(GetDirectoryFileCountEx(basePath, filter, scanSubdirs));
 }
 
-tsllvm_str ts_gfx_encode_data_base64(uint8_t *data, size_t data_len, int64_t dataSize, int32_t *outputSize, size_t outputSize_len) {
+ferrits_str ts_gfx_encode_data_base64(uint8_t *data, size_t data_len, int64_t dataSize, int32_t *outputSize, size_t outputSize_len) {
     (void)data_len;
     (void)outputSize_len;
     return tsi_gfx_str_owned(EncodeDataBase64((unsigned char *)(void *)data, (int)(dataSize), (int *)(void *)outputSize));
@@ -1275,7 +1275,7 @@ int64_t ts_gfx_get_char_pressed(void) {
     return (int64_t)(GetCharPressed());
 }
 
-tsllvm_str ts_gfx_get_key_name(int64_t key) {
+ferrits_str ts_gfx_get_key_name(int64_t key) {
     return tsi_gfx_str(GetKeyName((int)(key)));
 }
 
@@ -1287,7 +1287,7 @@ bool ts_gfx_is_gamepad_available(int64_t gamepad) {
     return IsGamepadAvailable((int)(gamepad));
 }
 
-tsllvm_str ts_gfx_get_gamepad_name(int64_t gamepad) {
+ferrits_str ts_gfx_get_gamepad_name(int64_t gamepad) {
     return tsi_gfx_str(GetGamepadName((int)(gamepad)));
 }
 

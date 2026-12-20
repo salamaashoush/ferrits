@@ -1,6 +1,6 @@
 //! The terminal: golden escape streams, grapheme widths, every TERM.
 //!
-//! node has no `tsllvm:tui`, so nothing can compare this surface to an
+//! node has no `ferrits:tui`, so nothing can compare this surface to an
 //! engine and the gate holds the bytes instead: a renderer that draws the
 //! right thing while emitting six times as many of them is a regression a
 //! screen cannot show you. Each scene runs on a pty of a fixed size through
@@ -26,7 +26,7 @@ pub const GROUP: &str = "tui";
 
 const COLS: &str = "80";
 const ROWS: &str = "24";
-const TERM: &str = "xterm-tsllvm-golden";
+const TERM: &str = "xterm-ferrits-golden";
 
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let dir = ctx.root.join("benchmarks/tui");

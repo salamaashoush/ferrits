@@ -1,11 +1,11 @@
 // The five members of `Temporal` that live on somebody else's surface.
 //
 // `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`, and the
-// four `Stats` instants answer one too. A row in `crates/tsllvm/src/api/date.rs` or
-// `crates/tsllvm/src/api/stats.rs` cannot say that: a class in a `lib/` module is an
+// four `Stats` instants answer one too. A row in `crates/ferrits/src/api/date.rs` or
+// `crates/ferrits/src/api/stats.rs` cannot say that: a class in a `lib/` module is an
 // ordinary program class with no `ty::BUILTINS` row and no `t!` arm, so the
 // table has no way to spell the type. TypeScript does, and
-// `crates/tsllvm/src/infer/extend.rs` is already the mechanism for a member declared and
+// `crates/ferrits/src/infer/extend.rs` is already the mechanism for a member declared and
 // defined in a program over a surface this compiler laid out. So both halves
 // are here and neither table names them.
 //
@@ -18,7 +18,7 @@
 // The loader is the other half. A program writing
 // `new Date(0).toTemporalInstant()` never writes `Temporal`, so the
 // unresolved-reference scan that pulls this module in finds no reason to:
-// `GLOBAL_LIBRARY_MEMBERS` in `crates/tsllvm/src/api/mod.rs` is the list of member names
+// `GLOBAL_LIBRARY_MEMBERS` in `crates/ferrits/src/api/mod.rs` is the list of member names
 // that carry it too.
 import { Instant } from "./instant.ts";
 

@@ -15,7 +15,7 @@
 // declaring one parameter type and one result, so both are read off the
 // argument as it is written. TypeScript does not infer a tuple from
 // `[numbers, strings]` either; it gets one because its signature asks for it,
-// and asking is what the arm in `crates/tsllvm/src/infer/call.rs` does instead.
+// and asking is what the arm in `crates/ferrits/src/infer/call.rs` does instead.
 
 const counts = [1, 2, 3, 4];
 const names = ["one", "two", "three"];

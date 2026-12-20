@@ -83,7 +83,7 @@ fn build_uncached(ctx: &Ctx, program: &Program, flags: &[String], key: Key) -> R
     }
     Stats::bump(&ctx.stats.builds);
     let out = ctx.scratch.path("exe");
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.args(flags).arg(&program.path).arg("-o").arg(&out);
     let result = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, Duration::from_secs(600));
     if !result.ok() {
@@ -182,7 +182,7 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
     // with itself.
     //
     // A variable naming a file is the same, and the one that mattered is a
-    // library the program loads: `TSLLVM_DAWN_LIBRARY` rebuilt with a change
+    // library the program loads: `FERRITS_DAWN_LIBRARY` rebuilt with a change
     // to how it presents answered every WebGPU and canvas fixture from runs
     // made against the library it replaced.
     let inputs: Vec<u64> = spec
@@ -238,7 +238,7 @@ pub fn run(ctx: &Ctx, program: &Program, art: &Artifact, spec: &RunSpec<'_>) -> 
 /// end answers in milliseconds.
 pub fn emit(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, String> {
     let flags = flags_for(ctx, flags);
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.arg("build").args(&flags).arg("--emit=llvm-ir").arg(&program.path);
     let out = ctx.run(&mut cmd, Stdin::Null, Capture::Split);
     if out.ok() { Ok(out.stdout_str()) } else { Err(out.stderr_str()) }
@@ -247,15 +247,15 @@ pub fn emit(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, Stri
 /// The program's mid-level representation, the same way.
 pub fn emit_mir(ctx: &Ctx, program: &Program, flags: &[&str]) -> Result<String, String> {
     let flags = flags_for(ctx, flags);
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.arg("build").args(&flags).arg("--emit=mir").arg(&program.path);
     let out = ctx.run(&mut cmd, Stdin::Null, Capture::Split);
     if out.ok() { Ok(out.stdout_str()) } else { Err(out.stderr_str()) }
 }
 
-/// `tsllvm check`: the type checker alone.
+/// `ferrits check`: the type checker alone.
 pub fn check(ctx: &Ctx, program: &Program) -> Output {
-    let mut cmd = ctx.tsllvm_bare();
+    let mut cmd = ctx.ferrits_bare();
     cmd.arg("check").arg(&program.path);
     ctx.run(&mut cmd, Stdin::Null, Capture::Merged)
 }

@@ -3,7 +3,7 @@
 // looks for it in `node_modules` and finds nothing.
 // tsc-diverges: TS7006 -- and every listener parameter is then untyped, the
 // server having come out of a module `tsc` could not read. Here the event set
-// is the closed one `crates/tsllvm/src/api/event.rs` resolves and each listener has its own
+// is the closed one `crates/ferrits/src/api/event.rs` resolves and each listener has its own
 // signature.
 // tsc-diverges: TS2339 -- the standard's `WebSocket` is an `EventTarget` with
 // no `on`, which is true of node's global and not of this one: the same

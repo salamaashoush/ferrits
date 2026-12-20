@@ -12,10 +12,10 @@
 //
 // Who asks is an AudioWorklet in the page. It plays what it has been sent,
 // and before it runs out it posts the page a request; the page calls
-// `tsllvm_audio_pull`, which runs raudio's mixer into a buffer here, and
+// `ferrits_audio_pull`, which runs raudio's mixer into a buffer here, and
 // posts the samples back. So the mixer runs on the thread the program runs
 // on, between two of its tasks, exactly as input events arrive, and nothing
-// in raudio is ever entered while the program is inside it. `tsllvm.js` has
+// in raudio is ever entered while the program is inside it. `ferrits.js` has
 // the worklet and the depth it keeps queued.
 
 #include "raylib_web_host.h"
@@ -123,7 +123,7 @@ static ma_result web_context_init(ma_context *context, const ma_context_config *
 // whatever a program does, and this one costs a page with no sound nothing:
 // the device is set in one place, which is dead code there, so the release
 // link folds the whole body to an answer of NULL.
-TS_WEB_EXPORT("tsllvm_audio_pull") float *tsi_web_audio_pull(int32_t frames) {
+TS_WEB_EXPORT("ferrits_audio_pull") float *tsi_web_audio_pull(int32_t frames) {
   ma_device *d = web_device;
   if (d == NULL || frames <= 0 || ma_device_get_state(d) != ma_device_state_started) return NULL;
   size_t need = (size_t)frames * d->playback.internalChannels;

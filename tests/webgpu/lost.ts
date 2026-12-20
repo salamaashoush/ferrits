@@ -1,4 +1,4 @@
-import { gpu, GPUDeviceLostInfo } from "tsllvm:webgpu";
+import { gpu, GPUDeviceLostInfo } from "ferrits:webgpu";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The pixel gate for `tsllvm:raylib`.
+# The pixel gate for `ferrits:raylib`.
 #
-# node has no `tsllvm:raylib`, so `just conformance` cannot see any of it and there
+# node has no `ferrits:raylib`, so `just conformance` cannot see any of it and there
 # is no reference answer to compare against. What there is instead is the
 # pixels: `golden.ts` draws known shapes into a render target with no window on
 # the screen and checks what came back, which is what catches a colour packed
@@ -33,11 +33,11 @@ set -- ${args+"${args[@]}"}
 
 out_err=$(mktemp); trap 'rm -f "$out_err"' EXIT
 
-BIN=./target/release/tsllvm
-[ -x "$BIN" ] || BIN=./target/debug/tsllvm
+BIN=./target/release/ferrits
+[ -x "$BIN" ] || BIN=./target/debug/ferrits
 [ -x "$BIN" ] || { echo "gfx: no compiler built"; exit 1; }
 
-# What `lib/@tsllvm/math/` rests on, checked before anything that needs a screen:
+# What `lib/@ferrits/math/` rests on, checked before anything that needs a screen:
 # chaining `Vector2` and `Color` allocates nothing, because the escape analysis
 # puts every intermediate on the stack. That is the whole reason those are
 # ordinary classes rather than rows in `ty::BUILTINS`, and if it regresses the
@@ -60,7 +60,7 @@ fi
 echo "ok    chaining Vector2 and Color allocates nothing ($base at module load, 0 in the loop)"
 
 # And the shaped layer held to the table, which needs no screen either.
-# `overhead_shaped.ts` draws a frame through `tsllvm:raylib` and `overhead_raw.ts`
+# `overhead_shaped.ts` draws a frame through `ferrits:raylib` and `overhead_raw.ts`
 # the same frame through raylib's own names; `docs/design/raylib.md` has the
 # instruction counts, which are the bar and need a quiet machine. What can be
 # held here is what the counts came down to: the frame body allocates nothing
@@ -80,7 +80,7 @@ if [ "$heap" != 0 ] || [ "$stack" = 0 ]; then
 fi
 echo "ok    the shaped frame keeps every vector and rectangle in the frame ($stack of them)"
 
-# And the maths, which needs no screen either. `lib/@tsllvm/math/linear.ts` is a port of
+# And the maths, which needs no screen either. `lib/@ferrits/math/linear.ts` is a port of
 # raymath rather than a binding to it -- raymath is `static inline` in C, so
 # there is nothing to call -- and a port is what needs checking. A transposed
 # matrix still renders, just wrongly.
@@ -145,10 +145,10 @@ echo "$out" | grep -q '^pace: ok$'
 # And the same again in a page, where the frame is the browser's animation
 # frame and the interval the page's own timer, on the quiet machine the
 # rate needs; the browser gate holds the pixels and leaves the rate to here.
-if [ -n "${TSLLVM_CHROME:-}" ] || command -v google-chrome-stable >/dev/null 2>&1 \
+if [ -n "${FERRITS_CHROME:-}" ] || command -v google-chrome-stable >/dev/null 2>&1 \
    || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
   if [ -n "${WASI_SDK_PATH:-}" ] || [ -d /opt/wasi-sdk ] || ls -d "$HOME"/.local/share/wasi-sdk* >/dev/null 2>&1; then
-    out=$(TSLLVM_HEADLESS=1 "$BIN" run --target wasm32-browser "$@" benchmarks/raylib/pace.ts 2>&1) || {
+    out=$(FERRITS_HEADLESS=1 "$BIN" run --target wasm32-browser "$@" benchmarks/raylib/pace.ts 2>&1) || {
       echo "$out"
       exit 1
     }

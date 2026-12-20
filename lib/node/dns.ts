@@ -1,12 +1,12 @@
-// `node:dns` overlay over `tsllvm:internal/dns` and `tsllvm:internal/dns/promises`.
+// `node:dns` overlay over `ferrits:internal/dns` and `ferrits:internal/dns/promises`.
 // Keeps `lookup`, `ADDRCONFIG`, `V4MAPPED`, and `ALL` on the table binding,
 // and layers all 24 DNS error codes, default result order, `getServers`/`setServers`,
 // callback-style `resolve*`/`reverse`/`lookupService`, and `Resolver`.
 
-import * as dp from "tsllvm:internal/dns/promises";
+import * as dp from "ferrits:internal/dns/promises";
 import * as promisesMod from "./dns/promises.ts";
 
-export * from "tsllvm:internal/dns";
+export * from "ferrits:internal/dns";
 export {
   NODATA,
   FORMERR,

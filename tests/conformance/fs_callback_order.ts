@@ -10,7 +10,7 @@
 import fs from "node:fs";
 
 const log: string[] = [];
-const path = "/tmp/tsllvm-fs-callback-order.txt";
+const path = "/tmp/ferrits-fs-callback-order.txt";
 fs.writeFileSync(path, "x");
 
 fs.readFile(path, (): void => {

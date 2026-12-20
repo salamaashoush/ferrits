@@ -19,7 +19,7 @@ HIGH = int(os.environ.get("HIGH", "2200"))
 REPEATS = int(os.environ.get("REPEATS", "3"))
 COLS = int(os.environ.get("COLS", "120"))
 ROWS = int(os.environ.get("ROWS", "40"))
-TERM = os.environ.get("TERM_NAME", "xterm-tsllvm-golden")
+TERM = os.environ.get("TERM_NAME", "xterm-ferrits-golden")
 
 
 def once(binary, frames, full, wide):

@@ -5,7 +5,7 @@
 import * as raw from "./native_gl";
 import * as T from "./types";
 
-import { Matrix } from "@tsllvm/math/linear";
+import { Matrix } from "@ferrits/math/linear";
 import { rlRenderBatch } from "./types";
 
 const W0 = new Float64Array(80);

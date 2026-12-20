@@ -1,7 +1,7 @@
 // Three ways an async generator stops being owned, run in a loop so that a
 // reference left behind shows up as a `live=` that grows with the turn count.
 //
-//   ./target/release/tsllvm --stats tests/leaks/async_generators.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/async_generators.ts -o /tmp/t
 //   /tmp/t 500 ; /tmp/t 1000
 //
 // `just conformance` runs this at both sizes and fails when the two disagree. Every one

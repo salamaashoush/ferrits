@@ -3,8 +3,8 @@
 // It draws into a window because that is where a canvas is: what is checked
 // is the answers, which are the same whether anyone is looking.
 
-import { Window } from "tsllvm:window";
-import { getContext, Path2D } from "tsllvm:canvas";
+import { Window } from "ferrits:window";
+import { getContext, Path2D } from "ferrits:canvas";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

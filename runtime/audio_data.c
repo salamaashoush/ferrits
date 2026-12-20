@@ -128,7 +128,7 @@ TsAudioValue *tsi_audio_data_value(AudioData *data) {
   return value;
 }
 
-// ---- what `lib/@tsllvm/audio/` calls -------------------------------------------
+// ---- what `lib/@ferrits/audio/` calls -------------------------------------------
 
 static AudioData *data_of(TsAudioValue *value) {
   if (!value || (void *)value == tsi_null || value->type != AUDIO_DATA)

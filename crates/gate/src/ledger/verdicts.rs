@@ -20,7 +20,7 @@
 //! and every verdict but `Built` is such an error, so the contract holds across
 //! the whole surface. What separates `Declared` from `Undeclared` is not
 //! whether a program is told but whether anyone decided: a `Todo` carries a
-//! promise and a line in `crates/tsllvm/src/api/`, and `is not supported` is
+//! promise and a line in `crates/ferrits/src/api/`, and `is not supported` is
 //! the compiler answering from the absence of one.
 //!
 //! What no probe can see is a member the compiler accepts and implements

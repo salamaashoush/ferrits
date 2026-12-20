@@ -46,7 +46,7 @@ void tsi_random_bytes(void *p, size_t n) {
 }
 
 __attribute__((cold)) [[noreturn]] void ts_oob(int64_t index, int64_t len) {
-  fprintf(stderr, "tsllvm: array index %lld out of range (length %lld)\n",
+  fprintf(stderr, "ferrits: array index %lld out of range (length %lld)\n",
           (long long)index, (long long)len);
   exit(1);
 }
@@ -56,7 +56,7 @@ __attribute__((cold)) [[noreturn]] void ts_oob(int64_t index, int64_t len) {
 // no value of that type to answer with.
 __attribute__((cold)) [[noreturn]] void ts_enum_missing(double value) {
   fprintf(stderr,
-          "tsllvm: this enum has no member with the value %g. JavaScript answers `undefined` "
+          "ferrits: this enum has no member with the value %g. JavaScript answers `undefined` "
           "there, which the `string` a reverse lookup is typed as cannot hold\n",
           value);
   exit(1);
@@ -71,7 +71,7 @@ __attribute__((cold)) [[noreturn]] void ts_enum_missing(double value) {
 // answers `undefined`, which is node's answer exactly.
 __attribute__((cold)) [[noreturn]] void ts_frac_index(double index) {
   fprintf(stderr,
-          "tsllvm: an array index has to be a whole number to name an element, and this is "
+          "ferrits: an array index has to be a whole number to name an element, and this is "
           "%g. JavaScript would put a property of that name on the array, which this compiler "
           "does not have\n",
           index);
@@ -150,13 +150,13 @@ void tsi_stat_release(size_t n) {
 
 static void ts_stats_dump(void) {
   fprintf(stderr,
-          "tsllvm-stats allocs=%llu bytes=%llu reserved=%llu peak=%llu live=%llu\n",
+          "ferrits-stats allocs=%llu bytes=%llu reserved=%llu peak=%llu live=%llu\n",
           (unsigned long long)ts_stats.allocs, (unsigned long long)ts_stats.bytes,
           (unsigned long long)ts_stats.reserved, (unsigned long long)ts_stats.peak,
           (unsigned long long)ts_stats.live);
   for (int i = 0; i < TS_K__N; i++) {
     if (!ts_stats.k_allocs[i]) continue;
-    fprintf(stderr, "tsllvm-stats   %-9s allocs=%-10llu bytes=%llu\n",
+    fprintf(stderr, "ferrits-stats   %-9s allocs=%-10llu bytes=%llu\n",
             ts_kind_name[i], (unsigned long long)ts_stats.k_allocs[i],
             (unsigned long long)ts_stats.k_bytes[i]);
   }
@@ -164,12 +164,12 @@ static void ts_stats_dump(void) {
   for (int i = 0; i < TS_RCS__N; i++) {
     const uint64_t *r = ts_stats.rc[i];
     if (!r[TS_RCS_DUP] && !r[TS_RCS_DROP]) continue;
-    fprintf(stderr, "tsllvm-stats   rc %-7s dup=%-10llu drop=%-10llu inert=%-10llu freed=%llu\n", rc_name[i],
+    fprintf(stderr, "ferrits-stats   rc %-7s dup=%-10llu drop=%-10llu inert=%-10llu freed=%llu\n", rc_name[i],
             (unsigned long long)r[TS_RCS_DUP], (unsigned long long)r[TS_RCS_DROP],
             (unsigned long long)r[TS_RCS_INERT], (unsigned long long)r[TS_RCS_FREED]);
   }
   if (ts_stats.cycle[TS_CYS_BUFFERED])
-    fprintf(stderr, "tsllvm-stats   cycle buffered=%llu collections=%llu traced=%llu found=%llu\n",
+    fprintf(stderr, "ferrits-stats   cycle buffered=%llu collections=%llu traced=%llu found=%llu\n",
             (unsigned long long)ts_stats.cycle[TS_CYS_BUFFERED],
             (unsigned long long)ts_stats.cycle[TS_CYS_COLLECTIONS],
             (unsigned long long)ts_stats.cycle[TS_CYS_TRACED],
@@ -197,7 +197,7 @@ uint64_t ts_stats_live(void) { return 0; }
 void *tsi_xalloc_uninit_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   void *p = malloc(n ? n : 1);
   if (!p) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   tsi_stat_req_k(n ? n : 1, k);
@@ -208,7 +208,7 @@ void *tsi_xalloc_uninit_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
 void *tsi_xalloc_k(size_t n, [[maybe_unused]] enum TsAllocKind k) {
   void *p = calloc(1, n ? n : 1);
   if (!p) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   tsi_stat_req_k(n ? n : 1, k);
@@ -440,7 +440,7 @@ __attribute__((noinline, cold)) static void *raw_alloc_refill(TsArena *a, size_t
   if (n / TS_GRAIN >= TS_NCLASS) {
     void *p = malloc(n);
     if (!p) {
-      fputs("tsllvm: out of memory\n", stderr);
+      fputs("ferrits: out of memory\n", stderr);
       exit(1);
     }
     tsi_stat_reserve(n);
@@ -450,7 +450,7 @@ __attribute__((noinline, cold)) static void *raw_alloc_refill(TsArena *a, size_t
   size_t chunk = n > TS_CHUNK ? n : TS_CHUNK;
   a->bump_ptr = bump_chunk(chunk);
   if (!a->bump_ptr) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   // What `bump_chunk` rounded up to, so the tail is not stranded.
@@ -466,7 +466,7 @@ static inline void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GR
 #ifdef TSI_ASAN
   void *own = malloc(n);
   if (!own) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   return own;
@@ -541,7 +541,7 @@ static void tag_size(void *raw, size_t n, enum TsAllocKind k, const char *file, 
   ts_store_ptr((char *)raw + 3 * TS_GRAIN, (void *)(uintptr_t)line);
 }
 // What is still allocated, by the place that allocated it, for a leak that
-// `--stats` can only count. `TSLLVM_LIVE_SITES=1` on a program built
+// `--stats` can only count. `FERRITS_LIVE_SITES=1` on a program built
 // `--rc-check` prints every site with blocks left at exit, the most bytes
 // first. A block the compiler laid out names `ts_alloc`, so the kind and the
 // size are what tell those apart.
@@ -571,14 +571,14 @@ static void live_report(void) {
   qsort(live_sites, LIVE_SITES, sizeof *live_sites, live_order);
   for (int i = 0; i < LIVE_SITES && live_sites[i].live > 0; i++) {
     const LiveSite *e = &live_sites[i];
-    fprintf(stderr, "tsllvm-live %6ld x %6zu bytes  %-9s %s:%d\n", e->live, e->size,
+    fprintf(stderr, "ferrits-live %6ld x %6zu bytes  %-9s %s:%d\n", e->live, e->size,
             (size_t)e->kind < TS_K__N ? ts_kind_name[e->kind] : "?", e->file, e->line);
   }
   pthread_mutex_unlock(&live_lock);
 }
 
 static void live_register(void) {
-  if (getenv("TSLLVM_LIVE_SITES")) atexit(live_report);
+  if (getenv("FERRITS_LIVE_SITES")) atexit(live_report);
 }
 
 static void live_note(const char *file, int line, int kind, size_t size, long delta) {
@@ -605,7 +605,7 @@ static void check_size(void *raw, size_t n) {
   const char *file = (const char *)ts_load_ptr((char *)raw + 2 * TS_GRAIN);
   int line = (int)(uintptr_t)ts_load_ptr((char *)raw + 3 * TS_GRAIN);
   fprintf(stderr,
-          "tsllvm: allocation bug: block %p was allocated as %zu bytes (%s) at %s:%d and is "
+          "ferrits: allocation bug: block %p was allocated as %zu bytes (%s) at %s:%d and is "
           "being freed as %zu\n",
           (void *)((char *)raw + TS_SIZE_TAG), was, k < TS_K__N ? ts_kind_name[k] : "?",
           file ? file : "?", line, n);
@@ -648,7 +648,7 @@ void *tsi_bump_grow(void *p, size_t old_n, size_t new_n, enum TsAllocKind k) {
     const size_t now = (new_n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
     void *q = realloc(p, now);
     if (!q) {
-      fputs("tsllvm: out of memory\n", stderr);
+      fputs("ferrits: out of memory\n", stderr);
       exit(1);
     }
     tsi_stat_req_k(now - ((old_n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1)), k);
@@ -1358,7 +1358,7 @@ static char *region_block(size_t n) {
   size_t whole = (n + TS_REGION_BLOCK - 1) & ~(TS_REGION_BLOCK - 1);
   char *b = aligned_alloc(TS_REGION_BLOCK, whole);
   if (!b) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   tsi_stat_reserve(n);
@@ -1451,7 +1451,7 @@ void ts_region_adopt(void *region, void *obj, void (*fin)(void *)) {
     uint32_t cap = r->capfin ? r->capfin * 2 : 16;
     TsRegionFin *fins = realloc(r->fins, cap * sizeof(TsRegionFin));
     if (!fins) {
-      fputs("tsllvm: out of memory\n", stderr);
+      fputs("ferrits: out of memory\n", stderr);
       exit(1);
     }
     r->fins = fins;
@@ -1464,7 +1464,7 @@ void ts_region_adopt(void *region, void *obj, void (*fin)(void *)) {
 // reference is the compiler's mistake rather than the program's.
 void ts_region_dup(void *region) {
   if (!region) return;
-  fputs("tsllvm: a region was shared\n", stderr);
+  fputs("ferrits: a region was shared\n", stderr);
   abort();
 }
 
@@ -1618,7 +1618,7 @@ void ts_function_property_release_white(void *value) {
 // exists, unowned, so that two reads of one function are one object with one
 // identity and one set of properties. The environment starts with its own
 // release, then a slot a member, then this function's own address, which is
-// what ends them and is what `crates/tsllvm/src/mir.rs` calls `FAMILY_HEAD`.
+// what ends them and is what `crates/ferrits/src/mir.rs` calls `FAMILY_HEAD`.
 void ts_family_env_drop(void *env) {
   void (*release)(void *) = (void (*)(void *))((void **)env)[0];
   release(env);

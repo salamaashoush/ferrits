@@ -16,7 +16,7 @@ publish.workspace = true
 # benchmark baselines are JSON, and the benchmark manifest is TOML. Unix
 # timeout cleanup uses rustix's safe process-group API; hashing is `std`'s.
 [dependencies]
-tsllvm.workspace = true
+ferrits.workspace = true
 checker.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true

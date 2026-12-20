@@ -1,6 +1,6 @@
 // node's own server surface, the whole `node:http` path: a parser, an
 // `IncomingMessage`, a `ServerResponse`, their streams and their listeners,
-// once per request. `hello.tsllvm.ts` is the Web-standard handler beside it;
+// once per request. `hello.ferrits.ts` is the Web-standard handler beside it;
 // this is the program most node servers are.
 //
 // A namespace import because scriptc refuses a default one, and the same file

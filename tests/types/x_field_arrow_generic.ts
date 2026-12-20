@@ -1,4 +1,4 @@
-// tsllvm-refuses: narrowing this generic array result requires a shared view
+// ferrits-refuses: narrowing this generic array result requires a shared view
 
 class Store {
   wrap = <T>(v: T): T[] => [v];

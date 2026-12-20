@@ -1,7 +1,7 @@
 // The smallest honest Node-API host: a handle is a pointer into a bump arena
 // that a scope owns, and a value is a tag and a payload.
 //
-// Nothing here is a design proposal for tsllvm. It exists to find out what the
+// Nothing here is a design proposal for ferrits. It exists to find out what the
 // boundary costs and which functions a registration actually reaches, both of
 // which the headers and the symbol tables do not say.
 #include "shim.h"

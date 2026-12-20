@@ -7,10 +7,10 @@
 //! is floating point and the last bit is the FFT's. A fixture names its
 //! tolerance on a `// tolerance:` line; without one it is a millionth.
 //!
-//! A fixture that names `tsllvm:` or carries `// oracle: none` has no page
+//! A fixture that names `ferrits:` or carries `// oracle: none` has no page
 //! to compare with, a realtime context among them, and is held to its own
 //! last line instead. A machine without Chrome skips the comparisons and
-//! says so. One carrying `// tsllvm-refuses:` is a program the page runs and
+//! says so. One carrying `// ferrits-refuses:` is a program the page runs and
 //! this compiler stops, and is held to stopping with that message.
 //! `tests/types/` is where a refusal usually lives, and it cannot hold these:
 //! every probe there is clean under node's types, which have no Web Audio.
@@ -28,7 +28,7 @@ pub const GROUP: &str = "audio";
 
 const WEBAUDIO: Standard = Standard {
     path: "runtime/vendor/w3c/webaudio.idl",
-    module: "tsllvm:audio",
+    module: "ferrits:audio",
     owned: OWNED,
     renamed: &[] as &[idl::Renamed],
     scratch: "webaudio-idl",
@@ -43,7 +43,7 @@ const WORKLET: idl::Realm<'static> = idl::Realm {
     blocks: &["AudioWorkletGlobalScope", "AudioWorkletProcessor", "AudioParamDescriptor"],
     scopes: &["AudioWorkletGlobalScope"],
     file: "scope.ts",
-    enter: "import { OfflineAudioContext as ProbeContext } from \"tsllvm:audio\";\n\
+    enter: "import { OfflineAudioContext as ProbeContext } from \"ferrits:audio\";\n\
             await new ProbeContext(1, 128, 48000).audioWorklet.addModule(new URL(\"./scope.ts\", import.meta.url));",
 };
 
@@ -154,7 +154,7 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
         .into_iter()
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let own = text.contains("tsllvm:") || text.contains("// oracle: none");
+            let own = text.contains("ferrits:") || text.contains("// oracle: none");
             // A fixture that draws on a canvas needs Dawn and the Skia shim,
             // which the canvas group skips without in the same words.
             let draws = text.contains("OffscreenCanvas") || text.contains("createImageBitmap");
@@ -169,12 +169,12 @@ pub(crate) fn page_fixtures(ctx: &Ctx, group: &'static str, dir: &str) -> Vec<Ch
             let p = Program::load(&ctx.root, &path);
             Check::new(group, p.name.clone(), move |ctx| {
                 if draws && !canvas_libraries() {
-                    return Outcome::Skip("draws on a canvas: set TSLLVM_DAWN_LIBRARY and TSLLVM_SKIA_LIBRARY".into());
+                    return Outcome::Skip("draws on a canvas: set FERRITS_DAWN_LIBRARY and FERRITS_SKIA_LIBRARY".into());
                 }
                 if hardware.as_deref() == Some("vaapi") && !vaapi() {
                     return Outcome::Skip("decodes through VA-API: no libva, or no render node".into());
                 }
-                if let Some(want) = p.header.tsllvm_refuses.clone() {
+                if let Some(want) = p.header.ferrits_refuses.clone() {
                     refused(ctx, &p, &want)
                 } else if own {
                     alone(ctx, &p)
@@ -201,7 +201,7 @@ fn vaapi() -> bool {
 /// Whether the two libraries a canvas draws with are where the environment
 /// says, which is what `canvas.rs` asks as well.
 fn canvas_libraries() -> bool {
-    ["TSLLVM_DAWN_LIBRARY", "TSLLVM_SKIA_LIBRARY"]
+    ["FERRITS_DAWN_LIBRARY", "FERRITS_SKIA_LIBRARY"]
         .iter()
         .all(|name| std::env::var(name).is_ok_and(|p| std::path::Path::new(&p).is_file()))
 }

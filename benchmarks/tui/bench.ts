@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface and node has
+// not-in-conformance: `ferrits:tui` is this compiler's own surface and node has
 // no such module.
 //
 // What a frame costs, in the only way the number means anything: run at two
@@ -14,7 +14,7 @@ import { performance } from "node:perf_hooks";
 import {
   Block, Constraint, Color, Layout, Line, List, ListState, Paragraph, Row,
   Span, Style, Table, Terminal,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const argv = process.argv;
 const frames = Number(argv[2] ?? "200");

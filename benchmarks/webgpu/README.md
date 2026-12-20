@@ -6,17 +6,17 @@ program is the baseline the TypeScript one is measured against, and both print
 the same three lines.
 
 ```sh
-export TSLLVM_DAWN_BUILD=/path/to/dawn/build
-export TSLLVM_DAWN_LIBRARY="$TSLLVM_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
+export FERRITS_DAWN_BUILD=/path/to/dawn/build
+export FERRITS_DAWN_LIBRARY="$FERRITS_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
 
 clang -std=c23 -O2 -g -Wall -Wextra -Wpedantic -Werror \
-  -I"$TSLLVM_DAWN_BUILD/gen/include" -Iruntime/vendor/sdl3/include \
+  -I"$FERRITS_DAWN_BUILD/gen/include" -Iruntime/vendor/sdl3/include \
   benchmarks/webgpu/frames.c \
-  -L"$TSLLVM_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$TSLLVM_DAWN_BUILD/src/dawn/native" \
+  -L"$FERRITS_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$FERRITS_DAWN_BUILD/src/dawn/native" \
   -lwebgpu_dawn -lSDL3 -o /tmp/frames-native
-TSLLVM_WEBGPU_FRAMES=300 /tmp/frames-native
+FERRITS_WEBGPU_FRAMES=300 /tmp/frames-native
 
-TSLLVM_WEBGPU_FRAMES=300 target/release/tsllvm run --release benchmarks/webgpu/frames.ts
+FERRITS_WEBGPU_FRAMES=300 target/release/ferrits run --release benchmarks/webgpu/frames.ts
 ```
 
 The display paces both, so the rate says only that neither missed a vertical
@@ -61,21 +61,21 @@ sample's own drawing code with its settings UI and perf overlay taken out,
 and it posts its answer back to the server that served it.
 
 ```sh
-export TSLLVM_DAWN_BUILD=/path/to/dawn/build
-export TSLLVM_DAWN_LIBRARY="$TSLLVM_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
+export FERRITS_DAWN_BUILD=/path/to/dawn/build
+export FERRITS_DAWN_LIBRARY="$FERRITS_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
 
 clang -std=c23 -O2 -g -Wall -Wextra -Wpedantic -Werror \
-  -I"$TSLLVM_DAWN_BUILD/gen/include" -Iruntime/vendor/sdl3/include \
+  -I"$FERRITS_DAWN_BUILD/gen/include" -Iruntime/vendor/sdl3/include \
   benchmarks/webgpu/animometer.c \
-  -L"$TSLLVM_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$TSLLVM_DAWN_BUILD/src/dawn/native" \
+  -L"$FERRITS_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$FERRITS_DAWN_BUILD/src/dawn/native" \
   -lwebgpu_dawn -lSDL3 -o /tmp/animometer-native
 
-TSLLVM_TRIANGLES=20000 TSLLVM_FRAMES=360 /tmp/animometer-native
-target/release/tsllvm build --release benchmarks/webgpu/animometer.ts -o /tmp/animometer-ts
-TSLLVM_TRIANGLES=20000 TSLLVM_FRAMES=360 /tmp/animometer-ts
+FERRITS_TRIANGLES=20000 FERRITS_FRAMES=360 /tmp/animometer-native
+target/release/ferrits build --release benchmarks/webgpu/animometer.ts -o /tmp/animometer-ts
+FERRITS_TRIANGLES=20000 FERRITS_FRAMES=360 /tmp/animometer-ts
 ```
 
-**Measure the built binary, not `tsllvm run`.** A `run` compiles and links
+**Measure the built binary, not `ferrits run`.** A `run` compiles and links
 first, which is 42 billion instructions of compiler standing in front of a
 program whose frame costs 74 million.
 

@@ -2,7 +2,7 @@
 // `createSlidingWindowHistogram` beside the C-backed `performance` and
 // `monitorEventLoopDelay` table.
 
-export * from "tsllvm:internal/perf_hooks";
+export * from "ferrits:internal/perf_hooks";
 import {
   PerformanceEntry,
   PerformanceMark,

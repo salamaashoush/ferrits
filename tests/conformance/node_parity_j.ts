@@ -26,7 +26,7 @@ bc2.close();
 console.log("BroadcastChannel ok");
 
 // --- node:fs Utf8Stream ---
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tsllvm-wave-j-"));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ferrits-wave-j-"));
 const outFile = path.join(tmpDir, "utf8.log");
 const u8s = new fs.Utf8Stream({ dest: outFile, append: false, sync: true });
 u8s.write("line1\n");

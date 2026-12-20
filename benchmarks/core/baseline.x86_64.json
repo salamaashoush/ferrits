@@ -30,7 +30,7 @@
         "input": "7a072b427da936a8",
         "checksum": "checksum:511620976:306712080"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 3.331219999381574,
         "min_ms": 3.185560999554582,
         "instructions": 106644682,
@@ -62,7 +62,7 @@
         "input": "0186064d0b6e5dd5",
         "checksum": "checksum:1535512360:921282840"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 2.3272859998542117,
         "min_ms": 2.282696999827749,
         "instructions": 145111599,
@@ -94,7 +94,7 @@
         "input": "e23afb295bb847f8",
         "checksum": "checksum:1546913610:3346355109"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 10.82772500012652,
         "min_ms": 10.80026599993289,
         "instructions": 152441230,
@@ -126,7 +126,7 @@
         "input": "c22ce8a1796d5910",
         "checksum": "checksum:5117377120:3070327968"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 3.6223989991412964,
         "min_ms": 3.6085289993934566,
         "instructions": 95462180,
@@ -158,7 +158,7 @@
         "input": "1b16c6f663ce9ff9",
         "checksum": "checksum:106250000:637500000"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 18.01627400163852,
         "min_ms": 17.978373000005377,
         "instructions": 394260410,
@@ -190,7 +190,7 @@
         "input": "f1c0ef93bec4eed8",
         "checksum": "checksum:2559295128:1535237928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 3.6308090002421523,
         "min_ms": 3.6205190008331556,
         "instructions": 150509951,
@@ -222,7 +222,7 @@
         "input": "f5f4ea2db35d237e",
         "checksum": "checksum:3838639408:2302819920"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 6.684819998554303,
         "min_ms": 6.676470000456902,
         "instructions": 264441473,
@@ -254,7 +254,7 @@
         "input": "183f29688e3fb506",
         "checksum": "checksum:2558670128:1534862928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 50.08740499943087,
         "min_ms": 49.725215998478234,
         "instructions": 2004397579,
@@ -286,7 +286,7 @@
         "input": "d0adc422e2be113d",
         "checksum": "checksum:2558670128:1534862928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 27.986035000139964,
         "min_ms": 27.712946999599808,
         "instructions": 1069631188,
@@ -318,7 +318,7 @@
         "input": "88b908f5ba80bca9",
         "checksum": "checksum:2558670128:1534862928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 40.93594900041353,
         "min_ms": 40.823658999215695,
         "instructions": 1725572081,
@@ -350,7 +350,7 @@
         "input": "8a0d4e765127161c",
         "checksum": "checksum:2558670128:1534862928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 21.9096510008967,
         "min_ms": 21.185384999625967,
         "instructions": 922149022,
@@ -382,7 +382,7 @@
         "input": "3b7c6a65b98036a9",
         "checksum": "checksum:2558670128:1534862928"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 17.532477000713698,
         "min_ms": 17.31458799986285,
         "instructions": 781524468,
@@ -414,7 +414,7 @@
         "input": "3b82177496ea66ba",
         "checksum": "checksum:5118590256:3070475856"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 1.815530000385479,
         "min_ms": 1.813380000385223,
         "instructions": 83477559,
@@ -446,7 +446,7 @@
         "input": "99888eeeeead48e9",
         "checksum": "checksum:102187360:61287840"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 0.927834998947219,
         "min_ms": 0.9272549996239832,
         "instructions": 41157633,
@@ -478,7 +478,7 @@
         "input": "c48c0141ec3f12b8",
         "checksum": "checksum:1030942656:618231360"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 15.387609999379492,
         "min_ms": 15.310569999201107,
         "instructions": 835710482,
@@ -510,7 +510,7 @@
         "input": "9f8eff1d2e3a7896",
         "checksum": "checksum:9375000:5625000"
       },
-      "tsllvm": {
+      "ferrits": {
         "ms": 3.5901089995604707,
         "min_ms": 3.5223790000600275,
         "instructions": 184443198,

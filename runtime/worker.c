@@ -7,7 +7,7 @@
 // queue at each end: 0.036 ms on the machine `NEXT-CONCURRENCY.md` measures
 // on, which is 425 times cheaper.
 //
-// Shared-nothing, which is what `crates/tsllvm/src/api/worker_threads.rs` chose so that the
+// Shared-nothing, which is what `crates/ferrits/src/api/worker_threads.rs` chose so that the
 // whole-program sharing analysis stage 7 wants is not a prerequisite for
 // having workers at all. The two threads share no counted value: the bump
 // arena is per thread, the loop is per thread, and a message is bytes. What

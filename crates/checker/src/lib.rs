@@ -3,7 +3,7 @@
 //!
 //! It answers what `tsc` answers and holds nothing of the compiler: no
 //! layouts, no runtime, no API table. `docs/design/checker.md` is why it is
-//! a crate of its own and how it replaces `crates/tsllvm/src/infer/`.
+//! a crate of its own and how it replaces `crates/ferrits/src/infer/`.
 //!
 //! Each file follows its Go counterpart closely enough that a rule can be
 //! found in both by name: `binder.rs` the symbols `binder.go` makes,

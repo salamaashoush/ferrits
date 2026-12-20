@@ -21,7 +21,7 @@
 // `error` and `suppressed` are own properties of the instance and there is one
 // `Error` class here, so what is thrown is that class with its `name` set, the
 // same choice `JSON.parse` makes for a `SyntaxError`. Both properties are
-// declared and refused by name in `crates/tsllvm/src/api/dispose.rs`, so a program asking
+// declared and refused by name in `crates/ferrits/src/api/dispose.rs`, so a program asking
 // for one is told rather than answered.
 
 class Handle {

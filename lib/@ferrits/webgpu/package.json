@@ -1,0 +1,7 @@
+{
+  "name": "@ferrits/webgpu",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.ts", "./browser": "./browser.ts" }
+}

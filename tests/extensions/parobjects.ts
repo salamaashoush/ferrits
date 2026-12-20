@@ -1,4 +1,4 @@
-// `tsllvm:parallel` over an array the runtime counts, rather than a width.
+// `ferrits:parallel` over an array the runtime counts, rather than a width.
 //
 // A data-parallel call used to need a typed array, with `parMap` over a
 // `string[]` the one exception. What every one of them needs is that the array
@@ -25,7 +25,7 @@ import {
   parMap,
   parReduce,
   parSort,
-} from "tsllvm:parallel";
+} from "ferrits:parallel";
 
 interface Row {
   id: number;

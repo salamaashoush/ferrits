@@ -1,6 +1,6 @@
 // A zlib stream every turn, each of the ways one ends.
 //
-//   ./target/release/tsllvm --stats tests/leaks/zlib_stream.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/zlib_stream.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes.

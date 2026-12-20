@@ -93,7 +93,7 @@ instructions.** `gen/` already holds the assembly and the error tables its own
 build would generate, and `gen/sources.json` lists the files for the `bcm`,
 `crypto` and `ssl` targets; that manifest is copied in beside the sources so
 the next update regenerates `BORINGSSL_UNITS` in
-`crates/tsllvm/src/runtime/units.rs` rather than curating it. The result is 282
+`crates/ferrits/src/runtime/units.rs` rather than curating it. The result is 282
 C++ translation units and 123 assembly files, 405 in all, compiled by plain
 clang with no cmake, Go or perl. Every assembly file guards itself by
 architecture and object format, so all 123 are compiled on every platform and
@@ -139,7 +139,7 @@ ordinary; what is lost is coverage of a library the gate never claimed.
 
 Every flag in `bssl_flags` was measured against a working TLS client, from the
 2,608,784 bytes a stock cmake `Release` build produces down to 1,408,104
-(`crates/tsllvm/src/runtime/units.rs`, where each number is written beside its
+(`crates/ferrits/src/runtime/units.rs`, where each number is written beside its
 flag):
 
 - `-ffunction-sections -fdata-sections` is most of the story, and on a program
@@ -170,7 +170,7 @@ switch reached `EVP_parse_public_key`, which walks every key method BoringSSL
 has, and an AES-GCM program that did nothing but an encrypt and a raw import
 linked ML-KEM and ML-DSA at 929,512 bytes; split into `ts_subtle_aes`,
 `ts_subtle_rsa_cipher`, `ts_subtle_hmac_sign` and the rest of
-`crates/tsllvm/src/rt/subtle.rs`, it links 229,448. The algorithm is written
+`crates/ferrits/src/rt/subtle.rs`, it links 229,448. The algorithm is written
 out at every call, so the choice belongs where the rest of the compile-time
 decisions are, and each entry pulls in exactly its own. `runtime/subtle.c`
 keeps the same rule inside itself, one `run` function per entry point rather
@@ -228,7 +228,7 @@ and writing one is an error rather than an argument accepted and ignored.
 the object.** The chain is what most code writes, and its two intermediates
 are anonymous, so nothing can observe them and reducing the chain cannot
 change what the program sees. `Builder::one_shot_digest` in
-`crates/tsllvm/src/build/lower/crypto.rs` reads the whole chain *before the
+`crates/ferrits/src/build/lower/crypto.rs` reads the whole chain *before the
 receiver is lowered*, because lowering the receiver is what allocates the
 context the reduction exists to avoid, and emits the `EVP_Digest` one-shot
 instead. It fires when the chain is `createHash(alg).update(data).digest()` or
@@ -287,8 +287,8 @@ ECDSA, ECDH, Ed25519 and X25519, with AES-KW beside them as the wrapping
 algorithm that neither `encrypt` nor `decrypt` reaches. Keys import and export
 as `raw`, `spki` and `pkcs8`; `jwk` is refused by name. `CryptoKey` is a
 builtin type, one `ty::BUILTINS` row, and the twelve members of
-`crates/tsllvm/src/api/crypto.rs`'s `"crypto.subtle"` block are each
-`Lower::Custom` into `crates/tsllvm/src/build/lower/subtle.rs`.
+`crates/ferrits/src/api/crypto.rs`'s `"crypto.subtle"` block are each
+`Lower::Custom` into `crates/ferrits/src/build/lower/subtle.rs`.
 `tests/conformance/subtle.ts` holds them against node byte for byte, from fixed
 keys and fixed inputs, with a generated key checked by its round trip.
 
@@ -322,7 +322,7 @@ both run these on a threadpool, so a `.then` on a digest lands after the
 microtask queue has drained, and a program that interleaves the two can see it;
 settling here and now would print in the wrong order. So each call is a
 `TsWork` submitted through `tsi_loop_submit` exactly as `node:fs/promises` is,
-every helper in `crates/tsllvm/src/rt/subtle.rs` carries `Flag::LOOP`, and
+every helper in `crates/ferrits/src/rt/subtle.rs` carries `Flag::LOOP`, and
 `subtle.c` is a loop unit. It also happens to be right for the operations that
 are slow: an RSA-2048 key pair is about a hundred milliseconds, and it is the
 loop thread that would otherwise have held still for it. The pool's rule shapes
@@ -583,7 +583,7 @@ text is about one percent. Against the engines, on 290 KB of this project's
 own prose, best of five with the inflate side timed a hundred at a time:
 
                   level 1 deflate   level 6 deflate   inflate   ratio at 6
-    tsllvm            425.5 MB/s         93.8 MB/s   864 MB/s      0.3684
+    ferrits            425.5 MB/s         93.8 MB/s   864 MB/s      0.3684
     node               153.6 MB/s         54.8 MB/s   629 MB/s      0.3647
     bun                395.1 MB/s         87.8 MB/s   691 MB/s      0.3684
 
@@ -607,7 +607,7 @@ algorithms (`gzip`, `gunzip`, `deflate`, `inflate`, `deflateRaw`,
 `createGzip` as a stream. Underneath there are two operations and two
 parameters, which framing the bytes carry and which direction the transform
 goes, so that is what `runtime/zlib.c` takes, and every name in
-`crates/tsllvm/src/api/zlib.rs` is one of three lowerings with the constants
+`crates/ferrits/src/api/zlib.rs` is one of three lowerings with the constants
 filled in from the member's own name. The framing is zlib's own window
 encoding: 15 for zlib, 15 + 16 for gzip, -15 for raw, and 15 + 32 for the
 `unzip` family, which asks the library to read either framing off the first
@@ -636,7 +636,7 @@ call wrote it, through any parentheses, `as` or `satisfies` around it.
 `{ level: 9 }` on the page. So the type rule asks for the fields that were
 written (`Ret::written_fields`) and the lowering reads the same literal
 (`infer::written_object`). Which names are options, and of which members, is
-one list in `crates/tsllvm/src/api/zlib.rs` that the type rule and the
+one list in `crates/ferrits/src/api/zlib.rs` that the type rule and the
 lowering both ask;
 the defaults and the ranges are the runtime's, read the way node's
 `checkRangesOrGetDefault` reads them, so a NaN is the default and anything
@@ -675,7 +675,7 @@ the other.
 `lib/node/zlib.ts` is node's `lib/zlib.js` ported to TypeScript: `ZlibBase` is a
 `Transform` from `lib/node/stream.ts`, and `processCallback`, `processChunkSync`,
 the option checks and every `create*` are node's, read side by side with the
-original. Underneath is `tsllvm:internal/zlib`, node's `binding.Zlib`: an
+original. Underneath is `ferrits:internal/zlib`, node's `binding.Zlib`: an
 engine handle (`ZlibHandle`, `runtime/zlib.c`) that runs one `deflate` or
 `inflate` call over a run of input into a run of output and answers how much of
 each is left. The output buffer is `chunkSize` bytes, sliced where a call
@@ -786,7 +786,7 @@ and `brotli` as `undefined`.
 ## What is refused, and why
 
 Each of these is a compile error naming the member and the reason, and the
-reason is beside the line in `crates/tsllvm/src/api/`.
+reason is beside the line in `crates/ferrits/src/api/`.
 
 - `zlib`'s six brotli and zstd names: a second library and a second format
   each, fifteen and nine zlib-ngs of binary, above.

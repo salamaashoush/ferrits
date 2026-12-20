@@ -13,7 +13,7 @@ import {
   ErrorEvent, Event, EventTarget, File, IntersectionObserver, IntersectionObserverEntry, KeyboardEvent,
   MouseEvent, MutationObserver, MutationRecord, ProgressEvent, Range, ResizeObserver, ResizeObserverEntry,
   Text, document,
-} from "tsllvm:dom";
+} from "ferrits:dom";
 
 let failures = 0;
 

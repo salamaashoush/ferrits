@@ -11,7 +11,7 @@ The initial sample ran eleven separate TypeScript programs with Node 26.8.1
 and the release compiler from `4ef64e19dd7b6f413288228aa3ed61e2dbe407ff`.
 All eleven executed under Node. Eight were refused by the compiler, two
 executed with incorrect output, and one agreed. Sources and full output were
-recorded under `/tmp/tsllvm-es2026-inventory-8_5mqzya/`.
+recorded under `/tmp/ferrits-es2026-inventory-8_5mqzya/`.
 
 - `Symbol("k")` with `typeof` agrees. `runtime/symbol.c` and the canonical
   Symbol API implement values, identity, descriptions and the registry.
@@ -65,19 +65,19 @@ handler and dispose twice; cleanup now uses the enclosing unwind depth.
 `tests/conformance/using_undefined.ts` covers both failures. The current
 SuppressedError implementation synthesizes an Error subclass and constructs
 its payload fields through MIR. Its focused native conformance and TypeScript
-checks pass in `/tmp/tsllvm-suppressed-third.log`. The next focused run passed
+checks pass in `/tmp/ferrits-suppressed-third.log`. The next focused run passed
 11 checks across native, real browser, Wasm, RC, sanitizers and TypeScript;
-its log is `/tmp/tsllvm-suppressed-focused.log`. The regression also exposed an unrelated tagged-value identity
+its log is `/tmp/ferrits-suppressed-focused.log`. The regression also exposed an unrelated tagged-value identity
 bug in `assert.strictEqual`, now routed through the shared comparison helper.
 Its dedicated fixture passed the same 11 target and ownership checks in
-`/tmp/tsllvm-assert-unknown-focused.log`. These runs used compiler `c02c3bf771`;
+`/tmp/ferrits-assert-unknown-focused.log`. These runs used compiler `c02c3bf771`;
 later constructor-value and class-layout changes still require verification.
 
 `tests/conformance/class_property_order.ts` exposes missing class property
 presence: an uninitialized optional field exists, a `declare` field does not,
 and deletion must remove the former. Class presence storage and deletion now
 pass the focused native, browser, Wasm, RC, sanitizer and TypeScript checks
-recorded in `/tmp/tsllvm-class-presence-focused.log`. Later changes restrict
+recorded in `/tmp/ferrits-class-presence-focused.log`. Later changes restrict
 presence metadata to observed class families. None of these changes is covered
 by the earlier full gate result below.
 
@@ -107,11 +107,11 @@ Test262 denominator yet.
 
 ## Verification
 
-`TSLLVM_HEADLESS=1 just ready` exited zero: 5,934 passed, 69 skipped,
+`FERRITS_HEADLESS=1 just ready` exited zero: 5,934 passed, 69 skipped,
 6,003 checks across 26 groups, in 2m25s. The compiler fingerprint is
 `d84a7dcc30914ffd`. The full log and per-check JSON are
-`/tmp/tsllvm-es2027-ready-final.log` and
-`/tmp/tsllvm-es2027-ready-final.json`.
+`/tmp/ferrits-es2027-ready-final.log` and
+`/tmp/ferrits-es2027-ready-final.json`.
 
 All 32 checks selecting the three new regression files passed. The full run
 includes native and real browser execution, Wasm, ownership, leaks,
@@ -141,10 +141,10 @@ variants from the pinned checkout, excluding filenames containing `_FIXTURE`.
 It includes staging and ECMA-402 without treating them as edition requirements.
 A focused numeric run attempted 301 variants; all failed compilation, including
 unannotated parameters in the upstream assertion harness. Its report is
-`/tmp/tsllvm-test262-numeric.json`.
+`/tmp/ferrits-test262-numeric.json`.
 
 The unfiltered run was stopped at the user's request before completion. Its
-log is `/tmp/tsllvm-test262-full.log`; it produced no completed JSON report.
+log is `/tmp/ferrits-test262-full.log`; it produced no completed JSON report.
 Eight compiler processes were stuck on inheritance cycles reached while
 checking catch bindings. The existing inheritance diagnostic could not finish
 because `derives_from` walked the cycle indefinitely. The walk is now bounded,
@@ -162,7 +162,7 @@ The user requested a local commit and push, then explicitly stopped further
 Test262 runs. No further test runs were started. The latest function-identity
 and inheritance-cycle fixes, and the explicit Test262 flag, remain unverified.
 The last completed release rebuild is logged in
-`/tmp/tsllvm-same-value-optional-build.log`. Subsequent native execution exposed
+`/tmp/ferrits-same-value-optional-build.log`. Subsequent native execution exposed
 function identity differences between argument adapters; the shared comparison
 and Map hashing changes address that failure but have not been rebuilt.
 
@@ -177,8 +177,8 @@ results, not evidence for the new work.
 
 The existing five JSON workloads ran for five interleaved rounds against
 the preserved starting compiler, Node and Bun. The result is
-`/tmp/tsllvm-es2027-json-final-bench.json`; the comparison compiler is
-`/tmp/tsllvm-es2026-baseline-qg6s31mg/tsllvm`.
+`/tmp/ferrits-es2027-json-final-bench.json`; the comparison compiler is
+`/tmp/ferrits-es2026-baseline-qg6s31mg/ferrits`.
 
 Parser instruction counts are unchanged at the reported precision. Correct
 property ordering increases round-trip instructions from 10,401,079,173 to
@@ -207,6 +207,6 @@ write_unknown          219      204
 Round trips were 2.32% slower at the median. Serialization samples ranged
 from 201 to 321 ms before and 198 to 215 ms after, so the lower median does
 not establish a speed improvement. Sources, measurements and checksums are
-under `/tmp/tsllvm-es2027-browser-bench-lk2kc52v/`; the run log is
-`/tmp/tsllvm-es2027-browser-bench.log`. These measurements cover these JSON
+under `/tmp/ferrits-es2027-browser-bench-lk2kc52v/`; the run log is
+`/tmp/ferrits-es2027-browser-bench.log`. These measurements cover these JSON
 workloads on this machine, not every browser workload.

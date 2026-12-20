@@ -23,7 +23,7 @@ and where the row-by-row inventory lives, which is the generated ledger in
 | HTML: structuredClone, MessageChannel, MessagePort, timers, queueMicrotask | the clone walk, `runtime/worker.c`, the loop | [threads.md](threads.md), [concurrency.md](concurrency.md) |
 | DOM Events: Event, EventTarget, CustomEvent, AbortController, AbortSignal | `runtime/emitter.c`, `runtime/cycle.c` | [network.md](network.md), [concurrency.md](concurrency.md) |
 | WebSocket, EventSource, CompressionStream | `runtime/ws.c`, `runtime/sse.c`, zlib-ng | [network.md](network.md) |
-| WebAssembly JS API | `crates/tsllvm/src/wasm/` | [wasm.md](wasm.md) |
+| WebAssembly JS API | `crates/ferrits/src/wasm/` | [wasm.md](wasm.md) |
 | WebCodecs: AudioData, AudioDecoder, AudioEncoder, the encoded chunks | `runtime/codec_audio*.c`, libopus | [media.md](media.md) |
 | Console, performance, atob, btoa, the URI functions | `runtime/console.c` and the table | [io.md](io.md) |
 
@@ -31,7 +31,7 @@ and where the row-by-row inventory lives, which is the generated ledger in
 
 **Both spellings of a listener share one list per event.** The `ws` package's
 `on("message", f)` and the standard's `addEventListener("message", f)` are rows
-in `crates/tsllvm/src/api/event.rs` under one name, told apart by a `dom` flag,
+in `crates/ferrits/src/api/event.rs` under one name, told apart by a `dom` flag,
 and `runtime/emitter.c` carries each listener's shape beside its closure. That
 is what makes a program mixing them run its listeners in registration order,
 which the standard requires; two lists would have been two orders. The event

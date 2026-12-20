@@ -106,7 +106,7 @@ second Dawn in the process: handles from one do not cross into the other.
 `~/Workspace/vendor/dawn`, so Skia compiles against the headers of the
 library the runtime loads. GN still builds `libdawn_combined.a` from that
 tree and nothing links it: `libskia.a` is an archive, so what Dawn it reaches
-is decided when `libtsllvm_skia.so` is linked, and that is our shared
+is decided when `libferrits_skia.so` is linked, and that is our shared
 `libwebgpu_dawn.so`. Every one of the 187 Dawn symbols `libskia.a` leaves
 undefined is a plain C procedure the shared library exports.
 
@@ -121,17 +121,17 @@ of procedures.
 
 ```sh
 clang++ -std=c++20 -O2 -fPIC -shared runtime/skia.cc \
-  -I ~/Workspace/vendor/skia -I "$TSLLVM_DAWN_BUILD/gen/include" \
+  -I ~/Workspace/vendor/skia -I "$FERRITS_DAWN_BUILD/gen/include" \
   -I ~/Workspace/vendor/dawn/include \
   -ffunction-sections -fdata-sections \
   -Wl,--start-group target/skia-graphite/libskia.a \
     target/skia-graphite/libskshaper.a \
     target/skia-graphite/libskunicode_icu.a \
     target/skia-graphite/libskunicode_core.a -Wl,--end-group \
-  -L "$TSLLVM_DAWN_BUILD/src/dawn/native" -lwebgpu_dawn \
+  -L "$FERRITS_DAWN_BUILD/src/dawn/native" -lwebgpu_dawn \
   -lfontconfig -lfreetype \
   -Wl,--gc-sections -Wl,--version-script=skia.map \
-  -o target/skia-shim/libtsllvm_skia.so
+  -o target/skia-shim/libferrits_skia.so
 ```
 
 with `skia.map` naming the only surface anything outside reaches:
@@ -140,8 +140,8 @@ with `skia.map` naming the only surface anything outside reaches:
 { global: ts_skia_*; local: *; };
 ```
 
-10.2 MB, loaded through `TSLLVM_SKIA_LIBRARY` the way Dawn is loaded
-through `TSLLVM_DAWN_LIBRARY`. A program that never draws in two dimensions
+10.2 MB, loaded through `FERRITS_SKIA_LIBRARY` the way Dawn is loaded
+through `FERRITS_DAWN_LIBRARY`. A program that never draws in two dimensions
 never opens it.
 
 **`--whole-archive` was 17.8 MB of that.** It takes every object in the
@@ -179,7 +179,7 @@ so the wrap belongs in a small cache keyed on the texture.
 
 ## The surface, and what holds it
 
-`tsllvm:canvas` is the TypeScript, `crates/tsllvm/src/api/canvas.rs` the
+`ferrits:canvas` is the TypeScript, `crates/ferrits/src/api/canvas.rs` the
 table under it, and `runtime/canvas.c` the counted handles: a context, a
 canvas over a swapchain texture, and a `Path2D`. One opaque `SkiaValue`
 carries all three, the kind being a field of the C struct, which is what
@@ -277,8 +277,8 @@ mechanism rather than two.
 **The ICU under it is this program's, not a second copy.** Skia is built
 `skia_use_icu = true` with `skia_use_system_icu = true`, which leaves the
 thirty-two `ubidi`, `ubrk`, `uloc`, `uscript`, `u_` and `utext` symbols
-`SkUnicode` calls undefined in `libtsllvm_skia.so`. The program publishes
-them: `canvas_link` in `crates/tsllvm/src/driver.rs` names them to
+`SkUnicode` calls undefined in `libferrits_skia.so`. The program publishes
+them: `canvas_link` in `crates/ferrits/src/driver.rs` names them to
 `--undefined` so the archive members are taken, and to
 `--export-dynamic-symbol` so `dlopen` can see them. ICU is compiled
 `-fvisibility=hidden` with `U_STATIC_IMPLEMENTATION`, which empties
@@ -288,7 +288,7 @@ instead: the public surface is visible and the rest stays hidden.
 
 The trigger is `@ts_canvas_context` rather than drawing a string, because
 the shim is opened `RTLD_NOW`: every symbol it names resolves then. So
-`Surfaces::shaping` in `crates/tsllvm/src/icu.rs` is a canvas the way
+`Surfaces::shaping` in `crates/ferrits/src/icu.rs` is a canvas the way
 `segmenter` is `Intl.Segmenter`, and it carries `brkitr/` for the same
 reason.
 
@@ -303,7 +303,7 @@ Intl.Segmenter over Japanese            6,426,160
 ```
 
 A canvas pays about what a `Segmenter` pays, and for the same data: both are
-break iterators over ICU. `libtsllvm_skia.so` is 17.8 MB with the shaper in
+break iterators over ICU. `libferrits_skia.so` is 17.8 MB with the shaper in
 it, against 13.4 MB without, and carries no ICU at all.
 
 ## One context a thread, and canvases with no window
@@ -398,7 +398,7 @@ warn. Snapshots go through `SkSurfaces::AsImageCopy`, and `drawImage` of a
 
 `OffscreenCanvas`, its context, `ImageBitmap`, `ImageData`, `Path2D` and
 `createImageBitmap` are globals as they are in a page and a worker,
-`lib/global/canvas/`, the same objects `tsllvm:canvas` exports. A
+`lib/global/canvas/`, the same objects `ferrits:canvas` exports. A
 `VideoFrame` is a `CanvasImageSource` through `CanvasVideoFrame`, the three
 methods it answers its picture and its display size by, and
 `docs/design/media.md` has what that picture is. A refusal is a
@@ -408,7 +408,7 @@ methods it answers its picture and its display size by, and
 ## The geometry under it
 
 `getTransform` answers a `DOMMatrix`, which is the Geometry Interfaces'
-rather than a canvas's: `lib/@tsllvm/geometry/` is the whole of
+rather than a canvas's: `lib/@ferrits/geometry/` is the whole of
 `runtime/vendor/w3c/geometry.idl`, pinned from webref, and the eight
 interfaces are globals through `lib/global/geometry/` the way the WebGPU
 names are, the five dictionaries beside them as the global types a page's
@@ -420,7 +420,7 @@ way a page reads one, lengths in `px` and relative ones refused.
 
 ## What the strings mean
 
-**A colour is the whole of CSS Color 4.** `lib/@tsllvm/canvas/colour.ts`
+**A colour is the whole of CSS Color 4.** `lib/@ferrits/canvas/colour.ts`
 reads the 148 named colours, the four hex forms, `rgb()`, `hsl()` and
 `hwb()` in both syntaxes, `lab()`, `lch()`, `oklab()`, `oklch()` and
 `color()` over the nine predefined spaces, with the matrices CSS Color 4's

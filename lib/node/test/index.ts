@@ -3,9 +3,9 @@
 // The registration surface, the walk over what it built, and the flags that
 // select part of it. A test file is a tree of closures and a run is a walk over
 // that tree, which is a data structure and not a syscall: `CLAUDE.md` is where
-// that decision is written down and `lib/@tsllvm/tui/` is the other surface it made.
+// that decision is written down and `lib/@ferrits/tui/` is the other surface it made.
 //
-// **The parallelism is above this file.** `tsllvm test` compiles every
+// **The parallelism is above this file.** `ferrits test` compiles every
 // discovered file into one binary and runs that binary once per shard, so the
 // files divide across processes that start in under a millisecond and there is
 // no engine to boot in any of them. Inside a shard the order is node's: a
@@ -245,7 +245,7 @@ class Options {
   lo: number;
   hi: number;
   ranged: boolean;
-  /// Set by `tsllvm test` when this process is one of several: the summary is
+  /// Set by `ferrits test` when this process is one of several: the summary is
   /// left to the parent, which sums what every shard counted.
   child: boolean;
 
@@ -408,7 +408,7 @@ async function runTest(n: Node, o: Options): Promise<void> {
       // the flag is for, a run that finishes: a test hung on a descriptor
       // stops holding the walk up and everything after it still runs. A body
       // hung in a loop that never yields is the case this cannot see, and the
-      // shard deadline in `tsllvm test` is what covers that one.
+      // shard deadline in `ferrits test` is what covers that one.
       const raced = await Promise.race([
         (async (): Promise<boolean> => { await body(ctx); return false; })(),
         elapsed(o.timeout),
@@ -595,7 +595,7 @@ async function start(): Promise<void> {
     // process; one process running several has to say. Only the files this
     // shard owns: another shard's are that shard's to announce.
     if (o.child && g.length > 0 && mine(g[0]!, o)) {
-      process.stdout.write(`##tsllvm-file ${g[0]!.file}\n`);
+      process.stdout.write(`##ferrits-file ${g[0]!.file}\n`);
     }
     const fileBegan = performance.now();
     await runSuite(holder, o);
@@ -604,7 +604,7 @@ async function start(): Promise<void> {
     // work in them rather than by how many there are.
     if (o.child && g.length > 0 && mine(g[0]!, o)) {
       process.stdout.write(
-        `##tsllvm-time ${performance.now() - fileBegan} ${g[0]!.file}\n`,
+        `##ferrits-time ${performance.now() - fileBegan} ${g[0]!.file}\n`,
       );
     }
     // A file this shard owns and whose tests the flags all took away is
@@ -641,14 +641,14 @@ async function start(): Promise<void> {
     // the failures after it, so the summary can land between the two the way
     // node puts it.
     process.stdout.write(
-      `##tsllvm-counts ${totals.tests} ${totals.suites} ${totals.pass} ` +
+      `##ferrits-counts ${totals.tests} ${totals.suites} ${totals.pass} ` +
         `${totals.fail} ${totals.skipped} ${totals.todo} ${totals.duration} ` +
         `${plan} ${totals.cancelled}\n`,
     );
     if (failed.length > 0) {
       const lines: string[] = [];
       specFailures(failed, lines);
-      process.stdout.write("##tsllvm-failures\n");
+      process.stdout.write("##ferrits-failures\n");
       process.stdout.write(lines.join(""));
     }
   } else {
@@ -766,12 +766,12 @@ export const assert = {
 /// Node's programmatic runner, which is not built.
 ///
 /// It takes a list of files and runs them, and a file here has to have been
-/// compiled into the binary before the binary started. `tsllvm test` is where
+/// compiled into the binary before the binary started. `ferrits test` is where
 /// that list is decided, and it is decided at compile time.
 export function run(): never {
   throw new Error(
     "`run()` is not built: it takes files to run and a file has to be compiled " +
-      "into this binary before it starts. `tsllvm test <paths>` is where that " +
+      "into this binary before it starts. `ferrits test <paths>` is where that " +
       "list is chosen",
   );
 }
@@ -780,7 +780,7 @@ export function run(): never {
 
 /// Which file everything registered since the last call came from.
 ///
-/// `tsllvm test` writes one wrapper per discovered file, each importing the
+/// `ferrits test` writes one wrapper per discovered file, each importing the
 /// test file and then calling this. An `import` is hoisted, so a wrapper's own
 /// body runs after the file it imported has finished registering, which is
 /// exactly when the names of what it registered are known.
@@ -792,7 +792,7 @@ export function __file(path: string): void {
 }
 
 /// The file a run that nobody generated an entry for came from, which is the
-/// program itself: `tsllvm run a.test.ts` is one file and it is this one.
+/// program itself: `ferrits run a.test.ts` is one file and it is this one.
 function selfPath(): string {
   const argv = process.argv;
   return argv.length > 0 ? argv[0]! : "";

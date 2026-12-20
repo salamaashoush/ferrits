@@ -6,7 +6,7 @@
 // that drew the right thing answer the same to everything else.
 
 import { OffscreenCanvas, Path2D, ImageData, createImageBitmap,
-  type OffscreenCanvasRenderingContext2D } from "tsllvm:canvas";
+  type OffscreenCanvasRenderingContext2D } from "ferrits:canvas";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

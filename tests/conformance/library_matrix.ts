@@ -1,4 +1,4 @@
-import { Matrix, Vector3 } from "../../lib/@tsllvm/math/linear.ts";
+import { Matrix, Vector3 } from "../../lib/@ferrits/math/linear.ts";
 
 let checks = 0;
 function check(value: boolean, label: string): void {

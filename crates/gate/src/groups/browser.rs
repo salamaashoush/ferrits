@@ -1,7 +1,7 @@
 //! Every program as a `wasm32-browser` build, run in headless Chrome and
 //! held to node.
 //!
-//! The run is `tsllvm run --target wasm32-browser`, which serves the page
+//! The run is `ferrits run --target wasm32-browser`, which serves the page
 //! from beside the module, opens it in Chrome with ANGLE over SwiftShader
 //! and brings the standard streams and the exit status back, so what is
 //! compared is what a terminal would see. A program the target refuses by
@@ -28,7 +28,7 @@ use crate::sched::{Check, Outcome};
 const GROUP: &str = "browser";
 
 /// The graphics programs that draw and then exit, each held to its own
-/// verdict rather than to node, which cannot run `tsllvm:raylib`. Not
+/// verdict rather than to node, which cannot run `ferrits:raylib`. Not
 /// `pace.ts`: its claim is a rate, and eight SwiftShader pages beside the
 /// rest of a parallel gate answer the machine's load rather than the
 /// loop's pacing; `just raylib` runs it in a page on a quiet machine, as it
@@ -145,10 +145,10 @@ fn tools(ctx: &Ctx) -> Result<(), Outcome> {
     if ctx.wasi_sdk.is_none() {
         return Err(Outcome::Skip("no wasi-sdk: set WASI_SDK_PATH or unpack one under ~/.local/share".into()));
     }
-    if tsllvm::browser::browser().is_none() {
-        return Err(Outcome::Skip(match tsllvm::browser::kind() {
-            tsllvm::browser::Kind::Chrome => "no Chrome or Chromium on the path, and TSLLVM_CHROME names none".into(),
-            tsllvm::browser::Kind::Firefox => "TSLLVM_BROWSER asks for Firefox, and none is on the path or named by TSLLVM_FIREFOX".into(),
+    if ferrits::browser::browser().is_none() {
+        return Err(Outcome::Skip(match ferrits::browser::kind() {
+            ferrits::browser::Kind::Chrome => "no Chrome or Chromium on the path, and FERRITS_CHROME names none".into(),
+            ferrits::browser::Kind::Firefox => "FERRITS_BROWSER asks for Firefox, and none is on the path or named by FERRITS_FIREFOX".into(),
         }));
     }
     Ok(())
@@ -168,7 +168,7 @@ fn run_in_page_with(ctx: &Ctx, p: &Program, args: &[String],
     }
     // Built first, untimed and under the build lock like every other
     // group's programs, so that what the timeout below measures is the
-    // page. `tsllvm run` builds again, which is the driver's own cache
+    // page. `ferrits run` builds again, which is the driver's own cache
     // answering in seconds; what it is not is the first browser build of
     // a fresh compiler compiling the whole runtime for wasm32 inside a
     // check's ninety seconds, with seven other checks queued behind the
@@ -178,18 +178,18 @@ fn run_in_page_with(ctx: &Ctx, p: &Program, args: &[String],
         if e.contains("--target wasm32-browser:") {
             // The refusal is read off the run below, whose wording is the
             // note the check passes with.
-        } else if e.starts_with("tsllvm: ") {
+        } else if e.starts_with("ferrits: ") {
             return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&e, 3))));
         }
     }
-    let mut cmd = Command::new(&ctx.tsllvm);
+    let mut cmd = Command::new(&ctx.ferrits);
     cmd.arg("run").args(&flags);
     cmd.args(ctx.opt_flags());
     cmd.arg(&p.path);
     if !args.is_empty() {
         cmd.arg("--").args(args);
     }
-    cmd.env("TSLLVM_HEADLESS", "1");
+    cmd.env("FERRITS_HEADLESS", "1");
     for (name, value) in env {
         cmd.env(name, value);
     }
@@ -199,7 +199,7 @@ fn run_in_page_with(ctx: &Ctx, p: &Program, args: &[String],
     let out = ctx.run_for(&mut cmd, Stdin::Null, Capture::Merged, timeout);
     let text = String::from_utf8_lossy(&out.stdout);
     if let Some(line) = text.lines().find(|line| {
-        line.contains("tsllvm: allocation bug:") || line.contains("tsllvm: reference counting bug:")
+        line.contains("ferrits: allocation bug:") || line.contains("ferrits: reference counting bug:")
     }) {
         return Err(Outcome::Fail(line.to_string()));
     }
@@ -214,7 +214,7 @@ fn run_in_page_with(ctx: &Ctx, p: &Program, args: &[String],
     {
         return Err(Outcome::Pass(format!("refused: {}", line.split_once(refused).map_or(line, |(_, r)| r.trim()))));
     }
-    if out.status != Some(0) && text.lines().next().is_some_and(|l| l.starts_with("tsllvm: ")) {
+    if out.status != Some(0) && text.lines().next().is_some_and(|l| l.starts_with("ferrits: ")) {
         return Err(Outcome::Fail(format!("compile: {}", crate::build::head(&text, 3))));
     }
     Ok(out)
@@ -297,7 +297,7 @@ fn on_its_own(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
 /// is a processor rasteriser, and one of those beside four hundred pages is
 /// what took two deadline-shaped checks past their deadlines.
 pub fn with_a_gpu(ctx: &Ctx, p: &Program, verdict: &str) -> Outcome {
-    let out = match run_in_page_with(ctx, p, &[], &[("TSLLVM_WEBGPU_SOFTWARE", "1")]) {
+    let out = match run_in_page_with(ctx, p, &[], &[("FERRITS_WEBGPU_SOFTWARE", "1")]) {
         Ok(o) => o,
         Err(o) => return o,
     };

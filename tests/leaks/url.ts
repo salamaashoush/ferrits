@@ -1,6 +1,6 @@
 // A URL parsed and dropped every turn, and the query that points back at it.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/url.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/url.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes. This is the one

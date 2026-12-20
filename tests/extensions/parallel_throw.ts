@@ -23,7 +23,7 @@ import {
   parFilter,
   join,
   scope,
-} from "tsllvm:parallel";
+} from "ferrits:parallel";
 
 configure({ threads: 3, name: "throwing" });
 

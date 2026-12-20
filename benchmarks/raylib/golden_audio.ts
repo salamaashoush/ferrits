@@ -4,9 +4,9 @@
 // browser gate runs it in a page as well, where the device is a Web Audio
 // worklet; `docs/design/raylib.md` "How it is checked" has the shape.
 //
-//     tsllvm run benchmarks/raylib/golden_audio.ts
+//     ferrits run benchmarks/raylib/golden_audio.ts
 
-import { audio, Stream, Wave, Music } from "@tsllvm/raylib";
+import { audio, Stream, Wave, Music } from "@ferrits/raylib";
 import { wav } from "../../examples/raylib/wav.ts";
 
 let failures = 0;

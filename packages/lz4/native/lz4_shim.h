@@ -1,12 +1,12 @@
-/* lz4_shim.h — Compile-time ABI verification header for `@tsllvm/lz4` (LZ4 v1.10.0).
+/* lz4_shim.h — Compile-time ABI verification header for `@ferrits/lz4` (LZ4 v1.10.0).
  *
- * Included by both `native/lz4_shim.c` and `tsllvm`'s `abi-headers` verifier so
+ * Included by both `native/lz4_shim.c` and `ferrits`'s `abi-headers` verifier so
  * the C definitions and `src/raw.d.ts` declarations are statically checked to match.
  */
-#ifndef TSLLVM_LZ4_SHIM_H
-#define TSLLVM_LZ4_SHIM_H
+#ifndef FERRITS_LZ4_SHIM_H
+#define FERRITS_LZ4_SHIM_H
 
-#include <tsllvm.h>
+#include <ferrits.h>
 
 #if defined(__cplusplus)
   #if defined(__GNUC__) || defined(__clang__)
@@ -20,7 +20,7 @@
   #define LZ4W_RESTRICT
 #endif
 
-TSLLVM_EXTERN_C_BEGIN
+FERRITS_EXTERN_C_BEGIN
 
 /* Library version encoded as major*10000 + minor*100 + release (e.g. 11000 for 1.10.0). */
 int32_t lz4w_version_number(void);
@@ -50,6 +50,6 @@ int32_t lz4w_decompress_safe_partial(const uint8_t * LZ4W_RESTRICT src, size_t s
                                      uint8_t * LZ4W_RESTRICT dst, size_t dst_len,
                                      int32_t target_output_size);
 
-TSLLVM_EXTERN_C_END
+FERRITS_EXTERN_C_END
 
-#endif /* TSLLVM_LZ4_SHIM_H */
+#endif /* FERRITS_LZ4_SHIM_H */

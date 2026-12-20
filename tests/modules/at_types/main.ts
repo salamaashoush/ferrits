@@ -21,7 +21,7 @@ import { build } from "acme-widget";
 // package of 52 files loaded as one and every name in it read as missing,
 // silently. `types` names a package and `path` a file beside this one; `lib`
 // names a TypeScript standard library and is skipped, because that surface is
-// `crates/tsllvm/src/api/` here.
+// `crates/ferrits/src/api/` here.
 //
 // A `types` reference finds the package's entry the way its manifest gives it,
 // which is the rule `tsconfig.json`'s own `types` list follows. Asking the

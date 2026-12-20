@@ -1,4 +1,4 @@
-// tsllvm-refuses: is a computed property with no setter
+// ferrits-refuses: is a computed property with no setter
 //
 // A getter and no setter beside it. node answers by doing nothing at all in
 // sloppy mode and throwing in strict, and a module is strict, so refusing the

@@ -7,7 +7,7 @@
 //
 //   docker run -d --name pg -e POSTGRES_HOST_AUTH_METHOD=trust \
 //     -e POSTGRES_DB=probe -p 55433:5432 postgres:17-alpine
-//   ./target/release/tsllvm run tests/sql/hello.ts
+//   ./target/release/ferrits run tests/sql/hello.ts
 //
 // What to look at is the row. `SELECT id, name, v` has its column list written
 // out, so the row is a record this compiler laid out and each field is a load
@@ -16,7 +16,7 @@
 // hundred thousand rows, that is 98 nanoseconds a row against a floor of 92 for
 // a client that builds nothing at all, and 122 for bun's. The bigger number is
 // `runMany` at the bottom.
-import { SQL, SQLConnection } from "tsllvm:sql";
+import { SQL, SQLConnection } from "ferrits:sql";
 
 const url = process.env.PGURL ?? "postgres://postgres@127.0.0.1:55433/probe";
 

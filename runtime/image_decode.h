@@ -20,7 +20,7 @@ enum { ANIMATION_LOOP_INFINITE = -1, ANIMATION_LOOP_ONCE = 0, ANIMATION_NONE = -
 // `ImageDecoder::AnimationOption`.
 enum { ANIMATION_UNSPECIFIED, ANIMATION_PREFER_ANIMATION, ANIMATION_PREFER_STILL };
 
-// `VideoPixelFormat` as `lib/@tsllvm/webcodecs/video_frame.ts` numbers it.
+// `VideoPixelFormat` as `lib/@ferrits/webcodecs/video_frame.ts` numbers it.
 enum { IMAGE_I420 = 0, IMAGE_I422 = 6, IMAGE_I444 = 12, IMAGE_BGRA = 21, IMAGE_BGRX = 22 };
 
 // `cc::YUVSubsampling`, the ones a decoder can answer.

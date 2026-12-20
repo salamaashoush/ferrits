@@ -1,7 +1,7 @@
 // An array of layouts widened into an `unknown`, written out, copied and
 // read back, every turn.
 //
-//   ./target/release/tsllvm --stats tests/leaks/object_arrays_under_unknown.ts -o /tmp/t
+//   ./target/release/ferrits --stats tests/leaks/object_arrays_under_unknown.ts -o /tmp/t
 //   /tmp/t 500 && /tmp/t 1000
 //
 // `live=` on the last line has to be the same at both sizes.

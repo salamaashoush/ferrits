@@ -1,6 +1,6 @@
 // `fs`'s callback forms, at two sizes.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/fs_callbacks.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/fs_callbacks.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. Each of these is

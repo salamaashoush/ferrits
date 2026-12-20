@@ -1,9 +1,9 @@
-// Public C/C++ Native Package SDK (`<tsllvm.h>`): asynchronous / event-loop half.
+// Public C/C++ Native Package SDK (`<ferrits.h>`): asynchronous / event-loop half.
 //
 // Separate translation unit from `runtime/sdk.c` so programs that link
 // synchronous native packages never pull in the event loop or threadpool.
 
-#include "include/tsllvm.h"
+#include "include/ferrits.h"
 
 #include "arraybuffer.h"
 #include "async.h"
@@ -21,23 +21,23 @@ double ts_perf_now(void);
 
 // ------------------------------------------------------------ Event Loop
 
-struct tsllvm_loop_s {
+struct ferrits_loop_s {
   TsQueue *q;
 };
 
-tsllvm_loop *tsllvm_loop_current(void) {
+ferrits_loop *ferrits_loop_current(void) {
   // Arm thread-local arenas before handing the loop handle to any C thread.
   tsi_threads_will_start();
   TsQueue *q = tsi_loop_queue();
-  return (tsllvm_loop *)(void *)q;
+  return (ferrits_loop *)(void *)q;
 }
 
-void tsllvm_loop_ref(tsllvm_loop *loop) {
+void ferrits_loop_ref(ferrits_loop *loop) {
   if (!loop) return;
   tsi_pool_hold((TsQueue *)(void *)loop, 1);
 }
 
-void tsllvm_loop_unref(tsllvm_loop *loop) {
+void ferrits_loop_unref(ferrits_loop *loop) {
   if (!loop) return;
   tsi_pool_hold((TsQueue *)(void *)loop, -1);
 }
@@ -58,7 +58,7 @@ static void sdk_post_done(TsWork *w) {
   if (fn) fn(ctx);
 }
 
-int tsllvm_loop_post(tsllvm_loop *loop, void (*on_loop)(void *ctx), void *ctx) {
+int ferrits_loop_post(ferrits_loop *loop, void (*on_loop)(void *ctx), void *ctx) {
   if (!loop || !on_loop) return 0;
   SdkPostWork *pw = malloc(sizeof(*pw));
   if (!pw) return 0;
@@ -74,7 +74,7 @@ int tsllvm_loop_post(tsllvm_loop *loop, void (*on_loop)(void *ctx), void *ctx) {
 
 // -------------------------------------------------- Coalescing Async Handle
 
-struct tsllvm_async_s {
+struct ferrits_async_s {
   TsWork work;
   TsQueue *q;
   void (*on_loop)(void *ctx);
@@ -88,7 +88,7 @@ struct tsllvm_async_s {
 static void sdk_async_run(TsWork *w) { (void)w; }
 
 static void sdk_async_done(TsWork *w) {
-  tsllvm_async *a = tsi_work_record(tsllvm_async, w);
+  ferrits_async *a = tsi_work_record(ferrits_async, w);
   __atomic_store_n(&a->pending, 0, __ATOMIC_RELEASE);
   if (__atomic_load_n(&a->closing, __ATOMIC_ACQUIRE)) {
     if (a->refed) {
@@ -104,10 +104,10 @@ static void sdk_async_done(TsWork *w) {
   if (a->on_loop) a->on_loop(a->ctx);
 }
 
-tsllvm_async *tsllvm_async_new(tsllvm_loop *loop, void (*on_loop)(void *ctx), void *ctx) {
+ferrits_async *ferrits_async_new(ferrits_loop *loop, void (*on_loop)(void *ctx), void *ctx) {
   if (!loop) return NULL;
   tsi_threads_will_start();
-  tsllvm_async *a = calloc(1, sizeof(*a));
+  ferrits_async *a = calloc(1, sizeof(*a));
   if (!a) tsi_throw_named("Error", "out of memory");
   a->q = (TsQueue *)(void *)loop;
   a->work.run = sdk_async_run;
@@ -120,7 +120,7 @@ tsllvm_async *tsllvm_async_new(tsllvm_loop *loop, void (*on_loop)(void *ctx), vo
   return a;
 }
 
-void tsllvm_async_send(tsllvm_async *a) {
+void ferrits_async_send(ferrits_async *a) {
   if (!a) return;
   if (__atomic_load_n(&a->closing, __ATOMIC_ACQUIRE)) return;
   if (__atomic_exchange_n(&a->pending, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -128,19 +128,19 @@ void tsllvm_async_send(tsllvm_async *a) {
   }
 }
 
-void tsllvm_async_ref(tsllvm_async *a) {
+void ferrits_async_ref(ferrits_async *a) {
   if (!a || a->refed || a->closing) return;
   a->refed = 1;
   tsi_pool_hold(a->q, 1);
 }
 
-void tsllvm_async_unref(tsllvm_async *a) {
+void ferrits_async_unref(ferrits_async *a) {
   if (!a || !a->refed) return;
   a->refed = 0;
   tsi_pool_hold(a->q, -1);
 }
 
-void tsllvm_async_close(tsllvm_async *a, void (*on_closed)(void *ctx)) {
+void ferrits_async_close(ferrits_async *a, void (*on_closed)(void *ctx)) {
   if (!a) return;
   a->on_closed = on_closed;
   __atomic_store_n(&a->closing, 1, __ATOMIC_RELEASE);
@@ -178,7 +178,7 @@ static void sdk_pool_done(TsWork *w) {
   if (done) done(ctx);
 }
 
-int tsllvm_work_submit(void (*work)(void *ctx), void (*done)(void *ctx), void *ctx) {
+int ferrits_work_submit(void (*work)(void *ctx), void (*done)(void *ctx), void *ctx) {
   SdkPoolWork *pw = malloc(sizeof(*pw));
   if (!pw) return 0;
   pw->work.run = sdk_pool_run;
@@ -197,24 +197,24 @@ int tsllvm_work_submit(void (*work)(void *ctx), void (*done)(void *ctx), void *c
 
 // ------------------------------------------------------------------ Promises
 
-struct tsllvm_deferred_s {
+struct ferrits_deferred_s {
   TsPromise *p;
-  tsllvm_promise_kind kind;
+  ferrits_promise_kind kind;
 };
 
-tsllvm_deferred *tsllvm_promise_new(tsllvm_promise *out_promise, tsllvm_promise_kind kind) {
+ferrits_deferred *ferrits_promise_new(ferrits_promise *out_promise, ferrits_promise_kind kind) {
   TsPromise *p = NULL;
   switch (kind) {
-    case TSLLVM_PROMISE_VOID:   p = tsi_promise_for_void(); break;
-    case TSLLVM_PROMISE_F64:
-    case TSLLVM_PROMISE_I64:    p = tsi_promise_for_num(); break;
-    case TSLLVM_PROMISE_STR:    p = tsi_promise_for_str(); break;
-    case TSLLVM_PROMISE_ARRAY:  p = tsi_promise_for_array(); break;
-    case TSLLVM_PROMISE_BUFFER: p = tsi_promise_for(&ts_elem_buffer); break;
-    case TSLLVM_PROMISE_EXT:    p = tsi_promise_for(&ts_elem_ext); break;
-    default:                    tsi_throw_named("RangeError", "unknown tsllvm_promise_kind");
+    case FERRITS_PROMISE_VOID:   p = tsi_promise_for_void(); break;
+    case FERRITS_PROMISE_F64:
+    case FERRITS_PROMISE_I64:    p = tsi_promise_for_num(); break;
+    case FERRITS_PROMISE_STR:    p = tsi_promise_for_str(); break;
+    case FERRITS_PROMISE_ARRAY:  p = tsi_promise_for_array(); break;
+    case FERRITS_PROMISE_BUFFER: p = tsi_promise_for(&ts_elem_buffer); break;
+    case FERRITS_PROMISE_EXT:    p = tsi_promise_for(&ts_elem_ext); break;
+    default:                    tsi_throw_named("RangeError", "unknown ferrits_promise_kind");
   }
-  tsllvm_deferred *d = malloc(sizeof(*d));
+  ferrits_deferred *d = malloc(sizeof(*d));
   if (!d) {
     ts_promise_drop(p);
     tsi_throw_named("Error", "out of memory");
@@ -223,66 +223,66 @@ tsllvm_deferred *tsllvm_promise_new(tsllvm_promise *out_promise, tsllvm_promise_
   ts_promise_dup(p);
   d->p = p;
   d->kind = kind;
-  if (out_promise) *out_promise = (tsllvm_promise)(void *)p;
+  if (out_promise) *out_promise = (ferrits_promise)(void *)p;
   return d;
 }
 
-static TsPromise *sdk_deferred_take(tsllvm_deferred *d) {
+static TsPromise *sdk_deferred_take(ferrits_deferred *d) {
   TsPromise *p = d->p;
   free(d);
   return p;
 }
 
-void tsllvm_deferred_resolve_void(tsllvm_deferred *d) {
+void ferrits_deferred_resolve_void(ferrits_deferred *d) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_void(p);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_f64(tsllvm_deferred *d, double v) {
+void ferrits_deferred_resolve_f64(ferrits_deferred *d, double v) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_num(p, v);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_i64(tsllvm_deferred *d, int64_t v) {
+void ferrits_deferred_resolve_i64(ferrits_deferred *d, int64_t v) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_num(p, (double)v);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_str(tsllvm_deferred *d, tsllvm_str owned_s) {
+void ferrits_deferred_resolve_str(ferrits_deferred *d, ferrits_str owned_s) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_str(p, (TsString *)(void *)owned_s);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_array(tsllvm_deferred *d, struct tsllvm_array_s *owned_a) {
+void ferrits_deferred_resolve_array(ferrits_deferred *d, struct ferrits_array_s *owned_a) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_array(p, (TsArray *)(void *)owned_a);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_buffer(tsllvm_deferred *d, tsllvm_arraybuffer owned_b) {
+void ferrits_deferred_resolve_buffer(ferrits_deferred *d, ferrits_arraybuffer owned_b) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_ptr(p, (void *)owned_b);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_resolve_ext(tsllvm_deferred *d, tsllvm_ext owned_e) {
+void ferrits_deferred_resolve_ext(ferrits_deferred *d, ferrits_ext owned_e) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   tsi_promise_settle_ptr(p, (void *)owned_e);
   ts_promise_drop(p);
 }
 
-void tsllvm_deferred_reject(tsllvm_deferred *d, const char *name, const char *msg) {
+void ferrits_deferred_reject(ferrits_deferred *d, const char *name, const char *msg) {
   if (!d) return;
   TsPromise *p = sdk_deferred_take(d);
   void *err = tsi_error_named(name ? name : "Error", msg ? msg : "");
@@ -296,27 +296,27 @@ void tsllvm_deferred_reject(tsllvm_deferred *d, const char *name, const char *ms
 
 // ------------------------------------------- Frame Pacing & Loop Sources
 
-void tsllvm_loop_pump(double max_ms) { ts_loop_pump(max_ms); }
+void ferrits_loop_pump(double max_ms) { ts_loop_pump(max_ms); }
 
-tsllvm_promise tsllvm_loop_frame_gap(double ms) {
-  return (tsllvm_promise)(void *)ts_loop_frame_gap(ms);
+ferrits_promise ferrits_loop_frame_gap(double ms) {
+  return (ferrits_promise)(void *)ts_loop_frame_gap(ms);
 }
 
-tsllvm_loop_source *tsllvm_loop_source_new(double (*poll)(void *ctx),
+ferrits_loop_source *ferrits_loop_source_new(double (*poll)(void *ctx),
                                            void (*drop)(void *ctx), void *ctx) {
-  return (tsllvm_loop_source *)(void *)tsi_loop_source_new(poll, drop, ctx);
+  return (ferrits_loop_source *)(void *)tsi_loop_source_new(poll, drop, ctx);
 }
 
-void tsllvm_loop_source_remove(tsllvm_loop_source *s) {
+void ferrits_loop_source_remove(ferrits_loop_source *s) {
   if (s) tsi_loop_source_remove((TsiLoopSource *)(void *)s);
 }
 
-void tsllvm_loop_source_ref(tsllvm_loop_source *s, bool on) {
+void ferrits_loop_source_ref(ferrits_loop_source *s, bool on) {
   if (s) tsi_loop_source_ref((TsiLoopSource *)(void *)s, on ? 1 : 0);
 }
 
-void tsllvm_loop_source_schedule(tsllvm_loop_source *s, double delay_ms) {
+void ferrits_loop_source_schedule(ferrits_loop_source *s, double delay_ms) {
   if (s) tsi_loop_source_schedule((TsiLoopSource *)(void *)s, delay_ms);
 }
 
-double tsllvm_now_ms(void) { return ts_perf_now(); }
+double ferrits_now_ms(void) { return ts_perf_now(); }

@@ -1,10 +1,10 @@
-// The same sort with `tsllvm:parallel`, which is rayon's `par_sort` under this
+// The same sort with `ferrits:parallel`, which is rayon's `par_sort` under this
 // project's own name.
 //
 // A merge sort whose two halves are a `join`, so the tree is the program's and
 // the answer is the sequential sort's exactly, whatever the pool's width. The
 // merge is the only code the sequential one does not have.
-import { parSort } from "tsllvm:parallel";
+import { parSort } from "ferrits:parallel";
 
 const N = 8_000_000;
 const a = new Float64Array(N);

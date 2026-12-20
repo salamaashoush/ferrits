@@ -1,7 +1,7 @@
 # tsc-ts faster than its scriptc build
 
 vercel-labs/tsc-ts is a TypeScript checker written in TypeScript, shipped as a
-native binary built by scriptc 0.3.5. The objective is that tsllvm compiles it
+native binary built by scriptc 0.3.5. The objective is that ferrits compiles it
 unchanged, with node's output, and the result runs faster than scriptc's
 build. It compiles and its output is identical; it is not yet faster.
 
@@ -15,7 +15,7 @@ source of mechanisms; any outside design is asked about first.
 
 On `tsc-ts -p . --noEmit` over tsc-ts's own source, Linux x86-64:
 
-- tsllvm: 12.14G instructions, 111 to 123 ms.
+- ferrits: 12.14G instructions, 111 to 123 ms.
 - scriptc: 11.87G instructions, 90 to 103 ms.
 - After the scriptc mechanisms were reverted the starting point was 12.77G
   and 120 to 135 ms.
@@ -51,7 +51,7 @@ What landed for this, in order:
 - `perf(rc): sink increments to the path that needs them`: Swift-style
   retain code motion, `sink_dups` after `cancel_pairs`.
 - `perf(rc): keep borrows across calls that cannot take them`:
-  `crates/tsllvm/src/effects.rs`, a per-body summary of which array elements
+  `crates/ferrits/src/effects.rs`, a per-body summary of which array elements
   and fields a call may remove or overwrite, solved over the call graph; a
   borrow survives a call whose summary cannot take its value out of its
   container. `docs/design/refcount.md` has the design.
@@ -125,7 +125,7 @@ tsc-ts lives at `~/Workspace/vendor/tsc-ts` (commit `f43cb6b`); the program is
 
     export TSC_TS_LIB_DIR=~/Workspace/vendor/typescript-go/internal/bundled/libs
     cd ~/Workspace/vendor/tsc-ts/packages/tsc-ts
-    TSLLVM_NO_INSTALL=1 tsllvm build --release src/main.ts -o tsc
+    FERRITS_NO_INSTALL=1 ferrits build --release src/main.ts -o tsc
     ./tsc -p . --noEmit
     TSC_TS_TIMELINE=1 ./tsc -p . --noEmit   # phase timestamps
 
@@ -146,13 +146,13 @@ binary at `$TSC_SCRIPTC` (default `$TSC_TS_WORK/tsc-scriptc`):
   their output.
 - `corecmp.sh <old> <new>` builds every `benchmarks/core` program with two
   compilers and prints the minimum cycles and the instruction delta.
-- `rcsweep.sh <tsllvm> <out>` runs every conformance fixture under
+- `rcsweep.sh <ferrits> <out>` runs every conformance fixture under
   `--rc-check` against node. Seven fixtures always differ because stderr is
   captured, which is not a bug: `builtin_function_values`, `child_process`,
   `console_util`, `module_keyed_read`, `readline`,
   `rest_callbacks_and_spreads`, `stdio`.
 - `norc.patch` makes the emitter skip every inline retain and release when
-  `TSLLVM_MEASURE_NO_RC` is set. Apply it in a scratch worktree, build tsc-ts
-  twice under separate `TSLLVM_CACHE_DIR`s, record `instructions:u` for both
+  `FERRITS_MEASURE_NO_RC` is set. Apply it in a scratch worktree, build tsc-ts
+  twice under separate `FERRITS_CACHE_DIR`s, record `instructions:u` for both
   and diff per symbol: that is what counting costs each function. It leaks
   everything and is never committed.

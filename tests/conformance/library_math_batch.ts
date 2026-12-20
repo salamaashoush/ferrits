@@ -1,6 +1,6 @@
 import { strictEqual } from "node:assert";
-import { Matrix, Vector3 } from "../../lib/@tsllvm/math/linear.ts";
-import { normalizeVectors3, transformDirections3, transformPoints3 } from "../../lib/@tsllvm/math/batch.ts";
+import { Matrix, Vector3 } from "../../lib/@ferrits/math/linear.ts";
+import { normalizeVectors3, transformDirections3, transformPoints3 } from "../../lib/@ferrits/math/batch.ts";
 
 function expectRangeError(action: () => void): void {
   let caught = false;

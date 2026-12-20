@@ -23,7 +23,7 @@ const timer = await Promise.any([new Promise<string>((done) => setTimeout(() => 
 check("Promise.any waits for a timer inside the call", timer, "timer");
 
 // A response only the page's own fetch can deliver.
-const status = await Promise.any([fetch("tsllvm.js").then((r) => `${r.status}`)]);
+const status = await Promise.any([fetch("ferrits.js").then((r) => `${r.status}`)]);
 check("and for a response", status, "200");
 
 // `allSettled` is the other pump, and its answer carries the outcome.

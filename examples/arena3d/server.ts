@@ -1,8 +1,8 @@
 // Authoritative 60 Hz 3D physics server for the Multiplayer 3D Physics Arena.
 //
 // Combines:
-//   - `@tsllvm/box3d` (`ArenaWorld`) for 3D rigid-body physics, shockwave knock-offs & respawns
-//   - `@tsllvm/lz4` (`SnapshotBuffer`) for LZ4-framed binary world snapshots + player scores
+//   - `@ferrits/box3d` (`ArenaWorld`) for 3D rigid-body physics, shockwave knock-offs & respawns
+//   - `@ferrits/lz4` (`SnapshotBuffer`) for LZ4-framed binary world snapshots + player scores
 //   - `ws` (`WebSocketServer` + room `publish("arena", packet)`) for single-frame broadcast
 //   - `MSG_PING`/`MSG_PONG` 9-byte echo for live client RTT measurement
 //

@@ -1,5 +1,5 @@
 // tsc-rejects: TS2339
-// tsllvm-refuses: has no property `later`
+// ferrits-refuses: has no property `later`
 // A property set from inside another function is not one the declaration
 // has: only an assignment in the body the function is declared in adds to
 // its type.

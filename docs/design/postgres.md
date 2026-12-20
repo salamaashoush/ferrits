@@ -1,6 +1,6 @@
 # Postgres over the project's own socket
 
-`tsllvm:sql` is a postgres client whose statements are read while the program
+`ferrits:sql` is a postgres client whose statements are read while the program
 compiles. It speaks protocol version 3 on the socket this project already has,
 with no libpq underneath. The API is bun's tagged template, so that a query's
 text and its parameters are both known to the compiler. A row comes back as a
@@ -12,15 +12,15 @@ room in it. The room is in round trips: pipelining takes a hundred thousand
 inserts from 13.10 microseconds a row to 1.91, and `COPY` to 0.27. Everything
 below follows from taking that measurement seriously.
 
-`runtime/pg.c` is the protocol, `crates/tsllvm/src/api/pg.rs` the surface,
-`crates/tsllvm/src/rt/pg.rs` the helpers and `crates/tsllvm/src/build/lower/pg.rs` the
+`runtime/pg.c` is the protocol, `crates/ferrits/src/api/pg.rs` the surface,
+`crates/ferrits/src/rt/pg.rs` the helpers and `crates/ferrits/src/build/lower/pg.rs` the
 binds and the field reads. `crates/pgcheck/` is postgres's own parser linked
-into the compiler, `crates/tsllvm/src/infer/pgsql.rs` the pass that runs it and
-`crates/tsllvm/src/infer/pgbind.rs` the binder that resolves names and types
+into the compiler, `crates/ferrits/src/infer/pgsql.rs` the pass that runs it and
+`crates/ferrits/src/infer/pgbind.rs` the binder that resolves names and types
 against a schema. `tests/sql/hello.ts` uses every member, `tests/sql/refused/`
 pins every refusal, and `benchmarks/postgres/` is where every number below came
 from. The sqlite half of the same idea is [sqlite.md](sqlite.md), and it was
-built first; postgres is a second backend behind `crates/tsllvm/src/infer/sql.rs`'s
+built first; postgres is a second backend behind `crates/ferrits/src/infer/sql.rs`'s
 pass rather than a second pass.
 
 ## What was measured before anything was written
@@ -99,7 +99,7 @@ other is more work than the eight message types this needs.
 
 The row is laid out here, so the decode wants the socket buffer. With libpq the
 bytes are copied into a `PGresult` and handed back as a `char *` per field, and
-the whole argument of `crates/tsllvm/src/api/sqlite.rs` is that a cell whose type is
+the whole argument of `crates/ferrits/src/api/sqlite.rs` is that a cell whose type is
 known while compiling is a straight-line read into a slot. Reading it out of
 somebody else's copy is a second copy for nothing.
 
@@ -113,7 +113,7 @@ broken and not the default since postgres 14; a method this has never heard of
 is refused by its number.
 
 `runtime/pg.c` is one entry in `RUNTIME_UNITS` in
-`crates/tsllvm/src/runtime/units.rs`, like every other runtime unit. What is
+`crates/ferrits/src/runtime/units.rs`, like every other runtime unit. What is
 deliberately not in it is any loop over a result: a `SELECT` whose column list
 is known has its arity before the program runs, so the lowering emits the field
 reads in a straight line and the runtime never sees a row as a row. That is the
@@ -121,11 +121,11 @@ same shape `runtime/sqlite.c` has, one protocol over.
 
 ## The surface is bun's spelling
 
-`tsllvm:sql` exports `SQL`, `SQLConnection` and `SQLStatement`, and the prefix
+`ferrits:sql` exports `SQL`, `SQLConnection` and `SQLStatement`, and the prefix
 is part of the name for the rule in `AGENTS.md`: a surface of this project's
-own carries `tsllvm:`, and `sql` is not a name node has, so nothing here claims
-one. `tsllvm:sql` is a line in `MODULES` and its three classes are the
-table's, in `crates/tsllvm/src/api/pg.rs`.
+own carries `ferrits:`, and `sql` is not a name node has, so nothing here claims
+one. `ferrits:sql` is a line in `MODULES` and its three classes are the
+table's, in `crates/ferrits/src/api/pg.rs`.
 
 ### `new SQL(url, { max })` is a pool, of one by default
 
@@ -275,7 +275,7 @@ ordinary route reaches the same handler. [unwinding.md](unwinding.md) is the
 mechanism.
 
 `begin` answers nothing where bun's answers what the body answered, and a rule
-in `ret_rule_on` (`crates/tsllvm/src/infer/call.rs`) is what settles that. A
+in `ret_rule_on` (`crates/ferrits/src/infer/call.rs`) is what settles that. A
 callback whose declared result is `void` is deliberately left unhinted so a
 `from` rule can read what the body really returned; a callback that is hinted
 has its result imposed on the body. A transaction wants both halves and can
@@ -388,12 +388,12 @@ state, with the pool at its default of one, the binder, the pin carrying types,
                     ns/row     us/row     us/row     us/row     us/row
     floor               90          -          -          -          -
     libpq               94       17.8       12.5        1.9       0.28
-    tsllvm              90       15.8       11.8        1.7       0.24
+    ferrits              90       15.8       11.8        1.7       0.24
     bun                116       20.9       17.9        6.1          -
 
 The same table taken earlier, before the pool existed, read `floor 91, libpq
-100, tsllvm 101, bun 124` in the first column and `13.1, 1.9, 0.27` for
-tsllvm's last three, which are the figures `AGENTS.md` and `tests/sql/hello.ts`
+100, ferrits 101, bun 124` in the first column and `13.1, 1.9, 0.27` for
+ferrits's last three, which are the figures `AGENTS.md` and `tests/sql/hello.ts`
 quote. The read column is at the floor, so what the pool's borrow added to a
 row is below what this can measure, which is what a bit test and a branch
 should be; `tests/sql/hello.ts` produced byte-identical output under the
@@ -461,7 +461,7 @@ Two shapes were rejected before that one. A pipeline scope,
 a `run` whose answer has not arrived. Lying about a return value is not
 something this compiler does, and refusing a `run` whose result is used is
 checkable syntactically but not through a function the scope calls, which is
-the same escape `crates/tsllvm/src/infer/sql.rs` drops a database for.
+the same escape `crates/ferrits/src/infer/sql.rs` drops a database for.
 Auto-pipelining, deferring the `Sync` whenever a `run`'s result is discarded,
 is the fastest of the three and surfaces the error from statement *n* at
 statement *n+k*. Neither is worth what it costs when one member says the same
@@ -693,7 +693,7 @@ fingerprinting. `pg_query_parse` answers a JSON tree, which `serde_json` was
 already a dependency for, and every node carries a byte `location`.
 
 It is under `crates/pgcheck/` and not `runtime/vendor/`, and that is the rule
-in `AGENTS.md` about C the compiler calls. `crates/tsllvm/build.rs` packs every
+in `AGENTS.md` about C the compiler calls. `crates/ferrits/build.rs` packs every
 `.c` and `.h` under `runtime/` into the compiler binary, because `runtime/` is
 what a program links. This is what the compiler links, so 9.5 MB of postgres
 headers there would be nine megabytes inside every binary and every unpacked
@@ -713,12 +713,12 @@ for a postgres connection, so a program with none pays nothing.
 ### Which statements it sees, and where each is checked
 
 `exec` and `prepare` are read before the typecheck, where
-`crates/tsllvm/src/infer/sql.rs` also runs, because a syntax error is a fact about
+`crates/ferrits/src/infer/sql.rs` also runs, because a syntax error is a fact about
 the text and needs no type. A tagged template cannot be, and that is not an
 oversight: a query's statement is `$1` where the program wrote `${x}` and
 `(a, b) VALUES ($1, $2)` where it wrote `${sql(o)}`, so the text does not exist
 until the substitutions have been typed. `tc_sql_template`
-(`crates/tsllvm/src/infer/expr.rs`) calls the same checker on the statement it
+(`crates/ferrits/src/infer/expr.rs`) calls the same checker on the statement it
 builds.
 
 Postgres's cursor is mapped back through the quasi that holds it, which is what
@@ -738,10 +738,10 @@ written, and there the whole query is what the reader is shown.
                                                   took the `IN` back off
 
 The pool's name comes from the import, where `DatabaseSync`'s does not.
-`crates/tsllvm/src/infer/sql.rs` takes the word `DatabaseSync` on trust; this
+`crates/ferrits/src/infer/sql.rs` takes the word `DatabaseSync` on trust; this
 does not, because `SQL` is a name a program might well have of its own, and
 reporting postgres's opinion of somebody else's `exec("...")` would be an error
-about a program that runs. So the walk reads the local names `tsllvm:sql` was
+about a program that runs. So the walk reads the local names `ferrits:sql` was
 imported under, which covers `import { SQL }`, a rename and `import * as pg`.
 A re-export through a file of the program's own is not found, and that is the
 safe direction: what is not found is not checked, which is what every
@@ -749,7 +749,7 @@ statement had before.
 
 ### The binder says nothing rather than guessing
 
-`crates/tsllvm/src/infer/pgbind.rs` resolves a statement against the `CREATE TABLE`s
+`crates/ferrits/src/infer/pgbind.rs` resolves a statement against the `CREATE TABLE`s
 the program's own source carries: its result column names, `SELECT *` and a
 join included, and a cell of one member rather than five for every column whose
 type that schema declares. Nine runs of twenty passes over a hundred thousand
@@ -773,7 +773,7 @@ nothing to one that does not.
 The catalogue is every `CREATE TABLE` and every `ALTER TABLE ... ADD COLUMN`
 in an `exec` or a `file`. Any other `ALTER` takes the table out of the
 catalogue, because a table the binder cannot follow is one it must stop
-speaking for. `DROP` is not applied, for the reason `crates/tsllvm/src/infer/sql.rs`
+speaking for. `DROP` is not applied, for the reason `crates/ferrits/src/infer/sql.rs`
 does not apply it either: doing so in source order would make `create, query,
 drop` report a table the program has, and leaving it out makes the catalogue
 the union of everything created. A schema-qualified name, `public.t`, is not
@@ -882,11 +882,11 @@ pin is told is a timestamp and postgres says is not stops the program the same
 way. A zero in the list asks nothing, which is every column the binder could
 not narrow.
 
-### `tsllvm.toml` names the schema for a database the program did not make
+### `ferrits.toml` names the schema for a database the program did not make
 
 A postgres program normally has no `CREATE TABLE` in it at all: the server is
 older than the source and was made by somebody else. Such a program gets
-nothing from the catalogue above. `tsllvm.toml`, the first one at or above the
+nothing from the catalogue above. `ferrits.toml`, the first one at or above the
 entry, is where it names the schema it is checked against, and
 `tests/sql/schema/main.ts` has not one `CREATE` in it and reads a `SELECT *`
 as a laid-out record with a narrowed cell per column.
@@ -896,9 +896,9 @@ as a laid-out record with a narrowed cell per column.
     postgres = ["./001.sql", "./002.sql"]            # several, in this order
     postgres = "./migrations"                        # every `.sql` in it
 
-`crates/tsllvm/src/config.rs` is the reader and [cli.md](cli.md) is the file as a
+`crates/ferrits/src/config.rs` is the reader and [cli.md](cli.md) is the file as a
 whole. It is a file of this project's own and not a key in `tsconfig.json`,
-which reverses what was first designed: `tsc` 7.0.2 takes a `"tsllvm"` key
+which reverses what was first designed: `tsc` 7.0.2 takes a `"ferrits"` key
 beside `compilerOptions` and exits 0 with nothing to say, which says the key is
 possible. It was never ours. `AGENTS.md`'s rule for module names is the same
 question one level up: a surface this project invented goes under a name it
@@ -916,7 +916,7 @@ divergence is a bug here.
 
 There is no `extends` chain, `tsconfig.json` having one because its ecosystem
 layers presets and nothing layering this. The walk goes up from the entry to
-the first `tsllvm.toml` and stops, and paths in it are relative to the file
+the first `ferrits.toml` and stops, and paths in it are relative to the file
 that named them, which is the only reading that survives the file being
 moved.
 Every key is named in `KEYS`, so a misspelling is an error naming it and what it
@@ -947,7 +947,7 @@ program that runs.
 
 ### How it is gated
 
-`tsc` cannot resolve `tsllvm:sql` at all, so a probe importing it fails `just
+`tsc` cannot resolve `ferrits:sql` at all, so a probe importing it fails `just
 types`'s first check for a reason that says nothing about this compiler, and
 neither node nor bun has the surface, so `just conformance` cannot run one
 either. `benchmarks/postgres/check.sh` is the gate and needs no server: every
@@ -980,7 +980,7 @@ says otherwise.
 - `setReturnArrays` and `unsafe` are undeclared: the first is a mode that
   would change a type the program is compiled against, and `values` is the
   member that answers it; the second is `prepare` under node's name.
-- A `.sql` named by `file` or `tsllvm.toml` that is not there at compile
+- A `.sql` named by `file` or `ferrits.toml` that is not there at compile
   time.
 - A syntax error postgres would report, at postgres's cursor mapped back to
   the source; and, for a table the source creates outright, a column that does
@@ -1012,5 +1012,5 @@ branch answers "nothing yet" where `conn_read` would spin, so the shape is
 right and the branch is one read call, but no probe has run it.
 
 A connection string as an opt-in schema source is not built and is not the
-default. `tsllvm.toml`'s `.sql` files answer the case a live server would
+default. `ferrits.toml`'s `.sql` files answer the case a live server would
 have, and a build that depends on a server is a build nobody else can repeat.

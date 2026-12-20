@@ -5,8 +5,8 @@
 // so on its own line rather than failing: the check beside this reads that as
 // a skip, because a headless Chrome with no GPU is not a broken binding.
 
-import { gpu, GPUBufferUsage, GPUMapMode, GPUValidationError } from "tsllvm:webgpu";
-import { importExternalTexture, copyExternalImageToTexture } from "tsllvm:webgpu/browser";
+import { gpu, GPUBufferUsage, GPUMapMode, GPUValidationError } from "ferrits:webgpu";
+import { importExternalTexture, copyExternalImageToTexture } from "ferrits:webgpu/browser";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

@@ -71,7 +71,7 @@ function bothClosed(): void {
 function standardClient(port: number): void {
   const ws = new WebSocket("ws://127.0.0.1:" + String(port) + "/std");
   // The value it is set to rather than the default it had. Node's default is
-  // `"blob"`, which is what this implements and what `crates/tsllvm/src/api/ws.rs` records;
+  // `"blob"`, which is what this implements and what `crates/ferrits/src/api/ws.rs` records;
   // bun's is its own `"nodebuffer"`, and a line both engines have to agree on
   // cannot carry a value they disagree about.
   ws.binaryType = "arraybuffer";

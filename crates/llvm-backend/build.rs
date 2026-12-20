@@ -1,7 +1,12 @@
 //! Discovers the host LLVM + LLD installation via `llvm-config` and compiles
 //! the thin C++ bridge (`cpp/backend.cpp`) into a static archive linked into
-//! `tsllvm`, enabling in-process IR parsing, NewPM optimization, object /
-//! bitcode emission, and ELF linking without spawning `clang`.
+//! `ferrits`, enabling in-process IR building, NewPM optimization, object /
+//! bitcode emission, and ELF/Mach-O/Wasm linking without spawning `clang`.
+//!
+//! `ferrits` has a single compiler backend: LLVM + LLD. Set
+//! `FERRITS_LLVM_CONFIG` to point to a specific `llvm-config`, and set
+//! `FERRITS_LLVM_STATIC=1` to statically link `libLLVM*.a` and `liblld*.a`
+//! into a portable self-contained `ferrits` binary (used by release builds).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,10 +19,25 @@ fn llvm_config(tool: &str, args: &[&str]) -> Option<String> {
 }
 
 fn find_llvm_config() -> Option<String> {
-    if let Ok(v) = std::env::var("TSLLVM_LLVM_CONFIG") {
+    if let Ok(v) = std::env::var("FERRITS_LLVM_CONFIG")
+        && !v.is_empty()
+    {
         return Some(v);
     }
-    for cand in ["llvm-config", "llvm-config-23", "llvm-config-22", "llvm-config-21", "llvm-config-20"] {
+    let candidates = [
+        "llvm-config",
+        "llvm-config-23",
+        "llvm-config-22",
+        "llvm-config-21",
+        "llvm-config-20",
+        "llvm-config-19",
+        "llvm-config-18",
+        "/opt/homebrew/opt/llvm@20/bin/llvm-config",
+        "/usr/local/opt/llvm@20/bin/llvm-config",
+        "/opt/homebrew/opt/llvm/bin/llvm-config",
+        "/usr/local/opt/llvm/bin/llvm-config",
+    ];
+    for cand in candidates {
         if llvm_config(cand, &["--version"]).is_some() {
             return Some(cand.to_string());
         }
@@ -25,57 +45,154 @@ fn find_llvm_config() -> Option<String> {
     None
 }
 
-fn has_lld(includedir: &Path, libdir: &Path) -> (bool, bool, bool) {
-    let header = includedir.join("lld/Common/Driver.h");
-    if !header.is_file() {
-        return (false, false, false);
+fn find_lld_dirs(llvm_includedir: &Path, llvm_libdir: &Path) -> (PathBuf, PathBuf) {
+    let mut inc = llvm_includedir.to_path_buf();
+    let mut lib = llvm_libdir.to_path_buf();
+    if let Ok(v) = std::env::var("FERRITS_LLD_INCLUDEDIR")
+        && !v.is_empty()
+    {
+        inc = PathBuf::from(v);
     }
-    let has_lib = |name: &str| {
-        libdir.join(format!("lib{name}.so")).exists()
-            || libdir.join(format!("lib{name}.a")).exists()
-            || libdir.join(format!("lib{name}.dylib")).exists()
-    };
-    let has_common = has_lib("lldCommon");
-    if !has_common {
-        return (false, false, false);
+    if let Ok(v) = std::env::var("FERRITS_LLD_LIBDIR")
+        && !v.is_empty()
+    {
+        lib = PathBuf::from(v);
     }
-    (has_lib("lldELF"), has_lib("lldWasm"), has_lib("lldMachO"))
+    // Homebrew installs `lld@20` / `lld` in its own prefix beside `llvm@20`.
+    if !inc.join("lld/Common/Driver.h").is_file() {
+        for prefix in [
+            "/opt/homebrew/opt/lld@20",
+            "/usr/local/opt/lld@20",
+            "/opt/homebrew/opt/lld",
+            "/usr/local/opt/lld",
+        ] {
+            let p = Path::new(prefix);
+            if p.join("include/lld/Common/Driver.h").is_file() {
+                inc = p.join("include");
+                lib = p.join("lib");
+                break;
+            }
+        }
+    }
+    (inc, lib)
+}
+
+fn lib_exists(libdir: &Path, name: &str, prefer_static: bool) -> Option<&'static str> {
+    let has_a = libdir.join(format!("lib{name}.a")).exists();
+    let has_shared = libdir.join(format!("lib{name}.so")).exists()
+        || libdir.join(format!("lib{name}.dylib")).exists();
+    if prefer_static {
+        if has_a {
+            return Some("static");
+        }
+        if has_shared {
+            return Some("dylib");
+        }
+    } else {
+        if has_shared {
+            return Some("dylib");
+        }
+        if has_a {
+            return Some("static");
+        }
+    }
+    None
+}
+
+fn emit_link_flags(raw: &str, force_static_llvm: bool) {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "-framework"
+            && let Some(fw) = tokens.get(i + 1)
+        {
+            println!("cargo:rustc-link-lib=framework={fw}");
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = tok.strip_prefix("-L") {
+            if !dir.is_empty() {
+                println!("cargo:rustc-link-search=native={dir}");
+            }
+        } else if let Some(name) = tok.strip_prefix("-l") {
+            if name.is_empty() {
+                i += 1;
+                continue;
+            }
+            if force_static_llvm && name.starts_with("LLVM") {
+                println!("cargo:rustc-link-lib=static={name}");
+            } else if let Some(bare) = name.strip_prefix(':') {
+                // e.g. `-l:libffi.a` -> skip or pass verbatim if needed
+                let stem = bare
+                    .strip_prefix("lib")
+                    .and_then(|s| s.strip_suffix(".a"))
+                    .unwrap_or(bare);
+                println!("cargo:rustc-link-lib=static={stem}");
+            } else {
+                println!("cargo:rustc-link-lib={name}");
+            }
+        } else if tok.ends_with(".a") && Path::new(tok).is_file() {
+            let p = Path::new(tok);
+            if let Some(parent) = p.parent() {
+                println!("cargo:rustc-link-search=native={}", parent.display());
+            }
+            if let Some(stem) = p
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_prefix("lib"))
+                .and_then(|f| f.strip_suffix(".a"))
+            {
+                println!("cargo:rustc-link-lib=static={stem}");
+            }
+        }
+        i += 1;
+    }
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=cpp/backend.cpp");
-    println!("cargo:rerun-if-env-changed=TSLLVM_LLVM_CONFIG");
-    println!("cargo:rerun-if-env-changed=TSLLVM_CXX");
-    println!("cargo:rerun-if-env-changed=TSLLVM_NO_LLVM_BACKEND");
-    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_llvm)");
-    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld)");
-    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld_wasm)");
-    println!("cargo:rustc-check-cfg=cfg(tsllvm_has_lld_macho)");
+    println!("cargo:rerun-if-env-changed=FERRITS_LLVM_CONFIG");
+    println!("cargo:rerun-if-env-changed=FERRITS_LLD_INCLUDEDIR");
+    println!("cargo:rerun-if-env-changed=FERRITS_LLD_LIBDIR");
+    println!("cargo:rerun-if-env-changed=FERRITS_LLVM_STATIC");
+    println!("cargo:rerun-if-env-changed=FERRITS_CXX");
+    println!("cargo:rustc-check-cfg=cfg(ferrits_has_llvm)");
+    println!("cargo:rustc-check-cfg=cfg(ferrits_has_lld)");
+    println!("cargo:rustc-check-cfg=cfg(ferrits_has_lld_wasm)");
+    println!("cargo:rustc-check-cfg=cfg(ferrits_has_lld_macho)");
 
-    if std::env::var_os("TSLLVM_NO_LLVM_BACKEND").is_some() {
-        println!("cargo:rustc-env=TSLLVM_LLVM_VERSION=none");
-        return;
-    }
-
-    let Some(cfg) = find_llvm_config() else {
-        println!("cargo:rustc-env=TSLLVM_LLVM_VERSION=none");
-        return;
-    };
-    let Some(version) = llvm_config(&cfg, &["--version"]) else {
-        println!("cargo:rustc-env=TSLLVM_LLVM_VERSION=none");
-        return;
-    };
+    let cfg = find_llvm_config().unwrap_or_else(|| {
+        panic!(
+            "llvm-config not found. ferrits requires LLVM + LLD development libraries \
+             (set FERRITS_LLVM_CONFIG or install llvm-dev + liblld-dev / brew install llvm@20 lld@20)."
+        );
+    });
+    let version = llvm_config(&cfg, &["--version"])
+        .unwrap_or_else(|| panic!("failed to run `{cfg} --version`"));
     let libdir = PathBuf::from(llvm_config(&cfg, &["--libdir"]).expect("llvm-config --libdir"));
-    let includedir = PathBuf::from(llvm_config(&cfg, &["--includedir"]).expect("llvm-config --includedir"));
+    let includedir =
+        PathBuf::from(llvm_config(&cfg, &["--includedir"]).expect("llvm-config --includedir"));
     let cxxflags = llvm_config(&cfg, &["--cxxflags"]).expect("llvm-config --cxxflags");
-    let shared_libs = llvm_config(&cfg, &["--link-shared", "--libs"]);
+    let prefer_static = std::env::var_os("FERRITS_LLVM_STATIC").is_some();
 
-    let (lld_elf, lld_wasm, lld_macho) = has_lld(&includedir, &libdir);
+    let (lld_inc, lld_lib) = find_lld_dirs(&includedir, &libdir);
+    let has_lld_hdr = lld_inc.join("lld/Common/Driver.h").is_file();
+    let lld_common = has_lld_hdr
+        .then(|| lib_exists(&lld_lib, "lldCommon", prefer_static))
+        .flatten();
+    let lld_elf = lld_common
+        .and_then(|_| lib_exists(&lld_lib, "lldELF", prefer_static));
+    let lld_wasm = lld_common
+        .and_then(|_| lib_exists(&lld_lib, "lldWasm", prefer_static));
+    let lld_macho = lld_common
+        .and_then(|_| lib_exists(&lld_lib, "lldMachO", prefer_static));
+
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let obj = out.join("backend.o");
-    let lib = out.join("libtsllvm_backend.a");
+    let lib = out.join("libferrits_backend.a");
 
-    let cxx = std::env::var("TSLLVM_CXX")
+    let cxx = std::env::var("FERRITS_CXX")
         .or_else(|_| std::env::var("CXX"))
         .unwrap_or_else(|_| "clang++".to_string());
 
@@ -84,14 +201,17 @@ fn main() {
     for flag in cxxflags.split_whitespace() {
         cmd.arg(flag);
     }
-    if lld_elf {
-        cmd.arg("-DTSLLVM_HAS_LLD=1");
+    if lld_inc != includedir {
+        cmd.arg(format!("-I{}", lld_inc.display()));
     }
-    if lld_wasm {
-        cmd.arg("-DTSLLVM_HAS_LLD_WASM=1");
+    if lld_elf.is_some() {
+        cmd.arg("-DFERRITS_HAS_LLD=1");
     }
-    if lld_macho {
-        cmd.arg("-DTSLLVM_HAS_LLD_MACHO=1");
+    if lld_wasm.is_some() {
+        cmd.arg("-DFERRITS_HAS_LLD_WASM=1");
+    }
+    if lld_macho.is_some() {
+        cmd.arg("-DFERRITS_HAS_LLD_MACHO=1");
     }
     cmd.arg("cpp/backend.cpp").arg("-o").arg(&obj);
     let status = cmd.status().unwrap_or_else(|e| panic!("running {cxx}: {e}"));
@@ -105,32 +225,43 @@ fn main() {
         .arg(&obj)
         .status()
         .unwrap_or_else(|e| panic!("running {ar}: {e}"));
-    assert!(status.success(), "{ar} failed creating libtsllvm_backend.a");
+    assert!(status.success(), "{ar} failed creating libferrits_backend.a");
 
-    println!("cargo:rustc-cfg=tsllvm_has_llvm");
+    println!("cargo:rustc-cfg=ferrits_has_llvm");
     println!("cargo:has_llvm=1");
-    println!("cargo:rustc-env=TSLLVM_LLVM_VERSION={version}");
+    println!("cargo:rustc-env=FERRITS_LLVM_VERSION={version}");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-search=native={}", libdir.display());
-    println!("cargo:rustc-link-lib=static=tsllvm_backend");
+    if lld_lib != libdir {
+        println!("cargo:rustc-link-search=native={}", lld_lib.display());
+    }
+    println!("cargo:rustc-link-lib=static=ferrits_backend");
 
-    if lld_elf || lld_wasm || lld_macho {
-        if lld_elf {
-            println!("cargo:rustc-cfg=tsllvm_has_lld");
-            println!("cargo:rustc-link-lib=dylib=lldELF");
+    if let Some(common_kind) = lld_common {
+        if let Some(kind) = lld_elf {
+            println!("cargo:rustc-cfg=ferrits_has_lld");
+            println!("cargo:rustc-link-lib={kind}=lldELF");
         }
-        if lld_wasm {
-            println!("cargo:rustc-cfg=tsllvm_has_lld_wasm");
-            println!("cargo:rustc-link-lib=dylib=lldWasm");
+        if let Some(kind) = lld_wasm {
+            println!("cargo:rustc-cfg=ferrits_has_lld_wasm");
+            println!("cargo:rustc-link-lib={kind}=lldWasm");
         }
-        if lld_macho {
-            println!("cargo:rustc-cfg=tsllvm_has_lld_macho");
-            println!("cargo:rustc-link-lib=dylib=lldMachO");
+        if let Some(kind) = lld_macho {
+            println!("cargo:rustc-cfg=ferrits_has_lld_macho");
+            println!("cargo:rustc-link-lib={kind}=lldMachO");
         }
-        println!("cargo:rustc-link-lib=dylib=lldCommon");
+        println!("cargo:rustc-link-lib={common_kind}=lldCommon");
     }
 
-    if let Some(libs) = shared_libs {
+    if prefer_static {
+        let static_libs = llvm_config(&cfg, &["--link-static", "--libs", "all"])
+            .unwrap_or_else(|| {
+                panic!("FERRITS_LLVM_STATIC=1 set, but `{cfg} --link-static --libs all` failed")
+            });
+        let sys_libs = llvm_config(&cfg, &["--link-static", "--system-libs"]).unwrap_or_default();
+        emit_link_flags(&static_libs, true);
+        emit_link_flags(&sys_libs, false);
+    } else if let Some(libs) = llvm_config(&cfg, &["--link-shared", "--libs"]) {
         for tok in libs.split_whitespace() {
             if let Some(name) = tok.strip_prefix("-l") {
                 println!("cargo:rustc-link-lib=dylib={name}");

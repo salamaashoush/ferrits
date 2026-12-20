@@ -1,4 +1,4 @@
-// A garden of animated creatures: every part of `tsllvm:raylib` in one frame.
+// A garden of animated creatures: every part of `ferrits:raylib` in one frame.
 //
 // The other examples here each take one thing. `bounce.ts` is 2D drawing and
 // the frame loop, `todo.ts` is raygui, `tetris.ts` is generated audio and
@@ -23,7 +23,7 @@
 // `Image.perlin` and `Image.checked`, and the music is a chord built sample by
 // sample. A clone with no assets beside it runs this.
 //
-//     tsllvm run examples/raylib/bestiary.ts
+//     ferrits run examples/raylib/bestiary.ts
 //
 //     drag / arrows   orbit          wheel   zoom
 //     space           call a creature  b     bones
@@ -35,9 +35,9 @@
 
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { window, draw, frame, fps, gui, gl, input, mouse, Key, audio, Sound, Music, Wave, Camera3D, Model, Mesh, Material, Animation, Shader, Canvas, Image, Texture, MaterialMapIndex } from "@tsllvm/raylib";
-import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
-import { Color, RAYWHITE, LIGHTGRAY, GOLD, LIME, ORANGE } from "@tsllvm/math/colors";
+import { window, draw, frame, fps, gui, gl, input, mouse, Key, audio, Sound, Music, Wave, Camera3D, Model, Mesh, Material, Animation, Shader, Canvas, Image, Texture, MaterialMapIndex } from "@ferrits/raylib";
+import { Matrix, Rectangle, Vector2, Vector3 } from "@ferrits/math/linear";
+import { Color, RAYWHITE, LIGHTGRAY, GOLD, LIME, ORANGE } from "@ferrits/math/colors";
 import { iqm, worm } from "./rig.ts";
 import { wav } from "./wav.ts";
 
@@ -202,7 +202,7 @@ function drone(): Uint8Array {
 /// The model, written out and read back. `Model.load` wants a path, so the
 /// bytes go through the filesystem exactly once.
 function writeModel(): string {
-  const path = `${tmpdir()}/tsllvm-bestiary.iqm`;
+  const path = `${tmpdir()}/ferrits-bestiary.iqm`;
   writeFileSync(path, iqm(worm({ bones: 6, sides: 14, rings: 21, height: 3.6 })));
   return path;
 }

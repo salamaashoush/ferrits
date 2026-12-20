@@ -1,6 +1,6 @@
 // The maths, checked against what it should answer.
 //
-// `lib/@tsllvm/math/` holds the shared math that every graphics program
+// `lib/@ferrits/math/` holds the shared math that every graphics program
 // touches and that no picture would obviously catch: a transposed
 // matrix still renders, just wrongly, and a quaternion multiply with two terms
 // swapped is a model that leans. It is a port of raymath rather than a binding
@@ -11,10 +11,10 @@
 // implementation. It needs no window and no GPU, so the gate runs it wherever
 // it runs at all.
 //
-//     tsllvm run benchmarks/raylib/math.ts
+//     ferrits run benchmarks/raylib/math.ts
 
-import { Vector2, Vector3, Vector4, Matrix, Rectangle, clamp, lerp, normalize, remap, wrap, DEG2RAD, RAD2DEG } from "@tsllvm/math/linear";
-import { Color, RED, WHITE, BLACK } from "@tsllvm/math/colors";
+import { Vector2, Vector3, Vector4, Matrix, Rectangle, clamp, lerp, normalize, remap, wrap, DEG2RAD, RAD2DEG } from "@ferrits/math/linear";
+import { Color, RED, WHITE, BLACK } from "@ferrits/math/colors";
 
 let failures = 0;
 

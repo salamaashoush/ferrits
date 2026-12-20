@@ -1,4 +1,4 @@
-// tsllvm-refuses: `globSync`'s `followSymlinks` is not built
+// ferrits-refuses: `globSync`'s `followSymlinks` is not built
 //
 // Node's walk leaves a link alone under `**` unless this option says
 // otherwise, and following one is a branch of that walk with a second cache

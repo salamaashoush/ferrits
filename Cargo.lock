@@ -150,6 +150,64 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ferrits"
+version = "0.1.0"
+dependencies = [
+ "ferrits-core",
+ "ferrits-runtime",
+ "ferrits-support",
+ "llvm-backend",
+ "oxc_allocator",
+ "oxc_resolver",
+ "oxc_span",
+ "rustc-hash",
+ "serde_json",
+ "usage-rs",
+]
+
+[[package]]
+name = "ferrits-core"
+version = "0.1.0"
+dependencies = [
+ "checker",
+ "ferrits-runtime",
+ "ferrits-support",
+ "num-bigint 0.4.8",
+ "num-traits",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_resolver",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "pgcheck",
+ "rustc-hash",
+ "serde_json",
+ "sqlcheck",
+]
+
+[[package]]
+name = "ferrits-runtime"
+version = "0.1.0"
+dependencies = [
+ "ferrits-support",
+ "llvm-backend",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "ferrits-support"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_regular_expression",
+ "rustc-hash",
+ "toml",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -169,6 +227,7 @@ name = "gate"
 version = "0.1.0"
 dependencies = [
  "checker",
+ "ferrits",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
@@ -178,7 +237,6 @@ dependencies = [
  "rustix",
  "serde_json",
  "toml",
- "tsllvm",
 ]
 
 [[package]]
@@ -983,64 +1041,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
-]
-
-[[package]]
-name = "tsllvm"
-version = "0.1.0"
-dependencies = [
- "llvm-backend",
- "oxc_allocator",
- "oxc_resolver",
- "oxc_span",
- "rustc-hash",
- "serde_json",
- "tsllvm-core",
- "tsllvm-runtime",
- "tsllvm-support",
- "usage-rs",
-]
-
-[[package]]
-name = "tsllvm-core"
-version = "0.1.0"
-dependencies = [
- "checker",
- "num-bigint 0.4.8",
- "num-traits",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_resolver",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "pgcheck",
- "rustc-hash",
- "serde_json",
- "sqlcheck",
- "tsllvm-runtime",
- "tsllvm-support",
-]
-
-[[package]]
-name = "tsllvm-runtime"
-version = "0.1.0"
-dependencies = [
- "llvm-backend",
- "miniz_oxide",
- "tsllvm-support",
-]
-
-[[package]]
-name = "tsllvm-support"
-version = "0.1.0"
-dependencies = [
- "oxc_allocator",
- "oxc_regular_expression",
- "rustc-hash",
- "toml",
 ]
 
 [[package]]

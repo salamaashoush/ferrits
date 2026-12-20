@@ -1,5 +1,5 @@
 // The same service under bun, through `Bun.serve`, which is bun's fastest path
-// to it and is the same shape `hello.tsllvm.ts` uses: a handler that takes a
+// to it and is the same shape `hello.ferrits.ts` uses: a handler that takes a
 // request and answers a response, with no mutable response object and no event
 // state machine. Running bun through `node:http` instead would measure bun's
 // emulation of node rather than bun.

@@ -8,22 +8,22 @@ program a C++ author would write, and the baseline the TypeScript is
 measured against. Nothing paces either: there is no display.
 
 ```sh
-export TSLLVM_DAWN_BUILD=/path/to/dawn/build
-export TSLLVM_DAWN_LIBRARY="$TSLLVM_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
-export TSLLVM_SKIA_LIBRARY=/path/to/libtsllvm_skia.so
+export FERRITS_DAWN_BUILD=/path/to/dawn/build
+export FERRITS_DAWN_LIBRARY="$FERRITS_DAWN_BUILD/src/dawn/native/libwebgpu_dawn.so"
+export FERRITS_SKIA_LIBRARY=/path/to/libferrits_skia.so
 SKIA=~/Workspace/vendor/skia; OUT=target/skia-graphite
 
 clang++ -std=c++20 -O2 benchmarks/canvas/shapes.cc \
-  -I "$SKIA" -I "$TSLLVM_DAWN_BUILD/gen/include" -I ~/Workspace/vendor/dawn/include \
+  -I "$SKIA" -I "$FERRITS_DAWN_BUILD/gen/include" -I ~/Workspace/vendor/dawn/include \
   -Wl,--start-group $OUT/libskia.a $OUT/libskshaper.a $OUT/libskunicode_icu.a \
     $OUT/libskunicode_core.a -Wl,--end-group \
-  -L "$TSLLVM_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$TSLLVM_DAWN_BUILD/src/dawn/native" \
+  -L "$FERRITS_DAWN_BUILD/src/dawn/native" -Wl,-rpath,"$FERRITS_DAWN_BUILD/src/dawn/native" \
   -lwebgpu_dawn -lfontconfig -lfreetype -licuuc -licui18n -o /tmp/shapes-native
-target/release/tsllvm build --release benchmarks/canvas/shapes.ts -o /tmp/shapes-ts
+target/release/ferrits build --release benchmarks/canvas/shapes.ts -o /tmp/shapes-ts
 
 for f in 40 120; do
-  TSLLVM_FRAMES=$f perf stat -e instructions:u,cycles:u /tmp/shapes-native
-  TSLLVM_FRAMES=$f perf stat -e instructions:u,cycles:u /tmp/shapes-ts
+  FERRITS_FRAMES=$f perf stat -e instructions:u,cycles:u /tmp/shapes-native
+  FERRITS_FRAMES=$f perf stat -e instructions:u,cycles:u /tmp/shapes-ts
 done
 ```
 
@@ -75,12 +75,12 @@ path where a copy leaves it in place: 54.1M against 53.4M.
 `overhead.ts` is `benchmarks/raylib/overhead_shaped.ts`'s frame drawn through
 Canvas 2D: 2,000 sprites, 500 circles, 300 rectangles and 100 labels into a
 320 by 240 window. It is the measurement `docs/plans/graphics-foundation.md`
-asks for before any of `tsllvm:raylib` is replaced, and it takes one argument
+asks for before any of `ferrits:raylib` is replaced, and it takes one argument
 naming the kind of draw to run alone.
 
 ```sh
-target/release/tsllvm build --release benchmarks/canvas/overhead.ts -o /tmp/overhead-canvas
-target/release/tsllvm build --release benchmarks/raylib/overhead_shaped.ts -o /tmp/overhead-gfx
+target/release/ferrits build --release benchmarks/canvas/overhead.ts -o /tmp/overhead-canvas
+target/release/ferrits build --release benchmarks/raylib/overhead_shaped.ts -o /tmp/overhead-gfx
 for kind in all tex circle rect text empty; do
   for f in 60 300; do perf stat -e instructions:u /tmp/overhead-canvas $kind $f; done
 done

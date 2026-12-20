@@ -4,7 +4,7 @@
 // A `parMap` over a pure body is a `map` that happens on several threads, and
 // a `parReduce` over an associative step with its identity is a `reduce`: the
 // answers have to agree element for element, and that agreement is the whole
-// of what `tsllvm:parallel` promises.
+// of what `ferrits:parallel` promises.
 
 interface Row {
   id: number;

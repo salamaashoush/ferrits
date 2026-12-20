@@ -1,7 +1,7 @@
 // A frame loop and the event loop, sharing one thread and neither giving
 // anything up.
 //
-// This is the design claim `lib/@tsllvm/raylib/loop.ts` makes, written as a program that
+// This is the design claim `lib/@ferrits/raylib/loop.ts` makes, written as a program that
 // checks it. A window draws at the display's rate while an HTTP server runs, a
 // `setInterval` ticks and a `fetch` goes out, and the numbers at the end say
 // whether any of them waited on the others.
@@ -18,11 +18,11 @@
 // left of the frame waiting on the event loop's own descriptors, so a byte
 // that arrives wins immediately and the frame wins otherwise.
 //
-//     tsllvm run examples/raylib/coexist.ts
+//     ferrits run examples/raylib/coexist.ts
 
-import { window, draw, frame } from "@tsllvm/raylib";
-import { Vector2 } from "@tsllvm/math/linear";
-import { RAYWHITE, BLACK, DARKGRAY } from "@tsllvm/math/colors";
+import { window, draw, frame } from "@ferrits/raylib";
+import { Vector2 } from "@ferrits/math/linear";
+import { RAYWHITE, BLACK, DARKGRAY } from "@ferrits/math/colors";
 import { createServer } from "node:http";
 
 const server = createServer((_req, res) => {

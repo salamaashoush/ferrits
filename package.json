@@ -1,14 +1,14 @@
 {
   "dependencies": {},
   "devDependencies": {
-    "@tsllvm/box2d": "file:packages/box2d",
-    "@tsllvm/box3d": "file:packages/box3d",
-    "@tsllvm/math": "file:lib/@tsllvm/math",
-    "@tsllvm/raylib": "file:packages/raylib",
+    "@ferrits/box2d": "file:packages/box2d",
+    "@ferrits/box3d": "file:packages/box3d",
+    "@ferrits/math": "file:lib/@ferrits/math",
+    "@ferrits/raylib": "file:packages/raylib",
     "@types/node": "^26.4.0",
     "typescript": "^7.0.2"
   },
   "scripts": {
-    "build:math": "tsc -p lib/@tsllvm/math/tsconfig.json"
+    "build:math": "tsc -p lib/@ferrits/math/tsconfig.json"
   }
 }

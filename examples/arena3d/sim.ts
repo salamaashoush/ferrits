@@ -1,4 +1,4 @@
-// Authoritative 3D physics world built over `@tsllvm/box3d`.
+// Authoritative 3D physics world built over `@ferrits/box3d`.
 //
 // Contains a 24x24m arena floor, 4 guard walls with corner knock-off drop zones,
 // 36 stacked/scattered dynamic physics crates, and dynamic player spheres.

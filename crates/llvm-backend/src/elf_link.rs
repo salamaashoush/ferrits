@@ -204,7 +204,7 @@ pub fn host_elf_env() -> Option<&'static HostElfEnv> {
 
 /// Discovers a cross-compilation Linux ELF sysroot for `triple` (e.g.
 /// `aarch64-linux-musl`, `aarch64-linux-gnu`, `x86_64-linux-musl`) from
-/// `$TSLLVM_SYSROOT/<triple>`, `<exe>/sysroot/<triple>`, or `/usr/<triple>`.
+/// `$FERRITS_SYSROOT/<triple>`, `<exe>/sysroot/<triple>`, or `/usr/<triple>`.
 pub fn discover_cross_elf_env(triple: &str) -> Option<HostElfEnv> {
     let arch = triple.split('-').next()?;
     let is_musl = triple.contains("musl");
@@ -223,14 +223,14 @@ pub fn discover_cross_elf_env(triple: &str) -> Option<HostElfEnv> {
     };
 
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(sr) = std::env::var("TSLLVM_SYSROOT") {
+    if let Ok(sr) = std::env::var("FERRITS_SYSROOT") {
         roots.push(PathBuf::from(&sr).join(triple));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         roots.push(dir.join("sysroot").join(triple));
-        roots.push(dir.join("../lib/tsllvm/sysroot").join(triple));
+        roots.push(dir.join("../lib/ferrits/sysroot").join(triple));
     }
     roots.push(PathBuf::from(format!("/usr/{triple}")));
 

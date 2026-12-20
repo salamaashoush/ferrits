@@ -1,5 +1,5 @@
 // tsc-rejects: TS2322
-// tsllvm-refuses: found `Date`
+// ferrits-refuses: found `Date`
 //
 // The cell a recursive alias settles on is `unknown`'s six shapes and not
 // `unknown`: `unknown` is those six plus the described box, which holds a

@@ -7,7 +7,7 @@
 // window hands its recording to the device, the way a page's
 // `OffscreenCanvas` commits at the end of a task.
 
-import { OffscreenCanvas } from "tsllvm:canvas";
+import { OffscreenCanvas } from "ferrits:canvas";
 
 const COLOURS = ["#e6194b", "#3cb44b", "#ffe119", "#4363d8",
   "#f58231", "#911eb4", "#46f0f0", "#f032e6"];
@@ -17,8 +17,8 @@ function number(name: string, fallback: number): number {
   return text === undefined || text === "" ? fallback : Number.parseInt(text, 10);
 }
 
-const shapes = number("TSLLVM_SHAPES", 4000);
-const frames = number("TSLLVM_FRAMES", 120);
+const shapes = number("FERRITS_SHAPES", 4000);
+const frames = number("FERRITS_FRAMES", 120);
 
 const canvas = new OffscreenCanvas(1024, 768);
 const ctx = canvas.getContext("2d");

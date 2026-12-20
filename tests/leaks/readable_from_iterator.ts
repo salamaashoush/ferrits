@@ -1,6 +1,6 @@
 // `Readable.from` over a generator and over an async generator, at two sizes.
 //
-//   ./target/release/tsllvm build --stats tests/leaks/readable_from_iterator.ts -o /tmp/t
+//   ./target/release/ferrits build --stats tests/leaks/readable_from_iterator.ts -o /tmp/t
 //   /tmp/t 200 && /tmp/t 400
 //
 // `live=` on the last line has to be the same at both sizes. A stream over an

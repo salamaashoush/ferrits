@@ -1,13 +1,13 @@
 import { strictEqual } from "node:assert";
 import { dlopen } from "node:ffi";
-import { Window, type WindowEvent } from "tsllvm:window";
+import { Window, type WindowEvent } from "ferrits:window";
 
 const window = new Window({ width: 100, height: 80, visible: false, title: "salama typed events" });
 strictEqual(window.width, 100);
 strictEqual(window.height, 80);
 while (window.pollEvent() !== null) {}
 
-const { lib, functions } = dlopen(process.env.TSLLVM_WINDOW_TEST_LIBRARY!, {
+const { lib, functions } = dlopen(process.env.FERRITS_WINDOW_TEST_LIBRARY!, {
   window_test_send: { arguments: [], return: "int32" },
 });
 strictEqual(functions.window_test_send(), 14);

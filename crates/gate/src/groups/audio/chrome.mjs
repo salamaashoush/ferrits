@@ -25,7 +25,7 @@ import { basename, dirname, join } from "node:path";
 process.removeAllListeners("warning");
 const program = process.argv[2];
 const source = stripTypeScriptTypes(readFileSync(program, "utf8"));
-const dir = mkdtempSync(join(tmpdir(), "tsllvm-webaudio-"));
+const dir = mkdtempSync(join(tmpdir(), "ferrits-webaudio-"));
 const page = `<!doctype html><script type=module>
 window.__out = [];
 const log = (...a) => { window.__out.push(a.map(String).join(" ")); };
@@ -58,7 +58,7 @@ const origin = `http://127.0.0.1:${server.address().port}/`;
 // release ships off: Chrome 154 decoded Vorbis with Symphonia under it and
 // with FFmpeg without it. A page in Stable Chrome on a fresh profile has no
 // variations seed yet, so the code's own defaults are what it runs.
-const chrome = spawn(process.env.TSLLVM_CHROME, ["--headless=new", "--no-sandbox", "--disable-gpu",
+const chrome = spawn(process.env.FERRITS_CHROME, ["--headless=new", "--no-sandbox", "--disable-gpu",
   "--disable-field-trial-config",
   "--remote-debugging-port=0", "--autoplay-policy=no-user-gesture-required",
   "--user-data-dir=" + join(dir, "profile"), "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });

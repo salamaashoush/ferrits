@@ -15,7 +15,7 @@ promise is reported through a flag rather than raised across a C frame.
 
 ## The shape of a throw
 
-The MIR is where the shape is decided and `crates/tsllvm/src/emit.rs` writes
+The MIR is where the shape is decided and `crates/ferrits/src/emit.rs` writes
 it out. `Term::Call { unwind }` is an `invoke`, `Term::Throw { unwind }` is a
 call to `ts_throw` that either leaves the frame or unwinds into its own pad,
 `Term::Await { unwind }` is a call that may raise because awaiting a rejected
@@ -31,7 +31,7 @@ interposed to answer whether a given pad stops the exception or only cleans
 up.
 
 The raise is `ts_throw` in `runtime/except.c`. It allocates an
-`_Unwind_Exception` whose class word is `TSLLVM\0\0`, which is not C++'s and
+`_Unwind_Exception` whose class word is `FERRITS\0\0`, which is not C++'s and
 so is foreign to any C++ personality, and calls `_Unwind_RaiseException`. The
 header comes from `aligned_alloc(16, ...)` rather than from the bump
 allocator: the Itanium ABI requires it double-word aligned, the bump
@@ -88,7 +88,7 @@ instead. Without that, every caught exception leaked the value it carried, 128
 bytes a throw, and invisible to `--rc-check` because no count went wrong, only
 one that never came back down.
 
-The two thread-locals are per thread because `tsllvm:parallel` makes two
+The two thread-locals are per thread because `ferrits:parallel` makes two
 threads raising at once ordinary rather than exotic: a body that throws throws
 on every slice that reaches the same element, and two plain globals would have
 left one thread reading the other's value.
@@ -128,7 +128,7 @@ Only a frame that owns a counted value across a call that can throw needs a
 landing pad, and that is decidable only after the counting pass has run. So
 the builder records an unwind edge on every call: inside a `try` it is the
 handler, and outside one it is the body's fallback pad, made on first use and
-ending in a `Resume`. `crates/tsllvm/src/build/plumb.rs::unwind_target` is
+ending in a `Resume`. `crates/ferrits/src/build/plumb.rs::unwind_target` is
 where that is answered, and recording the edge costs nothing when the answer
 turns out to be nothing. Recording it outside a `try` at all is what stopped
 the leak: a throw past a frame holding a string and an array across the call
@@ -142,7 +142,7 @@ round hides every edge whose target was just created, so a value live across a
 throwing call is released only on the way back. Where an edge has
 something to drop, the pass interposes a block of its own and that block
 becomes the edge's target; an edge still pointing straight at the fallback pad
-released nothing. `own::unwind::finish_unwind_edges` (`crates/tsllvm/src/own/unwind.rs`) reads
+released nothing. `own::unwind::finish_unwind_edges` (`crates/ferrits/src/own/unwind.rs`) reads
 that back. It deletes every bare edge into a fallback pad that is neither a
 handler nor holds a drop, and fuses a call with no edge left back into its
 block so it stops being a terminator. It empties every block nothing reaches
@@ -152,7 +152,7 @@ branch also reaches it, because LLVM requires that a `landingpad` block be
 entered only by unwinding. Nested `finally` bodies can already share a handler
 this way before counting, so the driver also splits those entrances before
 the first structural verification. Neither normalization prunes cleanup edges
-before their releases have been computed. `crates/tsllvm/src/verify.rs` checks
+before their releases have been computed. `crates/ferrits/src/verify.rs` checks
 the invariant before and after counting. The result is that a function with nothing to lose emits exactly the IR
 it emitted before unwinding existed, keeps `nounwind`, and keeps the
 optimisation that comes with it. Pads are numbered in `BTreeSet` order because
@@ -186,7 +186,7 @@ callee cannot unwind, and deleting it takes the cleanup pad and its releases
 with it. So the claim has to be accurate, and accuracy is a fixpoint over the
 call graph, `mir::unwinding_bodies`: a body unwinds if it throws, ends a block
 in a `Resume`, awaits, calls a runtime helper that unwinds, or calls anything
-that does. A runtime helper unwinds unless its row in `crates/tsllvm/src/rt/`
+that does. A runtime helper unwinds unless its row in `crates/ferrits/src/rt/`
 carries `NOUNWIND` or `NORETURN`. A call through a closure or through a
 witness is assumed to unwind, because the callee is not known and being wrong
 in that direction only costs optimisation. A call through a vtable is not that
@@ -344,7 +344,7 @@ digits.
 
 The fix was therefore two lines of build configuration rather than one: the
 landing pads name `tsi_personality`, and the C++ units that cannot throw are
-compiled `-fno-exceptions`. `crates/tsllvm/src/runtime/units.rs` keeps the
+compiled `-fno-exceptions`. `crates/ferrits/src/runtime/units.rs` keeps the
 list: of the five C++ units (`ada`, fdlibm's `ieee754.cc`, `dtoa.cpp`,
 `math.cpp` and `cxxshim.cc`), `CXX_THROWS` names `ada` alone, because it
 builds `std::string` and a failed allocation there throws. Dragonbox and
@@ -434,7 +434,7 @@ million iterations, seven runs, 2.92 ns a call chain against 2.91. So it does
 not lose on speed. It loses on what it puts on the runtime: at the time, 100
 throw sites across 22 of the 36 runtime files, and 869 `ts_` helpers whose
 signatures would each grow a status, every one checked by `just abi` and named
-by an `Rt` lowering in `crates/tsllvm/src/api/`. Rewriting the entire runtime
+by an `Rt` lowering in `crates/ferrits/src/api/`. Rewriting the entire runtime
 ABI to recover 56 bytes of table and one shared library that costs nothing to
 load, because everything else already loads it, was rejected: the cost is the
 whole surface and the benefit is a rounding error. A hybrid, return-based for
@@ -533,7 +533,7 @@ The raising `ts_await_value` is written as a call to the checked one followed
 by `ts_throw`, one body under both halves, so the two cannot come to disagree
 about what an `await` of a rejection settles with.
 
-`rt::CHECKED` in `crates/tsllvm/src/rt/mod.rs` is the row that pairs them,
+`rt::CHECKED` in `crates/ferrits/src/rt/mod.rs` is the row that pairs them,
 and a row there is a promise about the helper: its only failure is a raise it
 performs as its last act, and it leaves the frame in the same state either
 way. `mir::fast_throw_pads` asks the same question of a `Term::Call` to a
@@ -563,7 +563,7 @@ one million awaits of a resolved promise that was 140 ms against bun's 20 and
 node's 35, and 29 ms against 5 and 10 to start a task and await it.
 
 An async function is a state machine now, which is what
-[concurrency](concurrency.md) describes: `crates/tsllvm/src/coro.rs` splits
+[concurrency](concurrency.md) describes: `crates/ferrits/src/coro.rs` splits
 the body at every `await`, the locals live across one are spilled into a heap
 frame, and resuming is an ordinary call into a function that switches on an
 integer. What this area needs from it is that the frame is a counted object
@@ -621,9 +621,9 @@ reaching the fallback arm is a number held as an integer.
 
 ## An exception that crosses a thread
 
-A `tsllvm:parallel` body may throw, and an exception raised on a pool thread
+A `ferrits:parallel` body may throw, and an exception raised on a pool thread
 has no handler above it and would leave the thread rather than the call. So
-`crates/tsllvm/src/build/lower/parallel.rs` writes a landing pad into every
+`crates/ferrits/src/build/lower/parallel.rs` writes a landing pad into every
 kernel and every thunk, and the pad calls `ts_par_caught`, which moves the
 pair out of the thread-locals into a per-thread slot; `ts_par_run`,
 `ts_par_join` and `ts_par_scope_close` raise it again on the thread that
@@ -644,7 +644,7 @@ the parent fails as an uncaught exception of its own would.
 
 ## WebAssembly through the same unwinder
 
-A wasm function is an LLVM function `crates/tsllvm/src/wasm/emit.rs` writes
+A wasm function is an LLVM function `crates/ferrits/src/wasm/emit.rs` writes
 directly, outside the MIR, and its exceptions go through the unwinder a
 TypeScript `throw` uses rather than a mechanism of their own. A trap is
 `ts_wasm_trap`, which is `tsi_throw_named("RuntimeError", ...)`, so it is an

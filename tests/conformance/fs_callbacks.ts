@@ -37,7 +37,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-fs-cb-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-fs-cb-"));
 const clean = (s: string) => s.replaceAll(base, "<dir>");
 
 // Nothing runs in the turn that registered it, which is node's rule for all of

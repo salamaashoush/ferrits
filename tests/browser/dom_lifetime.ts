@@ -1,4 +1,4 @@
-import { document, Event, EventTarget, MutationObserver, MutationRecord } from "tsllvm:dom";
+import { document, Event, EventTarget, MutationObserver, MutationRecord } from "ferrits:dom";
 
 let failures = 0;
 function check(name: string, ok: boolean): void {

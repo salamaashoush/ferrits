@@ -1,6 +1,6 @@
 // The layouts and the allocator every module shares.
 //
-// A type here is one the compiler also knows: `crates/tsllvm/src/emit.rs` writes the same
+// A type here is one the compiler also knows: `crates/ferrits/src/emit.rs` writes the same
 // struct as an LLVM type and `abi-check` compares the two, so a field added on
 // one side and not the other is a build failure rather than a miscompile.
 #ifndef TS_RT_H
@@ -477,13 +477,13 @@ typedef struct TsString {
 //
 // `number | undefined` is a double, not a pointer to one: a double has no spare
 // value but it has spare NaNs, and every NaN is one value to a program. These
-// two payloads are ones no arithmetic produces. `crates/tsllvm/src/ty.rs` names the same two,
+// two payloads are ones no arithmetic produces. `crates/ferrits/src/ty.rs` names the same two,
 // and `runtime/tests/hash_test.c` is not what checks that; a helper answering
-// one of these has to say so in `crates/tsllvm/src/rt/`, where the return type is `double`.
+// one of these has to say so in `crates/ferrits/src/rt/`, where the return type is `double`.
 #define TS_OPT_NUM_UNDEF 0x7FF8000000000011ull
 #define TS_OPT_NUM_NULL 0x7FF8000000000012ull
 // What `ts_map_slot_read_number` answers for a slot holding neither a number
-// nor an absence: the next spare NaN, which `crates/tsllvm/src/ty.rs` names too.
+// nor an absence: the next spare NaN, which `crates/ferrits/src/ty.rs` names too.
 #define TS_MAP_NOT_A_NUMBER 0x7FF8000000000013ull
 
 static inline double tsi_opt_num_absent(void) {
@@ -671,7 +671,7 @@ static inline int64_t u16_len_of(const char *d, int64_t n) {
 // value says only that it is an array, so the array itself has to say what its
 // slots mean before one can be read out as an `unknown` or written back into.
 //
-// `crates/tsllvm/src/rt/mod.rs::any_kind` is the other half and `abi-check` holds the two
+// `crates/ferrits/src/rt/mod.rs::any_kind` is the other half and `abi-check` holds the two
 // together. Zero is what a payload nobody described answers, and the compiler
 // refuses to widen such a container into an `unknown` rather than letting a
 // read of one guess.
@@ -864,7 +864,7 @@ uint64_t ts_gen_take_value(struct TsGen *g);
 //
 // Written out on both sides rather than derived from an order, so that
 // inserting a width in one cannot silently renumber the other. `Prim::tag` in
-// `crates/tsllvm/src/ty.rs` is the half that has to agree, and
+// `crates/ferrits/src/ty.rs` is the half that has to agree, and
 // `tests/conformance/typed_widths.ts` is what fails if the two drift: a
 // store reads the width from the type and `fill` reads it from here, so a
 // wrong tag makes those two disagree at one width and nowhere else.
@@ -1106,7 +1106,7 @@ int32_t tsi_atomic_wait_at(void *p, int64_t expected, int32_t bits, int64_t time
 int64_t tsi_atomic_notify_at(void *p, int64_t count);
 
 [[noreturn]] static inline void trap(const char *msg) {
-  fprintf(stderr, "tsllvm: %s\n", msg);
+  fprintf(stderr, "ferrits: %s\n", msg);
   exit(1);
 }
 
@@ -1145,7 +1145,7 @@ uint64_t ts_stats_live(void);
 // Every counted type checks its own count, so this is reached from four units
 // and inlines into each rather than becoming a symbol every binary carries.
 [[noreturn]] static inline void rc_fail(const char *what, const void *p) {
-  fprintf(stderr, "tsllvm: reference counting bug: %s (%p)\n", what, p);
+  fprintf(stderr, "ferrits: reference counting bug: %s (%p)\n", what, p);
   abort();
 }
 #endif
@@ -1216,7 +1216,7 @@ void tsi_big_free(void *p, size_t n);
 extern void *tsi_null;
 void ts_set_null(void *singleton);
 
-// How an `unknown` holds its member, which is the encoding `crates/tsllvm/src/ty.rs` calls a
+// How an `unknown` holds its member, which is the encoding `crates/ferrits/src/ty.rs` calls a
 // sum: a pointer whose low three bits name one of six shapes. A string, an
 // array and a record carry the tag in themselves and allocate nothing; `null`
 // is the singleton above, whose low bits are already zero; `true` and `false`
@@ -1354,7 +1354,7 @@ void ts_obj_dup(void *p);
 // below; anything else is an eight-byte cell, as every number used to be.
 // No pointer to user memory has the top bit set on any 64-bit target this
 // runs on, which is what tells the two apart, and a 32-bit word has no bit to
-// spare, so there every number keeps its cell. `crates/tsllvm/src/emit.rs`
+// spare, so there every number keeps its cell. `crates/ferrits/src/emit.rs`
 // writes the same encoding inline: `num_word` and `num_of_word`.
 // A number whose IEEE-754 f64 representation has zero bottom four mantissa
 // bits (`(bits & 0xF) == 0`) travels in the sixty bits between the top mark

@@ -1,4 +1,4 @@
-// tsllvm-refuses: `globSync` needs `withFileTypes` written out at the call
+// ferrits-refuses: `globSync` needs `withFileTypes` written out at the call
 //
 // Whether a `glob` answers paths or entries is its result type, and node's
 // own declarations say so with an overload per literal. For a flag that

@@ -25,7 +25,7 @@ node_bin() {
 }
 NODE=$(node_bin) || NODE=node
 cargo build --release --quiet || exit 1
-T="./target/release/tsllvm --release"
+T="./target/release/ferrits --release"
 RUNS=${RUNS:-5}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
@@ -57,7 +57,7 @@ for i in range(n):
   echo "$f"
 }
 
-printf "%-10s %10s %10s %10s   %s\n" case tsllvm bun node "checks"
+printf "%-10s %10s %10s %10s   %s\n" case ferrits bun node "checks"
 for f in benchmarks/micro/*.ts; do
   b=$(basename "$f" .ts)
   $T --unchecked-index "$f" -o "$work/e" >/dev/null 2>&1 || { printf "%-10s %10s\n" "$b" "COMPILE"; continue; }

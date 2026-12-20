@@ -6,7 +6,7 @@
 // hands one `MessageEvent` holding the three. `tsc` sees the standard's arity.
 // tsc-diverges: TS2339 -- `EventSource` there is an `EventTarget` with no
 // `on`, which is true of a browser's and of node's flagged one, and not of
-// this one: the event set here is the closed three `crates/tsllvm/src/api/event.rs`
+// this one: the event set here is the closed three `crates/ferrits/src/api/event.rs`
 // resolves.
 // Server-sent events, both ends in one program.
 //

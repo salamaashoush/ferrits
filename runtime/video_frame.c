@@ -17,7 +17,7 @@
 #include <string.h>
 
 // The order of `VideoPixelFormat` in the standard's enum, which is how
-// `lib/@tsllvm/webcodecs/video_frame.ts` numbers them.
+// `lib/@ferrits/webcodecs/video_frame.ts` numbers them.
 enum {
   F_I420, F_I420P10, F_I420P12, F_I420A, F_I420AP10, F_I420AP12,
   F_I422, F_I422P10, F_I422P12, F_I422A, F_I422AP10, F_I422AP12,

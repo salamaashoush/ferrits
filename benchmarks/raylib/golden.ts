@@ -1,6 +1,6 @@
 // What stands in for `just conformance` here.
 //
-// node has no `tsllvm:raylib`, so nothing this binding does can be checked against
+// node has no `ferrits:raylib`, so nothing this binding does can be checked against
 // node's answer. What can be checked is the pixels: draw known shapes into a
 // render target with no window on the screen, read them back, and hash them. A
 // marshalling mistake -- a colour packed the wrong way round, a rectangle whose
@@ -14,13 +14,13 @@
 // -- this pixel is this colour, this many pixels are not the background -- with
 // the hash printed beside them for a human comparing two runs on one machine.
 //
-//     tsllvm run benchmarks/raylib/golden.ts
+//     ferrits run benchmarks/raylib/golden.ts
 
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer, Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d, collide3d, Ray, BoundingBox, MaterialMapIndex, rlGetVersion, rlGlVersion } from "@tsllvm/raylib";
-import { Vector2, Rectangle, Matrix, Vector3 } from "@tsllvm/math/linear";
-import { Color, RED, GREEN, BLUE, WHITE, BLACK, BLANK } from "@tsllvm/math/colors";
+import { window, draw, Canvas, Image, Texture, Camera, Font, TextBuffer, Camera3D, Model, Mesh, Material, Animation, Shader, VrStereo, gl, draw3d, collide3d, Ray, BoundingBox, MaterialMapIndex, rlGetVersion, rlGlVersion } from "@ferrits/raylib";
+import { Vector2, Rectangle, Matrix, Vector3 } from "@ferrits/math/linear";
+import { Color, RED, GREEN, BLUE, WHITE, BLACK, BLANK } from "@ferrits/math/colors";
 import { iqm, worm } from "../../examples/raylib/rig.ts";
 
 const W = 200;
@@ -764,7 +764,7 @@ void main()
 // The whole of the animation path, over a model written by
 // `examples/raylib/rig.ts` rather than a binary in the repository.
 {
-  const path = `${tmpdir()}/tsllvm-golden.iqm`;
+  const path = `${tmpdir()}/ferrits-golden.iqm`;
   writeFileSync(path, iqm(worm({ bones: 5, sides: 10, rings: 13, height: 3 })));
 
   const model = Model.load(path);

@@ -6,9 +6,9 @@ import {
   MediaStreamTrackProcessor,
   MediaStreamTrackGenerator,
   type BlobEvent,
-} from "tsllvm:media";
-import { VideoFrame, AudioData } from "tsllvm:webcodecs";
-import { AudioContext } from "tsllvm:audio";
+} from "ferrits:media";
+import { VideoFrame, AudioData } from "ferrits:webcodecs";
+import { AudioContext } from "ferrits:audio";
 
 async function main(): Promise<void> {
   // 1. navigator.mediaDevices.enumerateDevices() & supported constraints

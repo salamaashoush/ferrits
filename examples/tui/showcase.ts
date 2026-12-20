@@ -1,13 +1,13 @@
-// Every widget `tsllvm:tui/widgets` has, on three tabs, animated and driven by
+// Every widget `ferrits:tui/widgets` has, on three tabs, animated and driven by
 // the keyboard and the pointer. What `benchmarks/tui/scenes/widgets.ts` records
 // one frame of, left running so it can be looked at.
 //
-//   tsllvm run examples/tui/showcase.ts
+//   ferrits run examples/tui/showcase.ts
 //
 // Keys: 1/2/3 or tab to change tab, up/down to move the selection, q to leave.
 // The pointer selects a row, sorts a column and picks a tab.
 import { performance } from "node:perf_hooks";
-import type { Event } from "tsllvm:tui/widgets";
+import type { Event } from "ferrits:tui/widgets";
 import {
   Align, Axis, Bar, BarChart, Block, BorderSet, Borders, Canvas, Chart,
   Checkbox, Clock, Color, Constraint, Dataset, Focus, Gauge, Input, Layout,
@@ -15,7 +15,7 @@ import {
   RadioGroup, Rect, Row, Scrollbar, Select, Span, Sparkline, Spinner, Style,
   Surface, Table, Tabs, Terminal, TextArea, Tween, centred, focusRing, mix, rgb,
   Dialog,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const ITEMS = [
   "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",

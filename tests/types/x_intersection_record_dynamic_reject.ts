@@ -1,4 +1,4 @@
-// tsllvm-refuses: has no property `other`
+// ferrits-refuses: has no property `other`
 //
 // The half of `x_intersection_record.ts` that is not representable. The join
 // answers the layout, so a key only the index signature named is not one this

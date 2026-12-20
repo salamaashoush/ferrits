@@ -1,4 +1,4 @@
-// tsllvm-refuses: declaration needs a type or an initializer
+// ferrits-refuses: declaration needs a type or an initializer
 //
 // One refusal, and one error for it. A construct this compiler declines
 // answers the recovery type, which is assignable in both directions and

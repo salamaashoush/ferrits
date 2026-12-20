@@ -11,15 +11,15 @@
 // `draw.rect` each. Two hundred of them at once is nothing on a GPU and the
 // chaining allocates nothing.
 //
-//     tsllvm run examples/raylib/tetris.ts
+//     ferrits run examples/raylib/tetris.ts
 //
 //     left / right   move          z / up   rotate
 //     down           soft drop     space    hard drop
 //     c              hold          p        pause
 
-import { window, draw, frame, input, Key, audio, Sound, Wave } from "@tsllvm/raylib";
-import { Vector2, Rectangle } from "@tsllvm/math/linear";
-import { Color, BLACK, WHITE, RAYWHITE, DARKGRAY, GRAY, LIGHTGRAY } from "@tsllvm/math/colors";
+import { window, draw, frame, input, Key, audio, Sound, Wave } from "@ferrits/raylib";
+import { Vector2, Rectangle } from "@ferrits/math/linear";
+import { Color, BLACK, WHITE, RAYWHITE, DARKGRAY, GRAY, LIGHTGRAY } from "@ferrits/math/colors";
 import { wav } from "./wav.ts";
 
 // ------------------------------------------------------------------ sound

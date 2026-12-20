@@ -1,4 +1,4 @@
-// not-in-conformance: `tsllvm:tui` is this compiler's own surface.
+// not-in-conformance: `ferrits:tui` is this compiler's own surface.
 //
 // How many frames a second this can actually draw, which is a different
 // question from what a frame costs: the renderer's own time is one term and
@@ -10,7 +10,7 @@
 import { performance } from "node:perf_hooks";
 import {
   Block, Canvas, Color, Constraint, Layout, Rect, Style, Terminal, Tween,
-} from "tsllvm:tui/widgets";
+} from "ferrits:tui/widgets";
 
 const argv = process.argv;
 const seconds = Number(argv[2] ?? "2");

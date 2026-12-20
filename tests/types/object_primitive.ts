@@ -1,5 +1,5 @@
 // tsc-rejects: TS2322
-// tsllvm-refuses: found `number`
+// ferrits-refuses: found `number`
 //
 // `object` says a value is not a primitive, so a number is not one. Mapping it
 // to `unknown` was tried and this is what it costs: `unknown` admits a number,

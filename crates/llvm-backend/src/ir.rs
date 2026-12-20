@@ -2,13 +2,13 @@
 //! `LLVMModuleRef`, `LLVMBuilderRef`).
 //!
 //! All `unsafe` FFI calls into `libLLVM` live strictly inside this module so
-//! downstream crates (`crates/tsllvm`) keep `#![forbid(unsafe_code)]`.
+//! downstream crates (`crates/ferrits`) keep `#![forbid(unsafe_code)]`.
 //!
 //! Modules built here compile directly through `Module::compile` (New Pass
 //! Manager + `TargetMachine` object/bitcode emission) without formatting or
 //! parsing textual `.ll` IR.
 
-#![cfg(tsllvm_has_llvm)]
+#![cfg(ferrits_has_llvm)]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::marker::PhantomData;
@@ -510,7 +510,7 @@ unsafe extern "C" {
     fn LLVMSetCleanup(landing_pad: LLVMValueRef, val: LLVMBool);
 
     // Our C++ bridge helpers in cpp/backend.cpp
-    fn tsllvm_compile_module(
+    fn ferrits_compile_module(
         mod_ref: LLVMModuleRef,
         out_path: *const c_char,
         triple_cstr: *const c_char,
@@ -525,15 +525,15 @@ unsafe extern "C" {
         stats_out: *mut CompileStats,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn tsllvm_link_ir_text(
+    fn ferrits_link_ir_text(
         dst_ref: LLVMModuleRef,
         ir_ptr: *const c_char,
         ir_len: usize,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn tsllvm_attach_branch_weights(inst_ref: LLVMValueRef, weights: *const u32, count: usize);
-    fn tsllvm_attach_range_md(inst_ref: LLVMValueRef, lo: u64, hi: u64, bits: u32);
-    fn tsllvm_attach_tbaa(
+    fn ferrits_attach_branch_weights(inst_ref: LLVMValueRef, weights: *const u32, count: usize);
+    fn ferrits_attach_range_md(inst_ref: LLVMValueRef, lo: u64, hi: u64, bits: u32);
+    fn ferrits_attach_tbaa(
         inst_ref: LLVMValueRef,
         root_name: *const c_char,
         type_name: *const c_char,
@@ -884,7 +884,7 @@ impl<'ctx> Module<'ctx> {
     pub fn link_ir_text(&self, ir: &str) -> Result<(), String> {
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `self.raw` is valid; `ir` bytes live for the duration of the call.
-        let rc = unsafe { tsllvm_link_ir_text(self.raw, ir.as_ptr().cast::<c_char>(), ir.len(), &mut err_ptr) };
+        let rc = unsafe { ferrits_link_ir_text(self.raw, ir.as_ptr().cast::<c_char>(), ir.len(), &mut err_ptr) };
         if rc == 0 {
             if !err_ptr.is_null() {
                 let _ = take_owned_cstr(err_ptr);
@@ -942,7 +942,7 @@ impl<'ctx> Module<'ctx> {
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: `self.raw` is a valid `LLVMModuleRef`; all C strings are NUL-terminated.
         let rc = unsafe {
-            tsllvm_compile_module(
+            ferrits_compile_module(
                 self.raw,
                 out_c.as_ptr(),
                 triple_c.as_ptr(),
@@ -1033,13 +1033,13 @@ impl<'ctx> Value<'ctx> {
 
     pub fn attach_branch_weights(self, weights: &[u32]) -> Self {
         // SAFETY: `weights` slice is valid for the call duration.
-        unsafe { tsllvm_attach_branch_weights(self.raw, weights.as_ptr(), weights.len()) };
+        unsafe { ferrits_attach_branch_weights(self.raw, weights.as_ptr(), weights.len()) };
         self
     }
 
     pub fn attach_range(self, lo: u64, hi: u64, bits: u32) -> Self {
         // SAFETY: `self.raw` is a valid instruction.
-        unsafe { tsllvm_attach_range_md(self.raw, lo, hi, bits) };
+        unsafe { ferrits_attach_range_md(self.raw, lo, hi, bits) };
         self
     }
 
@@ -1047,7 +1047,7 @@ impl<'ctx> Value<'ctx> {
         let c_root = to_cstr(root);
         let c_ty = to_cstr(ty_name);
         // SAFETY: `self.raw` is a valid load/store instruction and strings are NUL-terminated.
-        unsafe { tsllvm_attach_tbaa(self.raw, c_root.as_ptr(), c_ty.as_ptr(), offset, i32::from(is_const)) };
+        unsafe { ferrits_attach_tbaa(self.raw, c_root.as_ptr(), c_ty.as_ptr(), offset, i32::from(is_const)) };
         self
     }
 
@@ -1556,7 +1556,7 @@ mod tests {
         b.position_at_end(entry);
         let acc = b.alloca(i32_t).set_alignment(4);
         let idx = b.alloca(i32_t).set_alignment(4);
-        b.store(ctx.const_i32(0), acc).set_alignment(4).attach_tbaa("tsllvm", "acc", 0, false);
+        b.store(ctx.const_i32(0), acc).set_alignment(4).attach_tbaa("ferrits", "acc", 0, false);
         b.store(ctx.const_i32(1), idx).set_alignment(4);
         b.br(loop_hdr);
 
@@ -1566,9 +1566,9 @@ mod tests {
         b.cond_br(cond, loop_body, exit).attach_branch_weights(&[2000, 1]);
 
         b.position_at_end(loop_body);
-        let prev = b.load(i32_t, acc).set_alignment(4).attach_tbaa("tsllvm", "acc", 0, false);
+        let prev = b.load(i32_t, acc).set_alignment(4).attach_tbaa("ferrits", "acc", 0, false);
         let next_acc = b.nsw_add(prev, cur);
-        b.store(next_acc, acc).set_alignment(4).attach_tbaa("tsllvm", "acc", 0, false);
+        b.store(next_acc, acc).set_alignment(4).attach_tbaa("ferrits", "acc", 0, false);
         let next_i = b.nsw_add(cur, ctx.const_i32(1));
         b.store(next_i, idx).set_alignment(4);
         b.br(loop_hdr);
@@ -1598,7 +1598,7 @@ mod tests {
             .expect("link_ir_text into IRBuilder module");
         module.verify().expect("module verifies after link_ir_text");
 
-        let dir = std::env::temp_dir().join(format!("tsllvm_irbuilder_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ferrits_irbuilder_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let obj = dir.join("direct.o");
         let exe = dir.join("direct_bin");

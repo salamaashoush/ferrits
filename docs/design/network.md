@@ -30,7 +30,7 @@ whenever there are bytes, so `write` answers a promise there and a boolean on
 node's socket, and a single surface cannot say both. Mixing them is a type
 error rather than something the runtime refuses at the call; `const s:
 net.Socket = await connect(...)` is "expected `Socket`, found `Socket`" from
-`tsllvm check`, the two classes being different ones. The same pair exists for
+`ferrits check`, the two classes being different ones. The same pair exists for
 datagrams, where `dgram/promises`' `UdpSocket` and node's `dgram.Socket` are
 two types over one descriptor.
 
@@ -89,7 +89,7 @@ conformance case rather than an extension: bun and node run the same bytes and
 all three agree.
 
 Measured on 2026-10-29 on the Linux workstation with `benchmarks/net/run.sh`,
-a 512-byte echo moving 40 MiB through one connection: tsllvm 263 ms, bun 437,
+a 512-byte echo moving 40 MiB through one connection: ferrits 263 ms, bun 437,
 node 377. The C event socket this replaced ran the same program in 224, and
 the difference is user-space work, 543 million instructions against 193:
 node's own stream bookkeeping per chunk on each side (`afterWrite` and
@@ -213,7 +213,7 @@ this unit's, because its rules do not.
 
 ## An event's signature is decided at compile time
 
-`crates/tsllvm/src/api/event.rs` is the table a run-time lookup would otherwise
+`crates/ferrits/src/api/event.rs` is the table a run-time lookup would otherwise
 be. Node's `EventEmitter` keeps `_events`, an object from name to listener;
 `emit` finds the entry and hands the listener whatever `emit` was passed. None
 of that survives being typed. Here the name at a call is a string literal, the
@@ -248,7 +248,7 @@ counting pair. An empty `set` is this table's `Todo`: a `Worker`'s `error` and
 where a name absent from the table reads as "`Worker` has no `error` event",
 a claim about node that would be false.
 
-`crates/tsllvm/src/build/lower/event.rs` is the one lowering behind `on`,
+`crates/ferrits/src/build/lower/event.rs` is the one lowering behind `on`,
 `once`, `off`, `addListener`, `removeListener`, `addEventListener` and
 `removeEventListener` on every surface, five node names over two operations.
 It reads the literal, finds the row, types the lambda against the row's
@@ -308,7 +308,7 @@ holding a pointer and a double in every program there will ever be, so
 learns is which shape it built, because a shape's id is interning order and
 varies per program, so the counting operations arrive as an argument the
 compiler emitted at the call. `just abi` compares the layout in
-`crates/tsllvm/src/api/record.rs` against the struct in `runtime/dns.c` rather
+`crates/ferrits/src/api/record.rs` against the struct in `runtime/dns.c` rather
 than trusting either. The fields are ordered alphabetically and not in the
 order either side writes them, which is the mistake that would otherwise be
 silent memory corruption. `lookupService` is `getnameinfo` on the same pool,
@@ -388,7 +388,7 @@ one whose promise carries the record itself rather than a list of one, which is
 what node answers.
 
 `benchmarks/dns/run.sh`, medians in milliseconds of the inner loop, every
-engine on its own fastest path, `--release`: tsllvm 14, bun 42, node 62.
+engine on its own fastest path, `--release`: ferrits 14, bun 42, node 62.
 
 ## `dgram`'s own surface
 
@@ -405,9 +405,9 @@ that refuses one leaves the socket as it was; `addMembership` and
 not be joined is a socket that will hear nothing, which is worth knowing at
 the call.
 
-`benchmarks/dgram/run.sh`, the same method, a ping-pong: tsllvm 278, bun 533,
+`benchmarks/dgram/run.sh`, the same method, a ping-pong: ferrits 278, bun 533,
 node 547. `benchmarks/net/run.sh`, a TCP echo through `node:net` with one file
-for all three engines because the surface is node's own on each: tsllvm 201,
+for all three engines because the surface is node's own on each: ferrits 201,
 bun 383, node 397. All three scripts run under `just bench`.
 
 ## `node:http` is node's files over `net.Socket`
@@ -425,7 +425,7 @@ node's files write because they are those files.
 `tests/extensions/http_server.ts` reads them off a raw socket rather than
 through a client, because a client would hide exactly that.
 
-The parser is `tsllvm:internal/http_parser`, node's `HTTPParser` binding over
+The parser is `ferrits:internal/http_parser`, node's `HTTPParser` binding over
 picohttpparser in `runtime/http_parser.c`. Node registers its callbacks on the
 binding once; here they are the parser class's methods, handed to each
 `execute`, so the C handle holds no function and a socket that owns a parser
@@ -442,7 +442,7 @@ options so two requests with different trust do not share a socket
 
 `serve` is the one name on `node:http` and `node:https` that is not node's. It
 is the handler-shaped server [http.md](http.md) describes, `runtime/http.c`'s
-own connections, and the module re-exports it from `tsllvm:internal/http`. A
+own connections, and the module re-exports it from `ferrits:internal/http`. A
 `WebSocketServer` given either kind of server as `server` takes its upgrades:
 `serve`'s through the hook `http.c` calls, and node's through `_wsAttach`,
 which hands the socket's descriptor and the bytes read past the request to
@@ -620,11 +620,11 @@ Two of the defaults matter as much as the values, and they are the compiler's
 rather than the runtime's. `ws` documents a number for each bound and a zero
 that turns it off, and the two are not the same answer. The runtime cannot tell
 a zero a program wrote from one nobody did, so
-`crates/tsllvm/src/build/new.rs` supplies `ws`'s number where nothing was
+`crates/ferrits/src/build/new.rs` supplies `ws`'s number where nothing was
 written and passes a written zero through: 104,857,600 bytes for `maxPayload`,
 16,384 for `maxFragments`, 262,144 for `maxBufferedChunks`, and 30,000 ms for
 `closeTimeout`. The checker in
-`crates/tsllvm/src/infer/call.rs` refuses an option name it does not know,
+`crates/ferrits/src/infer/call.rs` refuses an option name it does not know,
 `port` and `server` together, and a spread, before the lowering reads any of
 them.
 
@@ -708,7 +708,7 @@ client is not what is being measured; there is no script for it under
 
 | | msgs/s | server CPU | per CPU-second | peak RSS |
 | --- | --- | --- | --- | --- |
-| tsllvm, `for (c of clients) c.send(m)` | 22.4M | 64.7% | 34.6M | 41 MB |
+| ferrits, `for (c of clients) c.send(m)` | 22.4M | 64.7% | 34.6M | 41 MB |
 | bun 1.4, `ws.publishText("room", m)` | 10.5M | 64.3% | 16.3M | 52 MB |
 | `ws` 8.21.3 on node 26 | 0.48M | 66.7% | 0.72M | 120 MB |
 
@@ -822,7 +822,7 @@ compile time.
 What blocked this surface was the cycle, and the answer is that the collector
 goes through a closure. A listener that captures the target it is registered on
 is the same cycle every emitter makes, but an `EventTarget` has no terminal
-state at which to release its lists. `crates/tsllvm/src/own/cycles.rs`
+state at which to release its lists. `crates/ferrits/src/own/cycles.rs`
 therefore follows what is handed to `addEventListener` into the target's
 contents, so a listener is a node of its own whose edge is the environment it
 captured. A closure the walk can follow must have an environment
@@ -891,7 +891,7 @@ about `replacement`. A TCP retry for a truncated answer is not built either; a
 truncated answer is `EBADRESP`.
 
 `node:net`'s `SocketAddress` is node's `internal/socketaddress.js`, the
-address written back by the platform through `tsllvm:internal/net`'s
+address written back by the platform through `ferrits:internal/net`'s
 `canonical`, so `::0:1` and `::1` are one address. Its four values are fields
 rather than node's getters over a handle, which is what makes `console.log`
 print node's `SocketAddress { address: ... }`; node prints it on one line
@@ -933,8 +933,8 @@ location, and there is no script.
 `Transform` and `PassThrough` with node's state machine, `Readable.from`,
 `pipeline` and `finished` included, so a stream has one owner and behaves as
 node's does by construction rather than by adapter. The builtin streams sit on
-it the way node's sit on theirs: `fs.ReadStream` over `tsllvm:internal/fd`, a
-zlib stream over `tsllvm:internal/zlib`'s engine, and a child's piped
+it the way node's sit on theirs: `fs.ReadStream` over `ferrits:internal/fd`, a
+zlib stream over `ferrits:internal/zlib`'s engine, and a child's piped
 descriptors and `node:net` itself as `net.Socket` over `runtime/stream_wrap.c`.
 `node:http`'s server and client are `net.Socket`s too, so every socket a
 program reaches through node's modules is that class; the connections `serve`

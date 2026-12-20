@@ -22,7 +22,7 @@ import type { Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const base = mkdtempSync(join(tmpdir(), "tsllvm-watch-"));
+const base = mkdtempSync(join(tmpdir(), "ferrits-watch-"));
 const INTERVAL = 25;
 
 // One watcher with its events queued, so a step waits for the next event

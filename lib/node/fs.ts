@@ -1,15 +1,15 @@
-// `node:fs`: the table under `tsllvm:internal/fs` is the binding, as
+// `node:fs`: the table under `ferrits:internal/fs` is the binding, as
 // `internalBinding("fs")` is under node's `lib/fs.js`, and what node writes
 // in JavaScript over it is here. Every name this file does not declare is the
 // table's.
 
-import * as fd from "tsllvm:internal/fd";
-import * as fsBinding from "tsllvm:internal/fs";
-import type { Stats } from "tsllvm:internal/fs";
-import * as fspBinding from "tsllvm:internal/fs/promises";
+import * as fd from "ferrits:internal/fd";
+import * as fsBinding from "ferrits:internal/fs";
+import type { Stats } from "ferrits:internal/fs";
+import * as fspBinding from "ferrits:internal/fs/promises";
 import { invalidArgType } from "./internal/errors.ts";
 
-export * from "tsllvm:internal/fs";
+export * from "ferrits:internal/fs";
 export {
   ReadStream,
   WriteStream,

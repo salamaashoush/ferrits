@@ -1,9 +1,9 @@
 # Runtime Architecture: TypeScript First, Minimal Native Core
 
 This document sets the boundary between native runtime code (`runtime/`),
-compiler ABI tables (`crates/tsllvm-core/src/{api,rt}/`), and TypeScript
+compiler ABI tables (`crates/ferrits-core/src/{api,rt}/`), and TypeScript
 standard-library modules (`lib/`). It is enforced mechanically by `just abi`
-([abi.rs](../../crates/tsllvm/src/abi.rs)) and `just corpus`
+([abi.rs](../../crates/ferrits/src/abi.rs)) and `just corpus`
 ([corpus.rs](../../crates/gate/src/groups/corpus.rs)).
 
 ## Why this boundary exists
@@ -12,7 +12,7 @@ At the time this policy was codified, the repository carried:
 
 - **153k LOC** of hand-written C under `runtime/*.c`
 - **64k LOC** of TypeScript under `lib/`
-- **33k LOC** of Rust ABI tables under `crates/tsllvm-core/src/{api,rt}/`
+- **33k LOC** of Rust ABI tables under `crates/ferrits-core/src/{api,rt}/`
 
 Putting high-level JS/Node/Web surfaces in C costs the project in four ways:
 
@@ -21,7 +21,7 @@ Putting high-level JS/Node/Web surfaces in C costs the project in four ways:
    produce subtle leaks or memory corruption.
 2. **Binary size**: linking a single helper pulls its `.c` translation unit
    and transitive C helpers; a TypeScript module under `lib/` is tree-shaken
-   per function/method by `tsllvm`'s own dead-code pass.
+   per function/method by `ferrits`'s own dead-code pass.
 3. **Runtime speed**: high-level C wrappers force boxing across `TsUnknown`,
    `TsRec*`, and FFI call boundaries; TypeScript in `lib/` is monomorphized,
    inlined into user hot loops, specialized to `Repr::Int`, and RC-elided.
@@ -64,19 +64,19 @@ or fast enough:
 All new Node, Web, and ECMAScript surfaces that are not raw syscalls or hot
 kernels live under `lib/`:
 
-- **`lib/node/<mod>.ts`** in `NODE_SOURCES` ([libs.rs](../../crates/tsllvm-core/src/api/libs.rs)):
+- **`lib/node/<mod>.ts`** in `NODE_SOURCES` ([libs.rs](../../crates/ferrits-core/src/api/libs.rs)):
   pure TypeScript builtin modules (`node:events`, `node:stream`, `node:http`,
   `node:diagnostics_channel`, `node:test`, `node:timers/promises`, etc.).
 - **`lib/node/<mod>.ts`** in `NODE_OVERLAYS`: thin TypeScript layer over
-  `tsllvm:internal/<mod>` when the module mixes syscalls with JS shaping
+  `ferrits:internal/<mod>` when the module mixes syscalls with JS shaping
   (`lib/node/os.ts` over `binding._networkInterfaces()`,
   `lib/node/dns/promises.ts`, `lib/node/fs/promises.ts`,
   `lib/node/perf_hooks.ts`).
 - **`lib/global/`** in `GLOBAL_SOURCES`: standard globals (`Temporal`,
   `DisposableStack`, `WebCodecs`, `WebGPU`, etc.).
-- **`lib/@tsllvm/`**: project-owned packages (`tsllvm:tui`, `tsllvm:raylib`).
+- **`lib/@ferrits/`**: project-owned packages (`ferrits:tui`, `ferrits:raylib`).
 
-### Tier 3 — Minimal ABI surface (`crates/tsllvm-core/src/{api,rt}/`)
+### Tier 3 — Minimal ABI surface (`crates/ferrits-core/src/{api,rt}/`)
 
 `api/*.rs` and `rt/*.rs` exist only to declare Tier-1 primitives and
 compiler intrinsics. Every module migrated from `runtime/*.c` to `lib/node/`
@@ -85,7 +85,7 @@ custom lowering in `build/lower/*.rs` in the same commit.
 
 ## Mechanical enforcement
 
-1. **Runtime unit ratchet (`just abi`, `crates/tsllvm/src/abi.rs`)**:
+1. **Runtime unit ratchet (`just abi`, `crates/ferrits/src/abi.rs`)**:
    - Every top-level `runtime/*.c` file must be listed in `RUNTIME_UNITS`
      (no orphaned dead `.c` files).
    - Every path in `NODE_SOURCES`, `NODE_OVERLAYS`, and `GLOBAL_SOURCES` must

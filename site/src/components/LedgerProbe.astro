@@ -1,0 +1,588 @@
+---
+import { data, spell, type Row } from '../lib/ledger';
+import { url } from '../site';
+
+const total = data.counts.all.total;
+const built = data.counts.all.built;
+
+const PRESETS = [
+  'node:sqlite',
+  'Temporal',
+  'WebSocket',
+  'http2',
+  'Proxy',
+  'eval',
+  'ferrits:parallel',
+  'WebGPU',
+];
+
+function findRow(predicate: (r: Row) => boolean): Row | undefined {
+  return data.rows.find(predicate);
+}
+
+const DEFAULT_ROWS: [string, string, string, string, string][] = [
+  findRow((r) => r.group === 'node:sqlite' && r.name === 'DatabaseSync'),
+  findRow((r) => r.surface === 'Temporal' && r.name === 'PlainDate'),
+  findRow((r) => r.group === 'WebSocket' && r.name === 'OPEN') ??
+    findRow((r) => r.group === 'WebSocket' && r.verdict === 'built'),
+  findRow((r) => r.group === 'node:http2' && r.name === 'connect'),
+  findRow((r) => r.group === 'Proxy' && r.name === 'revocable'),
+]
+  .filter((r): r is Row => Boolean(r))
+  .map((r) => [spell(r), r.group, r.realm, r.verdict, r.reason ?? '']);
+
+const VERDICT_TEXT: Record<string, string> = {
+  built: 'built',
+  declared: 'declared',
+  undeclared: 'undeclared',
+  'no-type': 'no type',
+  'no-module': 'no module',
+  unclear: 'unclear',
+};
+---
+
+<div class="lprobe" data-ledger-probe data-total={total} data-built={built} data-index-url={url('/ledger-index.json')}>
+  <div class="lp-top">
+    <div class="lp-input-wrap">
+      <span class="lp-prompt" aria-hidden="true">probe &gt;</span>
+      <input
+        id="ledger-probe"
+        type="search"
+        class="lp-input"
+        placeholder="Search any Node, Web, ECMAScript, or ferrits API..."
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Search the compatibility ledger"
+      />
+      <kbd class="lp-kbd" aria-hidden="true">/</kbd>
+    </div>
+
+    <div class="lp-chips" role="group" aria-label="Quick probe examples">
+      {
+        PRESETS.map((q) => (
+          <button type="button" class="lp-chip" data-probe-chip={q}>
+            {q}
+          </button>
+        ))
+      }
+    </div>
+  </div>
+
+  <div class="lp-status-bar">
+    <span class="lp-status" data-lp-status>
+      Showing 5 sample probes from {total.toLocaleString()} CI-verified members
+    </span>
+    <span class="lp-tally tnum">
+      {built.toLocaleString()} / {total.toLocaleString()} built
+    </span>
+  </div>
+
+  <div class="lp-list" data-lp-results role="region" aria-live="polite" aria-label="Ledger search results">
+    {
+      DEFAULT_ROWS.map(([name, group, realm, verdict, reason]) => (
+        <div class="lp-row">
+          <div class="lp-main">
+            <span class="lp-name">{name}</span>
+            <span class="lp-meta">
+              {group} &middot; {realm}
+            </span>
+          </div>
+          <div class="lp-right">
+            <span class="verdict lp-verdict" data-v={verdict}>
+              {VERDICT_TEXT[verdict] ?? verdict}
+            </span>
+          </div>
+          {reason && <div class="lp-reason">{reason}</div>}
+        </div>
+      ))
+    }
+  </div>
+
+  <div class="lp-foot">
+    <span class="lp-foot-note">
+      Every entry is probed by compiling a program that reaches it &mdash; refusals report the exact compiler reason.
+    </span>
+    <a class="lp-foot-link" href={url('/compatibility/')}>
+      Inspect all {total.toLocaleString()} probed members <span class="arrow">&rarr;</span>
+    </a>
+  </div>
+</div>
+
+<script>
+  type Entry = [string, string, string, string, string];
+
+  const VERDICT_LABEL: Record<string, string> = {
+    built: 'built',
+    declared: 'declared',
+    undeclared: 'undeclared',
+    'no-type': 'no type',
+    'no-module': 'no module',
+    unclear: 'unclear',
+  };
+
+  const VERDICT_RANK: Record<string, number> = {
+    built: 0,
+    declared: 1,
+    undeclared: 2,
+    'no-module': 3,
+    'no-type': 4,
+    unclear: 5,
+  };
+
+  let indexPromise: Promise<Entry[]> | null = null;
+  let cachedEntries: Entry[] | null = null;
+
+  function loadIndex(indexUrl: string): Promise<Entry[]> {
+    if (cachedEntries) return Promise.resolve(cachedEntries);
+    if (!indexPromise) {
+      indexPromise = fetch(indexUrl)
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json() as Promise<Entry[]>;
+        })
+        .then((rows) => {
+          cachedEntries = rows;
+          return rows;
+        })
+        .catch((err) => {
+          indexPromise = null;
+          throw err;
+        });
+    }
+    return indexPromise;
+  }
+
+  function scoreEntry(entry: Entry, q: string): number {
+    const name = entry[0].toLowerCase();
+    const group = entry[1].toLowerCase();
+    const realm = entry[2].toLowerCase();
+    const reason = (entry[4] || '').toLowerCase();
+
+    if (name === q || group === q) return 1000;
+    const dotTail = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+    if (dotTail === q) return 920;
+    if (name.startsWith(q)) return 820;
+    if (group.startsWith(q)) return 760;
+    if (dotTail.startsWith(q)) return 700;
+
+    // Handle queries like "node:sqlite" matching "sqlite.DatabaseSync" or group "node:sqlite"
+    const stripped = q.startsWith('node:') ? q.slice(5) : q;
+    if (stripped !== q) {
+      if (group === q) return 980;
+      if (name.startsWith(stripped + '.')) return 780;
+    }
+
+    if (name.includes(q)) return 460;
+    if (group.includes(q)) return 420;
+    if (realm === q) return 300;
+    if (reason.includes(q)) return 160;
+
+    // Multi-token fallback
+    const parts = q.split(/\s+/).filter(Boolean);
+    if (parts.length > 1) {
+      const hay = `${name} ${group} ${realm} ${reason}`;
+      if (parts.every((p) => hay.includes(p))) return 260;
+    }
+    return 0;
+  }
+
+  function buildRow(entry: Entry): HTMLDivElement {
+    const [name, group, realm, verdict, reason] = entry;
+    const row = document.createElement('div');
+    row.className = 'lp-row';
+
+    const main = document.createElement('div');
+    main.className = 'lp-main';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'lp-name';
+    nameEl.textContent = name;
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'lp-meta';
+    metaEl.textContent = `${group} \u00b7 ${realm}`;
+
+    main.appendChild(nameEl);
+    main.appendChild(metaEl);
+
+    const right = document.createElement('div');
+    right.className = 'lp-right';
+
+    const badge = document.createElement('span');
+    badge.className = 'verdict lp-verdict';
+    badge.setAttribute('data-v', verdict);
+    badge.textContent = VERDICT_LABEL[verdict] ?? verdict;
+
+    right.appendChild(badge);
+    row.appendChild(main);
+    row.appendChild(right);
+
+    if (reason) {
+      const reasonEl = document.createElement('div');
+      reasonEl.className = 'lp-reason';
+      reasonEl.textContent = reason;
+      row.appendChild(reasonEl);
+    }
+
+    return row;
+  }
+
+  const root = document.querySelector<HTMLElement>('[data-ledger-probe]');
+  if (root) {
+    const input = root.querySelector<HTMLInputElement>('#ledger-probe');
+    const resultsEl = root.querySelector<HTMLElement>('[data-lp-results]');
+    const statusEl = root.querySelector<HTMLElement>('[data-lp-status]');
+    const chips = [...root.querySelectorAll<HTMLButtonElement>('[data-probe-chip]')];
+    const total = Number(root.dataset.total ?? '8154');
+    const indexUrl = root.dataset.indexUrl ?? '/ledger-index.json';
+
+    // Capture initial server-rendered rows so clearing the query restores them cleanly
+    const defaultNodes = resultsEl ? [...resultsEl.children].map((el) => el.cloneNode(true)) : [];
+
+    const restoreDefault = () => {
+      if (!resultsEl) return;
+      resultsEl.replaceChildren(...defaultNodes.map((n) => n.cloneNode(true)));
+      if (statusEl) {
+        statusEl.textContent = `Showing 5 sample probes from ${total.toLocaleString()} CI-verified members`;
+      }
+      chips.forEach((c) => c.removeAttribute('data-active'));
+    };
+
+    const runQuery = async (raw: string) => {
+      const q = raw.trim().toLowerCase();
+      chips.forEach((c) => {
+        if ((c.dataset.probeChip ?? '').toLowerCase() === q) {
+          c.setAttribute('data-active', 'true');
+        } else {
+          c.removeAttribute('data-active');
+        }
+      });
+
+      if (!q) {
+        restoreDefault();
+        return;
+      }
+
+      if (!cachedEntries && statusEl) {
+        statusEl.textContent = 'Loading ledger index...';
+      }
+
+      try {
+        const entries = await loadIndex(indexUrl);
+        // Verify input hasn't moved on while awaiting fetch
+        if (input && input.value.trim().toLowerCase() !== q) return;
+
+        const scored: { entry: Entry; score: number }[] = [];
+        for (let i = 0; i < entries.length; i++) {
+          const s = scoreEntry(entries[i], q);
+          if (s > 0) scored.push({ entry: entries[i], score: s });
+        }
+
+        scored.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          const va = VERDICT_RANK[a.entry[3]] ?? 9;
+          const vb = VERDICT_RANK[b.entry[3]] ?? 9;
+          if (va !== vb) return va - vb;
+          if (a.entry[0].length !== b.entry[0].length) return a.entry[0].length - b.entry[0].length;
+          return a.entry[0].localeCompare(b.entry[0]);
+        });
+
+        const top = scored.slice(0, 8);
+        if (!resultsEl) return;
+
+        if (top.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'lp-empty';
+          empty.textContent = `No probed API matches "${raw.trim()}". Try a module name like node:sqlite, Temporal, or WebGPU.`;
+          resultsEl.replaceChildren(empty);
+          if (statusEl) statusEl.textContent = `0 matches across ${entries.length.toLocaleString()} members`;
+          return;
+        }
+
+        const frag = document.createDocumentFragment();
+        for (const item of top) {
+          frag.appendChild(buildRow(item.entry));
+        }
+        resultsEl.replaceChildren(frag);
+
+        if (statusEl) {
+          statusEl.textContent =
+            scored.length > top.length
+              ? `Showing top ${top.length} of ${scored.length.toLocaleString()} matches`
+              : `${scored.length} ${scored.length === 1 ? 'match' : 'matches'} found`;
+        }
+      } catch {
+        if (statusEl) {
+          statusEl.textContent = 'Could not load /ledger-index.json — open the full ledger below.';
+        }
+      }
+    };
+
+    input?.addEventListener('focus', () => {
+      void loadIndex(indexUrl).catch(() => {});
+    });
+
+    input?.addEventListener('input', () => {
+      void runQuery(input.value);
+    });
+
+    input?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (input.value) {
+          input.value = '';
+          restoreDefault();
+        } else {
+          input.blur();
+        }
+      }
+    });
+
+    chips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const q = chip.dataset.probeChip ?? '';
+        if (input) {
+          input.value = q;
+          input.focus();
+        }
+        void runQuery(q);
+      });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (input) {
+        e.preventDefault();
+        input.focus();
+        input.select();
+      }
+    });
+  }
+</script>
+
+<style>
+  .lprobe {
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--raised);
+    overflow: hidden;
+  }
+
+  .lp-top {
+    padding: 1.1rem 1.25rem 1rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .lp-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    background: var(--raised);
+    border: 1px solid var(--line-strong);
+    border-radius: 2px;
+    transition: border-color 0.15s var(--ease);
+  }
+  .lp-input-wrap:focus-within {
+    border-color: var(--accent);
+  }
+
+  .lp-prompt {
+    padding: 0 0.65rem 0 0.85rem;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: var(--accent);
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .lp-input {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.9rem;
+    padding: 0.65rem 2.5rem 0.65rem 0;
+    outline: none;
+  }
+  .lp-input::placeholder {
+    color: var(--ink-3);
+  }
+  @media (max-width: 767px) {
+    .lp-input {
+      font-size: 16px;
+    }
+  }
+
+  .lp-kbd {
+    position: absolute;
+    right: 0.65rem;
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 2px;
+    padding: 0.08rem 0.4rem;
+    pointer-events: none;
+    transition: opacity 0.15s var(--ease);
+  }
+  .lp-input-wrap:focus-within .lp-kbd {
+    opacity: 0;
+  }
+
+  .lp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+  .lp-chip {
+    appearance: none;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    padding: 0.24rem 0.56rem;
+    cursor: pointer;
+    transition: border-color 0.15s var(--ease), color 0.15s var(--ease), background 0.15s var(--ease);
+  }
+  .lp-chip:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+  .lp-chip[data-active='true'] {
+    color: var(--accent);
+    background: var(--accent-tint);
+    border-color: var(--accent);
+  }
+
+  .lp-status-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    padding: 0.5rem 1.25rem;
+    background: var(--sunken);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+    color: var(--ink-3);
+  }
+  .lp-tally {
+    color: var(--v-built);
+    font-weight: 650;
+  }
+
+  .lp-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .lprobe :global(.lp-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.25rem 1rem;
+    align-items: center;
+    padding: 0.72rem 1.25rem;
+    border-bottom: 1px solid var(--line);
+    transition: background 0.12s var(--ease);
+  }
+  .lprobe :global(.lp-row:last-child) {
+    border-bottom: 0;
+  }
+  .lprobe :global(.lp-row:hover) {
+    background: var(--surface);
+  }
+
+  .lprobe :global(.lp-main) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.75rem;
+    min-width: 0;
+  }
+  .lprobe :global(.lp-name) {
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+    font-weight: 650;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+  .lprobe :global(.lp-meta) {
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+    color: var(--ink-3);
+  }
+  .lprobe :global(.lp-right) {
+    display: flex;
+    align-items: center;
+  }
+  .lprobe :global(.lp-verdict) {
+    border-radius: 2px;
+  }
+  .lprobe :global(.lp-reason) {
+    grid-column: 1 / -1;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    line-height: 1.48;
+    color: var(--ink-3);
+    padding-top: 0.12rem;
+  }
+  .lprobe :global(.lp-empty) {
+    padding: 1.5rem 1.25rem;
+    font-size: 0.86rem;
+    color: var(--ink-3);
+    text-align: center;
+  }
+
+  .lp-foot {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.65rem 1.25rem;
+    padding: 0.8rem 1.25rem;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
+    font-size: 0.81rem;
+  }
+  .lp-foot-note {
+    color: var(--ink-3);
+  }
+  .lp-foot-link {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 650;
+    color: var(--accent);
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .lp-foot-link .arrow {
+    transition: transform 0.16s var(--ease);
+  }
+  .lp-foot-link:hover .arrow {
+    transform: translateX(3px);
+  }
+</style>

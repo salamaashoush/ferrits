@@ -1,10 +1,10 @@
 #!/bin/sh
-# corecmp.sh <old-tsllvm> <new-tsllvm>: every benchmarks/core program built
+# corecmp.sh <old-ferrits> <new-ferrits>: every benchmarks/core program built
 # --release by both, cycles and instructions interleaved, minimum of five.
 OLD=$1; NEW=$2
 D=$(cd "$(dirname "$0")" && pwd)
 W=${TSC_TS_WORK:-$HOME/.cache/tsc-ts-perf}; mkdir -p "$W"
-REPO=${TSLLVM_REPO:-$HOME/Workspace/tsllvm}
+REPO=${FERRITS_REPO:-$HOME/Workspace/ferrits}
 SRC=${TSC_TS_SRC:-$HOME/Workspace/vendor/tsc-ts/packages/tsc-ts}
 SCRIPTC=${TSC_SCRIPTC:-$W/tsc-scriptc}
 export TSC_TS_LIB_DIR=${TSC_TS_LIB_DIR:-$HOME/Workspace/vendor/typescript-go/internal/bundled/libs}

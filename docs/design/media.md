@@ -1,9 +1,9 @@
 # The Web media APIs
 
 WebCodecs, the media elements, capture and recording: the standards'
-interfaces as TypeScript in `lib/@tsllvm/webcodecs/` over codecs in C in
+interfaces as TypeScript in `lib/@ferrits/webcodecs/` over codecs in C in
 `runtime/codec*.c`. The globals a page has are `lib/global/webcodecs/`, and
-`tsllvm:webcodecs` is the same classes under a specifier. Each standard's IDL
+`ferrits:webcodecs` is the same classes under a specifier. Each standard's IDL
 is pinned under `runtime/vendor/w3c/`, and the gate's `media` group holds the
 package to every member of the declarations it owns there, so how much is
 built is a number and not a sentence.
@@ -23,7 +23,7 @@ Chrome's answer comes from a library, this calls the same library built the
 same way; where it comes from Chrome's own code, that code is ported.
 
 Which Chrome is the current Stable release as Google builds it: `just
-chrome` fetches it from Chrome for Testing into `~/.cache/tsllvm-chrome`,
+chrome` fetches it from Chrome for Testing into `~/.cache/ferrits-chrome`,
 and the gate's header names the version it asks. A distribution's package on
 the path is the wrong answer twice over, lagging the release by weeks and,
 for Arch's Chromium, linking the system's libopus and OpenH264 rather than
@@ -31,7 +31,7 @@ the copies Chrome ships. The page runs with `--disable-field-trial-config`,
 because Chrome for Testing otherwise applies Chromium's field trial testing
 configuration: under it 154 decodes Vorbis with Symphonia, which the release
 ships off, and a Stable page on a fresh profile has no variations seed and
-runs the code's own defaults. `TSLLVM_CHROME` names another binary where a
+runs the code's own defaults. `FERRITS_CHROME` names another binary where a
 question wants one.
 
 ## Reading a dictionary
@@ -40,7 +40,7 @@ A dictionary is read the way Chrome's bindings read it, before the interface
 looks at a single member: `[EnforceRange]` truncates and refuses NaN, the
 infinities and anything outside the type in three different sentences, an
 enum refuses a string it does not list, and a dictionary inside another is
-refused under both names, the outer member first. `lib/@tsllvm/webcodecs/idl.ts`
+refused under both names, the outer member first. `lib/@ferrits/webcodecs/idl.ts`
 is the one place those sentences are written, so `AudioData`, `VideoFrame`,
 the four codec configurations and `VideoColorSpace` cannot word one refusal
 two ways. What a configuration keeps is the truncated copy, and the copy
@@ -79,7 +79,7 @@ queue with `NotSupportedError`, the flush waiting behind it rejected with the
 same error. `tests/media/audio_decoder.ts` holds the states, the queue size,
 the messages and what a reset and a close do to a flush.
 
-The queue is `lib/@tsllvm/webcodecs/decoder.ts`, one generic class the audio
+The queue is `lib/@ferrits/webcodecs/decoder.ts`, one generic class the audio
 and the video decoder both extend, the codec behind it being what each fills
 in. A flush sends the end of the stream and then opens the codec afresh with
 the configuration it had, which is what `OnFlushDone` does, so what is
@@ -162,7 +162,7 @@ packet at every complexity is the same bytes.
 ## `VideoFrame` and `VideoColorSpace`
 
 A `VideoFrame` is a handle on a frame, and the frame is `media::VideoFrame`'s
-model in `lib/@tsllvm/webcodecs/video_frame.ts`: bytes, an offset and a stride
+model in `lib/@ferrits/webcodecs/video_frame.ts`: bytes, an offset and a stride
 a plane, a coded size, a visible rectangle, a natural size, a colour space, a
 duration and a turn. Nothing changes a frame once it is made. A `VideoFrame`
 over another with a new rectangle, format or turn is a new frame over the
@@ -256,7 +256,7 @@ methods a `VideoFrame` has, so drawing on a canvas does not make every canvas
 program compile the codecs; the codecs import the canvas for the images a
 frame is made from. `OffscreenCanvas`, `ImageBitmap`, `ImageData`, `Path2D`
 and `createImageBitmap` are globals as a page has them, `lib/global/canvas/`,
-and `tsllvm:canvas` is the same objects under a specifier. A fixture that
+and `ferrits:canvas` is the same objects under a specifier. A fixture that
 draws needs Dawn and the Skia shim and is skipped without them, in the words
 the canvas group uses.
 
@@ -358,7 +358,7 @@ In front of the decoder is what blink puts there: an avcC read as
 `AVCDecoderConfigurationRecord` reads it, refused with "Failed to parse
 avcC.", and each chunk of an AVC stream turned into Annex B with the
 parameter sets before the first chunk after a configure or a flush, by
-`H264ToAnnexBBitstreamConverter`, `lib/@tsllvm/webcodecs/avc.ts`. A key
+`H264ToAnnexBBitstreamConverter`, `lib/@ferrits/webcodecs/avc.ts`. A key
 frame is `AVC::AnalyzeAnnexB`'s: an IDR with an SPS and a PPS before it, or
 a recovery point that recovers at once.
 
@@ -538,7 +538,7 @@ nasm is the assembler libvpx's and dav1d's x86 assembly is written for, and neit
 GNU as reads its syntax. Chromium builds its own from source as a host tool,
 and so does this compiler: `runtime/vendor/nasm` is nasm at the revision
 Chromium pins, built once per set of sources with the machine's clang into
-the cache the first time a build needs it, `crates/tsllvm/src/runtime/nasm.rs`.
+the cache the first time a build needs it, `crates/ferrits/src/runtime/nasm.rs`.
 It runs from the runtime's root by each unit's name, which is the path its
 object records, so an object is the same bytes whichever extraction of the
 runtime assembled it.

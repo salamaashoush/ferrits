@@ -4,7 +4,7 @@
 // so `napi_register_module_v1` is a symbol the linker resolved and the whole
 // of what happens here at startup is calling it. What that costs is the
 // registration; what a call costs is the conversions the compiler emitted
-// around it, which is `crates/tsllvm/src/build/lower/napi.rs`.
+// around it, which is `crates/ferrits/src/build/lower/napi.rs`.
 //
 // Two things are deliberately not shared with the rest of this runtime.
 //
@@ -601,7 +601,7 @@ void *ts_napi_index(void *arr, int64_t at, int64_t mark) {
 
 // A handle lives in a scope and a scope closes at the end of the call, so an
 // object a program keeps is the `TsNapiObj` under the handle, counted. Reading
-// a member off one later opens a scope of its own; `crates/tsllvm/src/build/lower/napi.rs`
+// a member off one later opens a scope of its own; `crates/ferrits/src/build/lower/napi.rs`
 // emits that.
 void *ts_napi_take(void *h, int64_t mark) {
   TsNapiVal *v = V(h);

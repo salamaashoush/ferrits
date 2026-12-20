@@ -29,7 +29,7 @@ typedef struct TsExc {
   struct _Unwind_Exception hdr;
 } TsExc;
 
-// "TSLLVM\0\0": not C++'s class word, so the personality treats it as foreign.
+// "FERRITS\0\0": not C++'s class word, so the personality treats it as foreign.
 #define TS_EXC_CLASS 0x54534C4C564D0000ULL
 
 // The thrown value itself never lives in the header. A catch reads it here
@@ -37,7 +37,7 @@ typedef struct TsExc {
 // moment a handler takes control.
 // Per thread, and that is not a detail. A raise writes this before it looks
 // for a handler and the handler reads it back, so two threads raising at once
-// would leave one of them reading the other's value. `tsllvm:parallel` makes
+// would leave one of them reading the other's value. `ferrits:parallel` makes
 // that ordinary rather than exotic: a body that throws throws on every slice
 // that reaches the same element.
 _Thread_local void *tsi_exc = NULL;
@@ -561,7 +561,7 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
   tsi_exc_ops = ops;
   TsExc *e = aligned_alloc(16, TS_EXC_BLOCK);
   if (!e) {
-    fputs("tsllvm: out of memory\n", stderr);
+    fputs("ferrits: out of memory\n", stderr);
     exit(1);
   }
   tsi_stat_req_k(TS_EXC_BLOCK, TS_K_MISC);
@@ -588,10 +588,10 @@ __attribute__((noreturn, cold)) void tsi_throw_named(const char *name, const cha
 #if defined(TS_RC_CHECK) && !defined(__wasi__)
   // Where the runtime raised it, for a program built to be debugged: the
   // error carries no position of the program's, and a `catch` upstream may
-  // swallow it whole. `TSLLVM_TRACE_THROWS=1` under `--rc-check` and nothing
+  // swallow it whole. `FERRITS_TRACE_THROWS=1` under `--rc-check` and nothing
   // otherwise.
-  if (getenv("TSLLVM_TRACE_THROWS")) {
-    fprintf(stderr, "tsllvm: throwing %s: %s\n", name, message);
+  if (getenv("FERRITS_TRACE_THROWS")) {
+    fprintf(stderr, "ferrits: throwing %s: %s\n", name, message);
     void *fr[40];
     int nf = backtrace(fr, 40);
     backtrace_symbols_fd(fr, nf, 2);

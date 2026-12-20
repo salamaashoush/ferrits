@@ -177,7 +177,7 @@ typedef struct tagBITMAPINFOHEADER {
 #undef PlaySound                        // Win32 API: windows.h > mmsystem.h defines PlaySound macro
 
 #if defined(TS_BROWSER)
-    #include "platforms/raudio_web.c"   // tsllvm: the page's device, a miniaudio custom backend
+    #include "platforms/raudio_web.c"   // ferrits: the page's device, a miniaudio custom backend
 #endif
 
 #include <stdlib.h>                     // Required for: malloc(), free()
@@ -472,7 +472,7 @@ void InitAudioDevice(void)
     ma_context_config ctxConfig = ma_context_config_init();
     ma_log_callback_init(OnLog, NULL);
 #if defined(TS_BROWSER)
-    ctxConfig.custom.onContextInit = web_context_init;  // tsllvm: the page's device
+    ctxConfig.custom.onContextInit = web_context_init;  // ferrits: the page's device
 #endif
 
     ma_result result = ma_context_init(NULL, 0, &ctxConfig, &AUDIO.System.context);

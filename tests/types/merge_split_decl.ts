@@ -1,4 +1,4 @@
-// tsllvm-refuses: is declared and nothing gives it a body
+// ferrits-refuses: is declared and nothing gives it a body
 //
 // The declaration half on its own, which is what a `@types/` package ships.
 // Compiled alone it is a promise with nothing behind it, and refusing it is

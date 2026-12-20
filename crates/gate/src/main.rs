@@ -51,7 +51,7 @@ const GROUPS: &[Group] = &[
     Group { name: "leaks", doc: "live bytes at exit are flat in the turn count", in_check: true, build: groups::leaks::checks },
     Group { name: "ir", doc: "the IR through the LLVM verifier at -O0, -O2 and -O3", in_check: true, build: groups::ir::checks },
     Group { name: "reproducible", doc: "the same source compiled twice is the same module and the same binary", in_check: true, build: groups::reproducible::checks },
-    Group { name: "testrunner", doc: "`node:test` and `tsllvm test`, against node running the same files", in_check: true, build: groups::testrunner::checks },
+    Group { name: "testrunner", doc: "`node:test` and `ferrits test`, against node running the same files", in_check: true, build: groups::testrunner::checks },
     Group { name: "runtime", doc: "the C tests for the runtime's memory operations", in_check: true, build: groups::runtime::checks },
     Group { name: "sanitize", doc: "every example under the address and UB sanitisers", in_check: true, build: groups::sanitize::checks },
     Group { name: "tsan", doc: "every threaded example under the thread sanitiser", in_check: true, build: groups::sanitize::tsan_checks },
@@ -199,7 +199,7 @@ fn repo_root() -> PathBuf {
             return dir;
         }
         if !dir.pop() {
-            fatal("not inside the tsllvm repository");
+            fatal("not inside the ferrits repository");
         }
     }
 }
@@ -344,9 +344,9 @@ fn main() {
 }
 
 fn cache_root() -> PathBuf {
-    std::env::var_os("TSLLVM_GATE_CACHE").map(PathBuf::from).unwrap_or_else(|| {
+    std::env::var_os("FERRITS_GATE_CACHE").map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        home.join(".cache").join("tsllvm-gate")
+        home.join(".cache").join("ferrits-gate")
     })
 }
 

@@ -1,0 +1,650 @@
+---
+import { Code } from 'astro:components';
+
+interface RefusalCase {
+  id: string;
+  tab: string;
+  file: string;
+  loc: string;
+  errorMsg: string;
+  lineNo: string;
+  sourceLine: string;
+  caretPad: string;
+  caretMark: string;
+  hint: string;
+  acceptedCode: string;
+  acceptedNote: string;
+}
+
+const CASES: RefusalCase[] = [
+  {
+    id: 'any',
+    tab: 'any',
+    file: 'app.ts',
+    loc: 'app.ts:1:15',
+    errorMsg:
+      '`any` has no static layout; `unknown` is the same set of values and says what a program has to test before using one',
+    lineNo: '1',
+    sourceLine: 'function f(x: any): number { return x.length; }',
+    caretPad: '              ',
+    caretMark: '^^^',
+    hint: 'Use `unknown` and narrow with `typeof` or `instanceof` so every branch has a concrete machine layout.',
+    acceptedCode: `function f(x: unknown): number {
+  if (typeof x === "string") return x.length;
+  return 0;
+}`,
+    acceptedNote: 'Tagged value narrowed at compile time · string.length lowers to a single i64 load.',
+  },
+  {
+    id: 'eval',
+    tab: 'eval()',
+    file: 'calc.ts',
+    loc: 'calc.ts:2:10',
+    errorMsg:
+      '`eval` compiles arbitrary source at run time; closed-world AOT binaries ship with no parser or interpreter linked in',
+    lineNo: '2',
+    sourceLine: '  return eval(expr);',
+    caretPad: '         ',
+    caretMark: '^^^^^^^^^^',
+    hint: 'Model dynamic operations as a discriminated union and dispatch statically over the closed set of variants.',
+    acceptedCode: `type Op = { kind: "add"; a: number; b: number } | { kind: "mul"; a: number; b: number };
+
+export function run(op: Op): number {
+  return op.kind === "add" ? op.a + op.b : op.a * op.b;
+}`,
+    acceptedNote: 'Closed tagged union · lowers to a 1-byte discriminant branch and native ALU instructions.',
+  },
+  {
+    id: 'proxy',
+    tab: 'Proxy',
+    file: 'trap.ts',
+    loc: 'trap.ts:2:17',
+    errorMsg:
+      '`Proxy` installs invisible runtime traps on property reads; objects here lower to fixed-offset structs with direct loads',
+    lineNo: '2',
+    sourceLine: 'const tracked = new Proxy(target, { get(o, k) { return Reflect.get(o, k); } });',
+    caretPad: '                ',
+    caretMark: '^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    hint: 'Use a nominal class with explicit getters or methods so every field offset stays fixed across the whole program.',
+    acceptedCode: `class Counter {
+  private _count = 0;
+  get count(): number { return this._count; }
+  inc(): void { this._count += 1; }
+}`,
+    acceptedNote: 'Nominal struct { i64 } · getter inlines to a direct register read with zero trap overhead.',
+  },
+  {
+    id: 'sql',
+    tab: 'SQL typo',
+    file: 'db.ts',
+    loc: 'db.ts:4:25',
+    errorMsg: 'postgres: column "titl" does not exist (checked at compile time against CREATE TABLE todo)',
+    lineNo: '4',
+    sourceLine: 'const rows = db.prepare("SELECT id, titl FROM todo").all();',
+    caretPad: '                                    ',
+    caretMark: '^^^^',
+    hint: 'ferrits:sql runs libpg_query 17 and the SQLite binder during compilation — bad column names fail the build, never production.',
+    acceptedCode: `import { SQL } from "ferrits:sql";
+
+const db = new SQL(process.env.PGURL!);
+db.exec("CREATE TABLE todo (id integer PRIMARY KEY, title text NOT NULL)");
+const rows = db.prepare("SELECT id, title FROM todo").all();`,
+    acceptedNote: 'Row struct { id: i64, title: ptr } synthesized at build time · zero runtime column lookup.',
+  },
+];
+
+const SHIKI_THEMES = { light: 'github-light', dark: 'github-dark-dimmed' } as const;
+---
+
+<div class="ref-grid" data-refusal-inspector data-active-case="any" data-mode="refused">
+  <!-- Left column: Compatibility contract pitch + invariants -->
+  <div class="ref-copy">
+    <p class="eyebrow">The compatibility contract</p>
+    <h2 class="ref-h2">An unsupported construct is a compile error naming it.</h2>
+    <p class="ref-lede">
+      Never an approximation, and never a hidden interpreter fallback. Stopping at build time is
+      what unlocks native speed: because every accepted value has a static representation, numbers
+      lower to raw <code>i64</code> or <code>f64</code>, objects become fixed structs, and calls
+      dispatch directly.
+    </p>
+    <p class="ref-sub">
+      Node 26 observable behavior is the spec — stdout, property order, microtask and timer
+      ordering, exit status. Any divergence is treated as a bug regardless of how fast it runs.
+    </p>
+
+    <div class="ref-invariants">
+      <div class="ref-inv">
+        <div class="ref-inv-head">
+          <span class="ref-inv-tag">INVARIANT 01</span>
+          <span class="ref-inv-title">Zero hidden runtime fallbacks</span>
+        </div>
+        <p>
+          If a construct cannot lower to a deterministic layout, the compiler refuses it with the
+          exact source span and reason instead of silently shipping a VM.
+        </p>
+      </div>
+
+      <div class="ref-inv">
+        <div class="ref-inv-head">
+          <span class="ref-inv-tag">INVARIANT 02</span>
+          <span class="ref-inv-title">Byte-identical Node 26 parity</span>
+        </div>
+        <p>
+          Every conformance fixture is checked against both <code>node</code> output and
+          <code>tsc --strict --noUncheckedIndexedAccess</code> on every commit.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right column: Interactive diagnostic viewer -->
+  <div class="ref-viewer">
+    <div class="ref-bar">
+      <div class="ref-tabs" role="tablist" aria-label="Refusal diagnostic cases" data-ref-tabs>
+        {
+          CASES.map((c, i) => (
+            <button
+              type="button"
+              class="ref-tab"
+              role="tab"
+              id={`ref-tab-${c.id}`}
+              aria-selected={i === 0 ? 'true' : 'false'}
+              tabindex={i === 0 ? 0 : -1}
+              data-ref-case={c.id}
+              data-file={c.file}
+            >
+              {c.tab}
+            </button>
+          ))
+        }
+      </div>
+
+      <button
+        type="button"
+        class="ref-toggle"
+        data-ref-toggle
+        aria-pressed="false"
+      >
+        <span data-ref-toggle-lbl>Show accepted version &rarr;</span>
+      </button>
+    </div>
+
+    <div class="ref-frame" data-ref-frame>
+      <div class="ref-fhead">
+        <span class="ref-cmd">
+          <span class="ref-p">$</span> ferrits check <span data-ref-fname>{CASES[0].file}</span>
+        </span>
+        <span class="ref-status" data-ref-status>BUILD REFUSED · EXIT 1</span>
+      </div>
+
+      <div class="ref-body">
+        {
+          CASES.map((c, idx) => (
+            <div class="ref-case" data-ref-panel={c.id} hidden={idx !== 0}>
+              <!-- Refused diagnostic pane -->
+              <div class="ref-diag" data-ref-view="refused">
+                <div class="ref-errline">
+                  <span class="ref-loc">{c.loc}:</span>{' '}
+                  <span class="ref-err">error:</span>{' '}
+                  <span class="ref-msg">{c.errorMsg}</span>
+                </div>
+                <pre class="ref-snippet"><code><span class="ref-lno">{c.lineNo.padStart(3, ' ')} | </span>{c.sourceLine}
+<span class="ref-lno">    | </span><span class="ref-caret">{c.caretPad}{c.caretMark}</span></code></pre>
+                <div class="ref-hint">
+                  <span class="ref-hint-tag">NOTE</span>
+                  <span>{c.hint}</span>
+                </div>
+              </div>
+
+              <!-- Accepted strict TS pane -->
+              <div class="ref-accepted" data-ref-view="accepted" hidden>
+                <div class="ref-code-wrap">
+                  <Code code={c.acceptedCode} lang="ts" themes={SHIKI_THEMES} defaultColor={false} />
+                </div>
+                <div class="ref-ok-bar">
+                  <span class="ref-ok-pill">COMPILED · 0 DYNAMIC FALLBACKS</span>
+                  <span class="ref-ok-note">{c.acceptedNote}</span>
+                </div>
+              </div>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>('[data-refusal-inspector]')) {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-ref-case]')];
+    const panels = [...root.querySelectorAll<HTMLElement>('[data-ref-panel]')];
+    const tablist = root.querySelector<HTMLElement>('[data-ref-tabs]');
+    const toggleBtn = root.querySelector<HTMLButtonElement>('[data-ref-toggle]');
+    const toggleLbl = root.querySelector<HTMLElement>('[data-ref-toggle-lbl]');
+    const fnameEl = root.querySelector<HTMLElement>('[data-ref-fname]');
+    const statusEl = root.querySelector<HTMLElement>('[data-ref-status]');
+
+    let activeCase = root.dataset.activeCase ?? 'any';
+    let mode: 'refused' | 'accepted' = 'refused';
+
+    const sync = () => {
+      root.dataset.activeCase = activeCase;
+      root.dataset.mode = mode;
+
+      for (const tab of tabs) {
+        const on = tab.dataset.refCase === activeCase;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        if (on && fnameEl) fnameEl.textContent = tab.dataset.file ?? '';
+      }
+
+      for (const panel of panels) {
+        const on = panel.dataset.refPanel === activeCase;
+        panel.hidden = !on;
+        const refusedPane = panel.querySelector<HTMLElement>('[data-ref-view="refused"]');
+        const acceptedPane = panel.querySelector<HTMLElement>('[data-ref-view="accepted"]');
+        if (refusedPane) refusedPane.hidden = mode !== 'refused';
+        if (acceptedPane) acceptedPane.hidden = mode !== 'accepted';
+      }
+
+      if (toggleBtn) toggleBtn.setAttribute('aria-pressed', String(mode === 'accepted'));
+      if (toggleLbl) {
+        toggleLbl.textContent =
+          mode === 'accepted' ? '← Show refusal diagnostic' : 'Show accepted version →';
+      }
+      if (statusEl) {
+        statusEl.textContent =
+          mode === 'accepted' ? 'COMPILED · 0 DYNAMIC FALLBACKS' : 'BUILD REFUSED · EXIT 1';
+      }
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => {
+        activeCase = tab.dataset.refCase ?? activeCase;
+        mode = 'refused';
+        sync();
+      });
+    }
+
+    tablist?.addEventListener('keydown', (e) => {
+      const key = (e as KeyboardEvent).key;
+      if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(key)) return;
+      e.preventDefault();
+      const cur = tabs.findIndex((t) => t.getAttribute('aria-selected') === 'true');
+      let next = cur;
+      if (key === 'ArrowRight') next = (cur + 1) % tabs.length;
+      else if (key === 'ArrowLeft') next = (cur - 1 + tabs.length) % tabs.length;
+      else if (key === 'Home') next = 0;
+      else if (key === 'End') next = tabs.length - 1;
+      const target = tabs[next];
+      if (target) {
+        activeCase = target.dataset.refCase ?? activeCase;
+        mode = 'refused';
+        sync();
+        target.focus();
+      }
+    });
+
+    toggleBtn?.addEventListener('click', () => {
+      mode = mode === 'refused' ? 'accepted' : 'refused';
+      sync();
+    });
+
+    sync();
+  }
+</script>
+
+<style>
+  .ref-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+    gap: clamp(1.75rem, 3.5vw, 3.25rem);
+    align-items: start;
+  }
+
+  @media (max-width: 960px) {
+    .ref-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* Left column */
+  .ref-h2 {
+    margin: 0 0 1rem;
+    font-size: clamp(1.6rem, 1.15rem + 1.5vw, 2.25rem);
+    letter-spacing: -0.032em;
+    line-height: 1.08;
+  }
+
+  .ref-lede {
+    font-size: 0.98rem;
+    line-height: 1.62;
+    color: var(--ink-2);
+    margin: 0 0 0.9rem;
+  }
+
+  .ref-sub {
+    font-size: 0.88rem;
+    line-height: 1.6;
+    color: var(--ink-3);
+    margin: 0 0 1.4rem;
+  }
+
+  .ref-invariants {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.75rem;
+  }
+
+  @media (max-width: 600px) {
+    .ref-invariants {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .ref-inv {
+    border: 1px solid var(--line);
+    border-radius: var(--r, 4px);
+    background: var(--surface);
+    padding: 0.9rem 1rem;
+  }
+
+  .ref-inv-head {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    margin-bottom: 0.45rem;
+  }
+
+  .ref-inv-tag {
+    font-family: var(--font-mono);
+    font-size: 0.63rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--accent);
+  }
+
+  .ref-inv-title {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.01em;
+  }
+
+  .ref-inv p {
+    margin: 0;
+    font-size: 0.79rem;
+    line-height: 1.52;
+    color: var(--ink-3);
+  }
+
+  /* Right column: viewer */
+  .ref-viewer {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .ref-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .ref-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .ref-tab {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--ink-3);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm, 2px);
+    padding: 0.32rem 0.65rem;
+    cursor: pointer;
+    transition:
+      color 0.14s var(--ease),
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease);
+  }
+
+  .ref-tab:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  .ref-tab[aria-selected='true'] {
+    color: var(--ink);
+    background: var(--raised);
+    border-color: var(--accent);
+  }
+
+  .ref-toggle {
+    font-family: var(--font-mono);
+    font-size: 0.71rem;
+    font-weight: 650;
+    color: var(--v-built);
+    background: var(--v-built-bg);
+    border: 1px solid color-mix(in srgb, var(--v-built) 42%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    padding: 0.32rem 0.68rem;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background 0.14s var(--ease),
+      border-color 0.14s var(--ease),
+      color 0.14s var(--ease);
+  }
+
+  .ref-toggle:hover {
+    border-color: var(--v-built);
+  }
+
+  .ref-toggle[aria-pressed='true'] {
+    color: var(--v-undeclared);
+    background: var(--v-undeclared-bg);
+    border-color: color-mix(in srgb, var(--v-undeclared) 42%, var(--line));
+  }
+
+  /* Frame */
+  .ref-frame {
+    border: 1px solid color-mix(in srgb, var(--v-undeclared) 45%, var(--line-strong));
+    border-radius: var(--r, 4px);
+    background: var(--sunken);
+    overflow: hidden;
+    transition: border-color 0.18s var(--ease);
+  }
+
+  .ref-grid[data-mode='accepted'] .ref-frame {
+    border-color: color-mix(in srgb, var(--v-built) 55%, var(--line-strong));
+  }
+
+  .ref-fhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.52rem 0.85rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+  }
+
+  .ref-cmd {
+    color: var(--ink-2);
+    font-weight: 600;
+  }
+
+  .ref-p {
+    color: var(--accent);
+    font-weight: 700;
+    margin-right: 0.25rem;
+  }
+
+  .ref-status {
+    font-size: 0.64rem;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    color: var(--v-undeclared);
+    background: var(--v-undeclared-bg);
+    border: 1px solid color-mix(in srgb, var(--v-undeclared) 38%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    padding: 0.12rem 0.45rem;
+  }
+
+  .ref-grid[data-mode='accepted'] .ref-status {
+    color: var(--v-built);
+    background: var(--v-built-bg);
+    border-color: color-mix(in srgb, var(--v-built) 42%, var(--line));
+  }
+
+  .ref-body {
+    min-height: 15.2rem;
+    padding: 1.05rem 1.1rem;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .ref-case[hidden],
+  .ref-diag[hidden],
+  .ref-accepted[hidden] {
+    display: none;
+  }
+
+  /* Refused diagnostic view */
+  .ref-diag {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    line-height: 1.6;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .ref-errline {
+    word-break: break-word;
+  }
+
+  .ref-loc {
+    color: var(--ink);
+    font-weight: 700;
+  }
+
+  .ref-err {
+    color: var(--v-undeclared);
+    font-weight: 750;
+  }
+
+  .ref-msg {
+    color: var(--ink);
+  }
+
+  .ref-snippet {
+    margin: 0;
+    padding: 0.75rem 0.85rem;
+    background: var(--raised) !important;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--v-undeclared);
+    border-radius: var(--r-sm, 2px);
+    font-size: 0.76rem;
+    line-height: 1.55;
+    overflow-x: auto;
+  }
+
+  .ref-lno {
+    color: var(--ink-3);
+    user-select: none;
+  }
+
+  .ref-caret {
+    color: var(--v-undeclared);
+    font-weight: 700;
+  }
+
+  .ref-hint {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    font-family: var(--font-sans);
+    font-size: 0.81rem;
+    line-height: 1.5;
+    color: var(--ink-2);
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--line);
+  }
+
+  .ref-hint-tag {
+    font-family: var(--font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--v-declared);
+    background: var(--v-declared-bg);
+    border: 1px solid color-mix(in srgb, var(--v-declared) 35%, var(--line));
+    border-radius: var(--r-sm, 2px);
+    padding: 0.08rem 0.38rem;
+    flex: none;
+  }
+
+  /* Accepted strict TS view */
+  .ref-accepted {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .ref-code-wrap {
+    padding: 0.85rem 0.95rem;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--v-built);
+    border-radius: var(--r-sm, 2px);
+    overflow-x: auto;
+  }
+
+  .ref-code-wrap :global(.astro-code) {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent !important;
+    font-size: 0.775rem;
+    line-height: 1.58;
+  }
+
+  .ref-ok-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.65rem 0.8rem;
+    background: var(--v-built-bg);
+    border: 1px solid color-mix(in srgb, var(--v-built) 42%, var(--line));
+    border-radius: var(--r-sm, 2px);
+  }
+
+  .ref-ok-pill {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 750;
+    letter-spacing: 0.08em;
+    color: var(--v-built);
+  }
+
+  .ref-ok-note {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+</style>

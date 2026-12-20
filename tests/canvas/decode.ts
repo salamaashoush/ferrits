@@ -6,8 +6,8 @@
 // The bytes are here rather than beside this file because they are the
 // fixture: four pixels, red across and blue down, small enough to read.
 
-import { Window } from "tsllvm:window";
-import { getContext, createImageBitmap } from "tsllvm:canvas";
+import { Window } from "ferrits:window";
+import { getContext, createImageBitmap } from "ferrits:canvas";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);

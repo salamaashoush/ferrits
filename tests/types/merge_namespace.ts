@@ -1,4 +1,4 @@
-// tsllvm-refuses: this statement is outside the supported subset
+// ferrits-refuses: this statement is outside the supported subset
 //
 // Namespace merging, and the namespace itself is what is refused. node cannot
 // run one either: `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`, a namespace declaration

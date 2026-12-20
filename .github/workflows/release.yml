@@ -1,10 +1,6 @@
-# A tag becomes binaries on the release page, and `install.sh` fetches them.
-#
-# Every target is built on its own architecture rather than cross-compiled.
-# The compiler embeds its C runtime and its TypeScript library and links them
-# into whatever it is asked to build, so a cross-built compiler would still be
-# producing host objects; native runners keep that honest and keep the build
-# script's clang detection looking at the machine it will run on.
+# A tag builds self-contained rustc-style toolchains (`bin/ferrits` with
+# statically linked LLVM + LLD, plus prebuilt modular `lib/ferrits/` sysroot)
+# and publishes them to GitHub Releases. End users need ZERO clang installed.
 name: release
 
 on:
@@ -13,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: The tag to build and publish
+        description: The tag to build and publish (e.g. v0.1.0)
         required: true
 
 permissions:
@@ -21,6 +17,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  FERRITS_LLVM_STATIC: '1'
 
 jobs:
   build:
@@ -36,16 +33,35 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-14
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang
+      - name: Install LLVM 20 + LLD 20 (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg libzstd-dev zlib1g-dev libffi-dev libxml2-dev libedit-dev
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 lld-20 llvm-20-dev liblld-20-dev
+          echo "FERRITS_LLVM_CONFIG=llvm-config-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CXX=clang++-20" >> "$GITHUB_ENV"
+          echo "FERRITS_CLANG=clang-20" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 + LLD 20 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm@20 lld@20
+          LLVM_PREFIX=$(brew --prefix llvm@20)
+          LLD_PREFIX=$(brew --prefix lld@20)
+          echo "FERRITS_LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "FERRITS_LLD_INCLUDEDIR=$LLD_PREFIX/include" >> "$GITHUB_ENV"
+          echo "FERRITS_LLD_LIBDIR=$LLD_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "FERRITS_CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
+          echo "FERRITS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,28 +69,64 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: release-llvm20-${{ matrix.target }}
 
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p tsllvm
+      - name: Build self-contained ferrits binary (static LLVM + LLD)
+        run: cargo build --release --target ${{ matrix.target }} -p ferrits
 
-      # The binary is the whole artifact: the C runtime and the TypeScript
-      # library are packed into it by the build script, so nothing else has to
-      # travel beside it.
-      - name: Check it runs
+      - name: Prebuild rustc-style modular sysroot & verify zero-clang execution
         run: |
-          BIN=target/${{ matrix.target }}/release/tsllvm
-          "$BIN" --version
-          printf 'console.log("ok");\n' > /tmp/smoke.ts
-          "$BIN" build /tmp/smoke.ts --release -o /tmp/smoke
-          test "$(/tmp/smoke)" = "ok"
+          NAME=ferrits-${{ matrix.target }}
+          STAGE="dist/$NAME"
+          mkdir -p "$STAGE/bin" "$STAGE/lib/ferrits"
+          cp "target/${{ matrix.target }}/release/ferrits" "$STAGE/bin/ferrits"
+          cp LICENSE README.md "$STAGE/"
+
+          # Verify no dynamic dependency on libLLVM / liblld.
+          if [ "$(uname -s)" = "Linux" ]; then
+            ldd "$STAGE/bin/ferrits"
+            if ldd "$STAGE/bin/ferrits" | grep -E 'libLLVM|liblld'; then
+              echo "::error::Release binary still dynamically links LLVM/LLD!"
+              exit 1
+            fi
+          else
+            otool -L "$STAGE/bin/ferrits"
+            if otool -L "$STAGE/bin/ferrits" | grep -E 'libLLVM|liblld'; then
+              echo "::error::Release binary still dynamically links LLVM/LLD!"
+              exit 1
+            fi
+          fi
+
+          # Prebuild -O1 (nolto) and -O3 (fatlto) modular archives + ICU data into lib/ferrits/.
+          "$STAGE/bin/ferrits" sysroot --build --out "$STAGE/lib/ferrits"
+          "$STAGE/bin/ferrits" sysroot
+
+          # Smoke-test completely outside the repo with ZERO clang available.
+          SMOKE=$(mktemp -d)
+          cat <<'EOF' > "$SMOKE/smoke.ts"
+          import { DatabaseSync } from "node:sqlite";
+          import { parMap } from "ferrits:parallel";
+
+          const db = new DatabaseSync(":memory:");
+          db.exec("CREATE TABLE items (n INTEGER)");
+          const ins = db.prepare("INSERT INTO items VALUES (?)");
+          for (const r of parMap(new Float64Array([1, 4, 9, 16]), (x) => Math.sqrt(x))) ins.run(r);
+          const rows = db.prepare("SELECT n FROM items ORDER BY n").all() as { n: number }[];
+          console.log(rows.map((r) => r.n).join(","));
+          EOF
+
+          env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent \
+            "$GITHUB_WORKSPACE/$STAGE/bin/ferrits" check "$SMOKE/smoke.ts"
+          env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent \
+            "$GITHUB_WORKSPACE/$STAGE/bin/ferrits" build "$SMOKE/smoke.ts" -o "$SMOKE/smoke_dev"
+          test "$("$SMOKE/smoke_dev")" = "1,2,3,4"
+          env -i HOME="$SMOKE" FERRITS_CLANG=/nonexistent/clang PATH=/nonexistent \
+            "$GITHUB_WORKSPACE/$STAGE/bin/ferrits" build "$SMOKE/smoke.ts" --release -o "$SMOKE/smoke_rel"
+          test "$("$SMOKE/smoke_rel")" = "1,2,3,4"
 
       - name: Package
         run: |
-          NAME=tsllvm-${{ matrix.target }}
-          mkdir -p "dist/$NAME"
-          cp target/${{ matrix.target }}/release/tsllvm "dist/$NAME/"
-          cp LICENSE README.md "dist/$NAME/"
+          NAME=ferrits-${{ matrix.target }}
           tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
           if command -v shasum >/dev/null; then
             shasum -a 256 "dist/$NAME.tar.gz" | awk '{print $1}' > "dist/$NAME.tar.gz.sha256"
@@ -84,7 +136,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tsllvm-${{ matrix.target }}
+          name: ferrits-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.sha256
@@ -101,12 +153,10 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # `install.sh` is served from the site as well, but a copy on the release
-      # means a pinned version can always be installed the same way.
       - name: Collect
         run: |
           cp install.sh dist/
-          ls -l dist
+          ls -lh dist
 
       - uses: softprops/action-gh-release@v2
         with:

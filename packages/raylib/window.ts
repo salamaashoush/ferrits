@@ -8,7 +8,7 @@
 
 import * as raw from "./raw/core";
 import { rlDrawRenderBatchActive } from "./raw/gl";
-import { Vector2 } from "@tsllvm/math/linear";
+import { Vector2 } from "@ferrits/math/linear";
 import { setFps } from "./loop";
 import { Image } from "./raw/types";
 
@@ -18,7 +18,7 @@ import { Image } from "./raw/types";
 export interface WindowOptions {
   /// Wait for the display before presenting a frame. Off by default here, and
   /// that is deliberate: with it on the driver blocks inside `endDrawing` and
-  /// nothing else on the event loop runs during the wait. `tsllvm:raylib` paces
+  /// nothing else on the event loop runs during the wait. `ferrits:raylib` paces
   /// frames against the monitor's refresh rate itself and keeps the loop
   /// running; see `./loop.ts`. Turn it on where tearing matters more than
   /// what a socket's latency is during a frame.

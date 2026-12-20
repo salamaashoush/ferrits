@@ -1,8 +1,8 @@
 import { strictEqual } from "node:assert";
 import { dlopen } from "node:ffi";
-import { Window, type WindowEvent } from "tsllvm:window";
+import { Window, type WindowEvent } from "ferrits:window";
 
-const { lib, functions } = dlopen(process.env.TSLLVM_WINDOW_TEST_LIBRARY!, {
+const { lib, functions } = dlopen(process.env.FERRITS_WINDOW_TEST_LIBRARY!, {
   window_test_arm: { arguments: ["pointer"], return: "int32" },
   window_test_watch_resize: { arguments: ["pointer"], return: "int32" },
 });

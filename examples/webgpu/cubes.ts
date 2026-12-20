@@ -6,17 +6,17 @@
 // the surface texture, and a uniform the camera writes every frame. The
 // window's size drives the attachments, so a resize rebuilds them.
 //
-//     tsllvm run --release examples/webgpu/cubes.ts
+//     ferrits run --release examples/webgpu/cubes.ts
 //
-// `TSLLVM_CUBES` is how many cubes, and `TSLLVM_FRAMES` how many frames to
+// `FERRITS_CUBES` is how many cubes, and `FERRITS_FRAMES` how many frames to
 // draw before it closes; both have defaults.
 
-import { Window } from "tsllvm:window";
+import { Window } from "ferrits:window";
 import { gpu, GPUBufferUsage, GPUTextureUsage, type GPUDevice, type GPUTexture,
-  type GPUTextureView, type GPUTextureFormat } from "tsllvm:webgpu";
+  type GPUTextureView, type GPUTextureFormat } from "ferrits:webgpu";
 
-const COUNT = Number(process.env["TSLLVM_CUBES"] ?? "10000");
-const FRAMES = Number(process.env["TSLLVM_FRAMES"] ?? "600");
+const COUNT = Number(process.env["FERRITS_CUBES"] ?? "10000");
+const FRAMES = Number(process.env["FERRITS_FRAMES"] ?? "600");
 const SAMPLES = 4;
 
 const SHADER = `

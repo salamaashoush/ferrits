@@ -1,4 +1,4 @@
-import type { i32, Pure, Readonly, u8_slice } from "tsllvm:native";
+import type { i32, Pure, Readonly, u8_slice } from "ferrits:native";
 
 /* Diagnostics & worst-case sizing (pure, nounwind, no_callbacks) */
 export declare function lz4w_version_number(): Pure<i32>;

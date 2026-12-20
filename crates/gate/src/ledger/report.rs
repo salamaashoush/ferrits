@@ -15,7 +15,7 @@ use super::{Ledger, Row, TargetVerdict, WASM_TARGETS};
 /// same bytes.
 pub fn json(l: &Ledger) -> String {
     let mut realms = serde_json::Map::new();
-    for realm in ["ecmascript", "web", "node", "tsllvm"] {
+    for realm in ["ecmascript", "web", "node", "ferrits"] {
         let counts = l.counts(Some(realm));
         realms.insert(realm.to_string(), counts_json(&counts));
     }
@@ -143,8 +143,8 @@ pub fn markdown(l: &Ledger) -> String {
     w(&mut s, "");
     w(&mut s, "Every member is probed by compiling a program that reaches it, so what is");
     w(&mut s, "counted is what the compiler does rather than what the API table says. The");
-    w(&mut s, "`tsllvm:` namespace is the exception: node has no oracle for it, so its rows");
-    w(&mut s, "are read off the table and the packages under `lib/@tsllvm/`.");
+    w(&mut s, "`ferrits:` namespace is the exception: node has no oracle for it, so its rows");
+    w(&mut s, "are read off the table and the packages under `lib/@ferrits/`.");
     w(&mut s, "");
     let all = l.counts(None);
     for v in Verdict::ALL {
@@ -205,7 +205,7 @@ pub fn markdown(l: &Ledger) -> String {
         w(&mut s, "");
     }
 
-    for (realm, title) in [("web", "Web APIs"), ("node", "Node"), ("tsllvm", "tsllvm:")] {
+    for (realm, title) in [("web", "Web APIs"), ("node", "Node"), ("ferrits", "ferrits:")] {
         let _ = writeln!(s, "## {title}");
         w(&mut s, "");
         let mut groups: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
@@ -228,11 +228,11 @@ fn targets_section(s: &mut String, l: &Ledger) {
     let _ = writeln!(s, "## Under the WebAssembly targets");
     s.push('\n');
     s.push_str("Every probed member the native build has is checked again under each\n");
-    s.push_str("target, with the same probe: `tsllvm check --target <triple>`, which reads\n");
+    s.push_str("target, with the same probe: `ferrits check --target <triple>`, which reads\n");
     s.push_str("off the module what the target's runtime leaves out and refuses it by the\n");
-    s.push_str("surface's name. The `tsllvm:` realm is the table's word and is not on this\n");
-    s.push_str("axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,\n");
-    s.push_str("`tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.\n");
+    s.push_str("surface's name. The `ferrits:` realm is the table's word and is not on this\n");
+    s.push_str("axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,\n");
+    s.push_str("`ferrits:parallel` except the threaded one, and `ferrits:sql` on preview 1.\n");
     s.push('\n');
     for triple in WASM_TARGETS {
         let (built, refused, failed) = l.target_counts(triple);

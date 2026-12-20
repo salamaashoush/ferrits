@@ -3,7 +3,7 @@
 The native platform layer uses SDL3. `runtime/window_sdl.c` owns native windows,
 event routing and renderer leases. Raylib's SDL adapter creates its window
 through this layer and consumes only that window's events. GLFW is no longer
-compiled into the runtime. `@tsllvm/window` now provides native controls and a
+compiled into the runtime. `@ferrits/window` now provides native controls and a
 typed event stream over that owner. The browser binding shares canvas ownership
 with raylib, independently of context selection. Remaining windowing capabilities
 are not implemented yet; this is not completion
@@ -78,7 +78,7 @@ does not make its renderer multi-window. The SDL adapter now drains only its
 window's queue, decodes every committed codepoint that fits raylib's own character
 queue, and releases its GL context before closing its managed window.
 
-`tests/window/native.c`, driven by `crates/tsllvm/tests/window_platform.rs`,
+`tests/window/native.c`, driven by `crates/ferrits/tests/window_platform.rs`,
 checks routing, queue growth, copied payload lifetime, subsystem ownership,
 initialization failure and deferred destruction, including ASan/UBSan runs.
 The existing native pixel golden also runs through the shared owner. These
@@ -140,7 +140,7 @@ checks source lifetime, zero-delay fairness and timer/descriptor coexistence.
 `navigator.getGamepads()` is the Gamepad API over SDL3's gamepads, and
 `tests/window/gamepads.ts` is the program the canvas group runs over whatever
 pads the machine has. The pinned IDL is `runtime/vendor/w3c/gamepad.idl`,
-and the canvas group holds `tsllvm:window/gamepad` to every member of it.
+and the canvas group holds `ferrits:window/gamepad` to every member of it.
 
 The standard's model is a snapshot per question: `getGamepads()` updates what
 it answers, and a `Gamepad` is one object for as long as its pad stays
