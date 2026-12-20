@@ -33,6 +33,7 @@ static void push_str(TsArray *arr, const char *text) {
   ts_store_ptr(ts_array_push_slot(arr), ts_str_new_lit(text ? text : ""));
 }
 
+#ifdef __linux__
 static bool read_small_file(const char *path, char *buf, size_t cap) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
@@ -43,6 +44,7 @@ static bool read_small_file(const char *path, char *buf, size_t cap) {
   buf[n] = '\0';
   return true;
 }
+#endif
 
 // ---- WebSerial (POSIX termios + Linux BOTHER arbitrary baud + PTY) ---------
 

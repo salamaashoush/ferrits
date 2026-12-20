@@ -75,7 +75,7 @@ jobs:
           echo "FERRITS_CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
           echo "FERRITS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.98.1
         with:
           targets: ${{ matrix.target }}
 

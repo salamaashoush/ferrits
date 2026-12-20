@@ -402,6 +402,9 @@ fn stb_image_wasm32_wasip1_builds_and_runs_in_wasmtime() {
 
 #[test]
 fn stb_image_wasm32_browser_builds() {
+    if ferrits::toolchain::wasi_sdk().is_none() {
+        return;
+    }
     let app = TempApp::new("wasm32-browser");
     let entry = app.write("main.ts", STB_IMAGE_TEST_PROGRAM);
 

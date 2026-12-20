@@ -10,6 +10,8 @@
 # pinning a number would trade that for a toolchain nobody else on the machine
 # shares. Pin the number here the first time a stable actually breaks the gate,
 # and say which lint did it.
+# Pinned to 1.98.1 because Rust 1.100 tightened `clippy::redundant_clone` and
+# `clippy::needless_range_loop`, which fail the `-D clippy::all` gate.
 [toolchain]
-channel = "stable"
+channel = "1.98.1"
 components = ["clippy"]

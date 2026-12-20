@@ -360,22 +360,22 @@
 #define HAVE_GETUID 1
 
 /* "Define to 1 if you have the `htobe16' intrinsic function." */
-#define HAVE_HTOBE16 1
+/* #undef HAVE_HTOBE16 */
 
 /* "Define to 1 if you have the `htobe32' intrinsic function." */
-#define HAVE_HTOBE32 1
+/* #undef HAVE_HTOBE32 */
 
 /* "Define to 1 if you have the `htobe64' intrinsic function." */
-#define HAVE_HTOBE64 1
+/* #undef HAVE_HTOBE64 */
 
 /* "Define to 1 if you have the `htole16' intrinsic function." */
-#define HAVE_HTOLE16 1
+/* #undef HAVE_HTOLE16 */
 
 /* "Define to 1 if you have the `htole32' intrinsic function." */
-#define HAVE_HTOLE32 1
+/* #undef HAVE_HTOLE32 */
 
 /* "Define to 1 if you have the `htole64' intrinsic function." */
-#define HAVE_HTOLE64 1
+/* #undef HAVE_HTOLE64 */
 
 /* "Define to 1 if you have the `htonl' intrinsic function." */
 /* #undef HAVE_HTONL */
