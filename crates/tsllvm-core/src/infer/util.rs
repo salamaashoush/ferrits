@@ -49,12 +49,14 @@ impl<'a> Infer<'a> {
         // keeps them and moves them, so a program that does reach the broken
         // declaration is told what is wrong with it and where it asked.
         if let Some(key) = self.deferring_at.clone().or_else(|| self.declaration_around(span)) {
+            let msg = msg.into();
             let file = self.file;
-            self.deferred_errs.entry(key).or_default().push(Error::new(
-                file,
-                span,
-                msg,
-            ));
+            let bucket = self.deferred_errs.entry(key).or_default();
+            if bucket.len() < max_errors()
+                && !bucket.iter().any(|e| e.file == file && e.span == span && e.msg == msg)
+            {
+                bucket.push(Error::new(file, span, msg));
+            }
             return;
         }
         // A lambda's body is typed once while its call is inferred and again
@@ -132,14 +134,31 @@ impl<'a> Infer<'a> {
             self.quiet_errors += held.len() as u64;
             return;
         }
+        let limit = max_errors();
+        let target_key = self.deferring_at.clone().or_else(|| self.declaration_around(span));
+        let target_full = |inf: &Self| match &target_key {
+            Some(k) => inf.deferred_errs.get(k).is_some_and(|v| v.len() >= limit),
+            None => inf.errors.len() >= limit,
+        };
+        if target_full(self) {
+            return;
+        }
+        let mut display_cache: HashMap<FileId, String> = HashMap::default();
         for e in held {
+            if target_full(self) {
+                break;
+            }
             let unit = self.graph.unit(e.file);
-            let line = unit.source[..e.span.start.min(unit.source.len() as u32) as usize]
-                .lines()
-                .count()
-                .max(1);
-            let at = unit.display();
-            self.err(span, format!("`{name}` is declared in {at}:{line}, where {}", e.msg));
+            let bytes = unit.source.as_bytes();
+            let at = (e.span.start as usize).min(bytes.len());
+            let line = if at == 0 {
+                1
+            } else {
+                let end = if bytes[at - 1] == b'\n' { at - 1 } else { at };
+                bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1
+            };
+            let at_str = display_cache.entry(e.file).or_insert_with(|| unit.display()).clone();
+            self.err(span, format!("`{name}` is declared in {at_str}:{line}, where {}", e.msg));
         }
     }
 

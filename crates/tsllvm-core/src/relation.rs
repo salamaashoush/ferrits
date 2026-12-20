@@ -2112,20 +2112,14 @@ impl TypeRelation<'_> {
     /// discriminated union containing `b` (and every `Sum` holding such a
     /// union) to demote to a tagged `Ty::Sum` within the seven-slot limit.
     fn can_demote_union_shape(&self, b: u32) -> bool {
+        if !self.a.union_shapes.contains(&b) {
+            return true;
+        }
         let already = self.viewed.borrow();
-        let mut demoted: Vec<(u32, Vec<Ty>)> = Vec::new();
-        let mut contains_b = false;
+        let mut b_demoted: Vec<(u32, Vec<Ty>)> = Vec::new();
         for (v, u) in self.a.unions.iter().enumerate() {
-            let has_b = u.members.iter().any(|(_, m)| *m == FieldOwner::Shape(b));
-            let has_viewed = has_b
-                || u.members
-                    .iter()
-                    .any(|(_, m)| matches!(m, FieldOwner::Shape(i) if already.contains(i)));
-            if !has_viewed {
+            if !u.members.iter().any(|(_, m)| *m == FieldOwner::Shape(b)) {
                 continue;
-            }
-            if has_b {
-                contains_b = true;
             }
             let mut members: Vec<Ty> = u
                 .members
@@ -2138,24 +2132,21 @@ impl TypeRelation<'_> {
             members.sort();
             members.dedup();
             if crate::ty::sum_slots(&members).is_none() {
-                if has_b {
-                    return false;
-                }
-                continue;
+                return false;
             }
-            demoted.push((v as u32, members));
+            b_demoted.push((v as u32, members));
         }
-        if !contains_b {
+        if b_demoted.is_empty() {
             return true;
         }
-        let touches_b = |v: u32| {
-            self.a.unions[v as usize]
+        let mut other_demoted: rustc_hash::FxHashMap<u32, Option<Vec<Ty>>> =
+            rustc_hash::FxHashMap::default();
+        for s in &self.a.sums {
+            if !s
                 .members
                 .iter()
-                .any(|(_, m)| *m == FieldOwner::Shape(b))
-        };
-        for s in &self.a.sums {
-            if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if touches_b(*v))) {
+                .any(|m| matches!(m, Ty::Union(v) if b_demoted.iter().any(|(id, _)| id == v)))
+            {
                 continue;
             }
             if crate::ty::sum_slots(&s.members).is_none() {
@@ -2166,7 +2157,36 @@ impl TypeRelation<'_> {
             for m in &s.members {
                 match m {
                     Ty::Union(v) => {
-                        if let Some((_, members)) = demoted.iter().find(|(id, _)| id == v) {
+                        let demoted_members: Option<&[Ty]> =
+                            if let Some((_, members)) = b_demoted.iter().find(|(id, _)| id == v) {
+                                Some(members.as_slice())
+                            } else {
+                                other_demoted
+                                    .entry(*v)
+                                    .or_insert_with(|| {
+                                        let u = &self.a.unions[*v as usize];
+                                        if !u.members.iter().any(|(_, m)| {
+                                            matches!(m, FieldOwner::Shape(i) if already.contains(i))
+                                        }) {
+                                            return None;
+                                        }
+                                        let mut members: Vec<Ty> = u
+                                            .members
+                                            .iter()
+                                            .map(|(_, m)| match m {
+                                                FieldOwner::Shape(i) if already.contains(i) => {
+                                                    Ty::Iface(*i)
+                                                }
+                                                other => self.a.member_ty(other),
+                                            })
+                                            .collect();
+                                        members.sort();
+                                        members.dedup();
+                                        crate::ty::sum_slots(&members).map(|_| members)
+                                    })
+                                    .as_deref()
+                            };
+                        if let Some(members) = demoted_members {
                             for dm in members {
                                 if has_desc
                                     && matches!(dm, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))

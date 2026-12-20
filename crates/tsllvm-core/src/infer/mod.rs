@@ -3931,6 +3931,8 @@ pub struct Analysis {
     pub tuple_shape_ids: HashSet<u32>,
     /// Structural object layouts, indexed by `Ty::Shape`.
     pub shapes: Vec<Shape>,
+    /// O(1) lookup for runtime `@rec <name>` shapes by canonical `@rec ...` name.
+    pub record_shapes: HashMap<String, u32>,
     /// What sqlite said the result columns of a `db.prepare(...)` are, by the
     /// file and the call that wrote it.
     ///
@@ -7608,6 +7610,7 @@ fn typed<'a>(
         inf.collect_imports(&graph.unit(f).program.body);
     }
     inf.errors.truncate(quiet);
+    inf.deferred_errs.clear();
     // The same again for what a signature needs, and only where there is a
     // cycle to need it.
     //
@@ -7645,6 +7648,7 @@ fn typed<'a>(
             inf.collect_exports(body);
         }
         inf.errors.truncate(quiet);
+        inf.deferred_errs.clear();
         // Everything the pass below writes to a key it writes again. Two
         // things here do not, and both make the second pass disagree with the
         // first about a name rather than repeat it: a global name is handed

@@ -1634,9 +1634,8 @@ impl Ty {
         // `Channel<string> | null` a boxed double holding a pointer: IR that
         // does not verify, which is the good case, or a load of the wrong
         // width, which is not.
-        builtin(self).is_some()
-            || matches!(
-                self,
+        matches!(
+            self,
             Ty::Worker(..)
                 | Ty::MessagePort(..)
                 | Ty::PortEvent(_)
@@ -1682,7 +1681,7 @@ impl Ty {
                 | Ty::Null
                 | Ty::Undef
                 | Ty::Never
-        )
+        ) || builtin(self).is_some()
     }
 
     pub fn ll(&self) -> &'static str {
@@ -3283,9 +3282,64 @@ impl Ty {
 ///
 /// By discriminant, so it costs nothing and cannot be fooled by a variant that
 /// grows a payload later: it would stop matching rather than match wrongly.
+#[inline]
+fn is_non_builtin_fast(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Num
+            | Ty::Bool
+            | Ty::Str
+            | Ty::Void
+            | Ty::Null
+            | Ty::Undef
+            | Ty::Never
+            | Ty::Unknown
+            | Ty::Any
+            | Ty::Shape(_)
+            | Ty::Class(_)
+            | Ty::Iface(_)
+            | Ty::Fn(_)
+            | Ty::Sum(_)
+            | Ty::Union(_)
+            | Ty::Array(_)
+            | Ty::ArrayMin(..)
+            | Ty::Tuple(_)
+            | Ty::OpenTuple(_)
+            | Ty::Opt(..)
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::NumSet(_)
+            | Ty::BoolLit(_)
+            | Ty::Dict(_)
+            | Ty::Map(..)
+            | Ty::Set(_)
+            | Ty::Promise(_)
+            | Ty::Iter(_)
+            | Ty::Gen(..)
+            | Ty::AsyncGen(_)
+            | Ty::Module(_)
+            | Ty::TypedArray(_)
+            | Ty::Indexed { .. }
+            | Ty::Error
+    )
+}
+
 pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
-    let d = std::mem::discriminant(t);
-    BUILTINS.iter().find(|x| std::mem::discriminant(&x.ty) == d)
+    if is_non_builtin_fast(t) {
+        return None;
+    }
+    static TABLE: std::sync::OnceLock<
+        rustc_hash::FxHashMap<std::mem::Discriminant<Ty>, &'static Builtin>,
+    > = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut map = rustc_hash::FxHashMap::default();
+        for x in BUILTINS.iter() {
+            debug_assert!(!is_non_builtin_fast(&x.ty), "builtin {:?} listed in non-builtin fast path", x.ty);
+            map.insert(std::mem::discriminant(&x.ty), x);
+        }
+        map
+    });
+    table.get(&std::mem::discriminant(t)).copied()
 }
 
 /// The builtin type a bare name denotes on the right of `instanceof`.

@@ -43,6 +43,9 @@ impl Ret for Typed<'_> {
     fn keys_of(&self, shape: u32) -> Vec<String> { self.a.shapes[shape as usize].keys.clone() }
     fn has_class(&self, name: &str) -> bool { self.a.classes.contains_key(name) }
     fn intern_record(&mut self, name: &str, fields: Vec<Field>) -> u32 {
+        if let Some(&id) = self.a.record_shapes.get(&format!("@rec {name}")) {
+            return id;
+        }
         if let Some(Ty::Shape(id)) = record::interned(&self.a.shapes, name) {
             return id;
         }

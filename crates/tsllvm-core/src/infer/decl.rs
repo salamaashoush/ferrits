@@ -8572,8 +8572,8 @@ impl<'a> Infer<'a> {
 
     pub(super) fn intern_runtime_record(&mut self, name: &str, mut fields: Vec<Field>) -> u32 {
         let name = format!("@rec {name}");
-        if let Some(index) = self.a.shapes.iter().position(|shape| shape.name.as_ref() == Some(&name)) {
-            return index as u32;
+        if let Some(&index) = self.a.record_shapes.get(&name) {
+            return index;
         }
         let keys = js_key_order(fields.iter().map(|field| field.name.clone()).collect());
         fields.sort_by(layout_cmp);
@@ -8595,15 +8595,18 @@ impl<'a> Infer<'a> {
         if let Some(&existing) = self.shape_intern.get(&key) {
             let shape = &mut self.a.shapes[existing as usize];
             if shape.name.is_none() && shape.brands.is_empty() && !shape.iface && !shape.null_proto {
-                shape.name = Some(name);
+                shape.name = Some(name.clone());
                 shape.fields = fields;
                 record_key_order(shape, keys, true);
+                self.a.record_shapes.insert(name, existing);
                 return existing;
             }
-            self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
+            self.a.shapes.push(Shape { name: Some(name.clone()), fields, keys, ..Default::default() });
+            self.a.record_shapes.insert(name, index);
             return index;
         }
-        self.a.shapes.push(Shape { name: Some(name), fields, keys, ..Default::default() });
+        self.a.shapes.push(Shape { name: Some(name.clone()), fields, keys, ..Default::default() });
+        self.a.record_shapes.insert(name, index);
         self.shape_intern.insert(key, index);
         index
     }

@@ -30,24 +30,28 @@ pub fn pack_key() -> &'static str {
 /// here exercises; and it is not stale, because `build.rs` reruns on any
 /// change under `runtime/` and a changed pack unpacks under a new key.
 pub fn runtime_dir() -> PathBuf {
-    if let Some(src) = super::sysroot::find_src_dir() {
-        return src;
-    }
-    let dir = cache_root().join("runtime").join(env!("TSLLVM_PACK_KEY"));
-    // A marker written last, so a half-written directory is never mistaken for
-    // a finished one.
-    let done = dir.join(".unpacked");
-    if done.is_file() {
-        touch(&dir);
-        return dir;
-    }
-    if RUNTIME_PACK.is_empty() {
-        fail(
-            "this tsllvm binary was built for an external sysroot (TSLLVM_PACK_RUNTIME=0) \
-             and no matching `<sysroot>/src` directory was found; set `TSLLVM_SYSROOT`",
-        );
-    }
-    unpack_runtime(&dir, &done)
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(src) = super::sysroot::find_src_dir() {
+            return src;
+        }
+        let dir = cache_root().join("runtime").join(env!("TSLLVM_PACK_KEY"));
+        // A marker written last, so a half-written directory is never mistaken for
+        // a finished one.
+        let done = dir.join(".unpacked");
+        if done.is_file() {
+            touch(&dir);
+            return dir;
+        }
+        if RUNTIME_PACK.is_empty() {
+            fail(
+                "this tsllvm binary was built for an external sysroot (TSLLVM_PACK_RUNTIME=0) \
+                 and no matching `<sysroot>/src` directory was found; set `TSLLVM_SYSROOT`",
+            );
+        }
+        unpack_runtime(&dir, &done)
+    })
+    .clone()
 }
 
 fn unpack_runtime(dir: &Path, done: &Path) -> PathBuf {
