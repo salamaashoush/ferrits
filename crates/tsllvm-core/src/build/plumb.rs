@@ -12,6 +12,8 @@ impl<'a> Builder<'a> {
             .enumerate()
             .map(|(i, ty)| (ty.clone(), i as i64))
             .collect();
+        let described_set: HashSet<Ty> = a.described.iter().cloned().collect();
+        let described_has_obj = a.described.iter().any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)));
         Builder {
             icu: crate::icu::Needs::default(),
             argc: None,
@@ -161,6 +163,8 @@ impl<'a> Builder<'a> {
             defer_witnesses: false,
             cached_described_ids,
             cached_described_index,
+            described_set,
+            described_has_obj,
             fresh_descs: Vec::new(),
             fresh_desc_index: HashMap::default(),
             deferred_helpers: Vec::new(),

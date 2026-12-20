@@ -576,6 +576,7 @@ impl<'a> Builder<'a> {
         let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
         let mut pure_cache = crate::mir::PureInitCache::default();
         let mut seen_iface_desc_syms: HashSet<String> = HashSet::default();
+        let mut seen_iface_widened_shapes: HashSet<u32> = HashSet::default();
         let mut fn_prop_rt_bodies: HashSet<String> = HashSet::default();
         let mut ordinary_fn_tys_by_body: HashMap<String, Vec<Ty>> = HashMap::default();
         let mut synced_fn_prop_bodies: HashSet<String> = HashSet::default();
@@ -584,10 +585,19 @@ impl<'a> Builder<'a> {
         let mut live_desc_seen: HashSet<i64> = HashSet::default();
         let mut live_shape_order: Vec<u32> = Vec::new();
         let mut live_shape_seen: HashSet<u32> = HashSet::default();
+        let mut live_iface_order: Vec<u32> = Vec::new();
+        let mut live_iface_seen: HashSet<u32> = HashSet::default();
         let mut live_class_order: Vec<String> = Vec::new();
         let mut live_class_seen: HashSet<String> = HashSet::default();
         let mut live_fn_desc_order: Vec<i64> = Vec::new();
         let mut live_fn_desc_seen: HashSet<i64> = HashSet::default();
+        let proto_object_names: HashSet<String> =
+            self.a.proto_objects.values().cloned().collect();
+        let mut view_arms_stamp: HashMap<u32, (usize, usize, usize, usize)> = HashMap::default();
+        let mut flow_seen: HashMap<(u32, u32), HashSet<String>> = HashMap::default();
+        let mut attempted_witness_values: HashSet<String> = HashSet::default();
+        let mut attempted_witness_entries: HashSet<(String, u32)> = HashSet::default();
+        let mut attempted_witness_props: HashSet<(String, usize)> = HashSet::default();
 
         let phase = std::env::var_os("TSLLVM_PHASES").is_some();
         let mut settle_round: usize = 0;
@@ -849,18 +859,20 @@ impl<'a> Builder<'a> {
                             }
                         }
                         Ty::Shape(s) => {
-                            let mut stack = vec![*s];
-                            let mut seen_s: HashSet<u32> = HashSet::default();
-                            while let Some(cur) = stack.pop() {
-                                if !seen_s.insert(cur) {
-                                    continue;
-                                }
-                                let sty = Ty::Shape(cur);
-                                if !desc_seen.contains(&sty) {
-                                    iface_fresh.insert(sty);
-                                }
-                                if let Some(ws) = self.a.widened.get(&cur) {
-                                    stack.extend(ws.iter().copied());
+                            if seen_iface_widened_shapes.insert(*s) {
+                                let mut stack = vec![*s];
+                                while let Some(cur) = stack.pop() {
+                                    let sty = Ty::Shape(cur);
+                                    if !desc_seen.contains(&sty) {
+                                        iface_fresh.insert(sty);
+                                    }
+                                    if let Some(ws) = self.a.widened.get(&cur) {
+                                        for &w in ws.iter() {
+                                            if seen_iface_widened_shapes.insert(w) {
+                                                stack.push(w);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -961,6 +973,11 @@ impl<'a> Builder<'a> {
                     live_shape_order.push(s);
                 }
             }
+            for &i in &live.live_ifaces {
+                if live_iface_seen.insert(i) {
+                    live_iface_order.push(i);
+                }
+            }
             for c in &live.classes {
                 if live_class_seen.insert(c.clone()) {
                     live_class_order.push(c.clone());
@@ -997,17 +1014,33 @@ impl<'a> Builder<'a> {
             //    immediately marking newly registered tables live for Steps 2-3 in the same round.
             let wanted_views: Vec<u32> = self.wanted_views.iter().copied().collect();
             for view in wanted_views {
-                if live.bodies.contains(&format!("ts.view.{view}"))
-                    && self.materialize_view_arms(
-                        view,
-                        &live.shapes,
-                        &live.classes,
-                        &live.live_ifaces,
-                        &mut newly_live_tables,
-                    )
-                {
+                if !live.bodies.contains(&format!("ts.view.{view}")) {
+                    continue;
+                }
+                let cur_tables = self.view_tables.get(&view).map_or(0, std::collections::BTreeSet::len);
+                let prev = view_arms_stamp.get(&view).copied();
+                let cur = (live_shape_order.len(), live_iface_order.len(), live_class_order.len(), cur_tables);
+                if prev == Some(cur) {
+                    continue;
+                }
+                let (ps, pi, pc, pt) = prev.unwrap_or((0, 0, 0, 0));
+                if self.materialize_view_arms(
+                    view,
+                    prev.is_none(),
+                    &live_shape_order[ps..],
+                    &live_iface_order[pi..],
+                    &live_class_order[pc..],
+                    prev.is_none() || cur_tables > pt || ps < cur.0 || pc < cur.2,
+                    &live.shapes,
+                    &live.classes,
+                    &live.live_ifaces,
+                    &proto_object_names,
+                    &mut newly_live_tables,
+                ) {
                     changed = true;
                 }
+                let after_tables = self.view_tables.get(&view).map_or(0, std::collections::BTreeSet::len);
+                view_arms_stamp.insert(view, (cur.0, cur.1, cur.2, after_tables));
             }
             for sym in newly_live_tables.drain(..) {
                 live.bodies.insert(sym);
@@ -1028,20 +1061,24 @@ impl<'a> Builder<'a> {
                     let edge_live = live.bodies.contains(&format!("ts.recast.{from}.{to}"))
                         || (always_active
                             && self
-                                .tables_of_view(from)
-                                .iter()
-                                .any(|s| live.bodies.contains(s.trim_start_matches('@'))));
-                    if edge_live
-                        && self.materialize_view_flow_arms(
+                                .view_tables
+                                .get(&from)
+                                .is_some_and(|ts| {
+                                    ts.iter().any(|s| live.bodies.contains(s.trim_start_matches('@')))
+                                }));
+                    if edge_live {
+                        let seen = flow_seen.entry((from, to)).or_default();
+                        if self.materialize_view_flow_arms(
                             from,
                             to,
                             always_active,
                             &live.bodies,
+                            seen,
                             &mut newly_live_tables,
-                        )
-                    {
-                        flow_changed = true;
-                        changed = true;
+                        ) {
+                            flow_changed = true;
+                            changed = true;
+                        }
                     }
                 }
                 for sym in newly_live_tables.drain(..) {
@@ -1053,7 +1090,12 @@ impl<'a> Builder<'a> {
             }
 
             // 3. Materialize witness value/entry/property adapters only for live tables & slots.
-            if self.materialize_witness_slots(&live) {
+            if self.materialize_witness_slots(
+                &live,
+                &mut attempted_witness_values,
+                &mut attempted_witness_entries,
+                &mut attempted_witness_props,
+            ) {
                 changed = true;
             }
 
@@ -1569,11 +1611,21 @@ impl<'a> Builder<'a> {
                                 }),
                             }
                         }
+                        DeferredHelper::ViewOpsGetSym { .. }
+                        | DeferredHelper::ViewOpsHasSym { .. } => {
+                            prev_lens.0 < filter_lens.0
+                                && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                    !matches!(
+                                        desc_list.get(id as usize),
+                                        Some(Ty::Fn(sig))
+                                            if sig.properties.is_none()
+                                                && crate::infer::class_constructed(sig).is_none()
+                                    )
+                                })
+                        }
                         DeferredHelper::UnionReader { .. }
                         | DeferredHelper::BoxedRecord { .. }
                         | DeferredHelper::BoxedFieldsView { .. }
-                        | DeferredHelper::ViewOpsGetSym { .. }
-                        | DeferredHelper::ViewOpsHasSym { .. }
                         | DeferredHelper::BoxedInstanceProps { .. }
                         | DeferredHelper::SpreadUnknown { .. }
                         | DeferredHelper::AddendKind { .. }

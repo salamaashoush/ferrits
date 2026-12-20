@@ -4333,7 +4333,7 @@ impl<'a> Builder<'a> {
                     let include = if id >= cached_len {
                         matches!(s, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
                     } else {
-                        !matches!(s, Ty::Class(_)) || self.a.described.contains(s)
+                        !matches!(s, Ty::Class(_)) || self.described_set.contains(s)
                     };
                     if include {
                         sources.push(s.clone());
@@ -4378,7 +4378,7 @@ impl<'a> Builder<'a> {
                     }
                     for base in &self.live_desc_class_ancestors {
                         let cty = Ty::Class(base.clone());
-                        if self.a.described.contains(&cty) || self.fresh_desc_index.contains_key(&cty) {
+                        if self.described_set.contains(&cty) || self.fresh_desc_index.contains_key(&cty) {
                             sources.push(cty);
                         }
                     }

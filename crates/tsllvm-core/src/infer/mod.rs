@@ -697,13 +697,45 @@ impl Analysis {
         self.receiver_fields.get(&(owner.to_string(), name.to_string())).copied()
     }
 
+    pub(crate) fn index_union_shapes(&mut self, id: u32) {
+        let Some(u) = self.unions.get(id as usize) else { return };
+        for (_, o) in &u.members {
+            if let FieldOwner::Shape(s) = o {
+                self.union_shapes.insert(*s);
+                let list = self.shape_unions.entry(*s).or_default();
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+    }
+
     pub(crate) fn push_union(&mut self, u: UnionInfo) -> u32 {
-        self.union_shapes.extend(u.members.iter().filter_map(|(_, o)| match o {
-            FieldOwner::Shape(s) => Some(*s),
-            _ => None,
-        }));
+        let id = self.unions.len() as u32;
         self.unions.push(u);
-        self.unions.len() as u32 - 1
+        self.index_union_shapes(id);
+        id
+    }
+
+    pub(crate) fn index_sum_unions(&mut self, id: u32) {
+        self.union_sums_indexed = true;
+        let Some(s) = self.sums.get(id as usize) else { return };
+        for m in &s.members {
+            if let Ty::Union(v) = m {
+                let list = self.union_sums.entry(*v).or_default();
+                if !list.contains(&id) {
+                    list.push(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_union_sums(&mut self) {
+        self.union_sums.clear();
+        self.union_sums_indexed = true;
+        for id in 0..self.sums.len() as u32 {
+            self.index_sum_unions(id);
+        }
     }
 
     /// The types a described box may carry the id of, in id order: the
@@ -2825,6 +2857,7 @@ impl Analysis {
                 }
             }
         }
+        self.rebuild_union_sums();
         if !collapsed_described.is_empty() {
             let (sources_by_to, classes_by_to) = index_view_maps(
                 &self.view_sources.read().unwrap(),
@@ -3340,7 +3373,13 @@ impl Analysis {
     /// layout this says yes for writes its number into the header when it is
     /// allocated, which is what a release through the narrower type reads.
     pub fn widened_layout(&self, i: u32) -> bool {
-        self.widened.contains_key(&i) || self.widened.values().any(|ws| ws.contains(&i))
+        if self.widened.contains_key(&i) {
+            return true;
+        }
+        if !self.widened_targets.is_empty() {
+            return self.widened_targets.contains(&i);
+        }
+        self.widened.values().any(|ws| ws.contains(&i))
     }
 
     pub fn layout_id(&self, owner: &FieldOwner) -> Option<u32> {
@@ -3978,6 +4017,12 @@ pub struct Analysis {
     /// Every shape some union in `unions` has as a member. A union's members
     /// are only ever added or copied to another slot, so this only grows.
     pub union_shapes: HashSet<u32>,
+    /// Inverted index `shape_id -> union_ids` containing `FieldOwner::Shape(shape_id)`.
+    pub shape_unions: HashMap<u32, Vec<u32>>,
+    /// Inverted index `union_id -> sum_ids` containing `Ty::Union(union_id)`.
+    pub union_sums: HashMap<u32, Vec<u32>>,
+    /// True once `union_sums` has been maintained via `index_sum_unions`/`rebuild_union_sums`.
+    pub union_sums_indexed: bool,
     /// Literal tag field values recorded per `(shape_id, field_name)` before
     /// `erase_literal_types`, used by `union_arms` for standalone widened
     /// shapes and by `discriminants_agree` for post-erasure `Sum` dispatch.
@@ -4656,6 +4701,8 @@ pub struct Analysis {
     /// Recorded rather than recomputed so that only what a program actually
     /// widens pays for either.
     pub widened: HashMap<u32, Arc<[u32]>>,
+    /// O(1) union of all target shape ids appearing in `widened.values()`.
+    pub widened_targets: HashSet<u32>,
     /// The layouts that are views: every value of one is a witness, its
     /// members read through a table, because a value of another layout
     /// was written into it by having the members and not the offsets.
@@ -5488,6 +5535,13 @@ pub struct Shape {
     /// that say where each stands. Nothing for a value made by a literal,
     /// whose list is its order as it is for any `ordered` layout.
     pub open: bool,
+    /// Set once shapes freeze in `finish_analyze`: true when `fields.len() >= 8`
+    /// and `fields` is strictly sorted by `layout_name_cmp`, enabling O(log N)
+    /// binary search in `Shape::field`.
+    pub fields_sorted: bool,
+    /// Set once shapes freeze in `finish_analyze`: true when no field name
+    /// starts with `'\0'`, enabling O(1) early exit in `Shape::accessor`.
+    pub no_accessors: bool,
 }
 
 impl Shape {
@@ -5508,16 +5562,33 @@ impl Shape {
     }
 
     pub fn field(&self, name: &str) -> Option<(usize, &Field)> {
+        if self.fields_sorted {
+            return self
+                .fields
+                .binary_search_by(|f| layout_name_cmp(&f.name, name))
+                .ok()
+                .map(|i| (i, &self.fields[i]));
+        }
         self.fields.iter().position(|f| f.name == name).map(|i| (i, &self.fields[i]))
     }
 
     /// The function behind one half of an accessor this layout holds.
     pub fn accessor(&self, getter: bool, name: &str) -> Option<(usize, &crate::ty::FnTy)> {
-        let (index, field) = self.field(&accessor_field(getter, name))?;
-        match &field.ty {
-            Ty::Fn(sig) => Some((index, sig)),
-            _ => None,
+        if self.no_accessors {
+            return None;
         }
+        let prefix = if getter { "\0get " } else { "\0set " };
+        for (index, field) in self.fields.iter().enumerate() {
+            if field.name.as_bytes().first() == Some(&0)
+                && field.name.strip_prefix(prefix) == Some(name)
+            {
+                return match &field.ty {
+                    Ty::Fn(sig) => Some((index, sig)),
+                    _ => None,
+                };
+            }
+        }
+        None
     }
 
     /// What a property behind an accessor is typed as: what its getter
@@ -5533,6 +5604,25 @@ impl Shape {
     /// are not its properties.
     pub fn holds_accessors(&self) -> bool {
         self.fields.iter().any(|field| field.name.starts_with('\0'))
+    }
+}
+
+/// Total ordering matching `decl::layout_cmp`: array-index keys ascending,
+/// then all other keys lexicographically.
+#[inline]
+pub(crate) fn layout_name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_digit = a.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let b_digit = b.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if !a_digit && !b_digit {
+        return a.cmp(b);
+    }
+    let ka = if a_digit { decl::key_index(a) } else { None };
+    let kb = if b_digit { decl::key_index(b) } else { None };
+    match (ka, kb) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
     }
 }
 
@@ -8172,6 +8262,10 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     }
     let raw_widened: Vec<(u32, u32)> = inf.widened.borrow().iter().copied().collect();
     inf.a.widened = inf.widened_closed();
+    inf.a.widened_targets.clear();
+    for ws in inf.a.widened.values() {
+        inf.a.widened_targets.extend(ws.iter().copied());
+    }
     inf.admit_deletions();
     inf.view_class_members();
     let mut viewed = inf.viewed_closed(&raw_widened);
@@ -8517,6 +8611,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             brands: Vec::new(),
             ordered: false,
             open: false,
+            ..Default::default()
         });
         inf.a.layout_twins.push(Arc::from([sid]));
         inf.a.iter_step_shape = Some(sid);
@@ -8551,6 +8646,14 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     }
     inf.a.viewed = viewed;
     inf.a.apply_views_with(&demoted_unions);
+    for sh in &mut inf.a.shapes {
+        sh.no_accessors = !sh.fields.iter().any(|f| f.name.as_bytes().first() == Some(&0));
+        sh.fields_sorted = sh.fields.len() >= 8
+            && sh
+                .fields
+                .windows(2)
+                .all(|w| layout_name_cmp(&w[0].name, &w[1].name) == std::cmp::Ordering::Less);
+    }
     if phase {
         eprintln!(
             "    finish_analyze: apply_views {} ms (described={}, classes={}, class_insts={}, sums={})",

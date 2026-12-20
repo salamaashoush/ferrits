@@ -225,8 +225,8 @@ impl<'a> Builder<'a> {
             // A record of `unknown`s is the record that went in, unless the
             // global object may be what did.
             Ty::Dict(e) => (**e != Ty::Unknown && **e != Ty::Any)
-                || self.a.described.contains(&Ty::Module(Dep::Builtin("globalThis")))
-                || self.a.described.iter().any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_))),
+                || self.described_set.contains(&Ty::Module(Dep::Builtin("globalThis")))
+                || self.described_has_obj,
             Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
             Ty::Union(_) | Ty::Arguments => true,
             Ty::Gen(y, ..) => matches!(y.inner(), Ty::Unknown | Ty::Any),
@@ -325,7 +325,9 @@ impl<'a> Builder<'a> {
         let slots = Ty::Array(Arc::new(Ty::Unknown));
         let out = self.temp(Ty::Arguments, Repr::F64);
         let join = self.fresh();
-        if self.a.described.contains(&Ty::Arguments) || self.fresh_descs.contains(&Ty::Arguments) {
+        if self.described_set.contains(&Ty::Arguments)
+            || self.fresh_desc_index.contains_key(&Ty::Arguments)
+        {
             let (is_args, other) = (self.fresh(), self.fresh());
             let test = RValue::DescIs {
                 value: value.clone(),
@@ -397,7 +399,7 @@ impl<'a> Builder<'a> {
         let slots = Ty::Array(Arc::new(Ty::Unknown));
         // A match is an array, boxed as the type it is: its groups are read
         // out of it as an array's slots are.
-        if self.a.described.contains(&Ty::MatchResult) {
+        if self.described_set.contains(&Ty::MatchResult) {
             let wanted = Ty::Array(Arc::new(elem.clone()));
             let out = self.temp(wanted, Repr::F64);
             let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
@@ -498,8 +500,8 @@ impl<'a> Builder<'a> {
         let slots = Ty::Dict(Arc::new(Ty::Unknown));
         let cells = matches!(elem, Ty::Unknown | Ty::Any);
         let global = Ty::Module(Dep::Builtin("globalThis"));
-        let has_global = self.a.described.contains(&global);
-        let has_boxed = self.a.described.iter().any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)));
+        let has_global = self.described_set.contains(&global);
+        let has_boxed = self.described_has_obj;
         let wanted = Ty::Dict(Arc::new(elem.clone()));
 
         if !has_global && !has_boxed {
@@ -1165,12 +1167,21 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         let input = Operand::Copy(Place::Local(input));
         let record = Ty::Dict(Arc::new(Ty::Unknown));
-        let classes: Vec<Ty> = self.a.described.iter()
-            .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
-            .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
-            .cloned()
-            .collect();
-        let classes: Vec<Ty> = crate::infer::with_descendants(self.a, classes)
+        let classes: Vec<Ty> = if let Some(ref entries) = self.live_desc_entries {
+            entries
+                .iter()
+                .map(|(_, t)| t)
+                .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
+                .cloned()
+                .collect()
+        } else {
+            self.a.described.iter()
+                .chain(self.fresh_descs.iter().filter(|t| !self.described_set.contains(t)))
+                .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
+                .cloned()
+                .collect()
+        };
+        let classes: HashSet<Ty> = crate::infer::with_descendants(self.a, classes)
             .into_iter()
             .filter(|t| self.desc_allowed(t))
             .collect();
@@ -1513,12 +1524,21 @@ impl<'a> Builder<'a> {
         } else {
             // The instances' record less the instances, rather than a
             // second copy of every layout's conversion.
-            let classes: Vec<Ty> = self.a.described.iter()
-                .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
-                .filter(|t| matches!(t, Ty::Class(_)))
-                .cloned()
-                .collect();
-            let classes: Vec<Ty> = crate::infer::with_descendants(self.a, classes)
+            let classes: Vec<Ty> = if let Some(ref entries) = self.live_desc_entries {
+                entries
+                    .iter()
+                    .map(|(_, t)| t)
+                    .filter(|t| matches!(t, Ty::Class(_)))
+                    .cloned()
+                    .collect()
+            } else {
+                self.a.described.iter()
+                    .chain(self.fresh_descs.iter().filter(|t| !self.described_set.contains(t)))
+                    .filter(|t| matches!(t, Ty::Class(_)))
+                    .cloned()
+                    .collect()
+            };
+            let classes: HashSet<Ty> = crate::infer::with_descendants(self.a, classes)
                 .into_iter()
                 .filter(|t| self.desc_allowed(t))
                 .collect();
@@ -3835,27 +3855,44 @@ impl<'a> Builder<'a> {
             .slot_of(&Ty::Unknown, &Ty::Dict(Arc::new(Ty::Unknown)))
             .is_some();
         let boxed: Vec<(Ty, Vec<u32>)> = if !layouts.is_empty() && desc_tag.is_some() {
-            self.a
-                .described
-                .iter()
-                .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
-                .filter(|t| {
-                    self.desc_allowed(t)
-                        && match t {
-                            Ty::Shape(s) => self.live_shapes_filter.as_ref().is_none_or(|live| live.contains(s)),
-                            Ty::Class(c) => self.live_classes_filter.as_ref().is_none_or(|live| {
-                                live.contains(c.as_str())
-                                    || live.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c))
-                            }),
-                            _ => false,
-                        }
-                        && !members.contains(t)
-                })
+            let candidates: Vec<Ty> = if let Some(ref entries) = self.live_desc_entries {
+                entries
+                    .iter()
+                    .map(|(_, t)| t)
+                    .filter(|t| {
+                        (self.described_set.contains(t) || self.fresh_desc_index.contains_key(t))
+                            && matches!(t, Ty::Shape(_) | Ty::Class(_))
+                            && !members.contains(t)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                self.a
+                    .described
+                    .iter()
+                    .chain(self.fresh_descs.iter().filter(|t| !self.described_set.contains(t)))
+                    .filter(|t| {
+                        self.desc_allowed(t)
+                            && match t {
+                                Ty::Shape(s) => self.live_shapes_filter.as_ref().is_none_or(|live| live.contains(s)),
+                                Ty::Class(c) => self.live_classes_filter.as_ref().is_none_or(|live| {
+                                    live.contains(c.as_str())
+                                        || live.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c))
+                                }),
+                                _ => false,
+                            }
+                            && !members.contains(t)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            candidates
+                .into_iter()
                 .filter_map(|t| {
                     let mut matched: Vec<u32> = layouts
                         .iter()
                         .copied()
-                        .filter(|&i| self.reads_into(t, i) && self.discriminants_agree(t, &Ty::Shape(i)))
+                        .filter(|&i| self.reads_into(&t, i) && self.discriminants_agree(&t, &Ty::Shape(i)))
                         .collect();
                     if matched.is_empty() {
                         return None;
@@ -3867,7 +3904,7 @@ impl<'a> Builder<'a> {
                         // discriminant tests pick the specific arm first.
                         matched.sort_by_key(|&i| std::cmp::Reverse(shape_specificity(i)));
                     }
-                    Some((t.clone(), matched))
+                    Some((t, matched))
                 })
                 .collect()
         } else {
@@ -3937,15 +3974,27 @@ impl<'a> Builder<'a> {
                     type_level: false,
                     js_erased: has_js,
                 };
-                let protos: Vec<String> = self
-                    .a
-                    .described
+                let desc_pool: Vec<&Ty> = if let Some(ref entries) = self.live_desc_entries {
+                    entries
+                        .iter()
+                        .map(|(_, t)| t)
+                        .filter(|t| {
+                            self.described_set.contains(t) || self.fresh_desc_index.contains_key(t)
+                        })
+                        .collect()
+                } else {
+                    self.a
+                        .described
+                        .iter()
+                        .chain(self.fresh_descs.iter().filter(|t| !self.described_set.contains(t)))
+                        .filter(|t| self.desc_allowed(t))
+                        .collect()
+                };
+                let protos: Vec<String> = desc_pool
                     .iter()
-                    .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
                     .filter_map(|t| match t {
                         Ty::Class(c)
-                            if self.desc_allowed(t)
-                                && !members.contains(t)
+                            if !members.contains(t)
                                 && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
                         {
                             Some(c.clone())
@@ -3953,14 +4002,10 @@ impl<'a> Builder<'a> {
                         _ => None,
                     })
                     .collect();
-                let mut cands: Vec<(Ty, u32, bool)> = self
-                    .a
-                    .described
-                    .iter()
-                    .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
+                let mut cands: Vec<(Ty, u32, bool)> = desc_pool
+                    .into_iter()
                     .filter(|t| {
-                        self.desc_allowed(t)
-                            && t.is_ptr()
+                        t.is_ptr()
                             && !matches!(t, Ty::Unknown | Ty::Any | Ty::Described)
                             && !matches!(
                                 t,

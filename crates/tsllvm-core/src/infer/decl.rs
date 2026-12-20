@@ -2779,6 +2779,7 @@ impl<'a> Infer<'a> {
             return;
         }
         self.a.unions[at as usize] = self.a.unions[built as usize].clone();
+        self.a.index_union_shapes(at);
         if built as usize == self.a.unions.len() - 1 {
             self.a.unions.pop();
         }
@@ -6812,6 +6813,7 @@ impl<'a> Infer<'a> {
         }
         if built != idx {
             self.a.unions[idx as usize] = self.a.unions[built as usize].clone();
+            self.a.index_union_shapes(idx);
             if built as usize == self.a.unions.len() - 1 {
                 self.a.unions.pop();
             }
@@ -6973,10 +6975,6 @@ impl<'a> Infer<'a> {
         {
             return i;
         }
-        if let Some(i) = self.a.sums.iter().position(|s| s.members == members) {
-            self.note_sum(i as u32);
-            return i as u32;
-        }
         let i = self.a.sums.len() as u32;
         self.a.sums.push(crate::infer::SumInfo { members });
         self.note_sum(i);
@@ -7116,6 +7114,7 @@ impl<'a> Infer<'a> {
         }
         let first = self.sum_index.entry(members).or_insert(i);
         *first = (*first).min(i);
+        self.a.index_sum_unions(i);
     }
 
     /// Whether class `key` is a class expression bound to a `const` declared
@@ -8722,6 +8721,7 @@ impl<'a> Infer<'a> {
             brands,
             ordered: false,
             open: false,
+            ..Default::default()
         });
         self.shape_intern.insert(key, idx);
         if described {
@@ -14156,6 +14156,7 @@ impl<'a> Infer<'a> {
                 }
                 if changed {
                     self.a.sums[reserved as usize].members = mapped;
+                    self.note_sum(reserved);
                     Ty::Sum(reserved)
                 } else {
                     memo.insert(sum_key, i);

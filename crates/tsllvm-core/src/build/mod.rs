@@ -860,6 +860,9 @@ pub struct Builder<'a> {
     /// from `Ty` to `desc_id` (`i as i64`).
     cached_described_ids: Vec<Ty>,
     cached_described_index: HashMap<Ty, i64>,
+    /// O(1) membership set for `Analysis::described` and whether it holds any shape/class.
+    described_set: HashSet<Ty>,
+    described_has_obj: bool,
     /// Builder-only described types appended monotonically after `cached_described_ids`.
     ///
     /// `fresh_descs[k]` has runtime `desc_id` equal to `cached_described_ids.len() + k`

@@ -2117,9 +2117,13 @@ impl TypeRelation<'_> {
         }
         let already = self.viewed.borrow();
         let mut b_demoted: Vec<(u32, Vec<Ty>)> = Vec::new();
-        for (v, u) in self.a.unions.iter().enumerate() {
+        let indexed_unions = self.a.shape_unions.get(&b);
+        let check_union = |v: u32, b_demoted: &mut Vec<(u32, Vec<Ty>)>| -> bool {
+            let Some(u) = self.a.unions.get(v as usize) else {
+                return true;
+            };
             if !u.members.iter().any(|(_, m)| *m == FieldOwner::Shape(b)) {
-                continue;
+                return true;
             }
             let mut members: Vec<Ty> = u
                 .members
@@ -2134,23 +2138,39 @@ impl TypeRelation<'_> {
             if crate::ty::sum_slots(&members).is_none() {
                 return false;
             }
-            b_demoted.push((v as u32, members));
+            b_demoted.push((v, members));
+            true
+        };
+        if let Some(vs) = indexed_unions {
+            for &v in vs {
+                if !check_union(v, &mut b_demoted) {
+                    return false;
+                }
+            }
+        } else if self.a.shape_unions.is_empty() {
+            for v in 0..self.a.unions.len() as u32 {
+                if !check_union(v, &mut b_demoted) {
+                    return false;
+                }
+            }
         }
         if b_demoted.is_empty() {
             return true;
         }
         let mut other_demoted: rustc_hash::FxHashMap<u32, Option<Vec<Ty>>> =
             rustc_hash::FxHashMap::default();
-        for s in &self.a.sums {
+        let check_sum = |s: &crate::infer::SumInfo,
+                             other_demoted: &mut rustc_hash::FxHashMap<u32, Option<Vec<Ty>>>|
+         -> bool {
             if !s
                 .members
                 .iter()
                 .any(|m| matches!(m, Ty::Union(v) if b_demoted.iter().any(|(id, _)| id == v)))
             {
-                continue;
+                return true;
             }
             if crate::ty::sum_slots(&s.members).is_none() {
-                continue;
+                return true;
             }
             let has_desc = s.members.contains(&Ty::Described);
             let mut flat: Vec<Ty> = Vec::new();
@@ -2164,7 +2184,7 @@ impl TypeRelation<'_> {
                                 other_demoted
                                     .entry(*v)
                                     .or_insert_with(|| {
-                                        let u = &self.a.unions[*v as usize];
+                                        let u = self.a.unions.get(*v as usize)?;
                                         if !u.members.iter().any(|(_, m)| {
                                             matches!(m, FieldOwner::Shape(i) if already.contains(i))
                                         }) {
@@ -2229,6 +2249,28 @@ impl TypeRelation<'_> {
                 collapsed.sort();
                 collapsed.dedup();
                 if crate::ty::sum_slots(&collapsed).is_none() {
+                    return false;
+                }
+            }
+            true
+        };
+        if self.a.union_sums_indexed || !self.a.union_sums.is_empty() || self.a.sums.is_empty() {
+            let mut visited_sums: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+            for &(v, _) in &b_demoted {
+                if let Some(sum_ids) = self.a.union_sums.get(&v) {
+                    for &sid in sum_ids {
+                        if visited_sums.insert(sid)
+                            && let Some(s) = self.a.sums.get(sid as usize)
+                            && !check_sum(s, &mut other_demoted)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            for s in &self.a.sums {
+                if !check_sum(s, &mut other_demoted) {
                     return false;
                 }
             }
