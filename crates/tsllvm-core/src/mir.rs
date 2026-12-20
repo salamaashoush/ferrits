@@ -5741,9 +5741,14 @@ pub fn ask_widened_arrays(body: &mut Body) {
                 owned.push(*l);
                 rewritten.push((b as BlockId, si, base_l, idx_op.clone(), *l));
             }
+            let arr_place = if body.locals.get(base_l as usize).is_some_and(|d| d.boxed) {
+                Place::Cell(base_l)
+            } else {
+                Place::Local(base_l)
+            };
             let call = RValue::Call {
                 func: Callee::Runtime("ts_array_unknown_at"),
-                args: vec![Operand::Copy(Place::Local(base_l)), idx_op],
+                args: vec![Operand::Copy(arr_place), idx_op],
             };
             let StmtKind::Assign(_, rv) = &mut stmt.kind else { unreachable!("matched above") };
             *rv = call;
