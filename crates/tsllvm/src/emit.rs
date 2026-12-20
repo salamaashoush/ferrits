@@ -504,6 +504,8 @@ pub struct Emitter<'a> {
     /// order the bodies happened to be walked in. `just reproducible` is what
     /// that is for.
     desc_types: Arc<[Ty]>,
+    /// O(1) reverse map from `Ty` to its index in `desc_types`.
+    desc_index: Arc<HashMap<Ty, i64>>,
     /// Mapping from `TS_OBJ_PLAIN` layout id to `desc_id` (`-1` if not inlineable).
     /// Non-native classes and unique shapes travel directly under `SumSlot::Desc`
     /// with zero 16-byte `TS_OBJ_DESC` heap allocation.
@@ -884,6 +886,7 @@ impl<'a> Emitter<'a> {
             last_desc_id_bare: None,
             vdrops: BTreeSet::new(),
             desc_types: Arc::from([]),
+            desc_index: Arc::new(HashMap::default()),
             layout_to_desc: Arc::from([]),
             inline_desc_ids: Arc::new(rustc_hash::FxHashSet::default()),
             closure_inline_lid: None,
@@ -1217,6 +1220,13 @@ impl<'a> Emitter<'a> {
         } else {
             Arc::from(described_types(bodies, self.a, fresh_descs))
         };
+        self.desc_index = Arc::new(
+            self.desc_types
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| (ty.clone(), i as i64))
+                .collect(),
+        );
         self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
         let live_desc_vec: Vec<Ty> = self.desc_types.iter().filter(|t| self.desc_live(t)).cloned().collect();
         self.cyclic = Arc::new(crate::own::cycles::analyse(
@@ -2961,6 +2971,7 @@ impl<'a> Emitter<'a> {
             last_desc_id_bare: None,
             vdrops: BTreeSet::new(),
             desc_types: Arc::clone(&self.desc_types),
+            desc_index: Arc::clone(&self.desc_index),
             layout_to_desc: Arc::clone(&self.layout_to_desc),
             inline_desc_ids: Arc::clone(&self.inline_desc_ids),
             closure_inline_lid: self.closure_inline_lid,
@@ -4877,24 +4888,21 @@ impl<'a> Emitter<'a> {
 
     /// All live shape layouts reachable from `shape` via `Analysis::widened`
     /// (including `shape` itself if live), sorted and deduplicated.
+    /// `Analysis::widened` is already transitively closed by `widened_closed()`.
     fn transitive_widened(&self, shape: u32) -> Vec<u32> {
         let mut out = Vec::new();
-        let mut seen: HashSet<u32> = HashSet::default();
-        let mut stack = vec![shape];
-        seen.insert(shape);
-        while let Some(cur) = stack.pop() {
-            if self.shape_live(cur) {
-                out.push(cur);
-            }
-            if let Some(ws) = self.a.widened.get(&cur) {
-                for &w in ws.iter() {
-                    if seen.insert(w) {
-                        stack.push(w);
-                    }
+        if self.shape_live(shape) {
+            out.push(shape);
+        }
+        if let Some(ws) = self.a.widened.get(&shape) {
+            for &w in ws.iter() {
+                if w != shape && self.shape_live(w) {
+                    out.push(w);
                 }
             }
         }
         out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -7181,7 +7189,7 @@ impl<'a> Emitter<'a> {
     /// The id a described box carries for this type, which is its index in
     /// the program's sorted set of them.
     fn desc_id(&self, ty: &Ty) -> i64 {
-        self.desc_types.iter().position(|t| t == ty).map_or(-1, |i| i as i64)
+        self.desc_index.get(ty).copied().unwrap_or(-1)
     }
 
     /// A base-class operand still owns the derived allocation. Resolve its
@@ -7309,6 +7317,7 @@ impl<'a> Emitter<'a> {
         if !self.views.is_empty() {
             needed.insert(Ty::Undef);
         }
+        let mut seen_shapes: HashSet<u32> = HashSet::default();
         for table in self.witnesses.values() {
             if !table.unwrapped {
                 let recv = Self::iface_desc_ty(&table.receiver);
@@ -7329,9 +7338,11 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 Ty::Shape(s) => {
-                    for w in self.transitive_widened(*s) {
-                        unwrapped_shapes.insert(w);
-                        needed.insert(Ty::Shape(w));
+                    if seen_shapes.insert(*s) {
+                        for w in self.transitive_widened(*s) {
+                            unwrapped_shapes.insert(w);
+                            needed.insert(Ty::Shape(w));
+                        }
                     }
                 }
                 Ty::Fn(_) => {
@@ -7354,6 +7365,13 @@ impl<'a> Emitter<'a> {
         }
         if appended {
             self.desc_types = Arc::from(desc_vec);
+            self.desc_index = Arc::new(
+                self.desc_types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| (ty.clone(), i as i64))
+                    .collect(),
+            );
         }
         if let Some(live) = &self.live_descs {
             let mut live_set = (**live).clone();
@@ -8428,6 +8446,7 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        let mut seen_shapes: HashSet<u32> = HashSet::default();
         for table in witnesses.values() {
             if !table.unwrapped {
                 continue;
@@ -8447,7 +8466,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                Ty::Shape(s) => {
+                Ty::Shape(s) if seen_shapes.insert(*s) => {
                     for w in self.transitive_widened(*s) {
                         if let Some(lid) = self.layout_id(&FieldOwner::Shape(w)) {
                             let sym = self.layout_drop(&FieldOwner::Shape(w));
@@ -8499,6 +8518,7 @@ impl<'a> Emitter<'a> {
     fn plain_clone_body(&mut self) -> String {
         let witnesses = Arc::clone(&self.witnesses);
         let mut by_lid: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
+        let mut seen_shapes: HashSet<u32> = HashSet::default();
         for table in witnesses.values() {
             if !table.unwrapped {
                 continue;
@@ -8522,7 +8542,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                Ty::Shape(s) => {
+                Ty::Shape(s) if seen_shapes.insert(*s) => {
                     for w in self.transitive_widened(*s) {
                         let ty = Ty::Shape(w);
                         if crate::infer::crossable(self.a, &ty).is_ok()

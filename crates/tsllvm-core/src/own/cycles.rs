@@ -6548,21 +6548,15 @@ pub fn analyse(
                 }
             }
         }
-        let mut wseen: HashSet<u32> = HashSet::default();
-        let mut wstack: Vec<u32> = a.widened.get(&s).map(|v| v.to_vec()).unwrap_or_default();
-        while let Some(w) = wstack.pop() {
-            if !wseen.insert(w) {
-                continue;
-            }
-            if let Some(sh) = a.shapes.get(w as usize) {
-                for (fi, f) in sh.fields.iter().enumerate() {
-                    if crate::own::table::runtime_counts(&f.ty) {
-                        guarded_fields.insert((FieldOwner::Shape(w), fi as u32));
+        if let Some(ws) = a.widened.get(&s) {
+            for &w in ws.iter() {
+                if let Some(sh) = a.shapes.get(w as usize) {
+                    for (fi, f) in sh.fields.iter().enumerate() {
+                        if crate::own::table::runtime_counts(&f.ty) {
+                            guarded_fields.insert((FieldOwner::Shape(w), fi as u32));
+                        }
                     }
                 }
-            }
-            if let Some(more) = a.widened.get(&w) {
-                wstack.extend(more.iter().copied());
             }
         }
     }

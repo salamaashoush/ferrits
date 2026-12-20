@@ -170,22 +170,18 @@ fn is_non_native_class(a: &Analysis, c: &str) -> bool {
 
 fn transitive_widened_live(a: &Analysis, shape: u32, live_shapes: &HashSet<u32>) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::default();
-    let mut stack = vec![shape];
-    seen.insert(shape);
-    while let Some(cur) = stack.pop() {
-        if live_shapes.contains(&cur) {
-            out.push(cur);
-        }
-        if let Some(ws) = a.widened.get(&cur) {
-            for &w in ws.iter() {
-                if seen.insert(w) {
-                    stack.push(w);
-                }
+    if live_shapes.contains(&shape) {
+        out.push(shape);
+    }
+    if let Some(ws) = a.widened.get(&shape) {
+        for &w in ws.iter() {
+            if w != shape && live_shapes.contains(&w) {
+                out.push(w);
             }
         }
     }
     out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -260,6 +256,7 @@ fn build_desc_map(
     if !views.is_empty() {
         extra_live.insert(Ty::Undef);
     }
+    let mut seen_widened_shapes: HashSet<u32> = HashSet::default();
     for table in witnesses.values() {
         if !table.unwrapped {
             let recv = match table.receiver.inner() {
@@ -286,8 +283,10 @@ fn build_desc_map(
                 }
             }
             Ty::Shape(s) => {
-                for w in transitive_widened_live(a, *s, live_shapes) {
-                    extra_live.insert(Ty::Shape(w));
+                if seen_widened_shapes.insert(*s) {
+                    for w in transitive_widened_live(a, *s, live_shapes) {
+                        extra_live.insert(Ty::Shape(w));
+                    }
                 }
             }
             Ty::Fn(_) => {
