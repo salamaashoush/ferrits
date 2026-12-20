@@ -317,6 +317,9 @@ fn lz4_end_to_end_o1_release_rc_check_and_sanitize() {
 
 #[test]
 fn lz4_wasm32_wasip1_builds_and_runs_in_wasmtime() {
+    if ferrits::toolchain::wasi_sdk().is_none() {
+        return;
+    }
     let app = TempApp::new("wasm32");
     let entry = app.write("main.ts", LZ4_TEST_PROGRAM);
 

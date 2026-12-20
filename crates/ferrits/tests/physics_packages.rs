@@ -497,7 +497,10 @@ console.log("combined ok", v2(), v3());
         "unexpected combined output: {out_rel}"
     );
 
-    // 2. Compile BOTH Box2D and Box3D together to wasm32-wasip1!
+    // 2. Compile BOTH Box2D and Box3D together to wasm32-wasip1 (when wasi-sdk is installed)!
+    if ferrits::toolchain::wasi_sdk().is_none() {
+        return;
+    }
     let wasm_out = app.path().join("combined.wasm");
     let build = Command::new(ferrits_bin())
         .current_dir(app.path())
