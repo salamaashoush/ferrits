@@ -31,7 +31,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
@@ -42,7 +42,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y lsb-release wget software-properties-common gnupg libzstd-dev zlib1g-dev libffi-dev libxml2-dev libedit-dev
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg libzstd-dev zlib1g-dev libffi-dev libxml2-dev libedit-dev libz3-dev libcurl4-openssl-dev libncurses-dev
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
@@ -51,15 +51,40 @@ jobs:
           echo "FERRITS_CXX=clang++-20" >> "$GITHUB_ENV"
           echo "FERRITS_CLANG=clang-20" >> "$GITHUB_ENV"
 
-      - name: Install LLVM 20 + LLD 20 (macOS)
-        if: runner.os == 'macOS'
+      - name: Install LLVM 20 + LLD 20 (macOS arm64 via Homebrew)
+        if: matrix.target == 'aarch64-apple-darwin'
         run: |
-          brew install llvm@20 lld@20
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install llvm@20 lld@20 zstd
           LLVM_PREFIX=$(brew --prefix llvm@20)
           LLD_PREFIX=$(brew --prefix lld@20)
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
           echo "FERRITS_LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
           echo "FERRITS_LLD_INCLUDEDIR=$LLD_PREFIX/include" >> "$GITHUB_ENV"
           echo "FERRITS_LLD_LIBDIR=$LLD_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "FERRITS_CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
+          echo "FERRITS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 + LLD 20 (macOS x86_64 via conda-forge)
+        if: matrix.target == 'x86_64-apple-darwin'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: llvm20
+          create-args: >-
+            -c conda-forge
+            llvmdev=20.1.8
+            lld=20.1.8
+            clang=20.1.8
+            clangxx=20.1.8
+            zstd-static
+
+      - name: Configure LLVM 20 env (macOS x86_64)
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          LLVM_PREFIX="$MAMBA_ROOT_PREFIX/envs/llvm20"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "FERRITS_LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "FERRITS_LLD_INCLUDEDIR=$LLVM_PREFIX/include" >> "$GITHUB_ENV"
+          echo "FERRITS_LLD_LIBDIR=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
           echo "FERRITS_CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
           echo "FERRITS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
 

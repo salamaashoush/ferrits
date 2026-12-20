@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "llvm-c/Core.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
@@ -58,6 +59,14 @@ LLD_HAS_DRIVER(wasm)
 #include "lld/Common/Driver.h"
 #endif
 LLD_HAS_DRIVER(macho)
+#endif
+
+// LLVM 21 switched TargetRegistry::lookupTarget, Target::createTargetMachine,
+// and Module::setTargetTriple from StringRef/std::string to llvm::Triple.
+#if LLVM_VERSION_MAJOR >= 21
+#define FERRITS_TRIPLE_ARG(triple_obj, triple_str) (triple_obj)
+#else
+#define FERRITS_TRIPLE_ARG(triple_obj, triple_str) (triple_str)
 #endif
 
 namespace {
@@ -186,7 +195,8 @@ int32_t compile_llvm_module(
   }
 
   std::string target_err;
-  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
+  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(
+      FERRITS_TRIPLE_ARG(triple, triple_str), target_err);
   if (!target) {
     set_err(err_out, "LLVM target lookup failed for '" + triple_str + "': " + target_err);
     return 1;
@@ -215,7 +225,7 @@ int32_t compile_llvm_module(
 
   auto reloc = reloc_pic != 0 ? llvm::Reloc::PIC_ : llvm::Reloc::Static;
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
-      triple,
+      FERRITS_TRIPLE_ARG(triple, triple_str),
       cpu,
       features,
       topts,
@@ -227,7 +237,7 @@ int32_t compile_llvm_module(
     return 2;
   }
 
-  mod.setTargetTriple(triple);
+  mod.setTargetTriple(FERRITS_TRIPLE_ARG(triple, triple_str));
   mod.setDataLayout(tm->createDataLayout());
 
   if (opt_level == 4 || opt_level == 5) {
@@ -554,7 +564,8 @@ int32_t ferrits_emit_data_object(
   }
 
   std::string target_err;
-  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
+  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(
+      FERRITS_TRIPLE_ARG(triple, triple_str), target_err);
   if (!target) {
     set_err(err_out, "LLVM target lookup failed for '" + triple_str + "': " + target_err);
     return 1;
@@ -563,7 +574,7 @@ int32_t ferrits_emit_data_object(
   llvm::TargetOptions topts;
   topts.DataSections = true;
   std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
-      triple,
+      FERRITS_TRIPLE_ARG(triple, triple_str),
       "generic",
       "",
       topts,
@@ -577,7 +588,7 @@ int32_t ferrits_emit_data_object(
 
   llvm::LLVMContext ctx;
   llvm::Module mod("data", ctx);
-  mod.setTargetTriple(triple);
+  mod.setTargetTriple(FERRITS_TRIPLE_ARG(triple, triple_str));
   mod.setDataLayout(tm->createDataLayout());
 
   llvm::Constant *init = llvm::ConstantDataArray::get(

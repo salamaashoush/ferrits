@@ -99,7 +99,39 @@ fn lib_exists(libdir: &Path, name: &str, prefer_static: bool) -> Option<&'static
     None
 }
 
-fn emit_link_flags(raw: &str, force_static_llvm: bool) {
+fn find_static_lib(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let fname = format!("lib{name}.a");
+    for dir in search_dirs {
+        let p = dir.join(&fname);
+        if p.is_file() {
+            return Some(dir.clone());
+        }
+    }
+    None
+}
+
+fn macos_sdk_usr_lib() -> Option<PathBuf> {
+    if let Ok(sdk) = std::env::var("SDKROOT")
+        && !sdk.is_empty()
+    {
+        let p = PathBuf::from(sdk).join("usr/lib");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let out = Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sdk = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let p = PathBuf::from(sdk).join("usr/lib");
+    p.is_dir().then_some(p)
+}
+
+fn emit_link_flags(raw: &str, force_static_llvm: bool, static_search_dirs: &[PathBuf]) {
     let tokens: Vec<&str> = raw.split_whitespace().collect();
     let mut i = 0;
     while i < tokens.len() {
@@ -122,8 +154,12 @@ fn emit_link_flags(raw: &str, force_static_llvm: bool) {
             }
             if force_static_llvm && name.starts_with("LLVM") {
                 println!("cargo:rustc-link-lib=static={name}");
+            } else if name == "zstd" && !static_search_dirs.is_empty()
+                && let Some(dir) = find_static_lib("zstd", static_search_dirs)
+            {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=static=zstd");
             } else if let Some(bare) = name.strip_prefix(':') {
-                // e.g. `-l:libffi.a` -> skip or pass verbatim if needed
                 let stem = bare
                     .strip_prefix("lib")
                     .and_then(|s| s.strip_suffix(".a"))
@@ -132,18 +168,34 @@ fn emit_link_flags(raw: &str, force_static_llvm: bool) {
             } else {
                 println!("cargo:rustc-link-lib={name}");
             }
-        } else if tok.ends_with(".a") && Path::new(tok).is_file() {
+        } else if (tok.ends_with(".a") || tok.ends_with(".dylib") || tok.ends_with(".so"))
+            && Path::new(tok).is_file()
+        {
             let p = Path::new(tok);
+            let is_a = tok.ends_with(".a");
             if let Some(parent) = p.parent() {
                 println!("cargo:rustc-link-search=native={}", parent.display());
             }
-            if let Some(stem) = p
-                .file_name()
-                .and_then(|f| f.to_str())
-                .and_then(|f| f.strip_prefix("lib"))
-                .and_then(|f| f.strip_suffix(".a"))
-            {
-                println!("cargo:rustc-link-lib=static={stem}");
+            if let Some(fname) = p.file_name().and_then(|f| f.to_str()) {
+                let stem = fname
+                    .strip_prefix("lib")
+                    .and_then(|s| {
+                        s.strip_suffix(".a")
+                            .or_else(|| s.strip_suffix(".dylib"))
+                            .or_else(|| s.strip_suffix(".so"))
+                    });
+                if let Some(stem) = stem {
+                    if is_a {
+                        println!("cargo:rustc-link-lib=static={stem}");
+                    } else if stem == "zstd" && !static_search_dirs.is_empty()
+                        && let Some(dir) = find_static_lib("zstd", static_search_dirs)
+                    {
+                        println!("cargo:rustc-link-search=native={}", dir.display());
+                        println!("cargo:rustc-link-lib=static=zstd");
+                    } else {
+                        println!("cargo:rustc-link-lib=dylib={stem}");
+                    }
+                }
             }
         }
         i += 1;
@@ -231,6 +283,14 @@ fn main() {
     println!("cargo:has_llvm=1");
     println!("cargo:rustc-env=FERRITS_LLVM_VERSION={version}");
     println!("cargo:rustc-link-search=native={}", out.display());
+    // On macOS static release builds, prefer the macOS SDK's `/usr/lib` ahead of
+    // Homebrew/Conda prefixes so system dylibs (`-lz`, `-lxml2`, `-lncurses`)
+    // bind to Apple's OS libraries rather than `@rpath`/Homebrew dylibs.
+    if cfg!(target_os = "macos") && prefer_static
+        && let Some(sdk_lib) = macos_sdk_usr_lib()
+    {
+        println!("cargo:rustc-link-search=native={}", sdk_lib.display());
+    }
     println!("cargo:rustc-link-search=native={}", libdir.display());
     if lld_lib != libdir {
         println!("cargo:rustc-link-search=native={}", lld_lib.display());
@@ -259,8 +319,29 @@ fn main() {
                 panic!("FERRITS_LLVM_STATIC=1 set, but `{cfg} --link-static --libs all` failed")
             });
         let sys_libs = llvm_config(&cfg, &["--link-static", "--system-libs"]).unwrap_or_default();
-        emit_link_flags(&static_libs, true);
-        emit_link_flags(&sys_libs, false);
+        let mut static_search_dirs = vec![libdir.clone(), lld_lib.clone()];
+        for extra in [
+            "/opt/homebrew/opt/zstd/lib",
+            "/opt/homebrew/lib",
+            "/usr/local/opt/zstd/lib",
+            "/usr/local/lib",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+        ] {
+            let p = PathBuf::from(extra);
+            if p.is_dir() {
+                static_search_dirs.push(p);
+            }
+        }
+        for tok in sys_libs.split_whitespace() {
+            if let Some(dir) = tok.strip_prefix("-L")
+                && !dir.is_empty()
+            {
+                static_search_dirs.push(PathBuf::from(dir));
+            }
+        }
+        emit_link_flags(&static_libs, true, &static_search_dirs);
+        emit_link_flags(&sys_libs, false, &static_search_dirs);
     } else if let Some(libs) = llvm_config(&cfg, &["--link-shared", "--libs"]) {
         for tok in libs.split_whitespace() {
             if let Some(name) = tok.strip_prefix("-l") {
