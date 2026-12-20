@@ -1319,9 +1319,9 @@ impl Checker<'_> {
             if readonly_mask && self.is_readonly_symbol(p) {
                 check_flags |= CheckFlags::READONLY;
             }
-            let mut s = Symbol::new(SymbolFlags::PROPERTY | (original.flags & optional_mask), original.name.clone());
+            let mut s = Symbol::new(SymbolFlags::PROPERTY | (original.flags & optional_mask), original.name);
             s.check_flags = check_flags;
-            s.declarations = original.declarations.clone();
+            s.declarations = original.declarations;
             let id = self.symbols.add(s);
             let name_type = self.links.get(&p).and_then(|l| l.name_type);
             let property_type = self.get_type_of_symbol(p);

@@ -46,26 +46,13 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 lld-20 llvm-20-dev liblld-20-dev
+          sudo apt-get install -y clang-20 lld-20 llvm-20-dev liblld-20-dev libpolly-20-dev
           echo "FERRITS_LLVM_CONFIG=llvm-config-20" >> "$GITHUB_ENV"
           echo "FERRITS_CXX=clang++-20" >> "$GITHUB_ENV"
           echo "FERRITS_CLANG=clang-20" >> "$GITHUB_ENV"
 
-      - name: Install LLVM 20 + LLD 20 (macOS arm64 via Homebrew)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install llvm@20 lld@20 zstd
-          LLVM_PREFIX=$(brew --prefix llvm@20)
-          LLD_PREFIX=$(brew --prefix lld@20)
-          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
-          echo "FERRITS_LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
-          echo "FERRITS_LLD_INCLUDEDIR=$LLD_PREFIX/include" >> "$GITHUB_ENV"
-          echo "FERRITS_LLD_LIBDIR=$LLD_PREFIX/lib" >> "$GITHUB_ENV"
-          echo "FERRITS_CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
-          echo "FERRITS_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
-
-      - name: Install LLVM 20 + LLD 20 (macOS x86_64 via conda-forge)
-        if: matrix.target == 'x86_64-apple-darwin'
+      - name: Install LLVM 20 + LLD 20 (macOS via conda-forge static libs)
+        if: runner.os == 'macOS'
         uses: mamba-org/setup-micromamba@v2
         with:
           environment-name: llvm20
@@ -77,8 +64,8 @@ jobs:
             clangxx=20.1.8
             zstd-static
 
-      - name: Configure LLVM 20 env (macOS x86_64)
-        if: matrix.target == 'x86_64-apple-darwin'
+      - name: Configure LLVM 20 env (macOS)
+        if: runner.os == 'macOS'
         run: |
           LLVM_PREFIX="$MAMBA_ROOT_PREFIX/envs/llvm20"
           echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
@@ -116,8 +103,8 @@ jobs:
             fi
           else
             otool -L "$STAGE/bin/ferrits"
-            if otool -L "$STAGE/bin/ferrits" | grep -E 'libLLVM|liblld'; then
-              echo "::error::Release binary still dynamically links LLVM/LLD!"
+            if otool -L "$STAGE/bin/ferrits" | grep -E 'libLLVM|liblld|homebrew|micromamba|@rpath'; then
+              echo "::error::Release binary still dynamically links non-system libraries!"
               exit 1
             fi
           fi

@@ -152,7 +152,7 @@ fn emit_link_flags(raw: &str, force_static_llvm: bool, static_search_dirs: &[Pat
                 i += 1;
                 continue;
             }
-            if force_static_llvm && name.starts_with("LLVM") {
+            if force_static_llvm && (name.starts_with("LLVM") || name.starts_with("Polly")) {
                 println!("cargo:rustc-link-lib=static={name}");
             } else if name == "zstd" && !static_search_dirs.is_empty()
                 && let Some(dir) = find_static_lib("zstd", static_search_dirs)
@@ -348,8 +348,19 @@ fn main() {
                 println!("cargo:rustc-link-lib=dylib={name}");
             }
         }
+        // Distros like Ubuntu ship `libLLVM.so` dynamically but `liblld*.a`
+        // statically; static `liblldELF.a` calls zlib/zstd directly for
+        // compressed debug sections.
+        if lld_common == Some("static") {
+            println!("cargo:rustc-link-lib=z");
+            println!("cargo:rustc-link-lib=zstd");
+        }
     } else {
         println!("cargo:rustc-link-lib=dylib=LLVM");
+        if lld_common == Some("static") {
+            println!("cargo:rustc-link-lib=z");
+            println!("cargo:rustc-link-lib=zstd");
+        }
     }
 
     if cfg!(target_os = "macos") {

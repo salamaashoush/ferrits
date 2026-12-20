@@ -1439,8 +1439,7 @@ impl<'a> Checker<'a> {
                     let s = self.signature(sig).clone();
                     if self.signature(instantiated).type_parameters.is_empty() || s.type_parameters.is_empty() {
                         let length = s.parameters.len() - usize::from(s.has_rest);
-                        for i in 0..length {
-                            let parameter = s.parameters[i];
+                        for (i, &parameter) in s.parameters.iter().enumerate().take(length) {
                             let Some(pd) = self.symbols.get(parameter).value_declaration else { continue };
                             let AstKind::FormalParameter(p) = self.kind(pd) else { continue };
                             if p.type_annotation.is_none() {
@@ -1509,8 +1508,8 @@ impl<'a> Checker<'a> {
     fn infer_from_annotated_parameters_and_return(&mut self, sig: SignatureId, context: SignatureId, ctx: crate::inference::InferenceContextId) {
         let s = self.signature(sig).clone();
         let length = s.parameters.len() - usize::from(s.has_rest);
-        for i in 0..length {
-            let Some(d) = self.symbols.get(s.parameters[i]).value_declaration else { continue };
+        for (i, &parameter) in s.parameters.iter().enumerate().take(length) {
+            let Some(d) = self.symbols.get(parameter).value_declaration else { continue };
             let AstKind::FormalParameter(p) = self.kind(d) else { continue };
             let Some(annotation) = &p.type_annotation else { continue };
             let declared = self.get_type_from_type_node(d.file, &annotation.type_annotation);
@@ -1538,8 +1537,7 @@ impl<'a> Checker<'a> {
         }
         let s = self.signature(sig).clone();
         let length = s.parameters.len() - usize::from(s.has_rest);
-        for i in 0..length {
-            let parameter = s.parameters[i];
+        for (i, &parameter) in s.parameters.iter().enumerate().take(length) {
             let Some(d) = self.symbols.get(parameter).value_declaration else { continue };
             let AstKind::FormalParameter(p) = self.kind(d) else { continue };
             if p.type_annotation.is_some() {
