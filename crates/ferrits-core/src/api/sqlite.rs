@@ -565,6 +565,9 @@ members! {
         // and not built, and what it needs first is the tagged template
         // itself rather than anything here.
         opt0 createTagStore(Num) -> Void = Lower::Todo;
+        // SQLite virtual tables (`sqlite3_create_module`), which require dynamic
+        // C-to-JS callbacks for virtual table lifecycle and query planning.
+        fn createModule(Str, Opts) -> Void = Lower::Todo;
     }
 
     "StatementSync.prototype" {

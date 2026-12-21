@@ -17,7 +17,7 @@ const v = process.versions;
 const node = v.node;
 console.log("node key is a string:", typeof node === "string");
 if (node !== undefined) {
-  const parts = node.split(".");
+  const parts = node.split("-")[0]!.split(".");
   console.log("three parts:", parts.length === 3);
   const major = parts[0] ?? "";
   console.log("major is a number:", Number.isInteger(Number(major)));

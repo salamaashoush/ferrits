@@ -151,7 +151,7 @@ console.log(total.toFixed(3));`,
     configLang: 'bash',
     configCode: `ferrits (parMap + SIMD) : 21 ms
 Rust + rayon            : 20 ms
-Node 26 (single-thread) : 340+ ms`,
+Node 27 (single-thread) : 340+ ms`,
   },
   {
     id: 'sql',
@@ -243,7 +243,7 @@ term.draw((frame) => {
   frame.render(new Sparkline([18, 42, 67, 94, 53, 81]).block(
     new Block({ title: "CPU %", borders: Borders.ALL }),
   ), top);
-  frame.render(new Table([new Row(["ferrits", "17.3 µs", "6.2 MB"])])
+  frame.render(new Table([new Row(["ferrits", "17.3 µs", "5.7 MiB"])])
     .style(new Style({ fg: Color.White })), bottom);
 });`,
     configLabel: '120×40 dashboard benchmark',

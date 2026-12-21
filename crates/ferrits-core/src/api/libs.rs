@@ -75,6 +75,8 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("node:vfs", "lib/node/vfs.ts"),
     ("node:trace_events", "lib/node/trace_events.ts"),
     ("trace_events", "lib/node/trace_events.ts"),
+    ("node:cluster", "lib/node/cluster.ts"),
+    ("cluster", "lib/node/cluster.ts"),
 ];
 
 /// The node modules that are a table and a file over it.

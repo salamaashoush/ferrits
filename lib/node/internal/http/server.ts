@@ -287,7 +287,7 @@ export function storeHTTPOptions(server: net.Server, settings: HttpServerSetting
   if (settings.requestTimeout > 0 && settings.headersTimeout > 0 && settings.headersTimeout > settings.requestTimeout) {
     throw new NodeRangeError("ERR_OUT_OF_RANGE", `The value of "headersTimeout" is out of range. It must be <= requestTimeout. Received ${o.headersTimeout}`);
   }
-  settings.keepAliveTimeout = validateTimeoutOption(o.keepAliveTimeout, "keepAliveTimeout", 5_000);
+  settings.keepAliveTimeout = validateTimeoutOption(o.keepAliveTimeout, "keepAliveTimeout", 65_000);
   settings.keepAliveTimeoutBuffer = validateTimeoutOption(o.keepAliveTimeoutBuffer, "keepAliveTimeoutBuffer", 1000);
   settings.connectionsCheckingInterval = validateTimeoutOption(o.connectionsCheckingInterval, "connectionsCheckingInterval", 30_000);
   settings.requireHostHeader = o.requireHostHeader ?? true;

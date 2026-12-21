@@ -70,6 +70,10 @@ members! {
         fn disable() -> Void = Lower::Rt("ts_als_disable", &[Recv]);
     }
 
+    "AsyncResource" {
+        fn bind((Fn() -> _)) -> _ = Lower::Todo;
+    }
+
     "AsyncResource.prototype" {
         rest runInAsyncScope((Fn() -> _)) -> _ from body_ty =
             Lower::Args(crate::build::lower::async_hooks::run_in_async_scope);

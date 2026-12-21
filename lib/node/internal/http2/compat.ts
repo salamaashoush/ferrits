@@ -17,6 +17,7 @@ export class Http2ServerRequest extends Readable<Buffer> {
   #didRead = false;
   #url: string;
   #method: string;
+  #abortController: AbortController | null = null;
   complete = false;
 
   constructor(stream: ServerHttp2Stream, headers: IncomingHttpHeaders, rawHeaders: string[]) {
@@ -41,6 +42,9 @@ export class Http2ServerRequest extends Readable<Buffer> {
     stream.on("close", () => {
       if (!this.complete) {
         this.#aborted = true;
+        if (this.#abortController !== null && !this.#abortController.signal.aborted) {
+          this.#abortController.abort();
+        }
         this.emit("aborted");
       }
       this.emit("close");
@@ -50,6 +54,13 @@ export class Http2ServerRequest extends Readable<Buffer> {
 
   get aborted(): boolean {
     return this.#aborted;
+  }
+  get signal(): AbortSignal {
+    if (this.#abortController === null) {
+      this.#abortController = new AbortController();
+      if (this.#aborted) this.#abortController.abort();
+    }
+    return this.#abortController.signal;
   }
   get stream(): ServerHttp2Stream {
     return this.#stream;
@@ -188,6 +199,38 @@ export class Http2ServerResponse extends Stream {
     return this;
   }
 
+  setHeaders(headers: Headers | Map<string, string | string[] | number>): this {
+    if (this.headersSent) {
+      throw new NodeError("ERR_HTTP2_HEADERS_SENT", "Response has already been initiated.");
+    }
+    if (!(headers instanceof Map) && !(headers instanceof Headers)) {
+      throw invalidArgType("headers", ["Headers", "Map"], headers);
+    }
+    const cookies: string[] = [];
+    if (headers instanceof Map) {
+      for (const [key, value] of headers) {
+        if (key.toLowerCase() === "set-cookie") {
+          if (Array.isArray(value)) cookies.push(...value);
+          else cookies.push(String(value));
+          continue;
+        }
+        this.setHeader(key, value);
+      }
+    } else {
+      for (const [key, value] of headers) {
+        if (key.toLowerCase() === "set-cookie") {
+          cookies.push(value);
+          continue;
+        }
+        this.setHeader(key, value);
+      }
+    }
+    if (cookies.length) {
+      this.setHeader("set-cookie", cookies);
+    }
+    return this;
+  }
+
   appendHeader(name: string, value: string | string[]): this {
     const key = name.toLowerCase();
     const had = this.#headers.get(key);
@@ -285,6 +328,11 @@ export class Http2ServerResponse extends Stream {
 
   writeContinue(): void {
     this.#stream.additionalHeaders({ ":status": 100 });
+  }
+
+  writeProcessing(callback?: () => void): void {
+    this.writeInformation(102);
+    if (callback) process.nextTick(callback);
   }
 
   writeEarlyHints(hints: Record<string, string | string[]>): void {

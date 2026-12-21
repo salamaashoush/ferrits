@@ -171,6 +171,7 @@ static double hist_stddev(const TsHistogram *h) {
 // none and answers the top of the first, which is why its every percentile is
 // one below the smallest value the layout tells apart.
 static int64_t hist_percentile(const TsHistogram *h, double percentile) {
+  if (h->total == 0) return 0;
   double requested = percentile < 100.0 ? percentile : 100.0;
   int64_t want = (int64_t)(((requested / 100) * (double)h->total) + 0.5);
   if (want < 1) want = 1;

@@ -35,40 +35,40 @@
   ],
   "counts": {
     "all": {
-      "built": 6906,
-      "declared": 997,
-      "undeclared": 71,
-      "no-type": 79,
-      "no-module": 133,
-      "unclear": 133,
+      "built": 6984,
+      "declared": 1027,
+      "undeclared": 27,
+      "no-type": 66,
+      "no-module": 114,
+      "unclear": 101,
       "total": 8319
     },
     "realms": {
       "ecmascript": {
-        "built": 854,
-        "declared": 28,
-        "undeclared": 21,
+        "built": 856,
+        "declared": 43,
+        "undeclared": 6,
         "no-type": 10,
         "no-module": 0,
-        "unclear": 41,
+        "unclear": 39,
         "total": 954
       },
       "web": {
-        "built": 458,
-        "declared": 5,
-        "undeclared": 25,
-        "no-type": 64,
+        "built": 471,
+        "declared": 15,
+        "undeclared": 12,
+        "no-type": 52,
         "no-module": 0,
-        "unclear": 35,
+        "unclear": 37,
         "total": 587
       },
       "node": {
-        "built": 3003,
-        "declared": 72,
-        "undeclared": 25,
-        "no-type": 5,
-        "no-module": 133,
-        "unclear": 57,
+        "built": 3066,
+        "declared": 77,
+        "undeclared": 9,
+        "no-type": 4,
+        "no-module": 114,
+        "unclear": 25,
         "total": 3295
       },
       "ferrits": {
@@ -135,34 +135,34 @@
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 514,
+        "built": 516,
         "total": 610
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3859,
-        "refused": 396,
+        "built": 3927,
+        "refused": 406,
         "failed": 0,
-        "probed": 4255
+        "probed": 4333
       },
       "wasm32-wasip2": {
-        "built": 4193,
-        "refused": 62,
+        "built": 4263,
+        "refused": 70,
         "failed": 0,
-        "probed": 4255
+        "probed": 4333
       },
       "wasm32-wasip3": {
-        "built": 4193,
-        "refused": 62,
+        "built": 4263,
+        "refused": 70,
         "failed": 0,
-        "probed": 4255
+        "probed": 4333
       },
       "wasm32-wasip1-threads": {
-        "built": 3883,
-        "refused": 372,
+        "built": 3952,
+        "refused": 381,
         "failed": 0,
-        "probed": 4255
+        "probed": 4333
       }
     }
   },
@@ -8901,12 +8901,17 @@
       "surface": "Promise",
       "name": "allKeyed",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Promise.allKeyed` takes an object, not a `Promise<number>[]`",
+      "verdict": "built",
       "engines": [
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8933,12 +8938,17 @@
       "surface": "Promise",
       "name": "allSettledKeyed",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Promise.allSettledKeyed` takes an object, not a `Promise<number>[]`",
+      "verdict": "built",
       "engines": [
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9419,8 +9429,8 @@
       "surface": "RegExp",
       "name": "$&",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$&` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$&` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9433,8 +9443,8 @@
       "surface": "RegExp",
       "name": "$'",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$'` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$'` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9447,8 +9457,8 @@
       "surface": "RegExp",
       "name": "$*",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$*` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$*` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "bun"
       ],
@@ -9460,8 +9470,8 @@
       "surface": "RegExp",
       "name": "$+",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$+` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$+` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9474,8 +9484,8 @@
       "surface": "RegExp",
       "name": "$1",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$1` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$1` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9488,8 +9498,8 @@
       "surface": "RegExp",
       "name": "$2",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$2` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$2` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9502,8 +9512,8 @@
       "surface": "RegExp",
       "name": "$3",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$3` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$3` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9516,8 +9526,8 @@
       "surface": "RegExp",
       "name": "$4",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$4` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$4` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9530,8 +9540,8 @@
       "surface": "RegExp",
       "name": "$5",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$5` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$5` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9544,8 +9554,8 @@
       "surface": "RegExp",
       "name": "$6",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$6` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$6` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9558,8 +9568,8 @@
       "surface": "RegExp",
       "name": "$7",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$7` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$7` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9572,8 +9582,8 @@
       "surface": "RegExp",
       "name": "$8",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$8` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$8` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9586,8 +9596,8 @@
       "surface": "RegExp",
       "name": "$9",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$9` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$9` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9600,8 +9610,8 @@
       "surface": "RegExp",
       "name": "$_",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$_` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$_` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -9614,8 +9624,8 @@
       "surface": "RegExp",
       "name": "$`",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`RegExp.$`` is not supported",
+      "verdict": "declared",
+      "reason": "`RegExp.$`` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead",
       "engines": [
         "node",
         "bun"
@@ -51229,12 +51239,17 @@
       "surface": "node:assert/strict",
       "name": "strict",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`strict` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -51386,8 +51401,8 @@
       "surface": "node:async_hooks.AsyncResource",
       "name": "bind",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`AsyncResource.bind` is not supported",
+      "verdict": "declared",
+      "reason": "`AsyncResource.bind` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -53225,12 +53240,17 @@
       "surface": "node:buffer.Buffer",
       "name": "stringLength",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `ArrayBuffer | { buffer: ArrayBuffer | SharedArrayBuffer; byteLength: number; byteOffset: number }`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55074,8 +55094,8 @@
       "surface": "node:child_process",
       "name": "fork",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`child_process.fork` is not supported",
+      "verdict": "declared",
+      "reason": "`child_process.fork` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -55203,12 +55223,17 @@
       "surface": "node:cluster",
       "name": "SCHED_NONE",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55216,12 +55241,17 @@
       "surface": "node:cluster",
       "name": "SCHED_RR",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55229,12 +55259,17 @@
       "surface": "node:cluster",
       "name": "Worker",
       "kind": "class",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55242,12 +55277,17 @@
       "surface": "node:cluster",
       "name": "disconnect",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55255,12 +55295,17 @@
       "surface": "node:cluster",
       "name": "fork",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55268,12 +55313,17 @@
       "surface": "node:cluster",
       "name": "isMaster",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55281,12 +55331,17 @@
       "surface": "node:cluster",
       "name": "isPrimary",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55294,12 +55349,17 @@
       "surface": "node:cluster",
       "name": "isWorker",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55307,12 +55367,17 @@
       "surface": "node:cluster",
       "name": "schedulingPolicy",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55320,12 +55385,17 @@
       "surface": "node:cluster",
       "name": "settings",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55333,12 +55403,17 @@
       "surface": "node:cluster",
       "name": "setupMaster",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55346,12 +55421,17 @@
       "surface": "node:cluster",
       "name": "setupPrimary",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55359,12 +55439,17 @@
       "surface": "node:cluster",
       "name": "workers",
       "kind": "value",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55372,12 +55457,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "destroy",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55385,12 +55475,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "disconnect",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55398,12 +55493,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "isConnected",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55411,12 +55511,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "isDead",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -55424,12 +55529,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "kill",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip1-threads": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip2": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`",
+        "wasm32-wasip3": "refused: `node:child_process`: WASI has no `fork` and no `posix_spawn`"
+      }
     },
     {
       "realm": "node",
@@ -55437,12 +55547,17 @@
       "surface": "node:cluster.Worker.prototype",
       "name": "send",
       "kind": "method",
-      "verdict": "no-module",
-      "reason": "`node:cluster` is not one of the node modules this compiler implements",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56927,12 +57042,17 @@
       "surface": "node:crypto",
       "name": "generateX509Certificate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.generateX509Certificate` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56940,12 +57060,17 @@
       "surface": "node:crypto",
       "name": "generateX509CertificateSync",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.generateX509CertificateSync` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -63215,12 +63340,17 @@
       "surface": "node:domain.Domain.prototype",
       "name": "add",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Domain.add` expects 1 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -63318,12 +63448,17 @@
       "surface": "node:domain.Domain.prototype",
       "name": "remove",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`Domain.remove` expects 1 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66102,12 +66237,17 @@
       "surface": "node:fs",
       "name": "mkstemp",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no overload of `mkstemp` takes (string, \"b.txt\", string); it is declared as (string, (Error | null, MkstempResult) => void) and (string, { encoding: \"buffer\" } | \"buffer\", (Error | null, MkstempResult) => void) and (string, MkstempOptions | \"ascii\" | \"base64\" | \"base64url\" | \"binary\" | \"hex\" | \"latin1\" | \"ucs-2\" | \"ucs2\" | \"utf-16le\" | \"utf-8\" | \"utf16le\" | \"utf8\" | null | undefined, (Error | null, MkstempResult) => void)",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -69093,12 +69233,17 @@
       "surface": "node:http",
       "name": "CloseEvent",
       "kind": "accessor",
-      "verdict": "declared",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -69142,12 +69287,17 @@
       "surface": "node:http",
       "name": "MessageEvent",
       "kind": "accessor",
-      "verdict": "declared",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -72251,12 +72401,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "signal",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Http2ServerRequest` has no property `signal`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -72678,8 +72833,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "setHeaders",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`Http2ServerResponse` has no method `setHeaders`",
+      "verdict": "unclear",
+      "reason": "`Http2ServerResponse.setHeaders` expects 1 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -73033,12 +73188,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writeProcessing",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`Http2ServerResponse` has no method `writeProcessing`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -78317,8 +78477,8 @@
       "surface": "node:module",
       "name": "Module",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Module` is not a class",
+      "verdict": "declared",
+      "reason": "`Module` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -78531,8 +78691,8 @@
       "surface": "node:module",
       "name": "registerHooks",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`module.registerHooks` is not supported",
+      "verdict": "declared",
+      "reason": "`module.registerHooks` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling",
       "engines": [
         "node"
       ],
@@ -78544,8 +78704,8 @@
       "surface": "node:module",
       "name": "runMain",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`module.runMain` is not supported",
+      "verdict": "declared",
+      "reason": "`module.runMain` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling",
       "engines": [
         "node"
       ],
@@ -78638,7 +78798,7 @@
       "name": "isPreloading",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`Module` is not exported by `node:module`",
+      "reason": "`Module` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -78651,7 +78811,7 @@
       "name": "load",
       "kind": "method",
       "verdict": "no-type",
-      "reason": "`Module` is not exported by `node:module`",
+      "reason": "`Module` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -78664,7 +78824,7 @@
       "name": "parent",
       "kind": "accessor",
       "verdict": "no-type",
-      "reason": "`Module` is not exported by `node:module`",
+      "reason": "`Module` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -78677,7 +78837,7 @@
       "name": "require",
       "kind": "method",
       "verdict": "no-type",
-      "reason": "`Module` is not exported by `node:module`",
+      "reason": "`Module` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -79913,12 +80073,17 @@
       "surface": "node:net/promises",
       "name": "isIP",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "`isIP` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -79926,12 +80091,17 @@
       "surface": "node:net/promises",
       "name": "isIPv4",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "`isIPv4` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -79939,12 +80109,17 @@
       "surface": "node:net/promises",
       "name": "isIPv6",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "`isIPv6` is not a function",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -83300,8 +83475,8 @@
       "surface": "node:perf_hooks",
       "name": "importHistogram",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`perf_hooks.importHistogram` is not supported",
+      "verdict": "declared",
+      "reason": "`perf_hooks.importHistogram` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -86717,8 +86892,8 @@
       "surface": "node:sqlite",
       "name": "Statement",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `Statement`",
+      "verdict": "declared",
+      "reason": "`StatementSync` is declared but not implemented yet",
       "engines": [
         "node"
       ],
@@ -86828,8 +87003,8 @@
       "surface": "node:sqlite.Database.prototype",
       "name": "createModule",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`DatabaseSync` has no method `createModule`",
+      "verdict": "declared",
+      "reason": "`DatabaseSync.prototype.createModule` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -90334,12 +90509,17 @@
       "surface": "node:stream.Writable",
       "name": "writeKnownBuffer",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Writable$unknown`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -91533,12 +91713,17 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamTee",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadableStreamTee` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -92197,12 +92382,17 @@
       "surface": "node:test/reporters",
       "name": "tree",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`tree` expects 1 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -93236,12 +93426,17 @@
       "surface": "node:trace_events",
       "name": "createTracing",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`createTracing` expects 1 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -93267,12 +93462,17 @@
       "surface": "node:tty",
       "name": "ReadStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`ReadStream` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -93280,12 +93480,17 @@
       "surface": "node:tty",
       "name": "WriteStream",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`WriteStream` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -96368,12 +96573,17 @@
       "surface": "node:vfs",
       "name": "registerProvider",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`registerProvider` expects 1 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -96615,12 +96825,17 @@
       "surface": "node:vfs.ComposableProvider.prototype",
       "name": "lutimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -97078,12 +97293,17 @@
       "surface": "node:vfs.ComposableProvider.prototype",
       "name": "utimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -97289,12 +97509,17 @@
       "surface": "node:vfs.MemoryProvider.prototype",
       "name": "lutimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -97752,12 +97977,17 @@
       "surface": "node:vfs.MemoryProvider.prototype",
       "name": "utimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -98431,12 +98661,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "access",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | (Error | null) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -98624,12 +98859,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "fstat",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`VirtualFileSystem.fstat` expects 2..3 argument(s), got 5",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -98745,12 +98985,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "lstat",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `StatOptions | (Error | null, VfsStats | undefined) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -98776,12 +99021,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "lutimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99005,12 +99255,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "opendir",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `{ encoding: string | undefined } | (Error | null, VfsDir | undefined) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99072,12 +99327,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "read",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number`, found `Uint8Array`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99121,12 +99381,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "readSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99278,12 +99543,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "rm",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `RmOptions | (Error | null) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99345,12 +99615,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "stat",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `StatOptions | (Error | null, VfsStats | undefined) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99394,12 +99669,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "truncate",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | (Error | null) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99479,12 +99759,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "utimesSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number | Date`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99510,12 +99795,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "watchFile",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `WatchFileOptions | (VfsStats, VfsStats) => void`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99523,12 +99813,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "write",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`VirtualFileSystem.write` expects at least 6 argument(s), got 3",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -99536,12 +99831,17 @@
       "surface": "node:vfs.VirtualFileSystem.prototype",
       "name": "writeFile",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `string | WriteFileOptions | (Error | null) => void`, found `number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -100919,8 +101219,8 @@
       "surface": "node:wasi.WASI.prototype",
       "name": "finalizeBindings",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`WASI` has no method `finalizeBindings`",
+      "verdict": "unclear",
+      "reason": "`prog` is not supported yet in the MIR builder",
       "engines": [
         "node"
       ],
@@ -101133,12 +101433,17 @@
       "surface": "node:worker_threads",
       "name": "locks",
       "kind": "value",
-      "verdict": "declared",
-      "reason": "`worker_threads.locks` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -103975,12 +104280,17 @@
       "surface": "node:zlib",
       "name": "createZipArchive",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Generator<ZipEntry, unknown, any> | AsyncGenerator<ZipEntry>`, found `Uint8Array`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -103988,12 +104298,17 @@
       "surface": "node:zlib",
       "name": "createZipArchiveSync",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Generator<ZipEntry, unknown, any>`, found `Uint8Array`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -104429,12 +104744,17 @@
       "surface": "node:zlib.ZipEntry",
       "name": "createStream",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `AsyncGenerator<sum#7>`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -104478,12 +104798,17 @@
       "surface": "node:zlib.ZipEntry",
       "name": "read",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `ArrayBuffer | { buffer: ArrayBuffer | SharedArrayBuffer; byteLength: number; byteOffset: number }`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -108480,8 +108805,8 @@
       "surface": "CloseEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "unclear",
+      "reason": "cannot index into `CloseEvent`",
       "engines": [
         "node"
       ],
@@ -108493,12 +108818,17 @@
       "surface": "CloseEvent.prototype",
       "name": "code",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108506,12 +108836,17 @@
       "surface": "CloseEvent.prototype",
       "name": "reason",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108519,12 +108854,17 @@
       "surface": "CloseEvent.prototype",
       "name": "wasClean",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110866,8 +111206,8 @@
       "surface": "MessageEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "unclear",
+      "reason": "cannot index into `MessageEvent<unknown>`",
       "engines": [
         "node"
       ],
@@ -110879,12 +111219,17 @@
       "surface": "MessageEvent.prototype",
       "name": "data",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110892,12 +111237,17 @@
       "surface": "MessageEvent.prototype",
       "name": "initMessageEvent",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110905,12 +111255,17 @@
       "surface": "MessageEvent.prototype",
       "name": "lastEventId",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110918,12 +111273,17 @@
       "surface": "MessageEvent.prototype",
       "name": "origin",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110931,12 +111291,17 @@
       "surface": "MessageEvent.prototype",
       "name": "ports",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110944,12 +111309,17 @@
       "surface": "MessageEvent.prototype",
       "name": "source",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110988,12 +111358,17 @@
       "surface": "MessagePort.prototype",
       "name": "hasRef",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`MessagePort` has no method `hasRef`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "web",
@@ -111014,8 +111389,8 @@
       "surface": "MessagePort.prototype",
       "name": "onmessageerror",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`MessagePort` has no property `onmessageerror`",
+      "verdict": "declared",
+      "reason": "`MessagePort.prototype.onmessageerror` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -111256,8 +111631,8 @@
       "surface": "Performance.prototype",
       "name": "clearResourceTimings",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`performance.clearResourceTimings` is not supported",
+      "verdict": "declared",
+      "reason": "`performance.clearResourceTimings` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -111359,8 +111734,8 @@
       "surface": "Performance.prototype",
       "name": "markResourceTiming",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`performance.markResourceTiming` is not supported",
+      "verdict": "declared",
+      "reason": "`performance.markResourceTiming` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -111426,8 +111801,8 @@
       "surface": "Performance.prototype",
       "name": "onresourcetimingbufferfull",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`performance.onresourcetimingbufferfull` is not supported",
+      "verdict": "declared",
+      "reason": "`performance.onresourcetimingbufferfull` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -111439,8 +111814,8 @@
       "surface": "Performance.prototype",
       "name": "setResourceTimingBufferSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`performance.setResourceTimingBufferSize` is not supported",
+      "verdict": "declared",
+      "reason": "`performance.setResourceTimingBufferSize` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -111470,8 +111845,8 @@
       "surface": "Performance.prototype",
       "name": "timerify",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`performance.timerify` is not supported",
+      "verdict": "declared",
+      "reason": "`performance.timerify` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -112967,12 +113342,17 @@
       "surface": "Request.prototype",
       "name": "attribute",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Request` has no property `attribute`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113893,8 +114273,8 @@
       "surface": "SubtleCrypto",
       "name": "supports",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`SubtleCrypto` is not defined",
+      "verdict": "declared",
+      "reason": "`SubtleCrypto.supports` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -113919,8 +114299,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "decapsulateBits",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.decapsulateBits` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.subtle.decapsulateBits` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -113932,8 +114312,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "decapsulateKey",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.decapsulateKey` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.subtle.decapsulateKey` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -114017,8 +114397,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "encapsulateBits",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.encapsulateBits` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.subtle.encapsulateBits` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -114030,8 +114410,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "encapsulateKey",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.encapsulateKey` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.subtle.encapsulateKey` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -114097,8 +114477,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "getPublicKey",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.getPublicKey` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.subtle.getPublicKey` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -116823,12 +117203,17 @@
       "surface": "globals",
       "name": "CloseEvent",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`CloseEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -117088,12 +117473,17 @@
       "surface": "globals",
       "name": "MessageEvent",
       "kind": "class",
-      "verdict": "declared",
-      "reason": "`MessageEvent` is declared but not implemented yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

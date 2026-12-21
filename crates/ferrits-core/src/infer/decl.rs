@@ -993,9 +993,13 @@ impl<'a> Infer<'a> {
                 // dotted lookup below reads `m.Name.prototype` as a surface
                 // under that name.
                 if let Some(Dep::Builtin(module)) = self.module_of(&m.object)
-                    && crate::api::module_with_class(m.property.name.as_str()) == Some(module)
+                    && crate::api::module_class(module, m.property.name.as_str())
                 {
-                    return Some(m.property.name.to_string());
+                    let name = match (module, m.property.name.as_str()) {
+                        ("sqlite", "Statement") => "StatementSync",
+                        (_, name) => name,
+                    };
+                    return Some(name.to_string());
                 }
                 // `new Intl.NumberFormat(...)` and `new globalThis.Intl.NumberFormat(...)`,
                 // where the class is a surface the table holds under a dotted name.

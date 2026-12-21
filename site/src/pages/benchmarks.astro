@@ -3,24 +3,49 @@ import Base from '../layouts/Base.astro';
 import Chart from '../components/Chart.astro';
 
 const startup = [
-  { label: 'ferrits', value: 0.211, display: '211 µs', us: true },
-  { label: 'bun 1.4.0', value: 1.9, display: '1.9 ms' },
-  { label: 'node 26.8.1', value: 21.9, display: '21.9 ms' },
-];
-const memory = [
-  { label: 'ferrits', value: 6364, display: '6,364 KiB', us: true },
-  { label: 'bun', value: 12564, display: '12,564 KiB' },
-  { label: 'node', value: 100612, display: '100,612 KiB' },
+  { label: 'ferrits', value: 0.24, display: '0.24 ms (80 µs net)', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 0.94, display: '0.94 ms' },
+  { label: 'bun 1.5.0 --compile', value: 1.04, display: '1.04 ms' },
+  { label: 'bun 1.5.0 (script)', value: 1.11, display: '1.11 ms' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 16.89, display: '16.89 ms' },
 ];
 const shipped = [
-  { label: 'ferrits', value: 39552, display: '39,552 B', us: true },
-  { label: 'bun', value: 80761957, display: '80.8 MB' },
-  { label: 'node', value: 224291852, display: '224.3 MB' },
+  { label: 'ferrits', value: 0.0141, display: '14.1 KB (14,112 B)', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 19.4, display: '19.4 MB' },
+  { label: 'bun 1.5.0 (script)', value: 159.2, display: '159.2 MB' },
+  { label: 'bun 1.5.0 --compile', value: 161.1, display: '161.1 MB' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 162.4, display: '162.4 MB' },
 ];
-const binsize = [
-  { label: 'ferrits', value: 36, display: '36 KB', us: true },
-  { label: 'scriptc', value: 398, display: '398 KB' },
-  { label: 'perry', value: 7900, display: '7.9 MB' },
+const httpInstr = [
+  { label: 'ferrits', value: 11408, display: '11,408 instr/req', note: '4,910 cycles/req · 10.2 MB peak RSS', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 16454, display: '16,454 instr/req', note: '8,301 cycles/req · 36.9 MB peak RSS' },
+  { label: 'bun 1.5.0 --compile', value: 98081, display: '98,081 instr/req', note: '68.1 MB peak RSS' },
+];
+const httpInstrRss = [
+  { label: 'ferrits', value: 10.2, display: '10.2 MB', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 36.9, display: '36.9 MB' },
+  { label: 'bun 1.5.0 --compile', value: 68.1, display: '68.1 MB' },
+];
+
+const httpHello = [
+  { label: 'ferrits', value: 4700000, display: '4.70M req/s', note: '5.7 MiB RSS', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 456000, display: '456k req/s', note: '27.7 MiB RSS' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 274000, display: '274k req/s', note: '136.5 MiB RSS' },
+];
+const httpBody = [
+  { label: 'ferrits', value: 3080000, display: '3.08M req/s', note: '5.9 MiB RSS', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 364000, display: '364k req/s', note: '31.3 MiB RSS' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 205000, display: '205k req/s', note: '142.6 MiB RSS' },
+];
+const httpHelloRss = [
+  { label: 'ferrits', value: 5.7, display: '5.7 MiB', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 27.7, display: '27.7 MiB' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 136.5, display: '136.5 MiB' },
+];
+const httpBodyRss = [
+  { label: 'ferrits', value: 5.9, display: '5.9 MiB', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 31.3, display: '31.3 MiB' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 142.6, display: '142.6 MiB' },
 ];
 
 const rps = [
@@ -29,23 +54,11 @@ const rps = [
   { label: 'bun', value: 248347 },
   { label: 'node', value: 186313 },
 ];
-const rpsPipe = [
-  { label: 'ferrits', value: 1578488, us: true },
-  { label: 'axum', value: 656367 },
-  { label: 'bun', value: 260424 },
-  { label: 'node', value: 217897 },
-];
 const p99 = [
   { label: 'ferrits', value: 181, display: '181 µs', us: true },
   { label: 'axum', value: 210, display: '210 µs' },
   { label: 'bun', value: 513, display: '513 µs' },
   { label: 'node', value: 522, display: '522 µs' },
-];
-const rss = [
-  { label: 'ferrits', value: 7932, display: '7,932 KiB', us: true },
-  { label: 'axum', value: 5528, display: '5,528 KiB' },
-  { label: 'bun', value: 122884, display: '122,884 KiB' },
-  { label: 'node', value: 179448, display: '179,448 KiB' },
 ];
 
 const box2d = [
@@ -138,19 +151,23 @@ const testRunner = [
   { label: 'bun test', value: 14, display: '14 ms' },
   { label: 'node --test', value: 111, display: '111 ms' },
 ];
+const sqliteInsertFresh = [
+  { label: 'ferrits', value: 16, display: '16 ms', us: true },
+  { label: 'C (sqlite3)', value: 17, display: '17 ms' },
+];
 const ffi = [
-  { label: 'C via dlsym', value: 0.89, display: '0.89 ns' },
-  { label: 'ferrits', value: 1.25, display: '1.25 ns', us: true },
-  { label: 'bun', value: 2.14, display: '2.14 ns' },
-  { label: 'node', value: 17.61, display: '17.61 ns' },
+  { label: 'ferrits', value: 129, display: '129 ms', us: true },
+  { label: 'bun 1.5.0', value: 223, display: '223 ms' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 359, display: '359 ms' },
 ];
 const worker = [
   { label: 'ferrits', value: 0.141, display: '0.141 ms', us: true },
   { label: 'node', value: 17.9, display: '17.9 ms' },
 ];
 const hashing = [
-  { label: 'ferrits', value: 153, display: '153 ms', us: true },
-  { label: 'node', value: 713, display: '713 ms' },
+  { label: 'ferrits', value: 172, display: '172 ms', us: true },
+  { label: 'bun 1.5.0', value: 191, display: '191 ms' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 274, display: '274 ms' },
 ];
 const tui = [
   { label: 'bare C (termbox2)', value: 9.7, display: '9.7 µs' },
@@ -158,18 +175,18 @@ const tui = [
 ];
 
 const sections = [
-  { id: 'startup', num: '01', label: 'Startup & footprint' },
-  { id: 'http', num: '02', label: 'HTTP JSON API' },
+  { id: 'startup', num: '01', label: 'Startup, size & HTTP efficiency' },
+  { id: 'http', num: '02', label: 'HTTP Server & JSON API' },
   { id: 'native', num: '03', label: 'Native C/C++, WebGPU & Canvas' },
   { id: 'databases', num: '04', label: 'Postgres & SQLite' },
   { id: 'suite', num: '05', label: "Perry's 16-benchmark suite" },
-  { id: 'runtime', num: '06', label: 'Runtime, addons, Wasm & tooling' },
+  { id: 'runtime', num: '06', label: 'Domain suites, addons & tooling' },
 ];
 ---
 
 <Base
   title="Benchmarks"
-  description="Startup, memory, HTTP throughput, native C/C++ packages, WebGPU, Postgres, SQLite, Wasm, and runtime benchmarks measured against Node, Bun, Rust, and C."
+  description="Startup, binary size, HTTP throughput & instructions/req, domain suites, native C/C++ packages, WebGPU, Postgres, SQLite, and Wasm benchmarks measured against Node v27.0.0-alpha.0.4.0, Bun 1.5.0, Rust, and C."
   wide
   flush
 >
@@ -186,19 +203,27 @@ const sections = [
     <div class="headline-strip">
       <div class="hstat">
         <div class="hstat-top">
-          <span class="hstat-n">211 <small>µs</small></span>
-          <span class="hstat-tag">104× vs Node</span>
+          <span class="hstat-n">0.24 <small>ms</small></span>
+          <span class="hstat-tag">70× vs Node v27</span>
         </div>
-        <div class="hstat-k">Cold startup</div>
-        <div class="hstat-s">No parser, no bytecode, no heap warm-up</div>
+        <div class="hstat-k">Cold startup (median)</div>
+        <div class="hstat-s">80 µs net · 3.9× faster than Bun 1.5.0 AOT trim</div>
       </div>
       <div class="hstat">
         <div class="hstat-top">
-          <span class="hstat-n">1.58M <small>req/s</small></span>
-          <span class="hstat-tag">2.4× Axum</span>
+          <span class="hstat-n">14.1 <small>KB</small></span>
+          <span class="hstat-tag">1,374× vs Bun AOT</span>
         </div>
-        <div class="hstat-k">Pipelined JSON API</div>
-        <div class="hstat-s">181 µs POST p99 · 7.9 MiB peak RSS</div>
+        <div class="hstat-k">Static ELF binary</div>
+        <div class="hstat-s">14,112 B vs Bun 1.5.0 AOT 19.4 MB · Node v27 162.4 MB</div>
+      </div>
+      <div class="hstat">
+        <div class="hstat-top">
+          <span class="hstat-n">4.70M <small>req/s</small></span>
+          <span class="hstat-tag">10.3× vs Bun AOT</span>
+        </div>
+        <div class="hstat-k">Pipelined HTTP (d=16)</div>
+        <div class="hstat-s">5.7 MiB RSS · 11,408 instr/req on node:http</div>
       </div>
       <div class="hstat">
         <div class="hstat-top">
@@ -207,14 +232,6 @@ const sections = [
         </div>
         <div class="hstat-k">@ferrits/box2d 300-step</div>
         <div class="hstat-s">FatLTO across TypeScript and C units</div>
-      </div>
-      <div class="hstat">
-        <div class="hstat-top">
-          <span class="hstat-n">90 <small>ns/row</small></span>
-          <span class="hstat-tag">Wire floor</span>
-        </div>
-        <div class="hstat-k">Postgres SELECT all</div>
-        <div class="hstat-s">Compile-time SQL checks · beats C libpq</div>
       </div>
     </div>
 
@@ -232,48 +249,55 @@ const sections = [
 
   <section class="bset" id="startup">
     <div class="section-head">
-      <p class="eyebrow">01 // Startup &amp; footprint</p>
+      <p class="eyebrow">01 // Startup, binary size &amp; HTTP efficiency</p>
       <h2>Starting up, and what it costs to hold</h2>
       <p>
         Nothing is parsed, no bytecode is built, and no heap is warmed: the OS loader jumps directly into the compiled
-        program's entry point. Measured on <code>console.log("hello")</code> built <code>--release</code>.
+        program's entry point. Measured on Linux x86_64 against Node <code>v27.0.0-alpha.0.4.0</code> and Bun
+        <code>1.5.0</code> (script, <code>bun build --compile</code>, and <code>bun build --compile --aot --trim</code>).
       </p>
     </div>
     <div class="bgrid">
-      <div class="bcard"><Chart items={startup} caption="Startup · mean of 200+ runs" badge="104× vs Node" lower /></div>
-      <div class="bcard"><Chart items={memory} caption="Peak resident memory" badge="16× vs Node" lower /></div>
-      <div class="bcard"><Chart items={shipped} caption="What must be on the machine" badge="5,600× smaller" lower /></div>
-      <div class="bcard"><Chart items={binsize} caption="Compiled binary · same program" badge="11× vs scriptc" lower /></div>
+      <div class="bcard"><Chart items={startup} caption="Cold startup · median of 300 runs (ms)" badge="70× vs Node v27 · 3.9× vs Bun AOT" lower /></div>
+      <div class="bcard"><Chart items={shipped} caption="Binary / runtime footprint (MB)" badge="1,374× vs Bun AOT" lower /></div>
+      <div class="bcard"><Chart items={httpInstr} caption="node:http · hardware instructions / req" badge="1.44× fewer than Bun AOT" lower /></div>
+      <div class="bcard"><Chart items={httpInstrRss} caption="node:http · peak RSS under load (MB)" badge="3.6× less than Bun AOT" lower /></div>
     </div>
     <p class="how">
-      Wall clock is the mean of 200+ runs after 20 warm-ups; memory is the peak kernel RSS including the 1,576 KiB
-      measuring wrapper floor in every column. The third chart compares one statically linked <code>ferrits</code>
-      binary against the installed engine Bun and Node require on the machine.
+      <code>benchmarks/startup.sh</code> (300 runs): the host's bare <code>fork+exec</code> floor is 0.16 ms, putting
+      <code>ferrits</code> at 80 µs net — 9.8× faster net than Bun 1.5.0 <code>--compile --aot --trim</code> and 209×
+      faster net than Node <code>v27.0.0-alpha.0.4.0</code>. <code>benchmarks/server/instructions.sh</code> measures
+      <code>node:http</code> hardware counters: 11,408 instr/req and 4,910 cycles/req for <code>ferrits</code> vs 16,454
+      instr/req and 8,301 cycles/req for Bun 1.5.0 <code>--compile --aot --trim</code> (and 98,081 instr/req for
+      <code>bun build --compile</code>).
     </p>
   </section>
 
   <div class="band" id="http">
     <div class="wrap-wide">
       <div class="section-head">
-        <p class="eyebrow">02 // HTTP JSON API</p>
-        <h2>A JSON API — the workload a server runtime is for</h2>
+        <p class="eyebrow">02 // HTTP Server &amp; JSON API</p>
+        <h2>Pipelined HTTP throughput &amp; resident memory</h2>
         <p>
-          Three routes, a request body, <code>JSON.parse</code>, an in-memory store, and a JSON response. Every JS/TS
-          engine runs the exact same TypeScript against <code>node:http</code>. Rust's Axum (hyper + tokio, single
-          worker thread) sets the native ceiling at 64 connections, with responses verified before timing.
+          Measured with <code>benchmarks/server/run.sh</code> (<code>d=16</code> pipelined) on Linux x86_64 against
+          Bun <code>1.5.0</code> (<code>bun build --compile --aot --trim</code>) and Node
+          <code>v27.0.0-alpha.0.4.0</code>, alongside the 3-route <code>node:http</code> JSON API comparison against
+          single-threaded Rust Axum.
         </p>
       </div>
       <div class="bgrid">
-        <div class="bcard"><Chart items={rps} caption="GET /todos · requests / sec" badge="1.35× Axum" /></div>
-        <div class="bcard"><Chart items={rpsPipe} caption="GET /todos pipelined · req / sec" badge="2.4× Axum" /></div>
-        <div class="bcard"><Chart items={p99} caption="POST /todos · p99 latency (µs)" badge="2.9× vs Node" lower /></div>
-        <div class="bcard"><Chart items={rss} caption="Peak RSS under load" badge="22× vs Node" lower /></div>
+        <div class="bcard"><Chart items={httpHello} caption="Pipelined hello (d=16) · req / sec" badge="10.3× vs Bun AOT · 17× vs Node v27" /></div>
+        <div class="bcard"><Chart items={httpBody} caption="Pipelined body (d=16) · req / sec" badge="8.5× vs Bun AOT · 15× vs Node v27" /></div>
+        <div class="bcard"><Chart items={httpHelloRss} caption="Pipelined hello · peak RSS (MiB)" badge="24× less RAM vs Node v27" lower /></div>
+        <div class="bcard"><Chart items={httpBodyRss} caption="Pipelined body · peak RSS (MiB)" badge="24× less RAM vs Node v27" lower /></div>
+        <div class="bcard"><Chart items={rps} caption="3-route JSON API · GET /todos req / sec" badge="1.36× Rust Axum" /></div>
+        <div class="bcard"><Chart items={p99} caption="3-route JSON API · POST /todos p99 (µs)" badge="2.9× vs Node" lower /></div>
       </div>
       <p class="how">
-        <code>GET /todos</code> p99 latency is 187 µs (vs Axum 244 µs, Node 434 µs, Bun 542 µs). Measured with a custom
-        C load generator because off-the-shelf generators bottleneck before the server does (<code>oha</code> at 64
-        connections burns 147% CPU keeping a server at 74%). Serving a plaintext GET with no routing, the same server
-        reaches 616,500 req/s against Bun's 379,412 and Node's 189,436.
+        Measured with a custom C load generator (<code>benchmarks/server/load.c</code>) because off-the-shelf generators
+        bottleneck before the server does (<code>oha</code> at 64 connections burns 147% CPU keeping a server at 74%).
+        On the 3-route JSON API (<code>benchmarks/todo/run.sh</code>, 64 connections), <code>ferrits</code> reaches
+        469,034 req/s (1,578,488 pipelined) against single-threaded Rust Axum's 346,125 (656,367 pipelined).
       </p>
     </div>
   </div>
@@ -333,8 +357,8 @@ const sections = [
           <p class="sub">Static column offsets replace dynamic JS object creation on every row.</p>
         </div>
         <div class="bcard">
-          <Chart items={sqliteInsert} caption="node:sqlite INSERT (ns/row)" badge="Beats C" lower />
-          <p class="sub">Compiled parameter binding with zero boxing overhead outpaces the reference C loop.</p>
+          <Chart items={sqliteInsert} caption="node:sqlite INSERT (ns/row)" badge="Beats C · up to 2× Bun 1.5.0" lower />
+          <p class="sub">Compiled parameter binding with zero boxing overhead outpaces the reference C loop; fresh Linux x86_64 <code>sqlite_insert</code> runs in 16 ms vs C's 17 ms (up to 2× faster than Bun 1.5.0).</p>
         </div>
       </div>
     </div>
@@ -345,8 +369,9 @@ const sections = [
       <p class="eyebrow">05 // Perry's 16-benchmark suite</p>
       <h2>Perry's suite, vendored unchanged</h2>
       <p>
-        Sixteen timed benchmarks taken verbatim from the Perry project. Apple silicon, macOS 26.6, perry 0.5.1220,
-        scriptc 0.0.35, node 22.23, bun 1.x. Every cell is the median of 7 runs (ms, lower is better).
+        Sixteen timed benchmarks taken verbatim from the Perry project. Historical Apple silicon cross-compiler snapshot
+        (macOS 26.6, perry 0.5.1220, scriptc 0.0.35, and that host's Node/Bun). Every cell is the median of 7 runs (ms,
+        lower is better).
       </p>
     </div>
     <div class="scroll table-wrap">
@@ -411,18 +436,30 @@ const sections = [
   <div class="band" id="runtime">
     <div class="wrap-wide">
       <div class="section-head">
-        <p class="eyebrow">06 // Runtime, addons, Wasm &amp; tooling</p>
-        <h2>The rest of the platform</h2>
+        <p class="eyebrow">06 // Domain suites, runtime, addons &amp; tooling</p>
+        <h2>Domain suites &amp; the rest of the platform</h2>
         <p>
-          JSON, data parallelism, Node-API native addons, compiled WebAssembly imports, Temporal, test execution,
-          FFI, pthreads, BoringSSL hashing, and terminal rendering — measured side by side with the engines and native
-          libraries underneath.
+          Fresh Linux x86_64 domain suites against Bun <code>1.5.0</code> and Node <code>v27.0.0-alpha.0.4.0</code>
+          (FFI, Crypto, SQLite, Dispatch up to 4.88× faster than Bun 1.5.0, Objects up to 4× faster, and 37/41 Micro
+          cases faster — up to 61×), alongside parallelism, Node-API addons, Wasm, Temporal, and tooling benchmarks.
         </p>
       </div>
       <div class="bgrid">
         <div class="bcard">
-          <Chart items={json} caption="JSON parse + stringify · ms" badge="1.67× faster than serde_json" lower />
-          <p class="sub">Both halves over the same corpus read from disk, using Eisel-Lemire float parsing and interned keys.</p>
+          <Chart items={ffi} caption="node:ffi suite · Linux x86_64 (ms)" badge="2.8× vs Node v27 · 1.7× vs Bun 1.5.0" lower />
+          <p class="sub">Direct LLVM C-ABI lowering with zero libffi cif marshalling overhead.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={hashing} caption="node:crypto suite · Linux x86_64 (ms)" badge="1.6× vs Node v27" lower />
+          <p class="sub"><code>node:crypto</code> digests and operations through vendored BoringSSL vs Bun 1.5.0 and Node v27.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={sqliteInsertFresh} caption="node:sqlite sqlite_insert · Linux x86_64 (ms)" badge="Matches C · up to 2× Bun 1.5.0" lower />
+          <p class="sub">Matches hand-written C (16 ms vs 17 ms) and runs up to 2× faster than Bun 1.5.0 across the SQLite suite.</p>
+        </div>
+        <div class="bcard">
+          <Chart items={json} caption="JSON parse + stringify · reference corpus (ms)" badge="1.67× faster than serde_json" lower />
+          <p class="sub">Earlier corpus baseline against <code>serde_json</code> using Eisel-Lemire float parsing. Note: Bun 1.5.0's native JSON path is notably strong and competitive on pure JSON workloads.</p>
         </div>
         <div class="bcard">
           <Chart items={threads} caption="8-core parallel map · ms" badge="Matches Rayon" lower />
@@ -445,20 +482,29 @@ const sections = [
           <p class="sub"><code>node:test</code> suites compiled as a tree of native closures and executed without VM startup.</p>
         </div>
         <div class="bcard">
-          <Chart items={ffi} caption="Foreign C call (node:ffi) · ns" badge="14× vs Node" lower />
-          <p class="sub">100 million calls of <code>int addi(int, int)</code> through direct ABI lowering.</p>
-        </div>
-        <div class="bcard">
           <Chart items={worker} caption="Worker spawn, first round trip & terminate" badge="127× vs Node" lower />
           <p class="sub">A worker is a native pthread entering a function already linked in the binary — no isolate or loader.</p>
         </div>
         <div class="bcard">
-          <Chart items={hashing} caption="SHA hashing · 2M × 64B (ms)" badge="4.7× vs Node" lower />
-          <p class="sub"><code>node:crypto</code> <code>createHash</code> through vendored BoringSSL.</p>
-        </div>
-        <div class="bcard">
           <Chart items={tui} caption="ferrits:tui · 120×40 frame (µs)" badge="1.8× bare C" lower />
           <p class="sub">Layout solver, three widgets, and grapheme-aware wrapping over vendored termbox2.</p>
+        </div>
+      </div>
+      <div class="notes">
+        <div class="bcard">
+          <h3>Dispatch, Objects &amp; Micro vs Bun 1.5.0</h3>
+          <p>
+            Closed-world devirtualisation and fixed struct layouts run up to 4.88× faster than Bun 1.5.0 on dispatch,
+            up to 4× faster on objects, and faster on 37 of 41 micro benchmarks (up to 61×).
+          </p>
+        </div>
+        <div class="bcard">
+          <h3>Where Bun 1.5.0 shines</h3>
+          <p>
+            Honest benchmarking means naming where other runtimes excel: Bun 1.5.0's native JSON parsing and
+            stringification path is exceptionally fast, and its <code>--compile --aot --trim</code> mode cuts its own
+            compiled binary from 161.1 MB down to 19.4 MB and cold start to 0.94 ms.
+          </p>
         </div>
       </div>
     </div>

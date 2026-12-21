@@ -1075,7 +1075,7 @@ static int open_flags(const char *flag, int *out);
 static int mode_refused(double mode, char *msg, size_t cap) {
   const char *range = NULL;
   if (!(isfinite(mode) && mode == trunc(mode))) range = "an integer";
-  else if (mode < 0 || mode > 4294967295.0) range = ">= 0 && <= 4294967295";
+  else if (mode < 0 || mode > 2147483647.0) range = ">= 0 && <= 2147483647";
   if (!range) return 0;
   char got[64];
   if (isfinite(mode)) out_of_range_received(mode, got, sizeof got);
@@ -1461,12 +1461,9 @@ static void read_run(TsWork *w) {
     ssize_t n = read(fd, buf + got, cap - got);
     if (n < 0) {
       if (errno == EINTR) continue;
-      // Named, which is the shape reading a directory takes:
-      // `EISDIR: illegal operation on a directory, read 'dir'`. Node printed
-      // that one without the path until 26, and the same failure through a
-      // `FileHandle` still has none, because there a descriptor is all there
-      // is to name.
-      fs_fail(f, "read", FS_ONE_PATH);
+      // Node 27 omits the path on `read` `EISDIR`:
+      // `EISDIR: illegal operation on a directory, read`.
+      fs_fail(f, "read", FS_BARE);
       tsi_big_free(buf, cap + 1);
       close(fd);
       return;
@@ -2858,7 +2855,7 @@ TsString *ts_read_file(TsString *path) {
   // makes the message name the same call node's does.
   if (S_ISDIR(st.st_mode)) {
     close(fd);
-    fs_throw(EISDIR, "read", FS_ONE_PATH, p, NULL);
+    fs_throw(EISDIR, "read", FS_BARE, p, NULL);
   }
   // `st_size` is a hint rather than an answer: a file under `/proc` reports
   // zero and still reads, and one being written to grows. The buffer doubles
@@ -2954,7 +2951,7 @@ TsArray *ts_read_file_bytes(TsString *path) {
   // against `read`; asking here is what makes the message name the same call.
   if (S_ISDIR(st.st_mode)) {
     close(fd);
-    fs_throw(EISDIR, "read", FS_ONE_PATH, p, NULL);
+    fs_throw(EISDIR, "read", FS_BARE, p, NULL);
   }
 #if defined(POSIX_FADV_SEQUENTIAL)
   posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);

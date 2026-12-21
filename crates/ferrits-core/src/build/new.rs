@@ -1043,6 +1043,65 @@ impl<'a> Builder<'a> {
             self.used_rt.insert("ts_target_new");
             return Ok((rv, Ty::EventTarget, Repr::F64));
         }
+        if cname == "CloseEvent" {
+            let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let was_clean = self.bool_option(opts, "wasClean")?;
+            let code = self.num_option(opts, "code", 0.0)?;
+            let reason = match opts.and_then(|e| self.named_option(e, "reason")) {
+                Some(p) => {
+                    let (rv, ty, repr) = self.expr_as(p, &Ty::Str, Repr::F64)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            args.extend([was_clean, code, reason]);
+            let rv = self.rt_call("ts_close_event_new", args, Ty::CloseEvent, Repr::F64);
+            return Ok((rv, Ty::CloseEvent, Repr::F64));
+        }
+        if cname == "MessageEvent" {
+            let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let (data_kind, data_raw, data_unknown) =
+                crate::build::lower::webevent::lower_message_data(
+                    self,
+                    opts.and_then(|e| self.named_option(e, "data")),
+                )?;
+            args.extend([data_kind, data_raw, data_unknown]);
+            for key in ["origin", "lastEventId"] {
+                let text = match opts.and_then(|e| self.named_option(e, key)) {
+                    Some(p) => {
+                        let (rv, ty, repr) = self.expr_as(p, &Ty::Str, Repr::F64)?;
+                        self.materialise(rv, ty, repr)
+                    }
+                    None => Operand::Const(Const::Undef),
+                };
+                args.push(text);
+            }
+            let source = match opts.and_then(|e| self.named_option(e, "source")) {
+                Some(p) => {
+                    let want = Ty::EventTarget.opt_with(crate::ty::Nullish::BOTH);
+                    let (rv, ty, repr) = self.expr_as(p, &want, Repr::F64)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            let ports = match opts.and_then(|e| self.named_option(e, "ports")) {
+                Some(p) => {
+                    let want = Ty::Array(Arc::new(Ty::EventTarget));
+                    let (rv, ty, repr) = self.expr_as(p, &want, Repr::F64)?;
+                    self.materialise(rv, ty, repr)
+                }
+                None => Operand::Const(Const::Undef),
+            };
+            args.extend([source, ports]);
+            let out_ty = match self.node_ty(n.node_id()) {
+                t @ (Ty::MessageEvent | Ty::PortEvent(_)) => t,
+                _ => Ty::MessageEvent,
+            };
+            let rv = self.rt_call("ts_message_event_new", args, out_ty.clone(), Repr::F64);
+            return Ok((rv, out_ty, Repr::F64));
+        }
         if cname == "ErrorEvent" {
             let mut args = self.event_arguments(&cname, &n.arguments, n.span)?;
             let opts = n.arguments.get(1).and_then(|a| a.as_expression());

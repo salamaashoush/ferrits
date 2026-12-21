@@ -338,7 +338,7 @@ entry:
       { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
       { cmd: 'node wc.ts pride-and-prejudice.txt' },
       { out: "[ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]" },
-      { out: 'byte-identical to Node 26.8.1 · starts in 0.21 ms with no runtime installed', ok: true },
+      { out: 'byte-identical to Node v27.0.0-alpha.0.4.0 · starts in 0.24 ms with no runtime installed', ok: true },
     ],
     outputRaw: `$ ferrits build wc.ts --release -o wc
 wrote wc  ·  105,344 bytes (static binary, stripped)
@@ -346,7 +346,7 @@ $ ./wc pride-and-prejudice.txt
 [ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]
 $ node wc.ts pride-and-prejudice.txt
 [ [ 'the', 4340 ], [ 'to', 4203 ], [ 'of', 3788 ] ]
-byte-identical to Node 26.8.1 · starts in 0.21 ms with no runtime installed`,
+byte-identical to Node v27.0.0-alpha.0.4.0 · starts in 0.24 ms with no runtime installed`,
   },
 ];
 

@@ -341,10 +341,10 @@ struct TsWorker {
   // `parentPort.on("message", ...)` would otherwise run out of work at the end
   // of its first turn.
   int32_t holds[2];
-  // Whether the program asked for the port not to hold this loop up. It is an
-  // override rather than a hold given back, because a port's hold follows its
-  // listener list and a listener added later would take it again.
-  int32_t port_unrefed;
+  // Whether the program asked for the port not to hold this loop up, by side.
+  // It is an override rather than a hold given back, because a port's hold
+  // follows its listener list and a listener added later would take it again.
+  int32_t port_unrefed[2];
   // Whether something else decides how long this conversation keeps a loop
   // up, so neither end's listener takes a hold and neither `ref` nor `start`
   // gives one back: a worklet node's port lives exactly as long as the
@@ -416,7 +416,7 @@ typedef struct TsPort {
 // program wrote nor what node does.
 static void port_hold(TsWorker *w, int32_t side, int take, int give_back) {
   TsQueue *q = queue_at(w, side);
-  if (take && q && !w->holds[side] && !w->port_unrefed && !w->owned &&
+  if (take && q && !w->holds[side] && !w->port_unrefed[side] && !w->owned &&
       !__atomic_load_n(&w->closed[side], __ATOMIC_RELAXED)) {
     tsi_pool_hold(q, 1);
     w->holds[side] = 1;
@@ -1583,7 +1583,7 @@ void ts_port_close(void *p) {
 // is one the loop stays up for.
 void ts_port_start(void *p) {
   TsPort *port = p;
-  port->w->port_unrefed = 0;
+  port->w->port_unrefed[port->side] = 0;
   port_hold(port->w, port->side, 1, 0);
   port_started(port->w, port->side);
 }
@@ -1675,14 +1675,22 @@ void *ts_worker_unref(void *p) {
 // ref'd once more, which is neither what the program wrote nor what node does.
 void ts_port_ref(void *p) {
   TsPort *port = p;
-  port->w->port_unrefed = 0;
-  port_hold(port->w, port->side, *listeners_at(port->w, port->side) != NULL, 0);
+  port->w->port_unrefed[port->side] = 0;
+  port_hold(port->w, port->side, 1, 0);
 }
 
 void ts_port_unref(void *p) {
   TsPort *port = p;
-  port->w->port_unrefed = 1;
+  port->w->port_unrefed[port->side] = 1;
   port_hold(port->w, port->side, 0, 1);
+}
+
+int32_t ts_port_has_ref(void *p) {
+  TsPort *port = p;
+  TsWorker *w = port->w;
+  int32_t side = port->side;
+  if (__atomic_load_n(&w->closed[side], __ATOMIC_RELAXED)) return 0;
+  return w->holds[side] ? 1 : 0;
 }
 
 // `parentPort`, which is null on the main thread and is what makes a program

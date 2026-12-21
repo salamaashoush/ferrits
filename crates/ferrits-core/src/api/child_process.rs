@@ -52,6 +52,10 @@ members! {
         // `stdio`.
         opt1 spawnSync(Str, [Str], Opts) -> _ from spawn_sync_ty =
             Lower::Custom(crate::build::lower::child::spawn_sync);
+
+        // `fork(modulePath, args, options)` spawns a module over an IPC channel.
+        // Declared beside `process.send` and `process.disconnect`.
+        opt1 fork(Str, [Str], Opts) -> Void = Lower::Todo;
     }
 }
 

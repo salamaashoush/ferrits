@@ -3,6 +3,7 @@
 // `isMarkedAsUntransferable`, `markAsUncloneable`, and `resourceLimits`.
 
 export { BroadcastChannel } from "../global/broadcast_channel.ts";
+export { locks } from "../global/locks.ts";
 
 export interface ResourceLimits {
   maxYoungGenerationSizeMb?: number;

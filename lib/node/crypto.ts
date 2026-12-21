@@ -1750,3 +1750,403 @@ export class X509Certificate {
   }
 }
 
+// --------------------------------------------------- generateX509Certificate
+
+const X509_ATTR_OIDS: Record<string, string> = {
+  CN: "2.5.4.3",
+  commonName: "2.5.4.3",
+  C: "2.5.4.6",
+  countryName: "2.5.4.6",
+  L: "2.5.4.7",
+  localityName: "2.5.4.7",
+  ST: "2.5.4.8",
+  stateOrProvinceName: "2.5.4.8",
+  O: "2.5.4.10",
+  organizationName: "2.5.4.10",
+  OU: "2.5.4.11",
+  organizationalUnitName: "2.5.4.11",
+  serialNumber: "2.5.4.5",
+  title: "2.5.4.12",
+  givenName: "2.5.4.42",
+  GN: "2.5.4.42",
+  surname: "2.5.4.4",
+  SN: "2.5.4.4",
+  DC: "0.9.2342.19200300.100.1.25",
+  domainComponent: "0.9.2342.19200300.100.1.25",
+  emailAddress: "1.2.840.113549.1.9.1",
+};
+
+function derEncodeLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n = Math.floor(n / 256);
+  }
+  bytes.unshift(0x80 | bytes.length);
+  return Buffer.from(bytes);
+}
+
+function derWrap(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derEncodeLength(content.length), content]);
+}
+
+function derSeq(items: Buffer[]): Buffer {
+  return derWrap(0x30, Buffer.concat(items));
+}
+
+function derSet(items: Buffer[]): Buffer {
+  return derWrap(0x31, Buffer.concat(items));
+}
+
+function derEncodeOid(oid: string): Buffer {
+  const parts = oid.split(".");
+  if (parts.length < 2) {
+    throw invalidArgValue("oid", oid, "must be a valid dotted OID");
+  }
+  const first = Number(parts[0]!);
+  const second = Number(parts[1]!);
+  if (!Number.isInteger(first) || !Number.isInteger(second) || first < 0 || second < 0) {
+    throw invalidArgValue("oid", oid, "must be a valid dotted OID");
+  }
+  const out: number[] = [first * 40 + second];
+  for (let i = 2; i < parts.length; i++) {
+    let val = Number(parts[i]!);
+    if (!Number.isInteger(val) || val < 0) {
+      throw invalidArgValue("oid", oid, "must be a valid dotted OID");
+    }
+    if (val === 0) {
+      out.push(0);
+      continue;
+    }
+    const enc: number[] = [];
+    while (val > 0) {
+      enc.unshift(val & 0x7f);
+      val = Math.floor(val / 128);
+    }
+    for (let j = 0; j < enc.length - 1; j++) {
+      enc[j] = enc[j]! | 0x80;
+    }
+    for (let j = 0; j < enc.length; j++) out.push(enc[j]!);
+  }
+  return derWrap(0x06, Buffer.from(out));
+}
+
+function derEncodeIntegerBytes(raw: Buffer): Buffer {
+  let start = 0;
+  while (start < raw.length - 1 && raw[start] === 0) start++;
+  let trimmed = raw.subarray(start);
+  if (trimmed.length === 0) trimmed = Buffer.from([0]);
+  if ((trimmed[0]! & 0x80) !== 0) {
+    return derWrap(0x02, Buffer.concat([Buffer.from([0]), trimmed]));
+  }
+  return derWrap(0x02, Buffer.from(trimmed));
+}
+
+function derEncodeBigInt(value: bigint): Buffer {
+  if (value < 0n) {
+    throw outOfRange("options.serialNumber", ">= 0", Number(value));
+  }
+  if (value === 0n) return derWrap(0x02, Buffer.from([0]));
+  let hex = value.toString(16);
+  if (hex.length % 2 !== 0) hex = "0" + hex;
+  return derEncodeIntegerBytes(Buffer.from(hex, "hex"));
+}
+
+function derEncodeBitString(bytes: Buffer): Buffer {
+  return derWrap(0x03, Buffer.concat([Buffer.from([0]), bytes]));
+}
+
+function derPad2(n: number): string {
+  return n < 10 ? "0" + String(n) : String(n);
+}
+
+function derEncodeTime(input: Date | number | string): Buffer {
+  const d = input instanceof Date ? input : new Date(input);
+  const ms = d.getTime();
+  if (Number.isNaN(ms)) {
+    throw invalidArgValue("validity", input, "must be a valid Date");
+  }
+  const year = d.getUTCFullYear();
+  const rest =
+    derPad2(d.getUTCMonth() + 1) +
+    derPad2(d.getUTCDate()) +
+    derPad2(d.getUTCHours()) +
+    derPad2(d.getUTCMinutes()) +
+    derPad2(d.getUTCSeconds()) +
+    "Z";
+  if (year >= 1950 && year <= 2049) {
+    const yy = derPad2(year % 100);
+    return derWrap(0x17, Buffer.from(yy + rest, "ascii"));
+  }
+  const yyyy = String(year).padStart(4, "0");
+  return derWrap(0x18, Buffer.from(yyyy + rest, "ascii"));
+}
+
+export interface X509NameEntry {
+  name?: string;
+  oid?: string;
+  value: string;
+}
+
+export interface X509BasicConstraintsExtension {
+  type: "basicConstraints";
+  critical?: boolean;
+  ca?: boolean;
+  pathLenConstraint?: number;
+}
+
+export interface X509SubjectAltNameEntry {
+  type: "dns" | "ip" | "email" | "uri";
+  value: string;
+}
+
+export interface X509SubjectAltNameExtension {
+  type: "subjectAltName";
+  critical?: boolean;
+  names?: Array<X509SubjectAltNameEntry | string>;
+}
+
+export interface X509CustomExtension {
+  type?: "custom";
+  oid: string;
+  critical?: boolean;
+  value: Uint8Array | ArrayBuffer;
+}
+
+export interface X509ExtensionInput {
+  type?: "basicConstraints" | "subjectAltName" | "custom";
+  critical?: boolean;
+  ca?: boolean;
+  pathLenConstraint?: number;
+  names?: Array<X509SubjectAltNameEntry | string>;
+  oid?: string;
+  value?: Uint8Array | ArrayBuffer;
+}
+
+export interface X509SignatureOptions {
+  key: KeyObj | string | Uint8Array;
+  digest?: string | null;
+}
+
+export interface GenerateX509CertificateOptions {
+  publicKey: KeyObj | string | Uint8Array;
+  subject: X509NameEntry[] | Uint8Array | ArrayBuffer;
+  issuer?: X509Certificate | X509NameEntry[] | Uint8Array | ArrayBuffer;
+  serialNumber: bigint | Uint8Array | ArrayBuffer;
+  notBefore: Date | number | string;
+  notAfter: Date | number | string;
+  signature: X509SignatureOptions;
+  extensions?: X509ExtensionInput[];
+}
+
+function derEncodeNameEntries(entries: X509NameEntry[] | Uint8Array | ArrayBuffer): Buffer {
+  if (entries instanceof Uint8Array) return Buffer.from(entries);
+  if (entries instanceof ArrayBuffer) return Buffer.from(new Uint8Array(entries));
+  if (!Array.isArray(entries)) {
+    throw invalidArgType("options.subject", ["Array", "Buffer", "TypedArray", "ArrayBuffer"], entries);
+  }
+  const rdns: Buffer[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const oidStr = entry.oid ?? (entry.name ? (X509_ATTR_OIDS[entry.name] ?? entry.name) : "");
+    if (!oidStr) {
+      throw new NodeTypeError("ERR_MISSING_OPTION", `options.subject[${i}].name is required`);
+    }
+    const strTag = oidStr === "2.5.4.6" ? 0x13 : 0x0c; // Country = PrintableString, others = UTF8String
+    const atv = derSeq([derEncodeOid(oidStr), derWrap(strTag, Buffer.from(entry.value, "utf8"))]);
+    rdns.push(derSet([atv]));
+  }
+  return derSeq(rdns);
+}
+
+function parseIpv4Bytes(ip: string): Buffer | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const out = Buffer.alloc(4);
+  for (let i = 0; i < 4; i++) {
+    const n = Number(parts[i]!);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function derEncodeExtension(ext: X509ExtensionInput): Buffer {
+  let oid = "";
+  let critical = ext.critical === true;
+  let extValue: Buffer;
+  if (ext.type === "basicConstraints") {
+    oid = "2.5.29.19";
+    const items: Buffer[] = [];
+    if (ext.ca === true) {
+      items.push(derWrap(0x01, Buffer.from([0xff])));
+    }
+    if (ext.pathLenConstraint !== undefined) {
+      items.push(derEncodeBigInt(BigInt(ext.pathLenConstraint)));
+    }
+    extValue = derSeq(items);
+  } else if (ext.type === "subjectAltName") {
+    oid = "2.5.29.17";
+    const items: Buffer[] = [];
+    const names = ext.names ?? [];
+    for (let i = 0; i < names.length; i++) {
+      const item = names[i]!;
+      let kind: string;
+      let val: string;
+      if (typeof item === "string") {
+        const colon = item.indexOf(":");
+        if (colon < 0) {
+          kind = "dns";
+          val = item;
+        } else {
+          kind = item.slice(0, colon).toLowerCase();
+          val = item.slice(colon + 1);
+        }
+      } else {
+        kind = item.type.toLowerCase();
+        val = item.value;
+      }
+      if (kind === "dns") {
+        items.push(derWrap(0x82, Buffer.from(val, "ascii")));
+      } else if (kind === "email" || kind === "rfc822") {
+        items.push(derWrap(0x81, Buffer.from(val, "ascii")));
+      } else if (kind === "uri") {
+        items.push(derWrap(0x86, Buffer.from(val, "ascii")));
+      } else if (kind === "ip" || kind === "ip address") {
+        const v4 = parseIpv4Bytes(val);
+        if (v4 !== null) {
+          items.push(derWrap(0x87, v4));
+        }
+      }
+    }
+    extValue = derSeq(items);
+  } else {
+    if (!ext.oid) {
+      throw new NodeTypeError("ERR_MISSING_OPTION", "extension oid is required");
+    }
+    oid = ext.oid;
+    extValue = ext.value !== undefined ? toBytes(ext.value) : Buffer.alloc(0);
+  }
+  const fields: Buffer[] = [derEncodeOid(oid)];
+  if (critical) fields.push(derWrap(0x01, Buffer.from([0xff])));
+  fields.push(derWrap(0x04, extValue));
+  return derSeq(fields);
+}
+
+function signatureAlgIdFor(keyType: string, digest: string | null | undefined): { algId: Buffer; signDigest: string } {
+  const kt = keyType.toLowerCase();
+  if (kt === "ed25519") {
+    return { algId: derSeq([derEncodeOid("1.3.101.112")]), signDigest: "" };
+  }
+  if (!digest) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.signature.digest is required");
+  }
+  const d = digest.toLowerCase().replace("-", "");
+  if (kt === "rsa") {
+    let oid = "";
+    if (d === "sha256") oid = "1.2.840.113549.1.1.11";
+    else if (d === "sha384") oid = "1.2.840.113549.1.1.12";
+    else if (d === "sha512") oid = "1.2.840.113549.1.1.13";
+    else if (d === "sha1") oid = "1.2.840.113549.1.1.5";
+    else throw invalidArgValue("options.signature.digest", digest, "unsupported digest algorithm");
+    return { algId: derSeq([derEncodeOid(oid), Buffer.from([0x05, 0x00])]), signDigest: d };
+  }
+  if (kt === "ec") {
+    let oid = "";
+    if (d === "sha256") oid = "1.2.840.10045.4.3.2";
+    else if (d === "sha384") oid = "1.2.840.10045.4.3.3";
+    else if (d === "sha512") oid = "1.2.840.10045.4.3.4";
+    else if (d === "sha1") oid = "1.2.840.10045.4.1";
+    else throw invalidArgValue("options.signature.digest", digest, "unsupported digest algorithm");
+    return { algId: derSeq([derEncodeOid(oid)]), signDigest: d };
+  }
+  throw invalidArgValue("options.signature.key", keyType, "unsupported asymmetric key type for X.509 signing");
+}
+
+export function generateX509CertificateSync(options: GenerateX509CertificateOptions): X509Certificate {
+  if (!options || typeof options !== "object") {
+    throw invalidArgType("options", "object", options);
+  }
+  if (options.publicKey === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.publicKey is required");
+  }
+  if (options.subject === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.subject is required");
+  }
+  if (options.serialNumber === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.serialNumber is required");
+  }
+  if (options.notBefore === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.notBefore is required");
+  }
+  if (options.notAfter === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.notAfter is required");
+  }
+  if (!options.signature || typeof options.signature !== "object") {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.signature is required");
+  }
+  if (options.signature.key === undefined) {
+    throw new NodeTypeError("ERR_MISSING_OPTION", "options.signature.key is required");
+  }
+
+  const pubKey = toPublicKeyObj(options.publicKey);
+  const spkiDer = pubKey.export({ format: "der" });
+  const privKey = toPrivateKeyObj(options.signature.key);
+  const { algId, signDigest } = signatureAlgIdFor(privKey.asymmetricKeyType, options.signature.digest);
+
+  const versionDer = derWrap(0xa0, derWrap(0x02, Buffer.from([2]))); // v3
+  const serialDer =
+    typeof options.serialNumber === "bigint"
+      ? derEncodeBigInt(options.serialNumber)
+      : derEncodeIntegerBytes(toBytes(options.serialNumber));
+  const subjectDer = derEncodeNameEntries(options.subject);
+  let issuerDer: Buffer;
+  if (options.issuer === undefined) {
+    issuerDer = subjectDer;
+  } else if (options.issuer instanceof X509Certificate) {
+    issuerDer = options.issuer.subjectName.raw;
+  } else {
+    issuerDer = derEncodeNameEntries(options.issuer);
+  }
+  const validityDer = derSeq([derEncodeTime(options.notBefore), derEncodeTime(options.notAfter)]);
+
+  const tbsItems: Buffer[] = [
+    versionDer,
+    serialDer,
+    algId,
+    issuerDer,
+    validityDer,
+    subjectDer,
+    spkiDer,
+  ];
+  if (options.extensions && options.extensions.length > 0) {
+    const extList: Buffer[] = [];
+    for (let i = 0; i < options.extensions.length; i++) {
+      extList.push(derEncodeExtension(options.extensions[i]!));
+    }
+    tbsItems.push(derWrap(0xa3, derSeq(extList)));
+  }
+
+  const tbsDer = derSeq(tbsItems);
+  const sigBytes = internal._signKey(signDigest, tbsDer, privKey);
+  const certDer = derSeq([tbsDer, algId, derEncodeBitString(sigBytes)]);
+  return new X509Certificate(certDer);
+}
+
+export function generateX509Certificate(
+  options: GenerateX509CertificateOptions,
+  callback: (err: Error | null, cert: X509Certificate) => void,
+): void {
+  if (typeof callback !== "function") {
+    throw invalidArgType("callback", "function", callback);
+  }
+  try {
+    const cert = generateX509CertificateSync(options);
+    queueMicrotask(() => callback(null, cert));
+  } catch (err) {
+    queueMicrotask(() => callback(err as Error, undefined as unknown as X509Certificate));
+  }
+}
+

@@ -184,7 +184,7 @@ export function getDefaultSettings(): Settings {
   return {
     headerTableSize: 4096,
     enablePush: true,
-    initialWindowSize: 65535,
+    initialWindowSize: 4194304,
     maxFrameSize: 16384,
     maxConcurrentStreams: MAX_U32,
     maxHeaderSize: 65535,

@@ -110,3 +110,130 @@ pub fn add_listener<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
     let rv = b.rt_call("ts_target_add", call, Ty::Void, Repr::Int);
     Ok((rv, Ty::Void, Repr::Int))
 }
+
+/// Lower a `MessageEvent`'s `data` expression into `(data_kind, data_raw, data_unknown)`.
+///
+/// Strings, `ArrayBuffer`s, and `Blob`s keep their typed slot so a `MessageEvent`
+/// listener sees the exact union arm, while every value (including absent `data`,
+/// which defaults to `null` per Node) is also boxed as `unknown` for `MessageEvent<T>`.
+pub(in crate::build) fn lower_message_data<'a>(
+    b: &mut Builder<'a>,
+    expr: Option<&'a Expression<'a>>,
+) -> R<(Operand, Operand, Operand)> {
+    let Some(e) = expr else {
+        let (rv, ty, repr) = b.convert(
+            RValue::Use(Operand::Const(Const::Null)),
+            Ty::Null,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        let null_unk = b.materialise(rv, ty, repr);
+        return Ok((
+            Operand::Const(Const::Int(5)),
+            Operand::Const(Const::Undef),
+            null_unk,
+        ));
+    };
+    let (rv, ty, repr) = b.expr(e)?;
+    let val = b.materialise(rv, ty.clone(), repr);
+    let (urv, uty, urepr) = b.convert(
+        RValue::Use(val.clone()),
+        ty.clone(),
+        repr,
+        &Ty::Unknown,
+        Repr::F64,
+    );
+    let data_unknown = b.materialise(urv, uty, urepr);
+    let (kind, raw) = if !ty.is_opt() {
+        match ty.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => (0, val),
+            Ty::ArrayBuffer => (1, val),
+            Ty::Blob | Ty::File => (2, val),
+            _ => (5, Operand::Const(Const::Undef)),
+        }
+    } else {
+        (5, Operand::Const(Const::Undef))
+    };
+    Ok((Operand::Const(Const::Int(kind)), raw, data_unknown))
+}
+
+/// `MessageEvent.prototype.initMessageEvent(type, bubbles?, cancelable?, data?, origin?, lastEventId?, source?, ports?)`.
+///
+/// Node 27's undici implementation constructs and returns a new `MessageEvent`
+/// with the supplied fields while leaving the receiver unchanged.
+pub fn init_message_event<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let _recv = cx.receiver(b)?;
+    let args_ast = &cx.call.arguments;
+    let Some(type_expr) = args_ast.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`initMessageEvent` needs an event type".to_string());
+    };
+    let (rv, ty, repr) = b.expr_as(type_expr, &Ty::Str, Repr::F64)?;
+    let ev_type = b.materialise(rv, ty, repr);
+
+    let bubbles = match args_ast.get(1).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr_as(e, &Ty::Bool, Repr::Int)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Bool(false)),
+    };
+    let cancelable = match args_ast.get(2).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr_as(e, &Ty::Bool, Repr::Int)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Bool(false)),
+    };
+    let composed = Operand::Const(Const::Bool(false));
+
+    let (data_kind, data_raw, data_unknown) =
+        lower_message_data(b, args_ast.get(3).and_then(|a| a.as_expression()))?;
+
+    let origin = match args_ast.get(4).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let last_id = match args_ast.get(5).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, ty, repr) = b.expr_as(e, &Ty::Str, Repr::F64)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let source = match args_ast.get(6).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let want = Ty::EventTarget.opt_with(crate::ty::Nullish::NULL);
+            let (rv, ty, repr) = b.expr_as(e, &want, Repr::F64)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let ports = match args_ast.get(7).and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let want = Ty::Array(std::sync::Arc::new(Ty::EventTarget));
+            let (rv, ty, repr) = b.expr_as(e, &want, Repr::F64)?;
+            b.materialise(rv, ty, repr)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+
+    let call = vec![
+        ev_type,
+        bubbles,
+        cancelable,
+        composed,
+        data_kind,
+        data_raw,
+        data_unknown,
+        origin,
+        last_id,
+        source,
+        ports,
+    ];
+    let rv = b.rt_call("ts_message_event_new", call, cx.recv_ty.clone(), Repr::F64);
+    Ok((rv, cx.recv_ty, Repr::F64))
+}

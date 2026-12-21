@@ -1,7 +1,7 @@
 // `node:async_hooks` overlay over `ferrits:internal/async_hooks`.
-// `AsyncLocalStorage` and `AsyncResource` stay on the native `runtime/async.c`
-// task-context stack; this overlay adds `asyncWrapProviders`, `createHook`,
-// `executionAsyncId`, `triggerAsyncId`, and `executionAsyncResource`.
+// `AsyncLocalStorage` and `AsyncResource` live in `runtime/async.c`; this
+// overlay provides `asyncWrapProviders`, `createHook`, `executionAsyncId`,
+// `triggerAsyncId`, `executionAsyncResource`, and `AsyncResource.prototype.domain`.
 
 export interface AsyncHookCallbacks {
   init?: (asyncId: number, type: string, triggerAsyncId: number, resource: unknown) => void;

@@ -407,11 +407,11 @@ static const char *z_node_words(int rc) {
 // thrown away: only the order of two events is wanted, and it is only wanted
 // for a call that is about to fail.
 //
-// `stream` is node's callback form, which goes through its `Transform`: the
-// data is written without being told to finish, and the finish is a second
-// write of nothing into what room the first left. The synchronous form is one
-// write told to finish. They differ for input that ends early: the stream
-// counts what the last step wrote before it learns the input is short.
+// `stream` distinguishes a two-write `Transform` flush (data with `Z_NO_FLUSH`
+// then an empty `Z_FINISH`) from a single-shot `Z_FINISH`. Both Node 27's
+// synchronous and callback one-shots finish in a single write (`stream = 0`),
+// so truncated input fails with `Z_BUF_ERROR` before exceeding `maxOutputLength`
+// on the final short chunk.
 //
 // `f` keeps what it was given where this finds nothing to say.
 static void z_verdict(const ZJob *j, int stream, const uint8_t *in, size_t in_len,
@@ -568,7 +568,7 @@ typedef struct ZWork {
 
 static void z_work_run(TsWork *w) {
   ZWork *z = (ZWork *)w;
-  z->failed = !z_run(&z->job, 1, z->in, z->in_len, &z->out, &z->out_len, &z->fail);
+  z->failed = !z_run(&z->job, 0, z->in, z->in_len, &z->out, &z->out_len, &z->fail);
 }
 
 // A rejection carrying `e`, or `msg` alone for a program with no `Error` to

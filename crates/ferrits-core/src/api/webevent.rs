@@ -43,6 +43,21 @@ fn message_data(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(r.intern_sum(vec![Ty::Str, Ty::ArrayBuffer, Ty::Blob]))
 }
 
+/// `EventTarget.dispatchEvent`: accepts `Event` (and every event subtype,
+/// including `MessageEvent<T>` constructed via `new MessageEvent(...)`).
+fn dispatch_event_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let [ev] = r.args() else {
+        return Err("`dispatchEvent` takes one `Event`".into());
+    };
+    if !ev.is_opt() && (r.compatible(ev, &Ty::Event) || matches!(ev.inner(), Ty::PortEvent(_))) {
+        return Ok(Ty::Bool);
+    }
+    Err(format!(
+        "`dispatchEvent` takes an `Event`, and this is a `{}`",
+        r.show(ev)
+    ))
+}
+
 members! {
     "Event" {
         prop NONE() -> Num = Lower::Const(I(0));
@@ -112,6 +127,8 @@ members! {
         prop lastEventId() -> Str = Lower::Rt("ts_event_last_id", &[Recv]);
         prop source() -> (Null<EventTarget>) = Lower::Rt("ts_event_source", &[Recv]);
         prop ports() -> [EventTarget] = Lower::Rt("ts_event_ports", &[Recv]);
+        opt1 initMessageEvent(Str, Bool, Bool, Unknown, Str, Str, (Null<EventTarget>), [EventTarget]) -> Self =
+            Lower::Custom(crate::build::lower::webevent::init_message_event);
     }
 
     "CloseEvent.prototype" {
@@ -141,7 +158,7 @@ members! {
             Lower::Rt("ts_target_remove", &[Recv, At(0), At(1)]);
         // False where a cancelable event had `preventDefault` called on it and
         // true otherwise, which is the standard's answer and node's.
-        fn dispatchEvent(Event) -> Bool =
+        fn dispatchEvent(_) -> _ from dispatch_event_ty =
             Lower::Rt("ts_target_dispatch", &[Recv, At(0)]);
     }
 

@@ -195,11 +195,11 @@ vector.body:                                      ; 4x f64 SIMD lane
     artifactCode: `$ ferrits build sumSquares.ts --release -o sumSquares
   linked sysroot slices: core.o (allocator + typedarray)
   linked ferrits.toml  : 0 external native units
-  wrote sumSquares     · 39,552 bytes (static ELF x86_64)
+  wrote sumSquares     · 14.1 KB baseline ELF (hello = 14,112 B)
 
 $ ./sumSquares
-  cold start : 211 µs  (104× faster than Node 26)
-  peak RSS   : 6.2 MB  (zero GC heap, zero JIT pages)
+  cold start : 0.24 ms (70× faster than Node v27 · 3.9× faster than Bun 1.5.0 AOT)
+  http RSS   : 5.7 MiB (zero GC heap, zero JIT pages)
 
 # Cross-compile the exact same program to WebAssembly:
 $ ferrits build sumSquares.ts --target wasm32-wasip2 --release`,

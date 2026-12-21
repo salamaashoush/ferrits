@@ -271,6 +271,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:zlib.ZipBuffer.prototype", "new zlib.ZipBuffer(zlib.createZipArchiveSync([]))");
     m.insert("node:zlib.ZipEntry.prototype", "zlib.ZipEntry.createSync(\"a.txt\", \"hi\")");
     m.insert("node:zlib.ZipFile.prototype", "zlib.ZipFile.openSync(\"a.zip\")");
+    m.insert("node:cluster.Worker.prototype", "new cluster.Worker()");
     m
 }
 
@@ -410,6 +411,8 @@ pub fn palette(surface: &str) -> Vec<&'static str> {
         "node:http" => &["\"http://127.0.0.1:1/\""],
         "node:https" => &["\"https://127.0.0.1:1/\""],
         "node:child_process" => &["\"true\"", "[\"a\"]"],
+        "node:cluster" => &["({})"],
+        "node:cluster.Worker.prototype" => &["\"SIGTERM\""],
         "node:process" | "process" => &["0"],
         "node:events" => &["\"x\"", "() => {}"],
         "node:assert" | "node:assert/strict" => &["1", "1", "\"m\""],
@@ -490,6 +493,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("String.prototype", "replace") | ("String.prototype", "replaceAll") => return Some(vec!["\"b\"", "\"x\""]),
         ("Symbol", "keyFor") => return Some(vec!["Symbol.for(\"a\")"]),
         ("Promise", "withResolvers") => return Some(vec![]),
+        ("Promise", "allKeyed") | ("Promise", "allSettledKeyed") => return Some(vec!["({ a: Promise.resolve(1) })"]),
         ("Promise.prototype", "finally") => return Some(vec!["() => {}"]),
         ("Reflect", "apply") => return Some(vec!["(x: number) => x", "null", "[1]"]),
         ("Reflect", "construct") => return Some(vec!["Error", "[\"e\"]"]),
@@ -531,6 +535,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:timers", "clearImmediate") => return Some(vec!["setImmediate(() => {})"]),
         ("node:buffer.Buffer", "compare") => return Some(vec!["Buffer.alloc(1)", "Buffer.alloc(1)"]),
         ("node:buffer.Buffer", "copyBytesFrom") => return Some(vec!["new Uint8Array(4)"]),
+        ("node:buffer.Buffer", "stringLength") => return Some(vec!["new Uint8Array(4)"]),
         ("node:buffer.Buffer.prototype", "compare") | ("node:buffer.Buffer.prototype", "equals") | ("node:buffer.Buffer.prototype", "copy") => return Some(vec!["Buffer.alloc(1)"]),
         ("node:buffer", "Blob") => return Some(vec!["[\"a\"]"]),
         ("node:buffer", "File") => return Some(vec!["[\"a\"]", "\"a.txt\""]),
@@ -542,6 +547,8 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:crypto", "publicEncrypt") | ("node:crypto", "publicDecrypt") => return Some(vec!["crypto_.generateKeyPairSync(\"rsa\", { modulusLength: 2048 }).publicKey", "new Uint8Array(4)"]),
         ("node:crypto", "privateDecrypt") | ("node:crypto", "privateEncrypt") => return Some(vec!["crypto_.generateKeyPairSync(\"rsa\", { modulusLength: 2048 }).privateKey", "new Uint8Array(4)"]),
         ("node:crypto", "setFips") => return Some(vec!["false"]),
+        ("node:crypto", "generateX509CertificateSync") => return Some(vec!["({ publicKey: crypto_.generateKeyPairSync(\"ed25519\").publicKey, subject: [{ name: \"CN\", value: \"a\" }], serialNumber: 1n, notBefore: 0, notAfter: 1000, signature: { key: crypto_.generateKeyPairSync(\"ed25519\").privateKey } })"]),
+        ("node:crypto", "generateX509Certificate") => return Some(vec!["({ publicKey: crypto_.generateKeyPairSync(\"ed25519\").publicKey, subject: [{ name: \"CN\", value: \"a\" }], serialNumber: 1n, notBefore: 0, notAfter: 1000, signature: { key: crypto_.generateKeyPairSync(\"ed25519\").privateKey } })", "() => {}"]),
         ("node:crypto", "generateKeyPairSync") => return Some(vec!["\"ed25519\""]),
         ("node:crypto", "pbkdf2Sync") => return Some(vec!["\"pw\"", "new Uint8Array(8)", "1", "16", "\"sha256\""]),
         ("node:crypto", "pbkdf2") => return Some(vec!["\"pw\"", "\"salt\"", "1", "16", "\"sha256\"", "() => {}"]),
@@ -647,6 +654,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:tls.TLSSocket.prototype", "setKeyCert") => return Some(vec!["({})"]),
         ("node:readline", "createInterface") | ("node:readline/promises", "createInterface") | ("node:readline.promises", "createInterface") => return Some(vec!["{ input: process.stdin }"]),
         ("node:fs", "exists") | ("node:fs", "glob") | ("node:fs", "open") => return Some(vec!["\"a.txt\"", "() => {}"]),
+        ("node:fs", "mkstemp") => return Some(vec!["\"a\"", "() => {}"]),
         ("node:fs", "fdatasync") | ("node:fs", "fsync") => return Some(vec!["0", "() => {}"]),
         ("node:fs", "chmod") | ("node:fs", "lchmod") => return Some(vec!["\"a.txt\"", "0o644", "() => {}"]),
         ("node:fs", "chown") | ("node:fs", "lchown") => return Some(vec!["\"a.txt\"", "0", "0", "() => {}"]),
@@ -684,6 +692,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:stream.Readable", "fromWeb") => return Some(vec!["new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })"]),
         ("node:stream.Writable", "toWeb") => return Some(vec!["new stream.Writable()"]),
         ("node:stream.Writable", "fromWeb") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
+        ("node:stream.Writable", "writeKnownBuffer") => return Some(vec!["new Writable()", "Buffer.alloc(4)"]),
         ("node:stream.Duplex", "toWeb") => return Some(vec!["new stream.Duplex()"]),
         ("node:stream.Duplex", "fromWeb") => return Some(vec!["({ readable: new ReadableStream<Uint8Array>({ pull(c) { c.close(); } }), writable: new WritableStream<Uint8Array>({ write() {} }) })"]),
         ("node:stream.Readable.prototype", "pipe") | ("node:stream.Writable.prototype", "pipe") | ("node:stream.Stream.prototype", "pipe") => return Some(vec!["new stream.Writable()"]),
@@ -742,7 +751,42 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         | ("node:test/reporters", "spec")
         | ("node:test/reporters", "dot")
         | ("node:test/reporters", "junit")
-        | ("node:test/reporters", "lcov") => return Some(vec!["(async function* () { yield { type: \"test:pass\" }; })()"]),
+        | ("node:test/reporters", "lcov")
+        | ("node:test/reporters", "tree") => return Some(vec!["(async function* () { yield { type: \"test:pass\" }; })()"]),
+        ("node:domain.Domain.prototype", "add") | ("node:domain.Domain.prototype", "remove") => return Some(vec!["domain.create()"]),
+        ("node:trace_events", "createTracing") => return Some(vec!["({ categories: [\"node\"] })"]),
+        ("node:zlib", "createZipArchive") | ("node:zlib", "createZipArchiveSync") => {
+            return Some(vec!["(function* () { yield zlib.ZipEntry.createSync(\"a.txt\", \"hi\"); })()"]);
+        }
+        ("node:zlib.ZipEntry", "createStream") => {
+            return Some(vec!["\"a.txt\"", "(async function* () { yield \"hi\"; })()"]);
+        }
+        ("node:zlib.ZipEntry", "read") => return Some(vec!["new Uint8Array(0)"]),
+        ("node:vfs", "registerProvider") => {
+            return Some(vec!["({ name: \"m\", canHandle: () => false, create: () => new vfs.MemoryProvider() })"]);
+        }
+        ("node:vfs.ComposableProvider.prototype", "lutimesSync")
+        | ("node:vfs.ComposableProvider.prototype", "utimesSync")
+        | ("node:vfs.MemoryProvider.prototype", "lutimesSync")
+        | ("node:vfs.MemoryProvider.prototype", "utimesSync")
+        | ("node:vfs.VirtualFileSystem.prototype", "lutimesSync")
+        | ("node:vfs.VirtualFileSystem.prototype", "utimesSync") => return Some(vec!["\"/a\"", "0", "0"]),
+        ("node:vfs.VirtualFileSystem.prototype", "access")
+        | ("node:vfs.VirtualFileSystem.prototype", "lstat")
+        | ("node:vfs.VirtualFileSystem.prototype", "opendir")
+        | ("node:vfs.VirtualFileSystem.prototype", "rm")
+        | ("node:vfs.VirtualFileSystem.prototype", "stat")
+        | ("node:vfs.VirtualFileSystem.prototype", "watchFile") => return Some(vec!["\"/a\"", "() => {}"]),
+        ("node:vfs.VirtualFileSystem.prototype", "fstat") => return Some(vec!["0", "() => {}"]),
+        ("node:vfs.VirtualFileSystem.prototype", "read")
+        | ("node:vfs.VirtualFileSystem.prototype", "write") => {
+            return Some(vec!["0", "new Uint8Array(4)", "0", "4", "0", "() => {}"]);
+        }
+        ("node:vfs.VirtualFileSystem.prototype", "readSync") => {
+            return Some(vec!["0", "new Uint8Array(4)", "0", "4", "0"]);
+        }
+        ("node:vfs.VirtualFileSystem.prototype", "truncate") => return Some(vec!["\"/a\"", "0", "() => {}"]),
+        ("node:vfs.VirtualFileSystem.prototype", "writeFile") => return Some(vec!["\"/a\"", "\"hi\"", "() => {}"]),
         _ => {}
     }
     let base = surface.strip_suffix(".prototype")?;
@@ -938,6 +982,9 @@ pub fn custom_probe(surface: &str, name: &str) -> Option<String> {
         ("node:assert", "rejects") => {
             "import * as assert from \"node:assert\";\nasync function _p() { await assert.rejects(async () => {}); }\nconsole.log(\"probed\");\n"
         }
+        ("node:stream/web", "ReadableStreamTee") => {
+            "import * as stream_web from \"node:stream/web\";\nconst rs = new stream_web.ReadableStream<Uint8Array>({ pull(c) { c.close(); } });\nconst _p = stream_web.ReadableStreamTee(rs);\nconsole.log(\"probed\");\n"
+        }
         ("node:assert", "doesNotReject") => {
             "import * as assert from \"node:assert\";\nasync function _p() { await assert.doesNotReject(async () => {}); }\nconsole.log(\"probed\");\n"
         }
@@ -946,6 +993,24 @@ pub fn custom_probe(surface: &str, name: &str) -> Option<String> {
         }
         ("node:assert/strict", "doesNotReject") => {
             "import * as assert_strict from \"node:assert/strict\";\nasync function _p() { await assert_strict.doesNotReject(async () => {}); }\nconsole.log(\"probed\");\n"
+        }
+        ("node:assert/strict", "strict") => {
+            "import * as assert_strict from \"node:assert/strict\";\nconst v = assert_strict.strict;\nv.equal(1, 1);\nconsole.log(\"probed\");\n"
+        }
+        ("node:net/promises", "isIP") => {
+            "import { isIP } from \"node:net/promises\";\nisIP(\"127.0.0.1\");\nconsole.log(\"probed\");\n"
+        }
+        ("node:net/promises", "isIPv4") => {
+            "import { isIPv4 } from \"node:net/promises\";\nisIPv4(\"127.0.0.1\");\nconsole.log(\"probed\");\n"
+        }
+        ("node:net/promises", "isIPv6") => {
+            "import { isIPv6 } from \"node:net/promises\";\nisIPv6(\"::1\");\nconsole.log(\"probed\");\n"
+        }
+        ("node:tty", "ReadStream") => {
+            "import { ReadStream } from \"node:tty\";\nconst v = new ReadStream(0);\nconsole.log(\"probed\");\n"
+        }
+        ("node:tty", "WriteStream") => {
+            "import { WriteStream } from \"node:tty\";\nconst v = new WriteStream(1);\nconsole.log(\"probed\");\n"
         }
         ("node:fs", "ReadStream") => {
             "import { ReadStream } from \"node:fs\";\nconst v = new ReadStream(\"a.txt\");\nconsole.log(\"probed\");\n"

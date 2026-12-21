@@ -5,9 +5,11 @@ import Chart from '../components/Chart.astro';
 import { DEEP_DIVES } from '../lib/docs';
 
 const shipped = [
-  { label: 'ferrits', value: 39552, display: '39 KB', us: true },
-  { label: 'bun', value: 80761957, display: '80.8 MB' },
-  { label: 'node', value: 224291852, display: '224.3 MB' },
+  { label: 'ferrits', value: 0.0141, display: '14.1 KB (14,112 B)', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 19.4, display: '19.4 MB' },
+  { label: 'bun 1.5.0 (script)', value: 159.2, display: '159.2 MB' },
+  { label: 'bun 1.5.0 --compile', value: 161.1, display: '161.1 MB' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 162.4, display: '162.4 MB' },
 ];
 
 const groups = [
@@ -45,15 +47,17 @@ const groups = [
           <h2>The binary is the whole deployment</h2>
           <p class="lede" style="font-size:1.02rem;margin-top:0.85rem">
             One statically linked executable with only the modular C sysroot slices your program reaches. No engine to
-            install, no runtime layer for a container image to carry — 39 KB instead of 224 MB.
+            install, no runtime layer for a container image to carry — 14.1 KB instead of 19.4 MB (Bun 1.5.0
+            <code>--compile --aot --trim</code>) or 162.4 MB (Node <code>v27.0.0-alpha.0.4.0</code>).
           </p>
           <p class="muted" style="font-size:0.86rem;margin-top:0.9rem">
-            <code>console.log("hello")</code> built <code>--release</code>. For Bun and Node the figure is the
-            installed engine the program requires on the machine.
+            Measured on Linux x86_64 via <code>benchmarks/startup.sh</code>, built <code>--release</code>. For Bun
+            <code>1.5.0</code> and Node <code>v27.0.0-alpha.0.4.0</code>, the figure is the standalone compiled artifact
+            or installed runtime required on the host.
           </p>
         </div>
         <div class="hcard reveal">
-          <Chart items={shipped} caption="What has to be on the machine" badge="5,600× smaller" lower />
+          <Chart items={shipped} caption="What has to be on the machine (MB)" badge="1,374× vs Bun AOT" lower />
         </div>
       </div>
     </div>

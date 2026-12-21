@@ -1134,6 +1134,7 @@ pub static MODULES: &[&str] = &[
     "console",
     "buffer",
     "child_process",
+    "cluster",
     "crypto",
     "dgram",
     "dgram/promises",
@@ -1281,11 +1282,12 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("console", &["Console"]),
     ("crypto", &["Hash", "Hmac", "KeyObject"]),
     ("dgram", &["Socket"]),
-    ("fs", &["Dir", "Dirent", "FSWatcher", "ReadStream", "Stats", "WriteStream"]),
+    ("fs", &["Dir", "Dirent", "FSWatcher", "Stats"]),
     // `ferrits:internal/http`'s, which `lib/node/http.ts` re-exports: node
     // hangs the Web socket classes on `node:http`.
     ("http", &["CloseEvent", "MessageEvent", "WebSocket"]),
     ("ffi", &["DynamicLibrary"]),
+    ("module", &["Module"]),
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.

@@ -27,5 +27,6 @@ members! {
         // Node builds one to hand to `instantiate`. There is nothing to hand
         // it to here, the imports being bound where the module is compiled.
         fn getImportObject() -> Void = Lower::Todo;
+        opt1 finalizeBindings(_, Opts) -> Void = Lower::Todo;
     }
 }

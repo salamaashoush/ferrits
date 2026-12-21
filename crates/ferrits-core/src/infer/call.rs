@@ -2275,6 +2275,107 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `new CloseEvent`'s options (`wasClean`, `code`, `reason`, `bubbles`,
+    /// `cancelable`, `composed`).
+    fn close_event_options(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            self.err(
+                e.span(),
+                "`new CloseEvent` options have to be written out here, as `{ code: 1000 }`",
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "`new CloseEvent` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "`new CloseEvent` options take a plain name");
+                continue;
+            };
+            match name.as_ref() {
+                "wasClean" | "bubbles" | "cancelable" | "composed" => {
+                    let want = Ty::Bool.opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                "code" => {
+                    let want = Ty::Num.opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                "reason" => {
+                    let want = Ty::Str.opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                other => self.err(
+                    e.span(),
+                    format!(
+                        "`new CloseEvent` has no `{other}` option; it takes wasClean, code, \
+                         reason, bubbles, cancelable and composed"
+                    ),
+                ),
+            }
+        }
+    }
+
+    /// `new MessageEvent`'s options (`data`, `origin`, `lastEventId`, `source`,
+    /// `ports`, `bubbles`, `cancelable`, `composed`).
+    fn message_event_options(&mut self, e: &'a Expression<'a>) {
+        let Expression::ObjectExpression(o) = e.without_parentheses() else {
+            self.err(
+                e.span(),
+                "`new MessageEvent` options have to be written out here, as `{ data: x }`",
+            );
+            return;
+        };
+        for p in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = p else {
+                self.err(e.span(), "`new MessageEvent` options take no spread");
+                continue;
+            };
+            let Some(name) = p.key.static_name() else {
+                self.err(e.span(), "`new MessageEvent` options take a plain name");
+                continue;
+            };
+            match name.as_ref() {
+                "data" => {
+                    let got = self.tc_expr(&p.value, Some(&Ty::Unknown));
+                    self.check_assign(p.value.span(), &got, &Ty::Unknown);
+                }
+                "origin" | "lastEventId" => {
+                    let want = Ty::Str.opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                "source" => {
+                    let want = Ty::EventTarget.opt_with(crate::ty::Nullish::BOTH);
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                "ports" => {
+                    let want = Ty::Array(Arc::new(Ty::EventTarget)).opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                "bubbles" | "cancelable" | "composed" => {
+                    let want = Ty::Bool.opt();
+                    let got = self.tc_expr(&p.value, Some(&want));
+                    self.check_assign(p.value.span(), &got, &want);
+                }
+                other => self.err(
+                    e.span(),
+                    format!(
+                        "`new MessageEvent` has no `{other}` option; it takes data, origin, \
+                         lastEventId, source, ports, bubbles, cancelable and composed"
+                    ),
+                ),
+            }
+        }
+    }
+
     /// `new EventTarget()`, `new Event(type, options)` and `new CustomEvent(
     /// type, options)`, and the `super(...)` of a program's class over the
     /// first two, which takes what `new` does.
@@ -2302,6 +2403,10 @@ impl<'a> Infer<'a> {
                 self.custom_event_options(e);
             } else if cname == "ErrorEvent" {
                 self.error_event_options(e);
+            } else if cname == "CloseEvent" {
+                self.close_event_options(e);
+            } else if cname == "MessageEvent" {
+                self.message_event_options(e);
             } else {
                 self.check_bool_options(e, &["bubbles", "cancelable", "composed"], "new Event");
             }
@@ -2312,6 +2417,8 @@ impl<'a> Infer<'a> {
         match cname {
             "Event" => Ty::Event,
             "ErrorEvent" => Ty::ErrorEvent,
+            "CloseEvent" => Ty::CloseEvent,
+            "MessageEvent" => Ty::MessageEvent,
             _ => Ty::CustomEvent,
         }
     }
@@ -3447,8 +3554,27 @@ impl<'a> Infer<'a> {
         // The three are globals in node rather than exports of `node:events`,
         // which is what `MODULE_CLASSES` says of them, so a program writes
         // them without importing anything.
-        if cname == "EventTarget" || cname == "Event" || cname == "CustomEvent" || cname == "ErrorEvent" {
-            return self.tc_event_constructor(&cname, &n.arguments, n.span);
+        if cname == "EventTarget"
+            || cname == "Event"
+            || cname == "CustomEvent"
+            || cname == "ErrorEvent"
+            || cname == "CloseEvent"
+            || cname == "MessageEvent"
+        {
+            let ty = self.tc_event_constructor(&cname, &n.arguments, n.span);
+            if cname == "MessageEvent" {
+                if let Some(a) = &n.type_arguments
+                    && let Some(p) = a.params.first()
+                {
+                    return Ty::PortEvent(Arc::new(self.resolve(p)));
+                }
+                return match hint.map(Ty::inner) {
+                    Some(Ty::MessageEvent | Ty::Event) => Ty::MessageEvent,
+                    Some(Ty::PortEvent(t)) => Ty::PortEvent(Arc::clone(t)),
+                    _ => Ty::PortEvent(Arc::new(Ty::Unknown)),
+                };
+            }
+            return ty;
         }
         // `new WebSocket(url)` and `new WebSocket(url, protocol)`. Node's
         // second argument is a string or a list of them; one is taken here and

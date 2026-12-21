@@ -27,7 +27,7 @@ const corpus = [
 
 <Base
   title="ferrits"
-  description="TypeScript compiled ahead of time to native machine code and WebAssembly through LLVM. 211 µs cold start, 39 KB static binary, 6.2 MB peak RSS, native WebGPU, Web Audio, Web Hardware, and an LTO-inlined Game Dev & Physics Kit."
+  description="TypeScript compiled ahead of time to native machine code and WebAssembly through LLVM. 0.24 ms cold start, 14.1 KB static binary, 4.70M req/s pipelined HTTP, native WebGPU, Web Audio, Web Hardware, and an LTO-inlined Game Dev & Physics Kit."
   wide
   flush
 >
@@ -45,7 +45,7 @@ const corpus = [
         <div class="hero-copy">
           <p class="hero-coord">
             <span class="dot" aria-hidden="true"></span>
-            AOT COMPILER · RUST + LLVM · ZERO GC · NODE 26 PARITY
+            AOT COMPILER · RUST + LLVM · ZERO GC · NODE 27 PARITY
           </p>
           <h1>TypeScript, compiled to <span class="em">bare metal</span>.</h1>
           <p class="lede">
@@ -68,9 +68,9 @@ const corpus = [
           </div>
 
           <ul class="hero-specs">
-            <li><span>211 µs</span> cold start</li>
-            <li><span>39 KB</span> static ELF</li>
-            <li><span>6.2 MB</span> peak RSS</li>
+            <li><span>0.24 ms</span> cold start</li>
+            <li><span>14.1 KB</span> static ELF</li>
+            <li><span>4.70M/s</span> HTTP pipelined</li>
             <li><span>{wasip2 ? pct(wasip2.built, wasip2.probed) : '98.7%'}</span> WASI P2/P3</li>
           </ul>
         </div>
@@ -87,38 +87,38 @@ const corpus = [
     <div class="stats grid-frame cols-4 has-ticks reveal">
       <div class="stat">
         <div class="stat-top">
-          <div class="n">211<span class="unit"> µs</span></div>
-          <span class="delta">104× faster</span>
+          <div class="n">0.24<span class="unit"> ms</span></div>
+          <span class="delta">70× vs Node v27</span>
         </div>
-        <div class="l">cold start vs Node's 21.9 ms</div>
-        <div class="s">Nothing parsed, no bytecode emitted: the OS loader jumps straight into statement one.</div>
+        <div class="l">median cold start (80 µs net)</div>
+        <div class="s">3.9× faster wall (9.8× net) than Bun 1.5.0 <code>--compile --aot --trim</code> (0.94 ms); Node v27 takes 16.89 ms.</div>
         <span class="stat-coord">01.START</span>
       </div>
       <div class="stat">
         <div class="stat-top">
-          <div class="n">39<span class="unit"> KB</span></div>
-          <span class="delta">5,600× smaller</span>
+          <div class="n">14.1<span class="unit"> KB</span></div>
+          <span class="delta">1,374× vs Bun AOT</span>
         </div>
-        <div class="l">complete static deployment</div>
-        <div class="s">One executable carrying only reachable C sysroot slices. Node ships 224 MB.</div>
+        <div class="l">standalone static ELF (14,112 B)</div>
+        <div class="s">Bun 1.5.0 <code>--compile --aot --trim</code> ships 19.4 MB; <code>--compile</code> is 161.1 MB; Node v27 is 162.4 MB.</div>
         <span class="stat-coord">02.SIZE</span>
       </div>
       <div class="stat">
         <div class="stat-top">
-          <div class="n">6.2<span class="unit"> MB</span></div>
-          <span class="delta">16× less RAM</span>
+          <div class="n">5.7<span class="unit"> MiB</span></div>
+          <span class="delta">24× less RAM</span>
         </div>
-        <div class="l">peak resident vs Node's 98.3 MB</div>
-        <div class="s">Perceus reference counting placed by MIR liveness. Zero collector threads or stalls.</div>
+        <div class="l">HTTP server RSS vs Node v27's 136.5 MiB</div>
+        <div class="s">Perceus RC placed by MIR liveness. Bun 1.5.0 <code>--compile --aot --trim</code> holds 27.7 MiB under the same load.</div>
         <span class="stat-coord">03.RSS</span>
       </div>
       <div class="stat">
         <div class="stat-top">
-          <div class="n">469<span class="unit">k/s</span></div>
-          <span class="delta">1.36× Axum</span>
+          <div class="n">4.70<span class="unit">M/s</span></div>
+          <span class="delta">10.3× vs Bun AOT</span>
         </div>
-        <div class="l">HTTP JSON API throughput</div>
-        <div class="s">Standard <code>node:http</code> past Rust Axum (346k), Bun (248k), and Node (186k).</div>
+        <div class="l">pipelined HTTP throughput (d=16)</div>
+        <div class="s">11,408 instr/req vs Bun 1.5.0 AOT trim (456k/s, 16,454 instr/req) and Node v27 (274k/s).</div>
         <span class="stat-coord">04.HTTP</span>
       </div>
     </div>
@@ -136,8 +136,9 @@ const corpus = [
         <p class="sec-coord"><span class="idx">02</span> // MEASURED PERFORMANCE</p>
         <h2>The work an engine does at run time, done once at build time.</h2>
         <p>
-          Inspect real measurements across startup, memory, HTTP servers, Postgres, Box2D physics, and 8-core
-          parallelism — toggle logarithmic scale or replay the live cold-start race.
+          Inspect real measurements across cold start, binary size, HTTP throughput &amp; instructions/req, Box2D
+          physics, and 8-core parallelism against Node <code>v27.0.0-alpha.0.4.0</code> and Bun <code>1.5.0</code> —
+          toggle logarithmic scale or replay the live cold-start race.
         </p>
       </div>
       <div class="reveal">
@@ -274,7 +275,7 @@ const corpus = [
       <div class="corpus grid-frame reveal">
         <div class="corpus-head">
           <span class="corpus-title">REAL-WORLD TYPESCRIPT CORPUS</span>
-          <span class="corpus-note">Compiled statically &amp; regression-tracked against Node 26</span>
+          <span class="corpus-note">Compiled statically &amp; regression-tracked against Node v27.0.0-alpha.0.4.0</span>
         </div>
         <div class="corpus-grid">
           {

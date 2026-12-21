@@ -69,6 +69,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_error_event_new", "ptr",
        &["ptr", "i32", "i32", "i32", "ptr", "ptr", "double", "double", "ptr"],
        f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_close_event_new", "ptr",
+       &["ptr", "i32", "i32", "i32", "i32", "double", "ptr"],
+       Flag::NOUNWIND),
+    rt("ts_message_event_new", "ptr",
+       &["ptr", "i32", "i32", "i32", "i64", "ptr", "ptr", "ptr", "ptr", "ptr", "ptr"],
+       f(Flag::NOUNWIND, Flag::UNKNOWN)),
     // A program's own `class X extends Event`: the event before its
     // constructor runs, and what `super(type, options)` makes of it.
     rt("ts_event_blank", "ptr", &[], Flag::NOUNWIND),

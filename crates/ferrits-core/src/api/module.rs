@@ -28,6 +28,8 @@ members! {
         // needs one is told which.
         fn createRequire(Str) -> Str = Lower::Refused(RESOLVES);
         fn register(Str) -> Str = Lower::Refused(RESOLVES);
+        fn registerHooks(Opts) -> Void = Lower::Refused(RESOLVES);
+        opt0 runMain(Str) -> Void = Lower::Refused(RESOLVES);
         fn syncBuiltinESMExports() -> Str = Lower::Refused(RESOLVES);
         // The same, once removed: it answers where a specifier's package
         // manifest is, which means resolving the specifier.
@@ -45,6 +47,14 @@ members! {
         // same thing about the same absence.
         fn getSourceMapsSupport() -> Str = Lower::Refused(SOURCE_MAPS);
         fn setSourceMapsSupport(Bool) -> Str = Lower::Refused(SOURCE_MAPS);
+    }
+
+    // CommonJS `Module` instances load and resolve code dynamically at run time.
+    "Module.prototype" {
+        prop isPreloading() -> Bool = Lower::Refused(RESOLVES);
+        fn load(Str) -> Void = Lower::Refused(RESOLVES);
+        prop parent() -> Unknown = Lower::Refused(RESOLVES);
+        fn require(Str) -> Unknown = Lower::Refused(RESOLVES);
     }
 
     // What `enableCompileCache` answers with, by name.

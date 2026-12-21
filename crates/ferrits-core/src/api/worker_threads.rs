@@ -132,8 +132,7 @@ members! {
 
         // A symbol used as a sentinel in `new Worker(..., { env: SHARE_ENV })`.
         prop SHARE_ENV() -> _ = Lower::Todo;
-        // Node 24's web locks, which are a scheduler over threads.
-        prop locks() -> _ = Lower::Todo;
+        // `locks` is re-exported from `lib/node/worker_threads.ts` -> `lib/global/locks.ts`.
     }
 
     // The parent's handle on a worker.
@@ -223,6 +222,8 @@ members! {
         // Reading one back is what `WebSocket`'s getters are: a listener
         // list holds closures at the type the listener was compiled at.
         prop onmessage() -> Void = Lower::Todo;
+        prop onmessageerror() -> Void = Lower::Todo;
+        set onmessageerror((Fn(PortEvent) -> Void)) -> Void = Lower::Todo;
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
@@ -236,6 +237,7 @@ members! {
         // after it would take the hold again.
         fn ref() -> Void = Lower::Rt("ts_port_ref", &[Recv]);
         fn unref() -> Void = Lower::Rt("ts_port_unref", &[Recv]);
+        fn hasRef() -> Bool = Lower::Rt("ts_port_has_ref", &[Recv]);
 
         // Both ends stop, and both hear `close`. That the *other* end hears it
         // too was measured against node rather than assumed, and what carries

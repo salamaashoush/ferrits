@@ -213,6 +213,19 @@ members! {
             Lower::Args(crate::build::lower::subtle::wrap_key);
         fn unwrapKey(Str, _, CryptoKey, Opts, Opts, Bool, _) -> _ from key_ty =
             Lower::Args(crate::build::lower::subtle::unwrap_key);
+
+        // Node 27 WebCrypto Modern Algorithms (KEM encapsulation & public key
+        // derivation), declared so callers get a named error.
+        fn encapsulateBits(Opts, CryptoKey) -> _ = Lower::Todo;
+        fn encapsulateKey(Opts, CryptoKey, Opts, Bool, _) -> _ = Lower::Todo;
+        fn decapsulateBits(Opts, CryptoKey, _) -> _ = Lower::Todo;
+        fn decapsulateKey(Opts, CryptoKey, _, Opts, Bool, _) -> _ = Lower::Todo;
+        fn getPublicKey(CryptoKey, _) -> (Promise<CryptoKey>) = Lower::Todo;
+    }
+
+    // Node 27 WebCrypto Modern Algorithms static feature-detection surface.
+    "SubtleCrypto" {
+        opt2 supports(Str, Opts, _) -> Bool = Lower::Todo;
     }
 
     // What a key answers about itself. `algorithm` and `usages` are objects in

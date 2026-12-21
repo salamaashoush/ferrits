@@ -126,11 +126,12 @@ members! {
         prop keepalive() -> Bool = Lower::Rt("ts_request_keepalive", &[Recv]);
         prop referrer() -> Str = Lower::Rt("ts_request_referrer", &[Recv]);
         prop integrity() -> Str = Lower::Rt("ts_request_integrity", &[Recv]);
-        // Node answers these three constants for every request it makes.
+        // Node answers these constants for every request it makes.
         prop duplex() -> Str = Lower::Const(S("half"));
         prop destination() -> Str = Lower::Const(S(""));
         prop isHistoryNavigation() -> Bool = Lower::Const(B(false));
         prop isReloadNavigation() -> Bool = Lower::Const(B(false));
+        prop attribute() -> (Opt<Str>) = Lower::Const(U);
         // `null` rather than a stream with nothing in it, which is what the
         // specification says and what tells a request with a body from one
         // without: `bodyUsed` is false for both, and this is the difference a

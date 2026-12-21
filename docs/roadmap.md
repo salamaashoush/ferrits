@@ -27,15 +27,15 @@ ES2027 is tracked against a pinned draft until publication.
 compiler ferrits 0.1.0, surface from node 27.0.0-alpha.0.4.0 and bun 1.5.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    854        28          21       10          0       41    954
-Web APIs                      458         5          25       64          0       35    587
-node modules and globals     3003        72          25        5        133       57   3295
+ECMAScript                    856        43           6       10          0       39    954
+Web APIs                      471        15          12       52          0       37    587
+node modules and globals     3066        77           9        4        114       25   3295
 ferrits: modules             2591       892           0        0          0        0   3483
 
-wasm32-wasip1               3859 of 4255 built members compile, 396 refused by name, 0 failed
-wasm32-wasip2               4193 of 4255 built members compile, 62 refused by name, 0 failed
-wasm32-wasip3               4193 of 4255 built members compile, 62 refused by name, 0 failed
-wasm32-wasip1-threads       3883 of 4255 built members compile, 372 refused by name, 0 failed
+wasm32-wasip1               3927 of 4333 built members compile, 406 refused by name, 0 failed
+wasm32-wasip2               4263 of 4333 built members compile, 70 refused by name, 0 failed
+wasm32-wasip3               4263 of 4333 built members compile, 70 refused by name, 0 failed
+wasm32-wasip1-threads       3952 of 4333 built members compile, 381 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -50,34 +50,34 @@ ES2024                     1 of 1 built
 ES2025                     3 of 3 built
 ES2026                    17 of 17 built
 ES2027                   266 of 269 built
-standard library through ES2025   514 of 610 built
+standard library through ES2025   516 of 610 built
 
 globals                        3 of 3 built
 node:assert                   39 of 41 built
-node:assert/strict            20 of 22 built
+node:assert/strict            21 of 22 built
 node:async_hooks              81 of 83 built
-node:buffer                  122 of 124 built
+node:buffer                  123 of 124 built
 node:child_process            10 of 13 built
-node:cluster                   0 of 19 built
+node:cluster                  19 of 19 built
 node:console                  44 of 46 built
-node:crypto                  198 of 207 built
+node:crypto                  200 of 207 built
 node:dgram                    29 of 30 built
 node:diagnostics_channel      21 of 22 built
 node:dns                      65 of 65 built
 node:dns/promises             61 of 61 built
-node:domain                   10 of 12 built
+node:domain                   12 of 12 built
 node:events                   33 of 33 built
 node:ffi                      58 of 66 built
-node:fs                      183 of 189 built
+node:fs                      184 of 189 built
 node:fs/promises              33 of 33 built
-node:http                    152 of 154 built
-node:http2                   320 of 323 built
+node:http                    154 of 154 built
+node:http2                   322 of 323 built
 node:https                    15 of 15 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                   20 of 33 built
 node:net                      57 of 57 built
-node:net/promises              4 of 7 built
+node:net/promises              7 of 7 built
 node:os                      147 of 147 built
 node:path                     28 of 28 built
 node:perf_hooks               39 of 40 built
@@ -88,26 +88,26 @@ node:readline                 17 of 18 built
 node:repl                      0 of 17 built
 node:sea                       5 of 5 built
 node:sqlite                   78 of 86 built
-node:stream                  167 of 171 built
+node:stream                  168 of 171 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           2 of 2 built
-node:stream/web               11 of 18 built
+node:stream/web               12 of 18 built
 node:string_decoder            7 of 7 built
 node:test                     17 of 18 built
-node:test/reporters            5 of 6 built
+node:test/reporters            6 of 6 built
 node:timers                    7 of 7 built
 node:timers/promises           4 of 4 built
 node:tls                      46 of 46 built
-node:trace_events              1 of 2 built
-node:tty                      10 of 12 built
+node:trace_events              2 of 2 built
+node:tty                      12 of 12 built
 node:url                      23 of 23 built
 node:util                     94 of 94 built
 node:v8                        0 of 51 built
-node:vfs                     235 of 254 built
+node:vfs                     254 of 254 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
-node:worker_threads           23 of 37 built
-node:zlib                    338 of 361 built
+node:worker_threads           24 of 37 built
+node:zlib                    342 of 361 built
 
 ferrits:audio                 37 of 37 built
 ferrits:audio/raw            107 of 107 built

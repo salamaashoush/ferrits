@@ -1054,8 +1054,13 @@ export class ReadableState<T = any> extends ReadableStateBase {
   #buffer: (Chunk<T> | null)[] | null = null;
   bufferIndex = 0;
 
-  constructor(options: StateOptions | undefined, isDuplex: boolean) {
-    super(options, isDuplex);
+  constructor(options?: StateOptions, isDuplexOrStream?: boolean | Stream, isDuplex?: boolean) {
+    const duplex = typeof isDuplex === "boolean"
+      ? isDuplex
+      : typeof isDuplexOrStream === "boolean"
+        ? isDuplexOrStream
+        : false;
+    super(options, duplex);
   }
 
   get buffer(): (Chunk<T> | null)[] {
@@ -2905,10 +2910,26 @@ export class WritableState<W = any> extends WritableStateBase {
   #afterWriteTickInfo: AfterWriteTickInfo<W> | null = null;
   #buffered: (WriteRequest<W> | null)[] | null = null;
 
-  constructor(options: StateOptions | undefined, stream: Stream, hooks: WriteHooks<W>, isDuplex: boolean) {
-    super(options, isDuplex);
-    this.hooks = hooks;
-    this.onwrite = (er?: Error | null) => onwrite(stream, this, er);
+  constructor(
+    options?: StateOptions,
+    stream?: Stream,
+    hooks?: WriteHooks<W> | boolean,
+    isDuplex?: boolean,
+  ) {
+    const duplex = typeof isDuplex === "boolean"
+      ? isDuplex
+      : typeof hooks === "boolean"
+        ? hooks
+        : false;
+    super(options, duplex);
+    this.hooks = typeof hooks === "object" && hooks !== null
+      ? hooks
+      : {
+          _write(_chunk: Chunk<W>, _encoding: BufferEncoding, callback: Callback): void {
+            callback();
+          },
+        };
+    this.onwrite = stream ? (er?: Error | null) => onwrite(stream, this, er) : nop;
     resetBuffer(this);
   }
 

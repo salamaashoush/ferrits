@@ -91,6 +91,12 @@ members! {
             Lower::Rt("ts_perf_node_timing", &[Ops]);
         fn toJSON() -> _ from perf_json_ty =
             Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
+        opt0 clearResourceTimings(Str) -> Void = Lower::Todo;
+        fn setResourceTimingBufferSize(Num) -> Void = Lower::Todo;
+        opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
+        prop onresourcetimingbufferfull() -> _ = Lower::Todo;
+        set onresourcetimingbufferfull(_) -> Void = Lower::Todo;
+        opt1 timerify(_, Opts) -> _ = Lower::Todo;
     }
 
     "perf_hooks.performance" {
@@ -117,6 +123,12 @@ members! {
             Lower::Rt("ts_perf_node_timing", &[Ops]);
         fn toJSON() -> _ from perf_json_ty =
             Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
+        opt0 clearResourceTimings(Str) -> Void = Lower::Todo;
+        fn setResourceTimingBufferSize(Num) -> Void = Lower::Todo;
+        opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
+        prop onresourcetimingbufferfull() -> _ = Lower::Todo;
+        set onresourcetimingbufferfull(_) -> Void = Lower::Todo;
+        opt1 timerify(_, Opts) -> _ = Lower::Todo;
     }
 
     // What the two answer, and what the three `getEntries` members hand back.
@@ -139,5 +151,6 @@ members! {
         // and a histogram of the gaps between its ticks.
         opt0 monitorEventLoopDelay(Opts) -> IntervalHistogram =
             Lower::Custom(crate::build::lower::histogram::monitor);
+        fn importHistogram(_) -> _ = Lower::Todo;
     }
 }

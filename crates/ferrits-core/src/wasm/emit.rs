@@ -265,7 +265,7 @@ const TRAPS: &[(&str, &str)] = &[
     ("badconv", "float unrepresentable in integer range"),
     ("tableoob", "table index is out of bounds"),
     ("elemoob", "element segment out of bounds"),
-    ("nullfn", "null function or function signature mismatch"),
+    ("nullfn", "null function"),
     ("sig", "function signature mismatch"),
     ("uninit", "uninitialized element"),
     ("unaligned", "operation does not support unaligned accesses"),
@@ -2082,11 +2082,14 @@ impl Gen<'_> {
         self.line(format!("{tp} = getelementptr inbounds i32, ptr {tb}, i64 {i}"));
         let got = self.t();
         self.line(format!("{got} = load i32, ptr {tp}"));
+        // A slot that was never filled (or was set to null) holds zero, and
+        // every real type is one more than its canonical number. Node 27 / V8
+        // distinguishes a null table entry ("null function") from an actual
+        // signature mismatch ("function signature mismatch").
+        let is_null = self.t();
+        self.line(format!("{is_null} = icmp eq i32 {got}, 0"));
+        self.guard(&is_null, "nullfn");
         let bad = self.t();
-        // A slot that was never filled holds zero, and every real type is one
-        // more than its canonical number, so the same test answers both the
-        // empty slot and the wrong signature. That is also the one message
-        // node writes for either.
         self.line(format!("{bad} = icmp ne i32 {got}, {want}"));
         self.guard(&bad, "sig");
         let fb = self.table_base(table, 2);

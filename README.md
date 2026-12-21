@@ -44,11 +44,16 @@ It serves HTTP. `serve(port, handler)` takes a handler from a `Request` to a
 arrive, one that stops the reads when the handler stops reading. The rest of
 the Streams Standard is there too: `WritableStream`, `TransformStream`,
 `pipeTo`, `pipeThrough`, `tee`, and the encoding streams that fall out of them.
-On the
-machine this was written on it answers 851 thousand plaintext requests a second
-against node's 68 thousand and bun's 7, sixteen pipelined, at 1.11 microseconds
-of CPU a request against a hand-written C server's 0.92, and 758 thousand
-reading a 64-byte body against node's 61 thousand and bun's 77.
+On Linux x86_64 (`benchmarks/server/run.sh`, 16 pipelined requests per
+connection), it answers **4.70M plaintext requests/s** (`5.7 MiB` RSS) against
+Bun `1.5.0` (`bun build --compile --aot --trim`) at **456k req/s** (`27.7 MiB`)
+and Node `v27.0.0-alpha.0.4.0` at **274k req/s** (`136.5 MiB`), and **3.08M req/s**
+(`5.9 MiB`) reading a request body against Bun `1.5.0`'s **364k req/s** (`31.3 MiB`)
+and Node `v27`'s **205k req/s** (`142.6 MiB`). On `node:http`
+(`benchmarks/server/instructions.sh`), that is **11,408 instructions/req**
+(`4,910` cycles/req, `10.2 MB` peak RSS) against **16,454 instr/req**
+(`8,301` cycles/req, `36.9 MB` RSS) for `bun build --compile --aot --trim` and
+**98,081 instr/req** (`68.1 MB` RSS) for `bun build --compile`.
 `benchmarks/server/` is where that comes from and `docs/design/io.md` is what
 decides what the columns mean.
 
@@ -936,28 +941,63 @@ The thing an ahead-of-time compiler decides that an engine cannot. Nothing is
 parsed, no bytecode is produced and no heap is warmed: the process is an
 ordinary executable whose entry point runs the program's first statement.
 
-`console.log("hello")`, built `--release`, Linux, one idle machine.
-`hyperfine --warmup 20 --min-runs 200` for the wall clock, `wait4`'s
-`ru_maxrss` through a forking C wrapper for the peak, whose own floor on this
-machine is 1,576 KiB.
+`benchmarks/startup.sh`, 300 runs on Linux x86_64, built `--release`, against
+Bun `1.5.0` (script, `bun build --compile`, and `bun build --compile --aot --trim`)
+and Node `v27.0.0-alpha.0.4.0`. The OS `fork+exec` floor on this host is `0.16 ms`.
 
-| | ferrits | bun 1.4.0 | node 26.8.1 |
+| target | binary / runtime size | median cold start | net above `fork+exec` | vs `ferrits` (wall / net) |
+|---|---:|---:|---:|---:|
+| **ferrits** (`--release`) | **14.1 KB** (`14,112 B` / `13.8 KiB`) | **0.24 ms** | **80 µs** | **1× / 1×** |
+| Bun `1.5.0` (`bun build --compile --aot --trim`) | 19.4 MB (`1,374×`) | 0.94 ms | 0.78 ms | 3.9× / 9.8× |
+| Bun `1.5.0` (`bun build --compile`) | 161.1 MB | 1.04 ms | 0.88 ms | 4.3× / 11× |
+| Bun `1.5.0` (script) | 159.2 MB | 1.11 ms | 0.95 ms | 4.6× / 12× |
+| Node `v27.0.0-alpha.0.4.0` | 162.4 MB | 16.89 ms | 16.73 ms | 70× / 209× |
+
+The size column is what a deployment carries. For `ferrits` it is the whole
+standalone executable with only reachable C sysroot slices linked in (`14.1 KB`);
+for `bun build --compile --aot --trim` it is the trimmed AOT single-file
+executable (`19.4 MB`, `1,374×` larger), and for `bun` (script) and `node` it is
+the installed runtime required on the host (`159.2 MB` and `162.4 MB`).
+
+### HTTP server throughput & efficiency
+
+`benchmarks/server/run.sh` (pipelined `d=16`) and `benchmarks/server/instructions.sh`
+(`node:http` hardware counters via `perf`) on Linux x86_64 against Bun `1.5.0`
+and Node `v27.0.0-alpha.0.4.0`:
+
+| `node:http` per-request efficiency | instructions/req | cycles/req | peak RSS |
 |---|---:|---:|---:|
-| startup, mean | **211 us** | 1.9 ms | 21.9 ms |
-| against ferrits | 1x | 8.9x | 104x |
-| peak RSS | **6,364 KiB** | 12,564 KiB | 100,612 KiB |
-| what has to be on the machine to run it | **39,552 B** | 80.8 MB | 224.3 MB |
+| **ferrits** | **11,408** | **4,910** | **10.2 MB** |
+| Bun `1.5.0` (`bun build --compile --aot --trim`) | 16,454 | 8,301 | 36.9 MB |
+| Bun `1.5.0` (`bun build --compile`) | 98,081 | — | 68.1 MB |
 
-The last row is what a deployment carries. For ferrits it is the whole
-artifact, one statically linked executable with the C runtime inside it; for
-the other two it is the installed engine, which the program then needs beside
-it. `05_fibonacci.ts` builds to 36 KB here against scriptc's 398 KB and
-perry's 7.9 MB.
+| pipelined HTTP (`d=16`) | **ferrits** | Bun `1.5.0` (`--compile --aot --trim`) | Node `v27.0.0-alpha.0.4.0` |
+|---|---:|---:|---:|
+| `hello` throughput (RSS) | **4.70M req/s** (`5.7 MiB`) | 456k req/s (`27.7 MiB`) | 274k req/s (`136.5 MiB`) |
+| `body` throughput (RSS) | **3.08M req/s** (`5.9 MiB`) | 364k req/s (`31.3 MiB`) | 205k req/s (`142.6 MiB`) |
+
+### Domain suites (vs Bun `1.5.0` & Node `v27.0.0-alpha.0.4.0`)
+
+Measured on Linux x86_64 against Bun `1.5.0` and Node `v27.0.0-alpha.0.4.0`:
+
+| suite | **ferrits** | Bun `1.5.0` | Node `v27.0.0-alpha.0.4.0` | notes |
+|---|---:|---:|---:|---|
+| `node:sqlite` (`sqlite_insert`) | **16 ms** | up to 2× slower | — | Matches hand-written C (`17 ms`) |
+| `node:ffi` | **129 ms** | 223 ms | 359 ms | Direct LLVM C-ABI call lowering |
+| `node:crypto` | **172 ms** | 191 ms | 274 ms | BoringSSL one-shot & streaming digests |
+| Dispatch / Objects / Micro | **37/41** micro wins | up to 4.88× slower (dispatch) | — | Up to 4× faster on objects, up to 61× on micro |
+
+Where Bun `1.5.0` is strong, the numbers stay visible rather than hidden: Bun `1.5.0`'s
+native SIMD/JSC `JSON.parse` and `JSON.stringify` path is highly optimised and
+competitive on pure JSON workloads.
+
+### Perry's 16-benchmark suite (historical Apple Silicon cross-compiler snapshot)
 
 Perry's own benchmark suite, vendored unchanged in `benchmarks/suite`
 (MIT, see `benchmarks/NOTICE`), so the comparison runs on their definitions
-rather than a transcription. Apple silicon, macOS 26.6, `perry 0.5.1220`,
-`scriptc 0.0.35`, node 22.23, bun 1.x. Each cell is the median of 7 runs of the
+rather than a transcription. Measured in an earlier Apple silicon snapshot
+(macOS 26.6) against `perry 0.5.1220`, `scriptc 0.0.35`, and the host's
+installed Node and Bun. Each cell is the median of 7 runs of the
 millisecond figure the benchmark prints itself. Lower is better.
 
 | benchmark | ferrits | ferrits `--fast-math` | perry | scriptc | node | bun |
@@ -1024,10 +1064,10 @@ process holds fifteen to twenty times less memory than either JavaScript
 engine. The one column axum wins is resident size, by about a megabyte, which
 is one chunk of the bump allocator.
 
-The `serve` path on its own, `benchmarks/server/run.sh`, at 32 connections: a
-plaintext GET is 616,500 requests a second against bun's 379,412 and node's
-189,436, and 6,338,914 pipelined against 54,555 and 218,425. A POST whose body
-the handler reads is 570,013 against 278,488 and 177,493.
+For the fresh `benchmarks/server/run.sh` (`d=16` pipelined) and
+`benchmarks/server/instructions.sh` numbers against Bun `1.5.0`
+(`--compile --aot --trim`) and Node `v27.0.0-alpha.0.4.0`, see the HTTP server
+throughput & efficiency tables above.
 
 `benchmarks/server/load.c` is the client for both, and it exists because the
 installed generators cannot saturate a server on one machine: `oha` at 64
@@ -1038,9 +1078,11 @@ every response into a histogram rather than sampling one.
 
 ### `JSON.parse` and `JSON.stringify`
 
-`benchmarks/json/run.sh`, against `serde_json` as well as the two engines. Every
-engine reads the same corpus off disk, so what is compared is the parse.
-Milliseconds for the inner loop, lower is better.
+`benchmarks/json/run.sh`, against `serde_json` as well as the two engines
+(earlier Linux baseline; note that Bun `1.5.0`'s native JSON path has since
+improved substantially and is a strong area for Bun `1.5.0`). Every engine reads
+the same corpus off disk, so what is compared is the parse. Milliseconds for the
+inner loop, lower is better.
 
 | case | ferrits | bun | node | serde_json |
 |---|---:|---:|---:|---:|

@@ -20,7 +20,7 @@ const ROWS: Row[] = [
     dim: 'Compilation / Execution',
     ferrits: 'AOT → LLVM native & Wasm',
     node: 'V8 JIT + interpreter',
-    bun: 'JSC JIT + interpreter',
+    bun: 'JSC JIT + --compile --aot --trim',
     deno: 'V8 JIT + interpreter',
     rust: 'AOT → LLVM native & Wasm',
   },
@@ -33,19 +33,19 @@ const ROWS: Row[] = [
     rust: 'Compile-time ownership',
   },
   {
-    dim: 'Cold Start',
-    ferrits: '211 µs',
-    node: '21.9 ms',
-    bun: '1.9 ms',
+    dim: 'Cold Start (median)',
+    ferrits: '0.24 ms (80 µs net)',
+    node: '16.89 ms',
+    bun: '0.94 ms (--aot --trim) · 1.11 ms',
     deno: '~18 ms',
-    rust: '~200 µs',
+    rust: '~0.20 ms',
     mono: true,
   },
   {
     dim: 'Shipped Artifact',
-    ferrits: '39 KB binary',
-    node: '224 MB runtime',
-    bun: '80.8 MB runtime',
+    ferrits: '14.1 KB binary',
+    node: '162.4 MB runtime',
+    bun: '19.4 MB (--aot --trim) · 161.1 MB',
     deno: '~100 MB runtime',
     rust: '~300 KB binary',
     mono: true,
@@ -67,7 +67,7 @@ const ROWS: Row[] = [
     rust: 'Direct C ABI / FatLTO',
   },
   {
-    dim: 'Node 26 Compatibility',
+    dim: 'Node 27 Compatibility',
     ferrits: `CI-probed ledger: ${nodePct} Node, ${esPct} ES`,
     node: '100% (reference)',
     bun: 'High (compat layer)',
@@ -84,8 +84,8 @@ const ROWS: Row[] = [
         <tr>
           <th class="col-dim">Dimension</th>
           <th class="col-us">ferrits</th>
-          <th>Node 26</th>
-          <th>Bun</th>
+          <th>Node 27</th>
+          <th>Bun 1.5</th>
           <th>Deno</th>
           <th>Rust</th>
         </tr>
@@ -111,7 +111,9 @@ const ROWS: Row[] = [
 
   <div class="cmat-foot">
     <span class="cmat-note">
-      Cold start &amp; artifact sizes measured on Linux x86_64 against Node 26.10.0 and Bun 1.4.2.
+      Cold start &amp; artifact sizes measured on Linux x86_64 (<code>benchmarks/startup.sh</code>, 300 runs) against
+      Node <code>v27.0.0-alpha.0.4.0</code> and Bun <code>1.5.0</code> (script, <code>--compile</code>, and
+      <code>--compile --aot --trim</code>).
     </span>
     <a class="cmat-link" href={url('/compare/')}>
       Read the full comparison &amp; honest trade-offs <span class="arrow">&rarr;</span>

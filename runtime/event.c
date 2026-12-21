@@ -12,6 +12,7 @@
 #include "except.h"
 #include "text.h"
 
+#include <math.h>
 #include <string.h>
 
 enum { EV_PLAIN = 0, EV_MESSAGE = 1, EV_CLOSE = 2, EV_ERROR = 3, EV_CUSTOM = 4 };
@@ -78,6 +79,8 @@ struct TsEvent {
   void *detail;
   TsEventTarget *target;
   TsEventTarget *current_target;
+  TsEventTarget *source;
+  TsArray *ports;
 };
 
 // The head every value a program's class may extend begins with, which is
@@ -138,6 +141,8 @@ void ts_event_drop(void *p) {
   if (e->detail) tsi_unknown_ops->drop(e->detail);
   if (e->target) ts_target_drop(e->target);
   if (e->current_target) ts_target_drop(e->current_target);
+  if (e->source) ts_target_drop(e->source);
+  if (e->ports) ts_array_drop(e->ports);
   ts_free(e, (int64_t)sizeof(TsEvent));
 }
 
@@ -297,6 +302,73 @@ TsEvent *ts_custom_event_new(TsString *type, int32_t bubbles,
   return e;
 }
 
+TsEvent *ts_close_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                            int32_t composed, int32_t was_clean, double code,
+                            TsString *reason) {
+  TsEvent *e = event_of(type, EV_CLOSE);
+  e->bubbles = bubbles ? 1 : 0;
+  e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
+  e->clean = was_clean ? 1 : 0;
+  e->code = isfinite(code) ? (int32_t)fmod(trunc(code), 65536.0) : 0;
+  e->reason = reason ? reason : ts_str_new_lit("");
+  if (reason) ts_str_dup(reason);
+  return e;
+}
+
+TsEvent *ts_message_event_new(TsString *type, int32_t bubbles, int32_t cancelable,
+                              int32_t composed, int64_t data_kind, void *data_raw,
+                              void *data_unknown, TsString *origin,
+                              TsString *last_id, TsEventTarget *source,
+                              TsArray *ports) {
+  TsEvent *e = event_of(type, EV_MESSAGE);
+  e->bubbles = bubbles ? 1 : 0;
+  e->cancelable = cancelable ? 1 : 0;
+  e->composed = composed ? 1 : 0;
+  e->trusted = 0;
+  e->data_kind = (int32_t)data_kind;
+  if (data_kind == TS_EVDATA_VALUE) {
+    if (data_unknown) {
+      tsi_unknown_ops->dup(data_unknown);
+      e->data = data_unknown;
+      e->data_ops = tsi_unknown_ops;
+    }
+  } else {
+    e->data = data_raw;
+    if (data_raw) {
+      switch (data_kind) {
+        case TS_EVDATA_STRING: ts_str_dup(data_raw); break;
+        case TS_EVDATA_BUFFER: ts_buffer_dup(data_raw); break;
+        default: ts_blob_dup(data_raw); break;
+      }
+    }
+    if (data_unknown) {
+      tsi_unknown_ops->dup(data_unknown);
+      e->detail = data_unknown;
+    }
+  }
+  e->origin = origin ? origin : ts_str_new_lit("");
+  if (origin) ts_str_dup(origin);
+  e->last_id = last_id ? last_id : ts_str_new_lit("");
+  if (last_id) ts_str_dup(last_id);
+  if (source && (void *)source != tsi_null) {
+    ts_target_dup(source);
+    e->source = source;
+  }
+  if (ports) {
+    TsArray *copy = ts_array_new(TS_PTR, 0, &ts_elem_target);
+    for (int64_t i = 0; i < ports->len; i++) {
+      TsEventTarget *p = NULL;
+      memcpy(&p, ports->data + (size_t)i * sizeof(TsEventTarget *), sizeof(p));
+      if (p) ts_target_dup(p);
+      ts_store_ptr(ts_array_push_slot(copy), p);
+    }
+    e->ports = copy;
+  }
+  return e;
+}
+
 // ------------------------------------------------------- the dispatch window
 //
 // What `eventPhase` and `stopImmediatePropagation` are about, and the only
@@ -387,6 +459,11 @@ void *ts_event_data_blob(TsEvent *e) {
 // A port's `data`, by what crossed. The checker knows which from the event's
 // type, so each is a load; the value's reference is the caller's own.
 void *ts_event_data_value(TsEvent *e) {
+  if (e->data_kind != TS_EVDATA_VALUE) {
+    if (!e->detail) return NULL;
+    tsi_unknown_ops->dup(e->detail);
+    return e->detail;
+  }
   void *v = e->data;
   if (!v) return NULL;
   if (e->data_ops && e->data_ops->dup) e->data_ops->dup(v);
@@ -678,11 +755,18 @@ TsArray *ts_event_composed_path(TsEvent *e) {
 }
 
 TsEventTarget *ts_event_source(TsEvent *e) {
-  (void)e;
+  if (e && e->source) {
+    ts_target_dup(e->source);
+    return e->source;
+  }
   return (TsEventTarget *)tsi_null;
 }
 
 TsArray *ts_event_ports(TsEvent *e) {
-  (void)e;
+  if (e) {
+    if (!e->ports) e->ports = ts_array_new(TS_PTR, 0, &ts_elem_target);
+    ts_array_dup(e->ports);
+    return e->ports;
+  }
   return ts_array_new(TS_PTR, 0, &ts_elem_target);
 }

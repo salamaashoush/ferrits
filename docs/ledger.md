@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `ferrits:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@ferrits/`.
 
-- **6906** built
-- **997** declared and refused by name
-- **71** refused, and not in the API table at all
-- **79** on a type that does not exist here
-- **133** on a module this compiler does not implement
-- **133** known to the checker, no probe could call them
+- **6984** built
+- **1027** declared and refused by name
+- **27** refused, and not in the API table at all
+- **66** on a type that does not exist here
+- **114** on a module this compiler does not implement
+- **101** known to the checker, no probe could call them
 - 8319 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,9 +31,10 @@ surface's name. The `ferrits:` realm is the table's word and is not on this
 axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 `ferrits:parallel` except the threaded one, and `ferrits:sql` on preview 1.
 
-### `wasm32-wasip1`: 3859 of 4255 built members compile, 396 refused by name
+### `wasm32-wasip1`: 3927 of 4333 built members compile, 406 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -41,7 +42,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 61: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
-- `node:http2`, 62: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:http2`, 64: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:https`, 14: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:net`, 47: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:net/promises`, 3: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
@@ -49,40 +50,43 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 4193 of 4255 built members compile, 62 refused by name
+### `wasm32-wasip2`: 4263 of 4333 built members compile, 70 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 4193 of 4255 built members compile, 62 refused by name
+### `wasm32-wasip3`: 4263 of 4333 built members compile, 70 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3883 of 4255 built members compile, 372 refused by name
+### `wasm32-wasip1-threads`: 3952 of 4333 built members compile, 381 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -90,7 +94,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 61: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
-- `node:http2`, 62: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:http2`, 64: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:https`, 14: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:net`, 47: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:net/promises`, 3: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
@@ -329,10 +333,10 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `Symbol(Symbol.toStringTag)` undeclared: `Now` has no static `@@toStringTag`
 
 
-### standard library through ES2025: 514 of 610 built
+### standard library through ES2025: 516 of 610 built
 
-****, 514 of 610.
-20 undeclared, 27 declared, 40 unclear, 514 built, 9 no-type.
+****, 516 of 610.
+38 unclear, 42 declared, 5 undeclared, 516 built, 9 no-type.
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:Array")` needs a key known here, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:ArrayBuffer")` needs a key known here, found `symbol`
@@ -380,8 +384,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `Object.prototype.__proto__` declared: `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.isPrototypeOf` declared: `Object.prototype.isPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:Promise")` needs a key known here, found `symbol`
-- `allKeyed` unclear: `Promise.allKeyed` takes an object, not a `Promise<number>[]`
-- `allSettledKeyed` unclear: `Promise.allSettledKeyed` takes an object, not a `Promise<number>[]`
 - `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Promise<number>`
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` undeclared: `Reflect.@@toStringTag` is not supported
@@ -390,21 +392,21 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `isExtensible` declared: `Reflect.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `preventExtensions` declared: `Reflect.preventExtensions` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `setPrototypeOf` unclear: setting this object's prototype needs dynamic object storage
-- `$&` undeclared: `RegExp.$&` is not supported
-- `$'` undeclared: `RegExp.$'` is not supported
-- `$*` undeclared: `RegExp.$*` is not supported
-- `$+` undeclared: `RegExp.$+` is not supported
-- `$1` undeclared: `RegExp.$1` is not supported
-- `$2` undeclared: `RegExp.$2` is not supported
-- `$3` undeclared: `RegExp.$3` is not supported
-- `$4` undeclared: `RegExp.$4` is not supported
-- `$5` undeclared: `RegExp.$5` is not supported
-- `$6` undeclared: `RegExp.$6` is not supported
-- `$7` undeclared: `RegExp.$7` is not supported
-- `$8` undeclared: `RegExp.$8` is not supported
-- `$9` undeclared: `RegExp.$9` is not supported
-- `$_` undeclared: `RegExp.$_` is not supported
-- `$`` undeclared: `RegExp.$`` is not supported
+- `$&` declared: `RegExp.$&` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$'` declared: `RegExp.$'` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$*` declared: `RegExp.$*` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$+` declared: `RegExp.$+` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$1` declared: `RegExp.$1` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$2` declared: `RegExp.$2` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$3` declared: `RegExp.$3` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$4` declared: `RegExp.$4` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$5` declared: `RegExp.$5` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$6` declared: `RegExp.$6` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$7` declared: `RegExp.$7` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$8` declared: `RegExp.$8` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$9` declared: `RegExp.$9` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$_` declared: `RegExp.$_` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
+- `$`` declared: `RegExp.$`` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:RegExp")` needs a key known here, found `symbol`
 - `input` declared: `RegExp.input` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
 - `lastMatch` declared: `RegExp.lastMatch` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
@@ -452,9 +454,9 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `ByteLengthQueuingStrategy`: 3 of 3 built
 
 
-### `CloseEvent`: 0 of 4 built
+### `CloseEvent`: 3 of 4 built
 
-4 members, one reason: `CloseEvent` is declared but not implemented yet
+- `CloseEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `CloseEvent`
 
 ### `CompressionStream`: 2 of 3 built
 
@@ -510,16 +512,15 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 1 members, one reason: cannot index into `MessageChannel`
 
-### `MessageEvent`: 0 of 7 built
+### `MessageEvent`: 6 of 7 built
 
-7 members, one reason: `MessageEvent` is declared but not implemented yet
+- `MessageEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `MessageEvent<unknown>`
 
-### `MessagePort`: 5 of 9 built
+### `MessagePort`: 6 of 9 built
 
 - `MessagePort.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `MessagePort`
-- `MessagePort.prototype.hasRef` undeclared: `MessagePort` has no method `hasRef`
 - `MessagePort.prototype.onmessage` declared: `MessagePort.prototype.onmessage` is declared and not built yet
-- `MessagePort.prototype.onmessageerror` undeclared: `MessagePort` has no property `onmessageerror`
+- `MessagePort.prototype.onmessageerror` declared: `MessagePort.prototype.onmessageerror` is declared and not built yet
 
 ### `Navigator`: 6 of 6 built
 
@@ -527,11 +528,11 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `Performance`: 12 of 18 built
 
 - `Performance.prototype.Symbol(Symbol.toStringTag)` undeclared: `performance.@@toStringTag` is not supported
-- `Performance.prototype.clearResourceTimings` undeclared: `performance.clearResourceTimings` is not supported
-- `Performance.prototype.markResourceTiming` undeclared: `performance.markResourceTiming` is not supported
-- `Performance.prototype.onresourcetimingbufferfull` undeclared: `performance.onresourcetimingbufferfull` is not supported
-- `Performance.prototype.setResourceTimingBufferSize` undeclared: `performance.setResourceTimingBufferSize` is not supported
-- `Performance.prototype.timerify` undeclared: `performance.timerify` is not supported
+- `Performance.prototype.clearResourceTimings` declared: `performance.clearResourceTimings` is declared and not built yet
+- `Performance.prototype.markResourceTiming` declared: `performance.markResourceTiming` is declared and not built yet
+- `Performance.prototype.onresourcetimingbufferfull` declared: `performance.onresourcetimingbufferfull` is declared and not built yet
+- `Performance.prototype.setResourceTimingBufferSize` declared: `performance.setResourceTimingBufferSize` is declared and not built yet
+- `Performance.prototype.timerify` declared: `performance.timerify` is declared and not built yet
 
 ### `PerformanceEntry`: 4 of 4 built
 
@@ -579,10 +580,9 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 - `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStreamDefaultReader<Uint8Array>`
 
-### `Request`: 26 of 28 built
+### `Request`: 27 of 28 built
 
 - `Request.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Request`
-- `Request.prototype.attribute` undeclared: `Request` has no property `attribute`
 
 ### `Response`: 20 of 21 built
 
@@ -593,13 +593,13 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 ### `SubtleCrypto`: 12 of 19 built
 
-- `supports` no-type: `SubtleCrypto` is not defined
+- `supports` declared: `SubtleCrypto.supports` is declared and not built yet
 - `SubtleCrypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.subtle.@@toStringTag` is not supported
-- `SubtleCrypto.prototype.decapsulateBits` undeclared: `crypto.subtle.decapsulateBits` is not supported
-- `SubtleCrypto.prototype.decapsulateKey` undeclared: `crypto.subtle.decapsulateKey` is not supported
-- `SubtleCrypto.prototype.encapsulateBits` undeclared: `crypto.subtle.encapsulateBits` is not supported
-- `SubtleCrypto.prototype.encapsulateKey` undeclared: `crypto.subtle.encapsulateKey` is not supported
-- `SubtleCrypto.prototype.getPublicKey` undeclared: `crypto.subtle.getPublicKey` is not supported
+- `SubtleCrypto.prototype.decapsulateBits` declared: `crypto.subtle.decapsulateBits` is declared and not built yet
+- `SubtleCrypto.prototype.decapsulateKey` declared: `crypto.subtle.decapsulateKey` is declared and not built yet
+- `SubtleCrypto.prototype.encapsulateBits` declared: `crypto.subtle.encapsulateBits` is declared and not built yet
+- `SubtleCrypto.prototype.encapsulateKey` declared: `crypto.subtle.encapsulateKey` is declared and not built yet
+- `SubtleCrypto.prototype.getPublicKey` declared: `crypto.subtle.getPublicKey` is declared and not built yet
 
 ### `TextDecoder`: 4 of 5 built
 
@@ -698,10 +698,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStreamDefaultWriter<Uint8Array>`
 
-### `globals`: 58 of 66 built
+### `globals`: 60 of 66 built
 
-- `CloseEvent` declared: `CloseEvent` is declared but not implemented yet
-- `MessageEvent` declared: `MessageEvent` is declared but not implemented yet
 - `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBReader` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
@@ -720,45 +718,40 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `(the module itself, called)` unclear: `typeof import("node:assert")` is not callable
 - `strict` declared: `assert.strict` is declared and not built: `assert.strict` is a namespace here rather than a value: write `assert.strict.equal(a, b)`, which is the same surface
 
-### `node:assert/strict`: 20 of 22 built
+### `node:assert/strict`: 21 of 22 built
 
 - `(the module itself, called)` unclear: `typeof import("node:assert.strict")` is not callable
-- `strict` unclear: `strict` is not a function
 
 ### `node:async_hooks`: 81 of 83 built
 
-- `node:async_hooks.AsyncResource.bind` undeclared: `AsyncResource.bind` is not supported
+- `node:async_hooks.AsyncResource.bind` declared: `AsyncResource.bind` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.bind` declared: `AsyncResource.prototype.bind` is declared and not built yet
 
-### `node:buffer`: 122 of 124 built
+### `node:buffer`: 123 of 124 built
 
 - `node:buffer.Buffer.Symbol(Symbol.species)` unclear: cannot index into `(new (number | string | number[] | ArrayBuffer | SharedArrayBuffer | { buffer: sum#6; byteLength: number; byteOffset: number }, "ascii" | "base64" | "base64url" | "binary" | "hex" | "latin1" | "ucs-2" | "ucs2" | "utf-16le" | "utf-8" | "utf16le" | "utf8" | undefined) => Buffer) & { from: (any, sum#8 | undefined, number | undefined) => Buffer; of: (number[]) => Buffer; concat: (Uint8Array[], number | undefined) => Buffer; copyBytesFrom: (object#2, number | undefined, number | undefined) => Buffer; alloc: (number, sum#9 | undefined, "ascii" | "base64" | "base64url" | "binary" | "hex" | "latin1" | "ucs-2" | "ucs2" | "utf-16le" | "utf-8" | "utf16le" | "utf8" | undefined) => Buffer; allocUnsafe: (number) => Buffer; and 7 more }`
-- `node:buffer.Buffer.stringLength` unclear: expected `ArrayBuffer | { buffer: ArrayBuffer | SharedArrayBuffer; byteLength: number; byteOffset: number }`, found `string`
 
 ### `node:child_process`: 10 of 13 built
 
-- `fork` undeclared: `child_process.fork` is not supported
+- `fork` declared: `child_process.fork` is declared and not built yet
 - `node:child_process.ChildProcess.prototype.Symbol(Symbol.dispose)` unclear: `ChildProcess` has no `[Symbol.dispose]`
 - `node:child_process.ChildProcess.prototype.spawn` undeclared: `ChildProcess` has no method `spawn`
 
-### `node:cluster`: 0 of 19 built
+### `node:cluster`: 19 of 19 built
 
-19 members, one reason: `node:cluster` is not one of the node modules this compiler implements
 
 ### `node:console`: 44 of 46 built
 
 - `Symbol(Symbol.toStringTag)` undeclared: `console.@@toStringTag` is not supported
 - `node:console.Console.Symbol(Symbol.hasInstance)` undeclared: `Console` is not supported yet in the MIR builder
 
-### `node:crypto`: 198 of 207 built
+### `node:crypto`: 200 of 207 built
 
 - `KeyObject` declared: `KeyObject` is declared but not implemented yet
 - `argon2` declared: `crypto.argon2` is declared and not built yet
 - `argon2Sync` declared: `crypto.argon2Sync` is declared and not built yet
 - `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
 - `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
-- `generateX509Certificate` undeclared: `crypto.generateX509Certificate` is not supported
-- `generateX509CertificateSync` undeclared: `crypto.generateX509CertificateSync` is not supported
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
 - `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `KeyObject`
 
@@ -776,10 +769,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:dns/promises`: 61 of 61 built
 
 
-### `node:domain`: 10 of 12 built
+### `node:domain`: 12 of 12 built
 
-- `node:domain.Domain.prototype.add` unclear: `Domain.add` expects 1 argument(s), got 3
-- `node:domain.Domain.prototype.remove` unclear: `Domain.remove` expects 1 argument(s), got 3
 
 ### `node:events`: 33 of 33 built
 
@@ -795,28 +786,23 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:ffi.DynamicLibrary.prototype.toFunction` undeclared: `DynamicLibrary` has no method `toFunction`
 - `node:ffi.DynamicLibrary.prototype.unrefCallback` declared: `DynamicLibrary.prototype.unrefCallback` is declared and not built: a registration holds its closure until `unregisterCallback`, there being no collector here to keep it from
 
-### `node:fs`: 183 of 189 built
+### `node:fs`: 184 of 189 built
 
 - `Dir` declared: `Dir` is declared but not implemented yet
 - `Dirent` declared: `Dirent` is declared but not implemented yet
 - `Stats` declared: `Stats` is declared but not implemented yet
-- `mkstemp` unclear: no overload of `mkstemp` takes (string, "b.txt", string); it is declared as (string, (Error | null, MkstempResult) => void) and (string, { encoding: "buffer" } | "buffer", (Error | null, MkstempResult) => void) and (string, MkstempOptions | "ascii" | "base64" | "base64url" | "binary" | "hex" | "latin1" | "ucs-2" | "ucs2" | "utf-16le" | "utf-8" | "utf16le" | "utf8" | null | undefined, (Error | null, MkstempResult) => void)
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Dir`
 - `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Dir`
 
 ### `node:fs/promises`: 33 of 33 built
 
 
-### `node:http`: 152 of 154 built
+### `node:http`: 154 of 154 built
 
-- `CloseEvent` declared: `CloseEvent` is declared but not implemented yet
-- `MessageEvent` declared: `MessageEvent` is declared but not implemented yet
 
-### `node:http2`: 320 of 323 built
+### `node:http2`: 322 of 323 built
 
-- `node:http2.Http2ServerRequest.prototype.signal` undeclared: `Http2ServerRequest` has no property `signal`
-- `node:http2.Http2ServerResponse.prototype.setHeaders` undeclared: `Http2ServerResponse` has no method `setHeaders`
-- `node:http2.Http2ServerResponse.prototype.writeProcessing` undeclared: `Http2ServerResponse` has no method `writeProcessing`
+- `node:http2.Http2ServerResponse.prototype.setHeaders` unclear: `Http2ServerResponse.setHeaders` expects 1 argument(s), got 3
 
 ### `node:https`: 15 of 15 built
 
@@ -832,27 +818,24 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:module`: 20 of 33 built
 
 - `(the module itself, called)` unclear: `typeof import("node:module")` is not callable
-- `Module` undeclared: `Module` is not a class
+- `Module` declared: `Module` is declared but not implemented yet
 - `createRequire` declared: `module.createRequire` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `getSourceMapsSupport` declared: `module.getSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `register` declared: `module.register` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `registerHooks` undeclared: `module.registerHooks` is not supported
-- `runMain` undeclared: `module.runMain` is not supported
+- `registerHooks` declared: `module.registerHooks` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
+- `runMain` declared: `module.runMain` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `setSourceMapsSupport` declared: `module.setSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `stripTypeScriptTypes` declared: `module.stripTypeScriptTypes` is declared and not built: types are erased by the checker here rather than by a transform, so there is no JavaScript text to answer with
-- `node:module.Module.prototype.isPreloading` no-type: `Module` is not exported by `node:module`
-- `node:module.Module.prototype.load` no-type: `Module` is not exported by `node:module`
-- `node:module.Module.prototype.parent` no-type: `Module` is not exported by `node:module`
-- `node:module.Module.prototype.require` no-type: `Module` is not exported by `node:module`
+- `node:module.Module.prototype.isPreloading` no-type: `Module` is declared but not implemented yet
+- `node:module.Module.prototype.load` no-type: `Module` is declared but not implemented yet
+- `node:module.Module.prototype.parent` no-type: `Module` is declared but not implemented yet
+- `node:module.Module.prototype.require` no-type: `Module` is declared but not implemented yet
 
 ### `node:net`: 57 of 57 built
 
 
-### `node:net/promises`: 4 of 7 built
+### `node:net/promises`: 7 of 7 built
 
-- `isIP` unclear: `isIP` is not a function
-- `isIPv4` unclear: `isIPv4` is not a function
-- `isIPv6` unclear: `isIPv6` is not a function
 
 ### `node:os`: 147 of 147 built
 
@@ -862,7 +845,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 ### `node:perf_hooks`: 39 of 40 built
 
-- `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
+- `importHistogram` declared: `perf_hooks.importHistogram` is declared and not built yet
 
 ### `node:process`: 98 of 112 built
 
@@ -900,21 +883,20 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 ### `node:sqlite`: 78 of 86 built
 
-- `Statement` no-type: unknown class `Statement`
+- `Statement` declared: `StatementSync` is declared but not implemented yet
 - `StatementSync` declared: `StatementSync` is declared but not implemented yet
 - `node:sqlite.Database.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `DatabaseSync`
-- `node:sqlite.Database.prototype.createModule` undeclared: `DatabaseSync` has no method `createModule`
+- `node:sqlite.Database.prototype.createModule` declared: `DatabaseSync.prototype.createModule` is declared and not built yet
 - `node:sqlite.Database.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
 - `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Session`
 - `node:sqlite.Statement.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `StatementSync`
 - `node:sqlite.Statement.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 
-### `node:stream`: 167 of 171 built
+### `node:stream`: 168 of 171 built
 
 - `node:stream.Readable.ReadableState` undeclared: `Readable$unknown` has no static `ReadableState`
 - `node:stream.Writable.Symbol(Symbol.hasInstance)` unclear: cannot index into `new (WritableOptions | undefined) => Writable$unknown`
 - `node:stream.Writable.WritableState` undeclared: `Writable$unknown` has no static `WritableState`
-- `node:stream.Writable.writeKnownBuffer` unclear: expected `Writable$unknown`, found `string`
 
 ### `node:stream/consumers`: 6 of 6 built
 
@@ -922,13 +904,12 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:stream/promises`: 2 of 2 built
 
 
-### `node:stream/web`: 11 of 18 built
+### `node:stream/web`: 12 of 18 built
 
 - `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBReader` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
-- `ReadableStreamTee` undeclared: `ReadableStreamTee` is not a class
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
 
@@ -939,9 +920,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 - `(the module itself, called)` unclear: `typeof import(File(1))` is not callable
 
-### `node:test/reporters`: 5 of 6 built
+### `node:test/reporters`: 6 of 6 built
 
-- `tree` unclear: `tree` expects 1 argument(s), got 3
 
 ### `node:timers`: 7 of 7 built
 
@@ -952,14 +932,11 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:tls`: 46 of 46 built
 
 
-### `node:trace_events`: 1 of 2 built
+### `node:trace_events`: 2 of 2 built
 
-- `createTracing` unclear: `createTracing` expects 1 argument(s), got 3
 
-### `node:tty`: 10 of 12 built
+### `node:tty`: 12 of 12 built
 
-- `ReadStream` undeclared: `ReadStream` is not a class
-- `WriteStream` undeclared: `WriteStream` is not a class
 
 ### `node:url`: 23 of 23 built
 
@@ -971,27 +948,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 51 members, one reason: `node:v8` is not one of the node modules this compiler implements
 
-### `node:vfs`: 235 of 254 built
+### `node:vfs`: 254 of 254 built
 
-- `registerProvider` unclear: `registerProvider` expects 1 argument(s), got 3
-- `node:vfs.ComposableProvider.prototype.lutimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.ComposableProvider.prototype.utimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.MemoryProvider.prototype.lutimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.MemoryProvider.prototype.utimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.access` unclear: expected `number | (Error | null) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.fstat` unclear: `VirtualFileSystem.fstat` expects 2..3 argument(s), got 5
-- `node:vfs.VirtualFileSystem.prototype.lstat` unclear: expected `StatOptions | (Error | null, VfsStats | undefined) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.lutimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.opendir` unclear: expected `{ encoding: string | undefined } | (Error | null, VfsDir | undefined) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.read` unclear: expected `number`, found `Uint8Array`
-- `node:vfs.VirtualFileSystem.prototype.readSync` unclear: expected `number`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.rm` unclear: expected `RmOptions | (Error | null) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.stat` unclear: expected `StatOptions | (Error | null, VfsStats | undefined) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.truncate` unclear: expected `number | (Error | null) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.utimesSync` unclear: expected `number | Date`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.watchFile` unclear: expected `WatchFileOptions | (VfsStats, VfsStats) => void`, found `string`
-- `node:vfs.VirtualFileSystem.prototype.write` unclear: `VirtualFileSystem.write` expects at least 6 argument(s), got 3
-- `node:vfs.VirtualFileSystem.prototype.writeFile` unclear: expected `string | WriteFileOptions | (Error | null) => void`, found `number`
 
 ### `node:vm`: 0 of 14 built
 
@@ -999,14 +957,13 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 ### `node:wasi`: 3 of 5 built
 
-- `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
+- `node:wasi.WASI.prototype.finalizeBindings` unclear: `prog` is not supported yet in the MIR builder
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 23 of 37 built
+### `node:worker_threads`: 24 of 37 built
 
 - `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` declared: `worker_threads.SHARE_ENV` is declared and not built yet
-- `locks` declared: `worker_threads.locks` is declared and not built yet
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Worker`
@@ -1019,7 +976,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:worker_threads.Worker.prototype.stdin` declared: `Worker.prototype.stdin` is declared and not built yet
 - `node:worker_threads.Worker.prototype.stdout` declared: `Worker.prototype.stdout` is declared and not built yet
 
-### `node:zlib`: 338 of 361 built
+### `node:zlib`: 342 of 361 built
 
 - `BrotliCompress` declared: `zlib.createBrotliCompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
 - `BrotliDecompress` declared: `zlib.createBrotliDecompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
@@ -1031,8 +988,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `brotliDecompressSync` declared: `zlib.brotliDecompressSync` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
 - `createBrotliCompress` declared: `zlib.createBrotliCompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
 - `createBrotliDecompress` declared: `zlib.createBrotliDecompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
-- `createZipArchive` unclear: expected `Generator<ZipEntry, unknown, any> | AsyncGenerator<ZipEntry>`, found `Uint8Array`
-- `createZipArchiveSync` unclear: expected `Generator<ZipEntry, unknown, any>`, found `Uint8Array`
 - `createZstdCompress` declared: `zlib.createZstdCompress` is declared and not built: zstd is a second library and a second format. Measured on this machine, compress and decompress are 583,296 bytes linked over 26 translation units plus one file of x86-64 assembly, which is about nine times what zlib-ng costs a program here. `gzipSync` is the one this build has
 - `createZstdDecompress` declared: `zlib.createZstdDecompress` is declared and not built: zstd is a second library and a second format. Measured on this machine, compress and decompress are 583,296 bytes linked over 26 translation units plus one file of x86-64 assembly, which is about nine times what zlib-ng costs a program here. `gzipSync` is the one this build has
 - `zstdCompress` declared: `zlib.zstdCompress` is declared and not built: zstd is a second library and a second format. Measured on this machine, compress and decompress are 583,296 bytes linked over 26 translation units plus one file of x86-64 assembly, which is about nine times what zlib-ng costs a program here. `gzipSync` is the one this build has
@@ -1041,8 +996,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `zstdDecompressSync` declared: `zlib.zstdDecompressSync` is declared and not built: zstd is a second library and a second format. Measured on this machine, compress and decompress are 583,296 bytes linked over 26 translation units plus one file of x86-64 assembly, which is about nine times what zlib-ng costs a program here. `gzipSync` is the one this build has
 - `node:zlib.ZipBuffer.Symbol(Symbol.hasInstance)` unclear: cannot index into `new (ArrayBuffer | object#47 | undefined, { writable: boolean | undefined; comment: string | undefined } | undefined) => ZipBuffer`
 - `node:zlib.ZipEntry.Symbol(Symbol.hasInstance)` unclear: cannot index into `new ({ name: string; nameBuffer: Buffer | undefined; comment: string | undefined; size: number; compressedSize: number; crc32: number; and 6 more }) => ZipEntry`
-- `node:zlib.ZipEntry.createStream` unclear: expected `AsyncGenerator<sum#7>`, found `string`
-- `node:zlib.ZipEntry.read` unclear: expected `ArrayBuffer | { buffer: ArrayBuffer | SharedArrayBuffer; byteLength: number; byteOffset: number }`, found `(number) => number`
 - `node:zlib.ZipFile.Symbol(Symbol.hasInstance)` unclear: cannot index into `new (string, ZipBuffer, boolean) => ZipFile`
 
 

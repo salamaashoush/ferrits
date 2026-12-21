@@ -48,6 +48,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_worker_unref", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_ref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_unref", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_has_ref", "i32", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_start", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A port is the conversation and which end this value stands for, and it
     // has a count of its own: it never crosses a port, so unlike the worker

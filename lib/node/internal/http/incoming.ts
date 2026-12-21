@@ -227,7 +227,7 @@ export class IncomingMessage extends Readable<Buffer> {
   }
 
   get headersDistinct(): NodeJS.Dict<string[]> {
-    const dst: NodeJS.Dict<string[]> = {};
+    const dst: NodeJS.Dict<string[]> = Object.create(null);
     const src = this.rawHeaders;
     for (let n = 0; n < this.#headersCount; n += 2) addDistinct(src[n]!, src[n + 1]!, dst);
     return dst;
@@ -235,7 +235,7 @@ export class IncomingMessage extends Readable<Buffer> {
 
   get trailers(): NodeJS.Dict<string> {
     if (!this.#trailers) {
-      const dst: NodeJS.Dict<string> = {};
+      const dst: NodeJS.Dict<string> = Object.create(null);
       this.#trailers = dst;
       const src = this.rawTrailers;
       for (let n = 0; n < this.#trailersCount; n += 2) addTrailerLine(src[n]!, src[n + 1]!, dst);
@@ -247,7 +247,7 @@ export class IncomingMessage extends Readable<Buffer> {
   }
 
   get trailersDistinct(): NodeJS.Dict<string[]> {
-    const dst: NodeJS.Dict<string[]> = {};
+    const dst: NodeJS.Dict<string[]> = Object.create(null);
     const src = this.rawTrailers;
     for (let n = 0; n < this.#trailersCount; n += 2) addDistinct(src[n]!, src[n + 1]!, dst);
     return dst;
