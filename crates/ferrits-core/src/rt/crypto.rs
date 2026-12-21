@@ -56,4 +56,16 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_cipher_set_auto_padding", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_cipher_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_cipher_drop", "void", &["ptr"], Flag::NOUNWIND),
+
+    // Node 27 `SubtleCrypto.supports(operation, algorithm, length?)`: synchronous
+    // feature detection (throws TypeError only on out-of-range 3rd-arg length).
+    rt(
+        "ts_subtle_supports",
+        "i32",
+        &[
+            "ptr", "ptr", "ptr", "ptr", "double", "double", "double", "ptr", "ptr", "i64", "ptr",
+            "ptr", "double",
+        ],
+        Flag::NONE,
+    ),
 ];

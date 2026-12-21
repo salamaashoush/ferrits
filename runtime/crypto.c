@@ -18,6 +18,7 @@
 #include "except.h"
 #include "text.h"
 
+#include <math.h>
 #include <openssl/crypto.h>
 #include <openssl/digest.h>
 #include <openssl/cipher.h>
@@ -862,4 +863,240 @@ TsArray *ts_crypto_rsa_crypt(void *key_obj, TsArray *data, int32_t op, int32_t p
   }
   out->len = (int64_t)n;
   return out;
+}
+
+// ------------------------------------------------ SubtleCrypto.supports
+
+// Flag bits shared with `crates/ferrits-core/src/build/lower/crypto.rs`.
+enum {
+  SUP_HAS_IV = 1 << 0,
+  SUP_HAS_COUNTER = 1 << 1,
+  SUP_HAS_SALT = 1 << 2,
+  SUP_HAS_INFO = 1 << 3,
+  SUP_HAS_PUBLIC = 1 << 4,
+  SUP_HAS_LENGTH = 1 << 5,
+  SUP_HAS_MOD_LEN = 1 << 6,
+  SUP_HAS_TAG_LEN = 1 << 7,
+  SUP_HAS_SALT_LEN = 1 << 8,
+  SUP_HAS_ITERATIONS = 1 << 9,
+  SUP_HAS_THIRD_LEN = 1 << 10,
+  SUP_HAS_THIRD_ALG = 1 << 11,
+  SUP_THIRD_HAS_LEN = 1 << 12,
+};
+
+static const double SUP_ABSENT = -1e300;
+
+static int sup_str_eq(TsString *s, const char *lit) {
+  if (!s) return 0;
+  const char *n = ts_str_flatten(s);
+  size_t len = strlen(lit);
+  return s->len == (int64_t)len && memcmp(n, lit, len) == 0;
+}
+
+static int sup_str_ieq(TsString *s, const char *lit) {
+  if (!s) return 0;
+  const char *n = ts_str_flatten(s);
+  size_t len = strlen(lit);
+  return s->len == (int64_t)len && strncasecmp(n, lit, len) == 0;
+}
+
+static int sup_is_hash(TsString *s) {
+  return sup_str_ieq(s, "SHA-1") || sup_str_ieq(s, "SHA-256")
+      || sup_str_ieq(s, "SHA-384") || sup_str_ieq(s, "SHA-512");
+}
+
+static int sup_is_curve(TsString *s) {
+  return sup_str_eq(s, "P-256") || sup_str_eq(s, "P-384") || sup_str_eq(s, "P-521");
+}
+
+static int sup_is_aes_len(double v) {
+  return v == 128.0 || v == 192.0 || v == 256.0;
+}
+
+static int sup_is_gcm_tag(double v) {
+  return v == 32.0 || v == 64.0 || v == 96.0 || v == 104.0
+      || v == 112.0 || v == 120.0 || v == 128.0;
+}
+
+static int sup_is_u32(double v) {
+  return isfinite(v) && v >= 0.0 && v <= 4294967295.0;
+}
+
+// WebCrypto RSA `publicExponent`: big-endian unsigned bytes representing an
+// odd integer >= 3 that fits in a 32-bit unsigned integer.
+static int sup_is_pub_exp(TsArray *a) {
+  if (!a || a->len <= 0) return 0;
+  const uint8_t *b = (const uint8_t *)a->data;
+  int64_t i = 0;
+  while (i < a->len && b[i] == 0) i++;
+  int64_t rem = a->len - i;
+  if (rem <= 0 || rem > 4) return 0;
+  if ((b[a->len - 1] & 1u) == 0) return 0;
+  if (rem == 1 && b[i] < 3u) return 0;
+  return 1;
+}
+
+static int sup_is_aes_alg(TsString *s) {
+  return sup_str_ieq(s, "AES-GCM") || sup_str_ieq(s, "AES-CBC")
+      || sup_str_ieq(s, "AES-CTR") || sup_str_ieq(s, "AES-KW");
+}
+
+static int sup_is_rsa_alg(TsString *s) {
+  return sup_str_ieq(s, "RSA-OAEP") || sup_str_ieq(s, "RSA-PSS")
+      || sup_str_ieq(s, "RSASSA-PKCS1-v1_5");
+}
+
+static int sup_cipher_ok(TsString *alg, double alg_length, double alg_aux,
+                         TsArray *iv_or_counter, int64_t flags) {
+  if (sup_str_ieq(alg, "AES-GCM")) {
+    if (!(flags & SUP_HAS_IV) || !iv_or_counter) return 0;
+    if ((flags & SUP_HAS_TAG_LEN) && alg_aux != SUP_ABSENT) {
+      return sup_is_gcm_tag(alg_aux);
+    }
+    return 1;
+  }
+  if (sup_str_ieq(alg, "AES-CBC")) {
+    return (flags & SUP_HAS_IV) && iv_or_counter && iv_or_counter->len == 16;
+  }
+  if (sup_str_ieq(alg, "AES-CTR")) {
+    if (!(flags & SUP_HAS_COUNTER) || !iv_or_counter || iv_or_counter->len != 16) return 0;
+    if (!(flags & SUP_HAS_LENGTH) || alg_length == SUP_ABSENT) return 0;
+    return isfinite(alg_length) && alg_length >= 1.0 && alg_length <= 128.0;
+  }
+  if (sup_str_ieq(alg, "RSA-OAEP")) return 1;
+  return 0;
+}
+
+static int sup_derive_alg_ok(TsString *alg, TsString *hash, double alg_aux, int64_t flags) {
+  if (sup_str_ieq(alg, "HKDF")) {
+    return sup_is_hash(hash) && (flags & SUP_HAS_SALT) && (flags & SUP_HAS_INFO);
+  }
+  if (sup_str_ieq(alg, "PBKDF2")) {
+    return sup_is_hash(hash) && (flags & SUP_HAS_SALT)
+        && (flags & SUP_HAS_ITERATIONS) && alg_aux != SUP_ABSENT
+        && sup_is_u32(alg_aux) && alg_aux >= 1.0;
+  }
+  if (sup_str_ieq(alg, "ECDH") || sup_str_ieq(alg, "X25519")) {
+    return (flags & SUP_HAS_PUBLIC) != 0;
+  }
+  return 0;
+}
+
+// `SubtleCrypto.supports(operation, algorithm, lengthOrAdditionalAlgorithm?)`.
+// Answers only for the algorithms and parameter shapes `crypto.subtle`
+// actually implements here.
+int32_t ts_subtle_supports(TsString *op, TsString *alg_name, TsString *hash_name,
+                           TsString *curve_name, double alg_length, double alg_mod_len,
+                           double alg_aux, TsArray *iv_or_counter, TsArray *pub_exp,
+                           int64_t flags, TsString *third_name, TsString *third_hash,
+                           double third_num) {
+  // WebIDL `[EnforceRange] unsigned long` validation on the 3rd argument when
+  // it is passed as a length (matches Node 27's TypeError on negative/OOB).
+  if ((flags & SUP_HAS_THIRD_LEN) && third_num != SUP_ABSENT) {
+    if (!sup_is_u32(third_num)) {
+      tsi_throw_named(
+          "TypeError",
+          "Failed to execute 'supports' on 'SubtleCrypto': 3rd argument is outside "
+          "the expected range of 0 to 4294967295.");
+    }
+  }
+
+  if (sup_str_eq(op, "digest")) {
+    return sup_is_hash(alg_name);
+  }
+  if (sup_str_eq(op, "encrypt") || sup_str_eq(op, "decrypt")) {
+    return sup_cipher_ok(alg_name, alg_length, alg_aux, iv_or_counter, flags);
+  }
+  if (sup_str_eq(op, "wrapKey") || sup_str_eq(op, "unwrapKey")) {
+    if (sup_str_ieq(alg_name, "AES-KW")) return 1;
+    return sup_cipher_ok(alg_name, alg_length, alg_aux, iv_or_counter, flags);
+  }
+  if (sup_str_eq(op, "sign") || sup_str_eq(op, "verify")) {
+    if (sup_str_ieq(alg_name, "HMAC") || sup_str_ieq(alg_name, "RSASSA-PKCS1-v1_5")
+        || sup_str_ieq(alg_name, "Ed25519")) {
+      return 1;
+    }
+    if (sup_str_ieq(alg_name, "RSA-PSS")) {
+      return (flags & SUP_HAS_SALT_LEN) && alg_aux != SUP_ABSENT && sup_is_u32(alg_aux);
+    }
+    if (sup_str_ieq(alg_name, "ECDSA")) {
+      return sup_is_hash(hash_name);
+    }
+    return 0;
+  }
+  if (sup_str_eq(op, "deriveBits")) {
+    if (!sup_derive_alg_ok(alg_name, hash_name, alg_aux, flags)) return 0;
+    if (sup_str_ieq(alg_name, "HKDF") || sup_str_ieq(alg_name, "PBKDF2")) {
+      if (!(flags & SUP_HAS_THIRD_LEN) || third_num == SUP_ABSENT) return 0;
+      return ((uint32_t)trunc(third_num) % 8u) == 0u;
+    }
+    return 1;
+  }
+  if (sup_str_eq(op, "deriveKey")) {
+    if (!sup_derive_alg_ok(alg_name, hash_name, alg_aux, flags)) return 0;
+    if (!(flags & SUP_HAS_THIRD_ALG)) return 0;
+    if (sup_is_aes_alg(third_name)) {
+      return (flags & SUP_THIRD_HAS_LEN) && third_num != SUP_ABSENT && sup_is_aes_len(third_num);
+    }
+    if (sup_str_ieq(third_name, "HMAC")) {
+      if (!sup_is_hash(third_hash)) return 0;
+      if ((flags & SUP_THIRD_HAS_LEN) && third_num != SUP_ABSENT) {
+        return sup_is_u32(third_num) && third_num >= 1.0;
+      }
+      return 1;
+    }
+    return 0;
+  }
+  if (sup_str_eq(op, "generateKey")) {
+    if (sup_is_aes_alg(alg_name)) {
+      return (flags & SUP_HAS_LENGTH) && alg_length != SUP_ABSENT && sup_is_aes_len(alg_length);
+    }
+    if (sup_str_ieq(alg_name, "HMAC")) {
+      if (!sup_is_hash(hash_name)) return 0;
+      if ((flags & SUP_HAS_LENGTH) && alg_length != SUP_ABSENT) {
+        return sup_is_u32(alg_length) && alg_length >= 1.0;
+      }
+      return 1;
+    }
+    if (sup_is_rsa_alg(alg_name)) {
+      return (flags & SUP_HAS_MOD_LEN) && alg_mod_len != SUP_ABSENT
+          && isfinite(alg_mod_len) && alg_mod_len >= 512.0 && alg_mod_len <= 4294967295.0
+          && sup_is_pub_exp(pub_exp) && sup_is_hash(hash_name);
+    }
+    if (sup_str_ieq(alg_name, "ECDSA") || sup_str_ieq(alg_name, "ECDH")) {
+      return sup_is_curve(curve_name);
+    }
+    if (sup_str_ieq(alg_name, "Ed25519") || sup_str_ieq(alg_name, "X25519")) {
+      return 1;
+    }
+    return 0;
+  }
+  if (sup_str_eq(op, "importKey")) {
+    if (sup_is_aes_alg(alg_name) || sup_str_ieq(alg_name, "HKDF")
+        || sup_str_ieq(alg_name, "PBKDF2") || sup_str_ieq(alg_name, "Ed25519")
+        || sup_str_ieq(alg_name, "X25519")) {
+      return 1;
+    }
+    if (sup_str_ieq(alg_name, "HMAC")) {
+      if (!sup_is_hash(hash_name)) return 0;
+      if ((flags & SUP_HAS_LENGTH) && alg_length != SUP_ABSENT) {
+        return sup_is_u32(alg_length) && alg_length >= 1.0;
+      }
+      return 1;
+    }
+    if (sup_is_rsa_alg(alg_name)) {
+      return sup_is_hash(hash_name);
+    }
+    if (sup_str_ieq(alg_name, "ECDSA") || sup_str_ieq(alg_name, "ECDH")) {
+      return sup_is_curve(curve_name);
+    }
+    return 0;
+  }
+  if (sup_str_eq(op, "exportKey")) {
+    return sup_is_aes_alg(alg_name) || sup_str_ieq(alg_name, "HMAC")
+        || sup_is_rsa_alg(alg_name) || sup_str_ieq(alg_name, "ECDSA")
+        || sup_str_ieq(alg_name, "ECDH") || sup_str_ieq(alg_name, "Ed25519")
+        || sup_str_ieq(alg_name, "X25519");
+  }
+  return 0;
 }

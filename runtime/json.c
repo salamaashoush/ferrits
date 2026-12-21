@@ -25,6 +25,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 typedef struct Json {
   TsBuf b;
   // The standard's `space`, already clamped: ten characters at most, and
@@ -195,23 +201,59 @@ static const unsigned char ESCAPE_LEN[32] = {
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
 };
 
-// Sixteen bytes of a string, asked the three questions that end one.
-//
-// A JSON string stops at a quote, has to be decoded at a backslash, and is
-// malformed at anything below a space. Asking those a byte at a time was half
-// of every parse of a document made of text, which is what a feed or a set of
-// records is. The compiler's vector types are SSE2 on x86-64 and NEON on
-// aarch64, both baseline, so this is one compare each on either platform and
-// needs neither an intrinsic header nor a runtime check for what the machine
-// has.
+// One byte per possible unsigned byte: 1 for anything that must be escaped in a
+// JSON string (control characters < 0x20, '"' and '\\'), 0 otherwise.
+static const unsigned char JSON_NEEDS_ESC[256] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+};
+
+static const char JSON_HEX[] = "0123456789abcdef";
+
+// Sixteen bytes of a string, asked the three questions that end one:
+// quote, backslash, or control byte < 0x20.
+// Uses SSE2 pmovmskb on x86-64, NEON 4-bit movemask on aarch64, and portable
+// vector / SWAR everywhere else (including wasm32).
+#if defined(__SSE2__)
+static inline unsigned json_stop_mask16_sse2(__m128i x) {
+  __m128i eq_q = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+  __m128i eq_b = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+  // Unsigned x < 0x20 <=> max_epu8(x, 0x1f) == 0x1f; leaves UTF-8 (>= 0x80) alone.
+  __m128i lt_sp = _mm_cmpeq_epi8(_mm_max_epu8(x, _mm_set1_epi8(0x1f)), _mm_set1_epi8(0x1f));
+  return (unsigned)_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(eq_q, eq_b), lt_sp));
+}
+
+// Faster variant when caller already knows all bytes are ASCII (< 0x80):
+// signed x < 0x20 is identical to unsigned x < 0x20 and is a single instruction.
+static inline unsigned json_stop_mask16_ascii_sse2(__m128i x) {
+  __m128i eq_q = _mm_cmpeq_epi8(x, _mm_set1_epi8('"'));
+  __m128i eq_b = _mm_cmpeq_epi8(x, _mm_set1_epi8('\\'));
+  __m128i lt_sp = _mm_cmplt_epi8(x, _mm_set1_epi8(0x20));
+  return (unsigned)_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(eq_q, eq_b), lt_sp));
+}
+#elif defined(__aarch64__)
+static inline uint64_t json_neon_mask4(uint8x16_t hit) {
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+}
+
+static inline uint64_t json_stop_mask16_neon(uint8x16_t x) {
+  uint8x16_t hit = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('"')),
+                                     vceqq_u8(x, vdupq_n_u8('\\'))),
+                            vcltq_u8(x, vdupq_n_u8(0x20)));
+  return json_neon_mask4(hit);
+}
+#else
 typedef unsigned char v16 __attribute__((vector_size(16)));
 #define V16(c) \
   ((v16){(c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c), (c)})
 
-// The offset of the first byte that ends the run, or 16.
 static inline int json_stop16(v16 x) {
-  // A byte at or above 0x80 is not below 0x20 unsigned, so the third test
-  // leaves the whole of UTF-8 alone and nothing has to be decoded to scan.
   v16 hit = (x == V16('"')) | (x == V16('\\')) | (x < V16(0x20));
   uint64_t a, b;
   memcpy(&a, &hit, 8);
@@ -220,36 +262,144 @@ static inline int json_stop16(v16 x) {
   if (b) return 8 + (__builtin_ctzll(tsi_le64(b)) >> 3);
   return 16;
 }
+#endif
 
-// Eight bytes at a time, and the whole of the trick is that the answer is
-// almost always no. The three tests are the standard word tricks: a byte below
-// 0x20 anywhere, a byte equal to the quote, and one equal to the backslash,
-// where `x ^ mask` turns the last two into the first's zero test.
+// Eight and four bytes at a time, and the whole of the trick is that the answer
+// is almost always no.
 #define ONES 0x0101010101010101ull
 #define HIGHS 0x8080808080808080ull
+#define ONES32 0x01010101u
+#define HIGHS32 0x80808080u
+
 static inline uint64_t has_zero(uint64_t x) { return (x - ONES) & ~x & HIGHS; }
 static inline uint64_t needs_escape_word(uint64_t w) {
   return ((w - (ONES * 0x20)) & ~w & HIGHS) | has_zero(w ^ (ONES * '"')) |
          has_zero(w ^ (ONES * '\\'));
 }
 
-static inline int needs_escape_byte(unsigned char c) {
-  return c < 0x20 || c == '"' || c == '\\';
+static inline uint32_t has_zero32(uint32_t x) { return (x - ONES32) & ~x & HIGHS32; }
+static inline uint32_t needs_escape_word32(uint32_t w) {
+  return ((w - (ONES32 * 0x20u)) & ~w & HIGHS32) | has_zero32(w ^ (ONES32 * '"')) |
+         has_zero32(w ^ (ONES32 * '\\'));
 }
 
-// How many bytes at the front of `p` travel as themselves.
-//
-// Testing and copying used to be one loop, so a plain value was copied eight
-// bytes at a time and then its tail again. Answering first and copying once is
-// a single `tsi_copy_small` for the short value a document is made of.
-//
-// Sixteen bytes at a time where there are sixteen: the question is the reader's
-// exactly, so it is `json_stop16` and not a second opinion about which bytes a
-// JSON string may hold.
+// Single-pass scan-and-copy for ASCII strings (`u16len == len`, so no lone
+// surrogates exist). Copies every leading plain byte directly into `o` (which
+// must have room for at least `n` bytes) and returns the number of plain bytes
+// copied (`n` when no escape is needed).
+// Uses overlapping 4/8/16-byte loads+stores for short strings (<= 32 bytes),
+// avoiding loops entirely for property names, tags, emails, and ISO timestamps.
+static inline size_t copy_plain_ascii(char *o, const char *p, size_t n) {
+#if defined(__SSE2__)
+  if (n >= 16) {
+    if (__builtin_expect(n <= 32, 1)) {
+      __m128i x1 = _mm_loadu_si128((const __m128i *)(const void *)p);
+      __m128i x2 = _mm_loadu_si128((const __m128i *)(const void *)(p + n - 16));
+      _mm_storeu_si128((__m128i *)(void *)o, x1);
+      _mm_storeu_si128((__m128i *)(void *)(o + n - 16), x2);
+      unsigned m1 = json_stop_mask16_ascii_sse2(x1);
+      unsigned m2 = json_stop_mask16_ascii_sse2(x2);
+      if (__builtin_expect((m1 | m2) == 0, 1)) return n;
+      if (m1) return (size_t)__builtin_ctz(m1);
+      return (n - 16) + (size_t)__builtin_ctz(m2);
+    }
+    size_t i = 0;
+    do {
+      __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+      _mm_storeu_si128((__m128i *)(void *)(o + i), x);
+      unsigned mask = json_stop_mask16_ascii_sse2(x);
+      if (__builtin_expect(mask != 0, 0)) return i + (size_t)__builtin_ctz(mask);
+      i += 16;
+    } while (i + 16 < n);
+    __m128i xt = _mm_loadu_si128((const __m128i *)(const void *)(p + n - 16));
+    _mm_storeu_si128((__m128i *)(void *)(o + n - 16), xt);
+    unsigned mt = json_stop_mask16_ascii_sse2(xt);
+    if (__builtin_expect(mt == 0, 1)) return n;
+    return (n - 16) + (size_t)__builtin_ctz(mt);
+  }
+#elif defined(__aarch64__)
+  if (n >= 16) {
+    if (__builtin_expect(n <= 32, 1)) {
+      uint8x16_t x1 = vld1q_u8((const uint8_t *)p);
+      uint8x16_t x2 = vld1q_u8((const uint8_t *)(p + n - 16));
+      vst1q_u8((uint8_t *)o, x1);
+      vst1q_u8((uint8_t *)(o + n - 16), x2);
+      uint64_t m1 = json_stop_mask16_neon(x1);
+      uint64_t m2 = json_stop_mask16_neon(x2);
+      if (__builtin_expect((m1 | m2) == 0, 1)) return n;
+      if (m1) return (size_t)(__builtin_ctzll(m1) >> 2);
+      return (n - 16) + (size_t)(__builtin_ctzll(m2) >> 2);
+    }
+    size_t i = 0;
+    do {
+      uint8x16_t x = vld1q_u8((const uint8_t *)(p + i));
+      vst1q_u8((uint8_t *)(o + i), x);
+      uint64_t mask = json_stop_mask16_neon(x);
+      if (__builtin_expect(mask != 0, 0)) return i + (size_t)(__builtin_ctzll(mask) >> 2);
+      i += 16;
+    } while (i + 16 < n);
+    uint8x16_t xt = vld1q_u8((const uint8_t *)(p + n - 16));
+    vst1q_u8((uint8_t *)(o + n - 16), xt);
+    uint64_t mt = json_stop_mask16_neon(xt);
+    if (__builtin_expect(mt == 0, 1)) return n;
+    return (n - 16) + (size_t)(__builtin_ctzll(mt) >> 2);
+  }
+#else
+  if (n >= 16) {
+    size_t i = 0;
+    while (i + 16 <= n) {
+      v16 x;
+      memcpy(&x, p + i, sizeof x);
+      memcpy(o + i, &x, sizeof x);
+      int k = json_stop16(x);
+      if (__builtin_expect(k < 16, 0)) return i + (size_t)k;
+      i += 16;
+    }
+    if (i < n) {
+      v16 xt;
+      memcpy(&xt, p + n - 16, sizeof xt);
+      memcpy(o + n - 16, &xt, sizeof xt);
+      int kt = json_stop16(xt);
+      if (__builtin_expect(kt < 16, 0)) return (n - 16) + (size_t)kt;
+    }
+    return n;
+  }
+#endif
+  if (n >= 8) {
+    uint64_t w1, w2;
+    memcpy(&w1, p, 8);
+    memcpy(&w2, p + n - 8, 8);
+    memcpy(o, &w1, 8);
+    memcpy(o + n - 8, &w2, 8);
+    uint64_t h1 = needs_escape_word(w1);
+    uint64_t h2 = needs_escape_word(w2);
+    if (__builtin_expect((h1 | h2) == 0, 1)) return n;
+    if (h1) return (size_t)(__builtin_ctzll(tsi_le64(h1)) >> 3);
+    return (n - 8) + (size_t)(__builtin_ctzll(tsi_le64(h2)) >> 3);
+  }
+  if (n >= 4) {
+    uint32_t w1, w2;
+    memcpy(&w1, p, 4);
+    memcpy(&w2, p + n - 4, 4);
+    memcpy(o, &w1, 4);
+    memcpy(o + n - 4, &w2, 4);
+    uint32_t h1 = needs_escape_word32(w1);
+    uint32_t h2 = needs_escape_word32(w2);
+    if (__builtin_expect((h1 | h2) == 0, 1)) return n;
+    if (h1) return (size_t)(__builtin_ctz(tsi_le32(h1)) >> 3);
+    return (n - 4) + (size_t)(__builtin_ctz(tsi_le32(h2)) >> 3);
+  }
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if (__builtin_expect(JSON_NEEDS_ESC[c], 0)) return i;
+    o[i] = (char)c;
+  }
+  return n;
+}
+
+// How many bytes at the front of `p` travel as themselves (used for wide/UTF-8
+// strings where lone surrogates encoded as 0xED 0xA0..0xBF must also stop).
 static inline size_t plain_run(const char *p, size_t n, int wide) {
-  // A lone surrogate, which a string here holds as WTF-8 and a document has to
-  // spell `\udXXX`: the one thing in a string that is not ASCII that does not
-  // travel as itself. Only such a string is looked through for one.
   if (wide) {
     const unsigned char *at = memchr(p, 0xED, n);
     while (at && !(at + 1 < (const unsigned char *)p + n && at[1] >= 0xA0)) {
@@ -258,42 +408,75 @@ static inline size_t plain_run(const char *p, size_t n, int wide) {
     if (at) n = (size_t)((const char *)at - p);
   }
   size_t i = 0;
+#if defined(__SSE2__)
+  while (i + 16 <= n) {
+    __m128i x = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+    unsigned mask = json_stop_mask16_sse2(x);
+    if (__builtin_expect(mask != 0, 0)) return i + (size_t)__builtin_ctz(mask);
+    i += 16;
+  }
+#elif defined(__aarch64__)
+  while (i + 16 <= n) {
+    uint8x16_t x = vld1q_u8((const uint8_t *)(p + i));
+    uint64_t mask = json_stop_mask16_neon(x);
+    if (__builtin_expect(mask != 0, 0)) return i + (size_t)(__builtin_ctzll(mask) >> 2);
+    i += 16;
+  }
+#else
   while (i + 16 <= n) {
     v16 x;
     memcpy(&x, p + i, sizeof x);
     int k = json_stop16(x);
-    if (k < 16) return i + (size_t)k;
+    if (__builtin_expect(k < 16, 0)) return i + (size_t)k;
     i += 16;
   }
-  while (i + 8 <= n) {
+#endif
+  if (i + 8 <= n) {
     uint64_t w;
     memcpy(&w, p + i, 8);
-    if (needs_escape_word(w)) break;
+    uint64_t hit = needs_escape_word(w);
+    if (__builtin_expect(hit != 0, 0)) return i + (size_t)(__builtin_ctzll(tsi_le64(hit)) >> 3);
     i += 8;
   }
-  while (i < n && !needs_escape_byte((unsigned char)p[i])) i++;
+  if (i + 4 <= n) {
+    uint32_t w;
+    memcpy(&w, p + i, 4);
+    uint32_t hit = needs_escape_word32(w);
+    if (__builtin_expect(hit != 0, 0)) return i + (size_t)(__builtin_ctz(tsi_le32(hit)) >> 3);
+    i += 4;
+  }
+  while (i < n && !JSON_NEEDS_ESC[(unsigned char)p[i]]) i++;
   return i;
 }
 
 // The bytes that have to be escaped, which is the path a string with any in it
 // takes and no other. It is out of line and unhurried on purpose: a document
 // where this runs often is a document of escapes.
-static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
+__attribute__((noinline)) static void write_escaped_slow(Json *j, const char *p, size_t n,
+                                                         size_t at) {
   size_t run = 0;
   for (size_t i = at; i < n; i++) {
     unsigned char c = (unsigned char)p[i];
     int lone = c == 0xED && i + 2 < n && (unsigned char)p[i + 1] >= 0xA0;
-    if (!needs_escape_byte(c) && !lone) {
+    if (!JSON_NEEDS_ESC[c] && !lone) {
       run++;
       continue;
     }
     char *o = reserve(j, run + 8);
-    memcpy(o, p + i - run, run);
-    o += run;
-    run = 0;
+    if (run) {
+      memcpy(o, p + i - run, run);
+      o += run;
+      run = 0;
+    }
     if (lone) {
-      unsigned unit = 0xD000u | (((unsigned)p[i + 1] & 0x3F) << 6) | ((unsigned)p[i + 2] & 0x3F);
-      o += snprintf(o, 8, "\\u%04x", unit);
+      unsigned unit = 0xD000u | (((unsigned)p[i + 1] & 0x3Fu) << 6) | ((unsigned)p[i + 2] & 0x3Fu);
+      o[0] = '\\';
+      o[1] = 'u';
+      o[2] = JSON_HEX[(unit >> 12) & 15u];
+      o[3] = JSON_HEX[(unit >> 8) & 15u];
+      o[4] = JSON_HEX[(unit >> 4) & 15u];
+      o[5] = JSON_HEX[unit & 15u];
+      o += 6;
       i += 2;
     } else if (c < 0x20) {
       memcpy(o, ESCAPES[c], 8);
@@ -305,25 +488,32 @@ static void write_escaped_slow(Json *j, const char *p, size_t n, size_t at) {
     j->b.len = (size_t)(o - j->b.data);
   }
   char *o = reserve(j, run + 1);
-  memcpy(o, p + n - run, run);
-  o += run;
+  if (run) {
+    memcpy(o, p + n - run, run);
+    o += run;
+  }
   *o++ = '"';
   j->b.len = (size_t)(o - j->b.data);
 }
 
-static void write_bytes(Json *j, const char *p, size_t n, int wide) {
+static inline void write_bytes(Json *j, const char *p, size_t n, int wide) {
   char *o = reserve(j, sep_room(j) + n + 2);
   o = sep_at(j, o);
   *o++ = '"';
-  size_t plain = plain_run(p, n, wide);
-  o = tsi_copy_small(o, p, plain);
-  j->b.len = (size_t)(o - j->b.data);
-  if (plain == n) {
-    o = reserve(j, 1);
+  size_t plain;
+  if (__builtin_expect(!wide, 1)) {
+    plain = copy_plain_ascii(o, p, n);
+    o += plain;
+  } else {
+    plain = plain_run(p, n, 1);
+    o = tsi_copy_small(o, p, plain);
+  }
+  if (__builtin_expect(plain == n, 1)) {
     *o++ = '"';
     j->b.len = (size_t)(o - j->b.data);
     return;
   }
+  j->b.len = (size_t)(o - j->b.data);
   write_escaped_slow(j, p, n, plain);
 }
 
@@ -576,20 +766,26 @@ void ts_json_field_bool(void *w, TsString *k, int32_t v) {
 void ts_json_field_str(void *w, TsString *k, TsString *v) {
   Json *j = w;
   size_t n = v ? (size_t)v->len : 0;
-  if (v) j->ascii &= v->u16len == v->len;
+  int wide = v ? (v->u16len != v->len) : 0;
+  if (wide) j->ascii = 0;
   char *o = reserve(j, sep_room(j) + (size_t)(k ? k->len : 0) + n + 4);
   o = key_at(j, o, k);
   *o++ = '"';
   if (n) {
     const char *p = tsi_bytes(v);
-    size_t plain = plain_run(p, n, v->u16len != v->len);
-    o = tsi_copy_small(o, p, plain);
-    j->b.len = (size_t)(o - j->b.data);
-    if (plain != n) {
+    size_t plain;
+    if (__builtin_expect(!wide, 1)) {
+      plain = copy_plain_ascii(o, p, n);
+      o += plain;
+    } else {
+      plain = plain_run(p, n, 1);
+      o = tsi_copy_small(o, p, plain);
+    }
+    if (__builtin_expect(plain != n, 0)) {
+      j->b.len = (size_t)(o - j->b.data);
       write_escaped_slow(j, p, n, plain);
       return;
     }
-    o = reserve(j, 1);
   }
   *o++ = '"';
   j->b.len = (size_t)(o - j->b.data);
@@ -646,17 +842,23 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
   o = lit_at(o, pre);
   *o++ = '"';
   if (n) {
-    j->ascii &= v->u16len == v->len;
+    int wide = v->u16len != v->len;
+    if (wide) j->ascii = 0;
     const char *p = tsi_bytes(v);
-    size_t plain = plain_run(p, n, v->u16len != v->len);
-    o = tsi_copy_small(o, p, plain);
-    j->b.len = (size_t)(o - j->b.data);
-    if (plain != n) {
+    size_t plain;
+    if (__builtin_expect(!wide, 1)) {
+      plain = copy_plain_ascii(o, p, n);
+      o += plain;
+    } else {
+      plain = plain_run(p, n, 1);
+      o = tsi_copy_small(o, p, plain);
+    }
+    if (__builtin_expect(plain != n, 0)) {
+      j->b.len = (size_t)(o - j->b.data);
       write_escaped_slow(j, p, n, plain);
       j->fresh = 0;
       return;
     }
-    o = reserve(j, 1);
   }
   *o++ = '"';
   j->b.len = (size_t)(o - j->b.data);
@@ -675,8 +877,34 @@ void ts_json_lit_str(void *w, TsString *pre, TsString *v) {
 void ts_json_key_str(void *w, TsString *k) {
   Json *j = w;
   j->hop_key = k;
-  ts_json_str(w, k);
-  char *o = reserve(j, 2);
+  size_t n = k ? (size_t)k->len : 0;
+  int wide = k ? (k->u16len != k->len) : 0;
+  if (wide) j->ascii = 0;
+  char *o = reserve(j, sep_room(j) + n + 4);
+  o = sep_at(j, o);
+  *o++ = '"';
+  if (n) {
+    const char *p = tsi_bytes(k);
+    size_t plain;
+    if (__builtin_expect(!wide, 1)) {
+      plain = copy_plain_ascii(o, p, n);
+      o += plain;
+    } else {
+      plain = plain_run(p, n, 1);
+      o = tsi_copy_small(o, p, plain);
+    }
+    if (__builtin_expect(plain != n, 0)) {
+      j->b.len = (size_t)(o - j->b.data);
+      write_escaped_slow(j, p, n, plain);
+      o = reserve(j, 2);
+      *o++ = ':';
+      if (j->indent_n) *o++ = ' ';
+      j->b.len = (size_t)(o - j->b.data);
+      j->pending = 1;
+      return;
+    }
+  }
+  *o++ = '"';
   *o++ = ':';
   if (j->indent_n) *o++ = ' ';
   j->b.len = (size_t)(o - j->b.data);
@@ -798,11 +1026,18 @@ void ts_json_arr_str(void *w, TsArray *a) {
     *o++ = '"';
     size_t m = s ? (size_t)s->len : 0;
     if (m) {
-      j->ascii &= s->u16len == s->len;
+      int swide = s->u16len != s->len;
+      if (swide) j->ascii = 0;
       const char *p = tsi_bytes(s);
-      size_t plain = plain_run(p, m, s->u16len != s->len);
-      o = tsi_copy_small(o, p, plain);
-      if (plain != m) {
+      size_t plain;
+      if (__builtin_expect(!swide, 1)) {
+        plain = copy_plain_ascii(o, p, m);
+        o += plain;
+      } else {
+        plain = plain_run(p, m, 1);
+        o = tsi_copy_small(o, p, plain);
+      }
+      if (__builtin_expect(plain != m, 0)) {
         // The slow writer reserves for itself and closes the quote, so the
         // cursor and what is left to reserve both have to be taken again.
         j->b.len = (size_t)(o - j->b.data);
@@ -1202,21 +1437,142 @@ static void json_open_release(void);
   json_fail(r, buf);
 }
 
-static inline int json_ws(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+static inline int json_ws(char ch) {
+  unsigned char c = (unsigned char)ch;
+  return __builtin_expect(c <= ' ', 0) && (c == ' ' || c == '\n' || c == '\r' || c == '\t');
 }
 
 static inline void json_skip(JsonR *r) {
-  while (r->p < r->end && json_ws(*r->p)) r->p++;
+  const char *p = r->p;
+  const char *end = r->end;
+  while (p < end && json_ws(*p)) p++;
+  r->p = p;
 }
 
-// The exact powers of ten, which is what makes the fast path correct rather
-// than close: every one of these is a double with no rounding in it, so a
-// significand under 2^53 times one of them is a single rounding and therefore
-// the answer `strtod` would have given.
+// SWAR 8-digit and 4-digit decimal checks and conversions (input in little-endian).
+// Exact for all inputs: upper nibbles must all be 0x3 (0x30..0x3F, so +0x06 never
+// carries across bytes) and (byte + 0x06) upper nibbles must remain 0x3 (<= 0x39).
+static inline int json_is_8digits(uint64_t le) {
+  return ((le & 0xF0F0F0F0F0F0F0F0ULL) |
+          (((le + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) >> 4)) ==
+         0x3333333333333333ULL;
+}
+
+static inline uint32_t json_parse_8digits(uint64_t le) {
+  const uint64_t mask = 0x000000FF000000FFULL;
+  const uint64_t mul1 = 0x000F424000000064ULL; // 100 + (1000000ULL << 32)
+  const uint64_t mul2 = 0x0000271000000001ULL; // 1 + (10000ULL << 32)
+  le -= 0x3030303030303030ULL;
+  le = (le * 10) + (le >> 8);
+  le = (((le & mask) * mul1) + (((le >> 16) & mask) * mul2)) >> 32;
+  return (uint32_t)le;
+}
+
+static inline int json_is_4digits(uint32_t le) {
+  return ((le & 0xF0F0F0F0u) | (((le + 0x06060606u) & 0xF0F0F0F0u) >> 4)) == 0x33333333u;
+}
+
+static inline uint32_t json_parse_4digits(uint32_t le) {
+  le -= 0x30303030u;
+  le = (le * 10u) + (le >> 8);
+  return ((le & 0x00FF00FFu) * 0x00640001u) >> 16;
+}
+
+// Exact Eisel-Lemire 128-bit powers of five for exponents q in [-22, +22]
+// (720 bytes, matching `TSI_POW5` in `runtime/text.c`). For every non-zero
+// `uint64_t` significand with `!truncated` and `q in [-22, +22]`, the resulting
+// double is always normal (never subnormal, never infinite) and Eisel-Lemire is
+// guaranteed to resolve exact IEEE-754 round-to-nearest-even in-line without a
+// hardware FP divide or cross-TU call.
+#if defined(__SIZEOF_INT128__)
+static const uint64_t JSON_POW5_SMALL[45 * 2] = {
+    0xf1c90080baf72cb1ULL, 0x5324c68b12dd6339ULL, // q=-22
+    0x971da05074da7beeULL, 0xd3f6fc16ebca5e04ULL, // q=-21
+    0xbce5086492111aeaULL, 0x88f4bb1ca6bcf585ULL, // q=-20
+    0xec1e4a7db69561a5ULL, 0x2b31e9e3d06c32e6ULL, // q=-19
+    0x9392ee8e921d5d07ULL, 0x3aff322e62439fd0ULL, // q=-18
+    0xb877aa3236a4b449ULL, 0x09befeb9fad487c3ULL, // q=-17
+    0xe69594bec44de15bULL, 0x4c2ebe687989a9b4ULL, // q=-16
+    0x901d7cf73ab0acd9ULL, 0x0f9d37014bf60a11ULL, // q=-15
+    0xb424dc35095cd80fULL, 0x538484c19ef38c95ULL, // q=-14
+    0xe12e13424bb40e13ULL, 0x2865a5f206b06fbaULL, // q=-13
+    0x8cbccc096f5088cbULL, 0xf93f87b7442e45d4ULL, // q=-12
+    0xafebff0bcb24aafeULL, 0xf78f69a51539d749ULL, // q=-11
+    0xdbe6fecebdedd5beULL, 0xb573440e5a884d1cULL, // q=-10
+    0x89705f4136b4a597ULL, 0x31680a88f8953031ULL, // q=-9
+    0xabcc77118461cefcULL, 0xfdc20d2b36ba7c3eULL, // q=-8
+    0xd6bf94d5e57a42bcULL, 0x3d32907604691b4dULL, // q=-7
+    0x8637bd05af6c69b5ULL, 0xa63f9a49c2c1b110ULL, // q=-6
+    0xa7c5ac471b478423ULL, 0x0fcf80dc33721d54ULL, // q=-5
+    0xd1b71758e219652bULL, 0xd3c36113404ea4a9ULL, // q=-4
+    0x83126e978d4fdf3bULL, 0x645a1cac083126eaULL, // q=-3
+    0xa3d70a3d70a3d70aULL, 0x3d70a3d70a3d70a4ULL, // q=-2
+    0xccccccccccccccccULL, 0xcccccccccccccccdULL, // q=-1
+    0x8000000000000000ULL, 0x0000000000000000ULL, // q=+0
+    0xa000000000000000ULL, 0x0000000000000000ULL, // q=+1
+    0xc800000000000000ULL, 0x0000000000000000ULL, // q=+2
+    0xfa00000000000000ULL, 0x0000000000000000ULL, // q=+3
+    0x9c40000000000000ULL, 0x0000000000000000ULL, // q=+4
+    0xc350000000000000ULL, 0x0000000000000000ULL, // q=+5
+    0xf424000000000000ULL, 0x0000000000000000ULL, // q=+6
+    0x9896800000000000ULL, 0x0000000000000000ULL, // q=+7
+    0xbebc200000000000ULL, 0x0000000000000000ULL, // q=+8
+    0xee6b280000000000ULL, 0x0000000000000000ULL, // q=+9
+    0x9502f90000000000ULL, 0x0000000000000000ULL, // q=+10
+    0xba43b74000000000ULL, 0x0000000000000000ULL, // q=+11
+    0xe8d4a51000000000ULL, 0x0000000000000000ULL, // q=+12
+    0x9184e72a00000000ULL, 0x0000000000000000ULL, // q=+13
+    0xb5e620f480000000ULL, 0x0000000000000000ULL, // q=+14
+    0xe35fa931a0000000ULL, 0x0000000000000000ULL, // q=+15
+    0x8e1bc9bf04000000ULL, 0x0000000000000000ULL, // q=+16
+    0xb1a2bc2ec5000000ULL, 0x0000000000000000ULL, // q=+17
+    0xde0b6b3a76400000ULL, 0x0000000000000000ULL, // q=+18
+    0x8ac7230489e80000ULL, 0x0000000000000000ULL, // q=+19
+    0xad78ebc5ac620000ULL, 0x0000000000000000ULL, // q=+20
+    0xd8d726b7177a8000ULL, 0x0000000000000000ULL, // q=+21
+    0x878678326eac9000ULL, 0x0000000000000000ULL, // q=+22
+};
+
+static inline __attribute__((always_inline)) double json_lemire_fast(uint64_t w, int64_t q,
+                                                                     int neg) {
+  int lz = __builtin_clzll(w);
+  w <<= lz;
+  int index = 2 * (int)(q + 22);
+  unsigned __int128 prod = (unsigned __int128)w * JSON_POW5_SMALL[index];
+  uint64_t hi = (uint64_t)(prod >> 64);
+  uint64_t lo = (uint64_t)prod;
+  const uint64_t precision_mask = UINT64_C(0xFFFFFFFFFFFFFFFF) >> 55;
+  if (__builtin_expect((hi & precision_mask) == precision_mask, 0)) {
+    unsigned __int128 second = (unsigned __int128)w * JSON_POW5_SMALL[index + 1];
+    uint64_t sh = (uint64_t)(second >> 64);
+    lo += sh;
+    if (sh > lo) hi++;
+  }
+  int upperbit = (int)(hi >> 63);
+  uint64_t mantissa = hi >> (upperbit + 9);
+  int64_t power2 = (int64_t)((((152170 + 65536) * q) >> 16) + 63 + upperbit - lz + 1023);
+  if (__builtin_expect(lo <= 1 && q >= -4 && (mantissa & 3) == 1
+                       && (mantissa << (upperbit + 9)) == hi, 0)) {
+    mantissa &= ~UINT64_C(1);
+  }
+  mantissa += mantissa & 1;
+  mantissa >>= 1;
+  if (__builtin_expect(mantissa >= (UINT64_C(2) << 52), 0)) {
+    mantissa = UINT64_C(1) << 52;
+    power2++;
+  }
+  mantissa &= ~(UINT64_C(1) << 52);
+  uint64_t bits = ((uint64_t)(neg != 0) << 63) | ((uint64_t)power2 << 52) | mantissa;
+  double out;
+  memcpy(&out, &bits, sizeof out);
+  return out;
+}
+#else
+// Exact powers of ten fallback when 128-bit integers are unavailable.
 static const double JSON_POW10[23] = {
     1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+#endif
 
 // The last resort, which nothing on a hot path reaches: `tsi_dec_to_double`
 // answers every number whose significand fits in sixty-four bits, and only a
@@ -1226,7 +1582,7 @@ static const double JSON_POW10[23] = {
 // `ts_init_argv` calls `setlocale`, so under a locale that spells it with a
 // comma the token has to be written the way that locale reads it. A document
 // does not care what the user's locale is; `strtod` does.
-static double json_strtod(const char *from, const char *to) {
+__attribute__((noinline, cold)) static double json_strtod(const char *from, const char *to) {
   char stack[128];
   size_t n = (size_t)(to - from);
   char *buf = n + 1 <= sizeof stack ? stack : xalloc(n + 1);
@@ -1242,13 +1598,27 @@ static double json_strtod(const char *from, const char *to) {
   return v;
 }
 
-static double json_number(JsonR *r) {
-  const char *start = r->p;
+__attribute__((noinline)) static double json_dec_finish(const char *start, const char *p,
+                                                        uint64_t sig, int64_t exp10,
+                                                        int truncated, int neg) {
+  double v;
+  if (__builtin_expect(tsi_dec_to_double(sig, exp10, truncated, &v), 1)) return neg ? -v : v;
+  return json_strtod(start, p);
+}
+
+// Fast number parser with zero address-taken locals (no stack-protector overhead).
+// Integer part uses a tight scalar loop first (most JSON numbers have 1-4 integer
+// digits) and only engages 8-digit SWAR for long integers; fractional part uses
+// 8-digit + 4-digit SWAR immediately since floating-point fractions are typically
+// 8-17 digits long.
+static inline __attribute__((always_inline)) double json_number_p(JsonR *r, const char **pp,
+                                                                  const char *end) {
+  const char *start = *pp;
   const char *p = start;
   int neg = 0;
   if (*p == '-') {
     p++;
-    if (p == r->end || *p < '0' || *p > '9') {
+    if (__builtin_expect(p == end || (unsigned)(*p - '0') > 9u, 0)) {
       r->p = p;
       json_at(r, p, "No number after minus sign in JSON");
     }
@@ -1260,85 +1630,153 @@ static double json_number(JsonR *r) {
   int truncated = 0;
   if (*p == '0') {
     p++;
-    // A second digit after a leading zero is not a number the grammar has, and
-    // node reports it at the digit rather than at the zero.
-    if (p < r->end && *p >= '0' && *p <= '9') {
+    if (__builtin_expect(p < end && (unsigned)(*p - '0') <= 9u, 0)) {
       r->p = p;
       json_at(r, p, "Unexpected number in JSON");
     }
   } else {
-    while (p < r->end && *p >= '0' && *p <= '9') {
-      if (nd < 19) {
-        sig = sig * 10 + (uint64_t)(*p - '0');
+    sig = (uint64_t)(*p - '0');
+    nd = 1;
+    p++;
+    while (p < end) {
+      unsigned d = (unsigned)(*p - '0');
+      if (d > 9u) break;
+      if (__builtin_expect(nd < 19, 1)) {
+        sig = sig * 10 + d;
         nd++;
       } else {
         exp10++;
-        truncated |= *p != '0';
+        truncated |= d != 0;
       }
       p++;
     }
   }
-  if (p < r->end && *p == '.') {
+  if (p < end && *p == '.') {
     p++;
-    if (p == r->end || *p < '0' || *p > '9') {
+    if (__builtin_expect(p == end || (unsigned)(*p - '0') > 9u, 0)) {
       r->p = p;
       json_at(r, p, "Unterminated fractional number in JSON");
     }
-    while (p < r->end && *p >= '0' && *p <= '9') {
-      if (nd < 19) {
-        sig = sig * 10 + (uint64_t)(*p - '0');
-        // A zero before the first significant digit shifts the point without
-        // being a digit of the answer, which is what `0.0001` is.
+    while (nd <= 11 && end - p >= 8) {
+      uint64_t raw;
+      memcpy(&raw, p, 8);
+      uint64_t le = tsi_le64(raw);
+      if (!json_is_8digits(le)) break;
+      uint32_t d8 = json_parse_8digits(le);
+      if (sig) {
+        sig = sig * 100000000ULL + d8;
+        nd += 8;
+      } else if (d8) {
+        sig = d8;
+        uint64_t diff = le ^ 0x3030303030303030ULL;
+        nd = 8 - (__builtin_ctzll(diff) >> 3);
+      }
+      exp10 -= 8;
+      p += 8;
+    }
+    if (nd <= 15 && end - p >= 4) {
+      uint32_t raw;
+      memcpy(&raw, p, 4);
+      uint32_t le = tsi_le32(raw);
+      if (json_is_4digits(le)) {
+        uint32_t d4 = json_parse_4digits(le);
+        if (sig) {
+          sig = sig * 10000ULL + d4;
+          nd += 4;
+        } else if (d4) {
+          sig = d4;
+          uint32_t diff = le ^ 0x30303030u;
+          nd = 4 - (__builtin_ctz(diff) >> 3);
+        }
+        exp10 -= 4;
+        p += 4;
+      }
+    }
+    while (p < end) {
+      unsigned d = (unsigned)(*p - '0');
+      if (d > 9u) break;
+      if (__builtin_expect(nd < 19, 1)) {
+        sig = sig * 10 + d;
         if (sig) nd++;
         exp10--;
       } else {
-        truncated |= *p != '0';
+        truncated |= d != 0;
       }
       p++;
     }
   }
-  if (p < r->end && (*p == 'e' || *p == 'E')) {
+  if (__builtin_expect(p < end && (*p == 'e' || *p == 'E'), 0)) {
     p++;
     int esign = 1;
-    if (p < r->end && (*p == '+' || *p == '-')) {
+    if (p < end && (*p == '+' || *p == '-')) {
       esign = *p == '-' ? -1 : 1;
       p++;
     }
-    if (p == r->end || *p < '0' || *p > '9') {
+    if (__builtin_expect(p == end || (unsigned)(*p - '0') > 9u, 0)) {
       r->p = p;
       json_at(r, p, "Exponent part is missing a number in JSON");
     }
     int64_t e = 0;
-    while (p < r->end && *p >= '0' && *p <= '9') {
-      if (e < 100000) e = e * 10 + (*p - '0');
+    while (p < end) {
+      unsigned d = (unsigned)(*p - '0');
+      if (d > 9u) break;
+      if (e < 100000) e = e * 10 + (int64_t)d;
       p++;
     }
     exp10 += esign * e;
   }
-  r->p = p;
+  *pp = p;
 
-  // Clinger's exact case first, which is most numbers a document holds: a
-  // significand a double can hold outright times a power of ten a double can
-  // hold outright is one rounding and so is the answer. It is two
-  // instructions where the general case is a multiply and a table lookup.
-  if (!truncated && sig < (1ull << 53)) {
-    if (exp10 == 0) return neg ? -(double)sig : (double)sig;
-    if (exp10 > 0 && exp10 <= 22) {
-      double v = (double)sig * JSON_POW10[exp10];
+  if (__builtin_expect(sig == 0, 0)) return neg ? -0.0 : 0.0;
+
+  if (__builtin_expect(!truncated, 1)) {
+    if (exp10 == 0 && sig < (1ull << 53)) {
+      double v = (double)sig;
       return neg ? -v : v;
     }
-    if (exp10 < 0 && exp10 >= -22) {
-      double v = (double)sig / JSON_POW10[-exp10];
-      return neg ? -v : v;
+#if defined(__SIZEOF_INT128__)
+    if (__builtin_expect(exp10 >= -22 && exp10 <= 22, 1)) {
+      return json_lemire_fast(sig, exp10, neg);
     }
+#else
+    if (sig < (1ull << 53)) {
+      if (exp10 > 0 && exp10 <= 22) {
+        double v = (double)sig * JSON_POW10[exp10];
+        return neg ? -v : v;
+      }
+      if (exp10 < 0 && exp10 >= -22) {
+        double v = (double)sig / JSON_POW10[-exp10];
+        return neg ? -v : v;
+      }
+    }
+#endif
   }
-  double v;
-  if (tsi_dec_to_double(sig, exp10, truncated, &v)) return neg ? -v : v;
-  // Two doubles are still possible, which needs an exact answer rather than a
-  // near one. `strtod` is that, and it is reached by about one number in a
-  // million: a significand of more than nineteen digits whose twentieth
-  // decides the last bit.
-  return json_strtod(start, p);
+  return json_dec_finish(start, p, sig, exp10, truncated, neg);
+}
+
+static double json_number(JsonR *r) {
+  const char *p = r->p;
+  double v = json_number_p(r, &p, r->end);
+  r->p = p;
+  return v;
+}
+
+// Inline fast RC dup/drop for `r->src` and persistent keys when instrumentation
+// is disabled; falls back to full runtime helpers under `TS_STATS`/`TS_RC_CHECK`.
+static inline void json_str_dup_fast(TsString *s) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_str_dup(s);
+#else
+  tsi_rc_dup(&s->rc);
+#endif
+}
+
+static inline void json_str_drop_key_fast(TsString *s) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_str_drop(s);
+#else
+  if (__builtin_expect(tsi_rc_read(&s->rc) != TS_RC_PERSISTENT, 0)) ts_str_drop(s);
+#endif
 }
 
 // A string over the document's own bytes rather than a copy of them.
@@ -1347,7 +1785,7 @@ static double json_number(JsonR *r) {
 // to read, and the owner is kept alive for as long as the view is. Reading a
 // body of a few kilobytes therefore costs one buffer however many strings come
 // out of it.
-static TsString *json_view(JsonR *r, const char *from, int64_t n, int ascii) {
+static inline TsString *json_view(JsonR *r, const char *from, int64_t n, int ascii) {
   TsString *v = tsi_bump_k(sizeof(TsString), TS_K_STR_HDR);
   v->pad_ = 0;
   v->rc = 1;
@@ -1355,7 +1793,7 @@ static TsString *json_view(JsonR *r, const char *from, int64_t n, int ascii) {
   v->len = n;
   v->data = from;
   v->left = r->src;
-  ts_str_dup(r->src);
+  json_str_dup_fast(r->src);
   v->right = NULL;
   v->u16len = ascii ? n : u16_len_of(from, n);
   v->hash = 0;
@@ -1404,7 +1842,9 @@ static int32_t json_hex4(const char *p, const char *end, int *bad) {
   json_at(r, at, what);
 }
 
-static TsString *json_string_escaped(JsonR *r, const char *from, const char *quote) {
+__attribute__((noinline)) static TsString *json_string_escaped(JsonR *r, const char *from,
+                                                               const char *first_esc,
+                                                               const char *quote, int raw_ascii) {
   // Every escape shrinks except `\uXXXX` for an astral pair, which is twelve
   // bytes in and four out, so the source length is an upper bound.
   size_t cap = (size_t)(quote - from) + 1;
@@ -1412,14 +1852,19 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
   char *o = out;
   int64_t u16 = 0;
   const char *p = from;
+  if (first_esc > from) {
+    size_t n = (size_t)(first_esc - from);
+    o = tsi_copy_small(o, from, n);
+    u16 = raw_ascii ? (int64_t)n : u16_len_of(from, (int64_t)n);
+    p = first_esc;
+  }
   while (p < quote) {
     if (*p != '\\') {
       const char *next = memchr(p, '\\', (size_t)(quote - p));
       const char *stop = next ? next : quote;
       size_t n = (size_t)(stop - p);
-      memcpy(o, p, n);
-      u16 += u16_len_of(p, (int64_t)n);
-      o += n;
+      o = tsi_copy_small(o, p, n);
+      u16 += raw_ascii ? (int64_t)n : u16_len_of(p, (int64_t)n);
       p = stop;
       continue;
     }
@@ -1477,22 +1922,70 @@ static TsString *json_string_escaped(JsonR *r, const char *from, const char *quo
 
 // Object names, interned into a table that is never emptied.
 //
-// A document is a list of records with the same names in every one of them:
-// fifty rows of seven fields is three hundred and fifty names read as three
-// hundred and fifty strings, three hundred and fifty hashes and three hundred
-// and fifty releases, for seven distinct pieces of text. V8 internalises them
-// and this is the same move.
-//
-// Every entry is persistent, so retaining one is nothing, releasing one is
-// nothing, and the hash it arrives with is the one the table wanted. The
-// mapping is direct and the first name in a slot keeps it: a name that
-// collides is read as an ordinary view, which costs that name what it always
-// cost. Nothing is ever replaced, so what this holds is bounded by the table
-// and is a constant rather than a leak — which is the thing `tests/leaks/`
-// measures and would otherwise report.
+// Each interned entry carries its pre-formatted `,"<key>":` bytes right after
+// the NUL-terminated key so compact `JSON.stringify` of parsed objects writes
+// known ASCII plain keys with a single copy and zero escape scan.
 #define TSI_KEY_SLOTS 1024
 #define TSI_KEY_MAX 48
+
+typedef struct {
+  TsString s;
+  uint16_t qoff; // offset of `,"<key>":` inside `buf` (>= 16 so buf[0..15] is always readable)
+  uint16_t qlen; // n + 4: length of `,"<key>":`
+  // buf[0..n] = `<key>\0` (padded to >= 16 bytes),
+  // buf[qoff..qoff+qlen-1] = `,"<key>":` (followed by 16 bytes of zero padding).
+  char buf[];
+} JsonInternedKey;
+
 static TsString *tsi_keys[TSI_KEY_SLOTS];
+
+static inline const JsonInternedKey *json_interned_key(const TsString *k) {
+  if (__builtin_expect(tsi_rc_read(&k->rc) != TS_RC_PERSISTENT, 0)) return NULL;
+  uint32_t h = (uint32_t)__atomic_load_n(&k->hash, __ATOMIC_RELAXED);
+  if (!h) return NULL;
+  TsString *slot = __atomic_load_n(&tsi_keys[h & (TSI_KEY_SLOTS - 1)], __ATOMIC_ACQUIRE);
+  return slot == k ? (const JsonInternedKey *)k : NULL;
+}
+
+// Inline short-key hash matching `tsi_hash_bytes` in `collections.c` bit-for-bit
+// for `n <= 16` (almost every JSON property name), falling back for longer keys.
+static inline uint32_t json_hash_bytes(const char *p, int64_t n) {
+#if defined(__SIZEOF_INT128__)
+  if (__builtin_expect(n > 16, 0)) return tsi_hash_bytes(p, n);
+  const uint64_t s0 = 0xa0761d6478bd642full, s1 = 0xe7037ed1a0b428dbull,
+                 s2 = 0x8ebc6af09c88c6e3ull;
+  uint64_t len = (uint64_t)n;
+  uint64_t a, b;
+  if (n >= 8) {
+    uint64_t v0, v1;
+    memcpy(&v0, p, 8);
+    memcpy(&v1, p + n - 8, 8);
+    a = tsi_le64(v0);
+    b = tsi_le64(v1);
+  } else if (n >= 4) {
+    uint32_t v0, v1;
+    memcpy(&v0, p, 4);
+    memcpy(&v1, p + n - 4, 4);
+    a = tsi_le32(v0);
+    b = tsi_le32(v1);
+  } else if (n > 0) {
+    a = ((uint64_t)(unsigned char)p[0] << 16) | ((uint64_t)(unsigned char)p[n >> 1] << 8)
+        | (uint64_t)(unsigned char)p[n - 1];
+    b = 0;
+  } else {
+    a = 0;
+    b = 0;
+  }
+  unsigned __int128 r1 = (unsigned __int128)(a ^ s1) * (b ^ (s2 + len));
+  uint64_t h = (uint64_t)r1 ^ (uint64_t)(r1 >> 64);
+  unsigned __int128 r2 = (unsigned __int128)(h ^ s0) * len;
+  h = (uint64_t)r2 ^ (uint64_t)(r2 >> 64);
+  uint32_t out = (uint32_t)(h ^ (h >> 32));
+  return out ? out : 1;
+#else
+  return tsi_hash_bytes(p, n);
+#endif
+}
 
 // Two names, where both are short. A property name is four to eight bytes and
 // `memcmp` of a length nothing can see is a call into the C library that costs
@@ -1506,7 +1999,7 @@ static inline int json_same(const char *a, const char *b, int64_t n) {
     memcpy(&y, b, 8);
     memcpy(&x2, a + n - 8, 8);
     memcpy(&y2, b + n - 8, 8);
-    return x == y && x2 == y2;
+    return ((x ^ y) | (x2 ^ y2)) == 0;
   }
   if (n >= 4) {
     uint32_t x, y, x2, y2;
@@ -1514,28 +2007,31 @@ static inline int json_same(const char *a, const char *b, int64_t n) {
     memcpy(&y, b, 4);
     memcpy(&x2, a + n - 4, 4);
     memcpy(&y2, b + n - 4, 4);
-    return x == y && x2 == y2;
+    return ((x ^ y) | (x2 ^ y2)) == 0;
   }
   for (int64_t i = 0; i < n; i++)
     if (a[i] != b[i]) return 0;
   return 1;
 }
 
-static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
-  TsString **slot = &tsi_keys[h & (TSI_KEY_SLOTS - 1)];
-  // Every thread parses through one table, so a name is published whole
-  // and a thread that lost the race to fill a slot reads the winner's.
-  TsString *have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-  if (have) {
-    if (have->len == n && (uint32_t)have->hash == h && json_same(have->data, p, n)) {
-      return have;
-    }
-    return NULL;
-  }
-  char *bytes = tsi_xalloc_k((size_t)n + 1, TS_K_STR_DATA);
-  memcpy(bytes, p, (size_t)n);
+__attribute__((noinline)) static TsString *json_intern_slow(TsString **slot, const char *p,
+                                                            int64_t n, uint32_t h) {
+  size_t qoff = n < 16 ? 16u : (size_t)n + 1u;
+  size_t qlen = (size_t)n + 4u;
+  size_t alloc_sz = sizeof(JsonInternedKey) + qoff + qlen + 16u;
+  JsonInternedKey *ik = tsi_xalloc_k(alloc_sz, TS_K_STR_HDR);
+  char *bytes = ik->buf;
+  if (n) memcpy(bytes, p, (size_t)n);
   bytes[n] = '\0';
-  TsString *s = tsi_xalloc_k(sizeof(TsString), TS_K_STR_HDR);
+  char *quoted = bytes + qoff;
+  quoted[0] = ',';
+  quoted[1] = '"';
+  if (n) memcpy(quoted + 2, p, (size_t)n);
+  quoted[n + 2] = '"';
+  quoted[n + 3] = ':';
+  ik->qoff = (uint16_t)qoff;
+  ik->qlen = (uint16_t)qlen;
+  TsString *s = &ik->s;
   s->pad_ = 0;
   s->rc = TS_RC_PERSISTENT;
   s->kind = TS_STR_FLAT;
@@ -1547,98 +2043,218 @@ static TsString *json_intern(const char *p, int64_t n, uint32_t h) {
   s->hash = (int32_t)h;
   TsString *empty = NULL;
   if (!__atomic_compare_exchange_n(slot, &empty, s, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-    free(bytes);
-    free(s);
-    tsi_stat_release((size_t)n + 1 + sizeof(TsString));
+    free(ik);
+    tsi_stat_release(alloc_sz);
     return empty->len == n && (uint32_t)empty->hash == h && json_same(empty->data, p, n) ? empty : NULL;
   }
   return s;
 }
 
-// A string, from the byte after the opening quote.
-//
-// The scan proves three things at once: where the closing quote is, whether
-// anything in between has to be decoded, and whether the bytes are ASCII. A
-// string with no escape in it is then a view over the document, which is what
-// makes reading a body cost one buffer rather than one per field.
-//
-// `key` asks for two more things, because a name is not read the way a value
-// is: it is looked up in a table straight afterwards, so its hash is filled in
-// here where the bytes are still in cache, and it is interned, because the
-// same seven names arrive once per record.
-static TsString *json_string(JsonR *r, int key) {
-  const char *from = ++r->p;
+static inline TsString *json_intern(const char *p, int64_t n, uint32_t h) {
+  TsString **slot = &tsi_keys[h & (TSI_KEY_SLOTS - 1)];
+  TsString *have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(have != NULL, 1)) {
+    if (__builtin_expect(have->len == n && (uint32_t)have->hash == h && json_same(have->data, p, n), 1)) {
+      return have;
+    }
+    return NULL;
+  }
+  return json_intern_slow(slot, p, n, h);
+}
+
+#if defined(__SSE2__)
+// Branchless 16-byte SIMD key lookup reusing the XMM register `x` already loaded
+// from `from[0..15]`, avoiding length-dispatch branches in `json_same`.
+static inline __attribute__((always_inline)) TsString *json_intern_sse2(const char *p, int k,
+                                                                        uint32_t h, __m128i x) {
+  TsString **slot = &tsi_keys[h & (TSI_KEY_SLOTS - 1)];
+  TsString *have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(have != NULL, 1)) {
+    const JsonInternedKey *ik = (const JsonInternedKey *)have;
+    __m128i kv = _mm_loadu_si128((const __m128i *)(const void *)ik->buf);
+    unsigned eq = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(x, kv));
+    unsigned want = (1u << k) - 1u;
+    if (__builtin_expect(have->len == (int64_t)k && (uint32_t)have->hash == h
+                         && (eq & want) == want, 1)) {
+      return have;
+    }
+    return NULL;
+  }
+  return json_intern_slow(slot, p, (int64_t)k, h);
+}
+#endif
+
+// General string scanner (handles long strings, escapes, non-ASCII, and near-EOF).
+__attribute__((noinline)) static TsString *json_string_slow(JsonR *r, const char **pp,
+                                                            const char *end, int key) {
+  const char *from = *pp + 1;
   const char *p = from;
-  int esc = 0;
-  // Whether every byte so far had its top bit clear, which is what makes the
-  // UTF-16 length the byte length and saves a second pass over the string.
-  // Accumulated where the bytes already are: folding it into a scalar cost
-  // four instructions for every sixteen bytes and this costs one.
-  uint64_t tops = 0;
-  v16 acc = V16(0);
+  const char *first_esc = NULL;
+  unsigned non_ascii = 0;
   for (;;) {
-    while (r->end - p >= 16) {
-      v16 x;
-      memcpy(&x, p, sizeof x);
-      int k = json_stop16(x);
-      // The whole word goes into the accumulator, including the bytes past the
-      // one that stopped this. Those belong to whatever follows the string, so
-      // a non-ASCII byte there makes this say non-ASCII when the string was
-      // not, and what that costs is one exact pass over the bytes rather than
-      // none. Masking the word instead was a loop per string.
-      acc |= x;
-      if (k < 16) {
+#if defined(__SSE2__)
+    while (end - p >= 16) {
+      __m128i x = _mm_loadu_si128((const __m128i *)(const void *)p);
+      unsigned mask = json_stop_mask16_sse2(x);
+      unsigned hi = (unsigned)_mm_movemask_epi8(x);
+      if (mask) {
+        int k = __builtin_ctz(mask);
+        non_ascii |= hi & ((1u << k) - 1u);
         p += k;
         goto stopped;
       }
+      non_ascii |= hi;
       p += 16;
     }
-    while (p < r->end) {
+#elif defined(__aarch64__)
+    while (end - p >= 16) {
+      uint8x16_t x = vld1q_u8((const uint8_t *)p);
+      uint64_t mask = json_stop_mask16_neon(x);
+      if (mask) {
+        int k = (int)(__builtin_ctzll(mask) >> 2);
+        uint64_t hi = json_neon_mask4(vcgeq_u8(x, vdupq_n_u8(0x80)));
+        if (k > 0) non_ascii |= (hi & ((1ULL << (k * 4)) - 1ULL)) != 0;
+        p += k;
+        goto stopped;
+      }
+      non_ascii |= json_neon_mask4(vcgeq_u8(x, vdupq_n_u8(0x80))) != 0;
+      p += 16;
+    }
+#else
+    while (end - p >= 16) {
+      v16 x;
+      memcpy(&x, p, sizeof x);
+      int k = json_stop16(x);
+      if (k < 16) {
+        for (int j = 0; j < k; j++) non_ascii |= (unsigned char)p[j] & 0x80u;
+        p += k;
+        goto stopped;
+      }
+      uint64_t a0, a1;
+      memcpy(&a0, &x, 8);
+      memcpy(&a1, (const char *)&x + 8, 8);
+      non_ascii |= ((a0 | a1) & HIGHS) != 0;
+      p += 16;
+    }
+#endif
+    while (p < end) {
       unsigned char c = (unsigned char)*p;
-      if (c == '"' || c == '\\' || c < 0x20) goto stopped;
-      tops |= c;
+      if (JSON_NEEDS_ESC[c]) goto stopped;
+      non_ascii |= c & 0x80u;
       p++;
     }
   stopped:
-    if (p >= r->end) {
-      r->p = r->end;
-      json_at(r, r->end, "Unterminated string in JSON");
+    if (__builtin_expect(p >= end, 0)) {
+      r->p = end;
+      json_at(r, end, "Unterminated string in JSON");
     }
-    if (*p == '"') break;
-    // Everything below a space is a control character, which the grammar says
-    // has to be escaped, and node reports the character rather than the string.
-    if (*p != '\\') {
+    if (__builtin_expect(*p == '"', 1)) break;
+    if (__builtin_expect(*p != '\\', 0)) {
       r->p = p;
       json_at(r, p, "Bad control character in string literal in JSON");
     }
-    esc = 1;
+    if (!first_esc) first_esc = p;
     p++;
-    if (p >= r->end) {
-      r->p = r->end;
-      json_at(r, r->end, "Unterminated string in JSON");
+    if (__builtin_expect(p >= end, 0)) {
+      r->p = end;
+      json_at(r, end, "Unterminated string in JSON");
     }
+    non_ascii |= (unsigned char)*p & 0x80u;
     p++;
   }
-  r->p = p + 1;
-  if (esc) return json_string_escaped(r, from, p);
+  *pp = p + 1;
+  int ascii = non_ascii == 0;
+  if (__builtin_expect(first_esc != NULL, 0)) {
+    r->p = p + 1;
+    return json_string_escaped(r, from, first_esc, p, ascii);
+  }
 
-  uint64_t a0, a1;
-  memcpy(&a0, &acc, 8);
-  memcpy(&a1, (const char *)&acc + 8, 8);
-  tops |= a0 | a1;
   int64_t n = p - from;
-  int ascii = !(tops & 0x8080808080808080ull);
   if (key) {
-    uint32_t h = tsi_hash_bytes(from, n);
-    if (ascii && n <= TSI_KEY_MAX) {
+    uint32_t h = json_hash_bytes(from, n);
+    if (__builtin_expect(ascii && n <= TSI_KEY_MAX, 1)) {
       TsString *interned = json_intern(from, n, h);
-      if (interned) return interned;
+      if (__builtin_expect(interned != NULL, 1)) return interned;
     }
     TsString *v = json_view(r, from, n, ascii);
     v->hash = (int32_t)h;
     return v;
   }
   return json_view(r, from, n, ascii);
+}
+
+// Inline fast path for short plain ASCII strings (`len <= 31` for values,
+// `len <= 15` for keys), avoiding function call prologue/epilogue and letting
+// the compiler hoist SIMD constants across the parser loop.
+static inline __attribute__((always_inline)) TsString *json_string_p(JsonR *r, const char **pp,
+                                                                     const char *end, int key) {
+#if defined(__SSE2__)
+  const char *from = *pp + 1;
+  if (__builtin_expect(end - from >= 16, 1)) {
+    __m128i x = _mm_loadu_si128((const __m128i *)(const void *)from);
+    unsigned mask = json_stop_mask16_sse2(x);
+    unsigned hi = (unsigned)_mm_movemask_epi8(x);
+    if (mask) {
+      int k = __builtin_ctz(mask);
+      if (__builtin_expect(from[k] == '"' && (hi & ((1u << k) - 1u)) == 0, 1)) {
+        *pp = from + k + 1;
+        if (key) {
+          uint32_t h = json_hash_bytes(from, (int64_t)k);
+          TsString *interned = json_intern_sse2(from, k, h, x);
+          if (__builtin_expect(interned != NULL, 1)) return interned;
+          TsString *v = json_view(r, from, (int64_t)k, 1);
+          v->hash = (int32_t)h;
+          return v;
+        }
+        return json_view(r, from, (int64_t)k, 1);
+      }
+      return json_string_slow(r, pp, end, key);
+    }
+    if (!key && hi == 0 && end - from >= 32) {
+      __m128i x2 = _mm_loadu_si128((const __m128i *)(const void *)(from + 16));
+      unsigned mask2 = json_stop_mask16_sse2(x2);
+      unsigned hi2 = (unsigned)_mm_movemask_epi8(x2);
+      if (mask2) {
+        int k2 = __builtin_ctz(mask2);
+        if (__builtin_expect(from[16 + k2] == '"' && (hi2 & ((1u << k2) - 1u)) == 0, 1)) {
+          *pp = from + 16 + k2 + 1;
+          return json_view(r, from, (int64_t)(16 + k2), 1);
+        }
+      }
+    }
+  }
+#elif defined(__aarch64__)
+  const char *from = *pp + 1;
+  if (__builtin_expect(end - from >= 16, 1)) {
+    uint8x16_t x = vld1q_u8((const uint8_t *)from);
+    uint64_t mask = json_stop_mask16_neon(x);
+    if (mask) {
+      int k = (int)(__builtin_ctzll(mask) >> 2);
+      uint64_t hi = json_neon_mask4(vcgeq_u8(x, vdupq_n_u8(0x80)));
+      if (__builtin_expect(from[k] == '"' && (k == 0 || (hi & ((1ULL << (k * 4)) - 1ULL)) == 0), 1)) {
+        *pp = from + k + 1;
+        if (key) {
+          uint32_t h = json_hash_bytes(from, (int64_t)k);
+          TsString *interned = json_intern_sse2(from, k, h, x);
+          if (__builtin_expect(interned != NULL, 1)) return interned;
+          TsString *v = json_view(r, from, (int64_t)k, 1);
+          v->hash = (int32_t)h;
+          return v;
+        }
+        return json_view(r, from, (int64_t)k, 1);
+      }
+      return json_string_slow(r, pp, end, key);
+    }
+  }
+#endif
+  return json_string_slow(r, pp, end, key);
+}
+
+static TsString *json_string(JsonR *r, int key) {
+  const char *p = r->p;
+  TsString *s = json_string_p(r, &p, r->end, key);
+  r->p = p;
+  return s;
 }
 
 // One of `true`, `false` or `null`. Node reports the byte that stopped it
@@ -1685,55 +2301,104 @@ static void json_member(JsonR *r, const char *want) {
   r->p++;
 }
 
+static inline void json_arr_push_ptr(TsArray *a, void *val) {
+  int64_t len = a->len;
+  if (__builtin_expect(len < a->cap, 1)) {
+    ts_store_ptr(a->data + len * TS_PTR, val);
+    a->len = len + 1;
+  } else {
+    ts_store_ptr(ts_array_push_slot(a), val);
+  }
+}
+
+static inline __attribute__((always_inline)) void json_member_p(JsonR *r, const char **pp,
+                                                                const char *end,
+                                                                const char *want) {
+  const char *p = *pp;
+  if (__builtin_expect(p == end || *p != '"', 0)) {
+    r->p = p;
+    json_at(r, p, want);
+  }
+  r->st[r->n - 1].key = json_string_p(r, &p, end, 1);
+  if (__builtin_expect(p < end && *p == ':', 1)) {
+    *pp = p + 1;
+    return;
+  }
+  while (p < end && json_ws(*p)) p++;
+  if (__builtin_expect(p == end || *p != ':', 0)) {
+    r->p = p;
+    json_at(r, p, "Expected ':' after property name in JSON");
+  }
+  *pp = p + 1;
+}
+
 // One value, from wherever the reader is to the end of it. The whole of
 // `JSON.parse` but for the two ends, which is what lets a reader emitted for a
 // type hand a field typed `unknown` to the same loop.
 static void *json_value(JsonR *rr) {
-  // The cursor is a local, and `rr->p` is only what it is across a call.
-  //
-  // `r` has its address taken, so every read of `rr->p` is a load and every step
-  // a store, and the whitespace skip wrote the cursor back to the stack once a
-  // byte. Everything below therefore moves `p` and hands it over only where
-  // something else is going to read it, which is the three places that take
-  // the reader rather than the cursor.
-  //
-  // Worth saying plainly: on the documents in `benchmarks/json/` this measured
-  // as nothing, those being what `JSON.stringify` wrote and so having no
-  // whitespace in them at all. It is here for the indented document, where the
-  // skip is most of the parse, and it is the shape rather than the number that
-  // is the argument.
   const char *p = rr->p;
   const char *const end = rr->end;
-#define JSON_ENTER() (rr->p = p)
-#define JSON_LEAVE() (p = rr->p)
+  const uintptr_t num_tag = tsi_unknown_tag[TSI_UNK_NUM];
 #define JSON_SKIP()                             \
   do {                                          \
-    while (p < end && json_ws(*p)) p++;          \
+    while (p < end && json_ws(*p)) p++;         \
   } while (0)
 
   JSON_SKIP();
-  if (p == end) {
+  if (__builtin_expect(p == end, 0)) {
     rr->p = p;
     json_fail(rr, "Unexpected end of JSON input");
   }
 
-  // One loop with two halves: read a value, then put it where it belongs. A
-  // container read is a push and a jump back to the first half, and a
-  // container closed is a value the second half places into whatever holds
-  // it, which is what recursion would have done with the C stack.
+  // One loop with two halves: read a value, then put it where it belongs.
   void *value = NULL;
   int have = 0;
   for (;;) {
     if (!have) {
       JSON_SKIP();
-      if (p == end) {
+      if (__builtin_expect(p == end, 0)) {
         rr->p = p;
         json_fail(rr, "Unexpected end of JSON input");
       }
       char c = *p;
-      if (c == '{') {
+      if (c == '"') {
+        value = tsi_unknown(json_string_p(rr, &p, end, 0), TSI_UNK_STR);
+        have = 1;
+      } else if (c == '-' || (unsigned)(c - '0') <= 9u) {
+        double v = json_number_p(rr, &p, end);
+        // Tight loop for arrays of numbers (e.g. matrices, numeric series).
+        if (rr->n > 0 && !rr->st[rr->n - 1].is_obj) {
+          TsArray *arr = rr->st[rr->n - 1].box;
+          for (;;) {
+            json_arr_push_ptr(arr, tsi_num_put(v, num_tag));
+            JSON_SKIP();
+            if (p < end && *p == ',') {
+              p++;
+              JSON_SKIP();
+              if (__builtin_expect(p < end && (*p == '-' || (unsigned)(*p - '0') <= 9u), 1)) {
+                v = json_number_p(rr, &p, end);
+                continue;
+              }
+              goto next_elem;
+            }
+            if (__builtin_expect(p == end || *p != ']', 0)) {
+              rr->p = p;
+              json_at(rr, p, "Expected ',' or ']' after array element in JSON");
+            }
+            p++;
+            value = tsi_unknown(arr, TSI_UNK_ARR);
+            rr->n--;
+            have = 1;
+            goto place_value;
+          }
+        next_elem:
+          have = 0;
+          continue;
+        }
+        value = tsi_num_put(v, num_tag);
+        have = 1;
+      } else if (c == '{') {
         p++;
-        JSON_ENTER();
         json_push(rr, ts_map_new(1, NULL, tsi_unknown_ops), 1);
         JSON_SKIP();
         if (p < end && *p == '}') {
@@ -1741,14 +2406,11 @@ static void *json_value(JsonR *rr) {
           value = tsi_unknown(rr->st[--rr->n].box, TSI_UNK_REC);
           have = 1;
         } else {
-          JSON_ENTER();
-          json_member(rr, "Expected property name or '}' in JSON");
-          JSON_LEAVE();
+          json_member_p(rr, &p, end, "Expected property name or '}' in JSON");
           continue;
         }
       } else if (c == '[') {
         p++;
-        JSON_ENTER();
         json_push(rr, ts_array_new(TS_PTR, 0, tsi_unknown_ops), 0);
         JSON_SKIP();
         if (p < end && *p == ']') {
@@ -1758,33 +2420,34 @@ static void *json_value(JsonR *rr) {
         } else {
           continue;
         }
-      } else if (c == '"') {
-        JSON_ENTER();
-        value = tsi_unknown(json_string(rr, 0), TSI_UNK_STR);
-        JSON_LEAVE();
-        have = 1;
-      } else if (c == '-' || (c >= '0' && c <= '9')) {
-        JSON_ENTER();
-        double v = json_number(rr);
-        JSON_LEAVE();
-        value = tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]);
-        have = 1;
       } else if (c == 't') {
-        JSON_ENTER();
-        json_word(rr, "true", 4);
-        JSON_LEAVE();
+        if (__builtin_expect(end - p >= 4 && memcmp(p, "true", 4) == 0, 1)) {
+          p += 4;
+        } else {
+          rr->p = p;
+          json_word(rr, "true", 4);
+          p = rr->p;
+        }
         value = tsi_unknown(tsi_unknown_true, TSI_UNK_BOOL);
         have = 1;
       } else if (c == 'f') {
-        JSON_ENTER();
-        json_word(rr, "false", 5);
-        JSON_LEAVE();
+        if (__builtin_expect(end - p >= 5 && memcmp(p, "false", 5) == 0, 1)) {
+          p += 5;
+        } else {
+          rr->p = p;
+          json_word(rr, "false", 5);
+          p = rr->p;
+        }
         value = tsi_unknown(tsi_unknown_false, TSI_UNK_BOOL);
         have = 1;
       } else if (c == 'n') {
-        JSON_ENTER();
-        json_word(rr, "null", 4);
-        JSON_LEAVE();
+        if (__builtin_expect(end - p >= 4 && memcmp(p, "null", 4) == 0, 1)) {
+          p += 4;
+        } else {
+          rr->p = p;
+          json_word(rr, "null", 4);
+          p = rr->p;
+        }
         value = tsi_unknown(tsi_null, TSI_UNK_NULL);
         have = 1;
       } else {
@@ -1793,6 +2456,7 @@ static void *json_value(JsonR *rr) {
       }
     }
 
+  place_value:
     if (rr->n == 0) break;
     JsonFrame *f = &rr->st[rr->n - 1];
     if (f->is_obj) {
@@ -1803,33 +2467,31 @@ static void *json_value(JsonR *rr) {
       // literal does not.
       uint64_t *slot = ts_map_insert(f->box, 0, f->key);
       memcpy(slot, &value, sizeof value);
-      ts_str_drop(f->key);
+      json_str_drop_key_fast(f->key);
       f->key = NULL;
       JSON_SKIP();
       if (p < end && *p == ',') {
         p++;
         JSON_SKIP();
-        JSON_ENTER();
-        json_member(rr, "Expected double-quoted property name in JSON");
-        JSON_LEAVE();
+        json_member_p(rr, &p, end, "Expected double-quoted property name in JSON");
         have = 0;
         continue;
       }
-      if (p == end || *p != '}') {
+      if (__builtin_expect(p == end || *p != '}', 0)) {
         rr->p = p;
         json_at(rr, p, "Expected ',' or '}' after property value in JSON");
       }
       p++;
       value = tsi_unknown(f->box, TSI_UNK_REC);
     } else {
-      memcpy(ts_array_push_slot(f->box), &value, sizeof value);
+      json_arr_push_ptr(f->box, value);
       JSON_SKIP();
       if (p < end && *p == ',') {
         p++;
         have = 0;
         continue;
       }
-      if (p == end || *p != ']') {
+      if (__builtin_expect(p == end || *p != ']', 0)) {
         rr->p = p;
         json_at(rr, p, "Expected ',' or ']' after array element in JSON");
       }
@@ -1841,8 +2503,6 @@ static void *json_value(JsonR *rr) {
 
   rr->p = p;
   return value;
-#undef JSON_ENTER
-#undef JSON_LEAVE
 #undef JSON_SKIP
 }
 
@@ -2500,7 +3160,7 @@ static int32_t json_key_index(JsonR *r, TsString *names, int32_t hint, TsString 
     const unsigned char *at = table;
     for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
       if (i == hint) {
-        if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) {
+        if (json_name_len(at) == n && tsi_bytes_eq((const char *)(at + 2), from, (size_t)n)) {
           r->p = q + 1;
           return i;
         }
@@ -2509,7 +3169,7 @@ static int32_t json_key_index(JsonR *r, TsString *names, int32_t hint, TsString 
     }
     at = table;
     for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
-      if (json_name_len(at) == n && memcmp(at + 2, from, (size_t)n) == 0) {
+      if (json_name_len(at) == n && tsi_bytes_eq((const char *)(at + 2), from, (size_t)n)) {
         r->p = q + 1;
         return i;
       }
@@ -2695,25 +3355,46 @@ typedef struct {
   void *owned;
   void (*owned_drop)(void *);
   int64_t i;
+  int64_t slots;
   int32_t kind;
   // What the container's slots hold, which its own operations say: a
   // `number[]` widened into an `unknown` keeps its numbers as numbers, and
   // one `JSON.parse` built holds `unknown`s.
   int32_t any;
+  int32_t wrote;
 } JsonW;
 
 // What a container's slots hold, by its operations: a null table is a bare
 // number, which is how a runtime-built array of doubles says so.
 static int32_t slots_hold(const TsElemOps *ops) { return ops ? ops->any : TSI_ANY_F64; }
 
+// On 64-bit targets `tsi_map_at` already copies all 64 bits of `e->val` into
+// `*val`; only 32-bit targets need `tsi_map_word` for 64-bit numeric slots.
+static inline uint64_t json_map_slot_word(const TsMap *m, int64_t pos, int32_t any, void *val) {
+#if UINTPTR_MAX > 0xffffffffu
+  (void)m;
+  (void)pos;
+  (void)any;
+  return (uint64_t)(uintptr_t)val;
+#else
+  if (any == TSI_ANY_F64 || any == TSI_ANY_INT || any == TSI_ANY_OPT_NUM)
+    return tsi_map_word(m, pos);
+  return (uint64_t)(uintptr_t)val;
+#endif
+}
+
 // Whether a property's value has no document, which the standard leaves the
 // property out for: `undefined`, and a box the program's writer says holds a
 // function or a symbol when asked with no writer.
-static int json_w_absent(int32_t any, void *v, uint64_t word, bool (*described)(void *w, void *v)) {
+static inline int json_w_absent(int32_t any, void *v, uint64_t word,
+                                bool (*described)(void *w, void *v)) {
   switch (any) {
     case TSI_ANY_UNKNOWN: {
       if (!v) return 1;
       uintptr_t bits = (uintptr_t)v;
+#if TSI_NUM_INLINE
+      if (bits & TSI_NUM_MARK) return 0;
+#endif
       return tsi_unknown_slot[bits & 7] == TSI_UNK_DESC && described && !described(NULL, v);
     }
     case TSI_ANY_STR:
@@ -2730,22 +3411,729 @@ int32_t ts_json_unwritten(void *v, bool (*described)(void *w, void *v)) {
   return json_w_absent(TSI_ANY_UNKNOWN, v, 0, described);
 }
 
+__attribute__((noinline, cold)) static char *json_cursor_grow(Json *j, char *o, size_t need,
+                                                              char **end_out) {
+  j->b.len = o ? (size_t)(o - j->b.data) : 0;
+  tsi_buf_grow(&j->b, need);
+  *end_out = j->b.data + j->b.cap;
+  return j->b.data + j->b.len;
+}
+
+#define JW_NEED(j, o, end, need)                                          \
+  do {                                                                    \
+    if (__builtin_expect((size_t)((end) - (o)) < (size_t)(need), 0)) {    \
+      (o) = json_cursor_grow((j), (o), (size_t)(need), &(end));           \
+    }                                                                     \
+  } while (0)
+
+// Write a double into a buffer known to have at least 40 bytes free.
+// Handles exact integers and half-integers (< 1e14) in a single conversion
+// without calling Dragonbox; everything else delegates to `tsi_num_to_buf`.
+static inline __attribute__((always_inline)) char *jw_put_num(char *o, double d) {
+  if (__builtin_expect(!isfinite(d), 0)) {
+    memcpy(o, "null", 4);
+    return o + 4;
+  }
+  if (d == 0.0) {
+    *o++ = '0';
+    return o;
+  }
+  double mag = d < 0 ? -d : d;
+  if (mag < 1e14) {
+    double m2 = mag + mag;
+    int64_t iv2 = (int64_t)m2;
+    if ((double)iv2 == m2) {
+      if (d < 0) *o++ = '-';
+      uint64_t u = (uint64_t)(iv2 >> 1);
+      if (u < 10) {
+        *o++ = (char)('0' + u);
+      } else if (u < 100) {
+        memcpy(o, tsi_digit_pairs + u * 2, 2);
+        o += 2;
+      } else if (u < 10000) {
+        uint64_t hi = u / 100, lo = u % 100;
+        if (hi >= 10) {
+          memcpy(o, tsi_digit_pairs + hi * 2, 2);
+          o += 2;
+        } else {
+          *o++ = (char)('0' + hi);
+        }
+        memcpy(o, tsi_digit_pairs + lo * 2, 2);
+        o += 2;
+      } else {
+        o += tsi_uint_to_buf(u, o);
+      }
+      if (iv2 & 1) {
+        o[0] = '.';
+        o[1] = '5';
+        o += 2;
+      }
+      return o;
+    }
+  }
+  return o + tsi_num_to_buf(d, o);
+}
+
+__attribute__((noinline)) static char *jw_put_str_slow(Json *j, char *o, char **pend, int *ascii,
+                                                       TsString *s) {
+  char *end = *pend;
+  if (!s) {
+    JW_NEED(j, o, end, 2);
+    *o++ = '"';
+    *o++ = '"';
+    *pend = end;
+    return o;
+  }
+  size_t n = (size_t)s->len;
+  JW_NEED(j, o, end, n + 2);
+  *o++ = '"';
+  if (n) {
+    int wide = s->u16len != s->len;
+    const char *p = tsi_bytes(s);
+    size_t plain;
+    if (!wide) {
+      plain = copy_plain_ascii(o, p, n);
+      o += plain;
+    } else {
+      *ascii = 0;
+      plain = plain_run(p, n, 1);
+      o = tsi_copy_small(o, p, plain);
+    }
+    if (plain != n) {
+      j->b.len = (size_t)(o - j->b.data);
+      write_escaped_slow(j, p, n, plain);
+      *pend = j->b.data + j->b.cap;
+      return j->b.data + j->b.len;
+    }
+  }
+  *o++ = '"';
+  *pend = end;
+  return o;
+}
+
+static inline __attribute__((always_inline)) char *jw_put_str(Json *j, char *o, char **pend,
+                                                              int *ascii, TsString *s) {
+  char *end = *pend;
+  if (__builtin_expect(s != NULL && s->data != NULL && s->u16len == s->len, 1)) {
+    size_t n = (size_t)s->len;
+    JW_NEED(j, o, end, n + 2);
+    *o++ = '"';
+    size_t plain = copy_plain_ascii(o, s->data, n);
+    if (__builtin_expect(plain == n, 1)) {
+      o += n;
+      *o++ = '"';
+      *pend = end;
+      return o;
+    }
+    j->b.len = (size_t)(o + plain - j->b.data);
+    write_escaped_slow(j, s->data, n, plain);
+    *pend = j->b.data + j->b.cap;
+    return j->b.data + j->b.len;
+  }
+  return jw_put_str_slow(j, o, pend, ascii, s);
+}
+
+__attribute__((noinline)) static char *jw_put_key_slow(Json *j, char *o, char **pend, int *ascii,
+                                                       TsString *k, int comma) {
+  char *end = *pend;
+  size_t n = k ? (size_t)k->len : 0;
+  JW_NEED(j, o, end, n + 4);
+  if (comma) *o++ = ',';
+  *o++ = '"';
+  if (n) {
+    int wide = k->u16len != k->len;
+    const char *p = tsi_bytes(k);
+    size_t plain;
+    if (!wide) {
+      plain = copy_plain_ascii(o, p, n);
+      o += plain;
+    } else {
+      *ascii = 0;
+      plain = plain_run(p, n, 1);
+      o = tsi_copy_small(o, p, plain);
+    }
+    if (plain != n) {
+      j->b.len = (size_t)(o - j->b.data);
+      write_escaped_slow(j, p, n, plain);
+      o = j->b.data + j->b.len;
+      end = j->b.data + j->b.cap;
+      JW_NEED(j, o, end, 1);
+      *o++ = ':';
+      *pend = end;
+      return o;
+    }
+  }
+  *o++ = '"';
+  *o++ = ':';
+  *pend = end;
+  return o;
+}
+
+static inline __attribute__((always_inline)) char *jw_put_key_compact(Json *j, char *o, char **pend,
+                                                                      int *ascii, TsString *k,
+                                                                      int comma) {
+  if (__builtin_expect(k != NULL, 1)) {
+    const JsonInternedKey *ik = json_interned_key(k);
+    if (__builtin_expect(ik != NULL, 1)) {
+      char *end = *pend;
+      size_t skip = comma ? 0u : 1u;
+      size_t len = (size_t)ik->qlen - skip;
+      const char *src = ik->buf + ik->qoff + skip;
+      if (__builtin_expect(len <= 16, 1)) {
+        // Both `src` (16 bytes of zero padding in JsonInternedKey) and `o`
+        // (16 bytes reserved) allow a single branchless 16-byte copy.
+        JW_NEED(j, o, end, 16);
+        memcpy(o, src, 16);
+        *pend = end;
+        return o + len;
+      }
+      JW_NEED(j, o, end, len);
+      o = tsi_copy_small(o, src, len);
+      *pend = end;
+      return o;
+    }
+  }
+  return jw_put_key_slow(j, o, pend, ascii, k, comma);
+}
+
+// Compact (`indent_n == 0`) fast path for `ts_json_unknown`, keeping the output
+// cursor and end pointer in registers and handling primitive array elements and
+// object properties in tight linear loops without per-item writer calls.
+static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w, void *v)) {
+  JsonW small[32];
+  JsonW *st = small;
+  int64_t n = 0;
+  int64_t cap = (int64_t)(sizeof small / sizeof small[0]);
+  int32_t any = TSI_ANY_UNKNOWN;
+  uint64_t word = 0;
+  void *held = NULL;
+  void (*held_drop)(void *) = NULL;
+
+  // Handle a described root value directly so it pays its own separator.
+  if (v) {
+    uintptr_t rbits = (uintptr_t)v;
+#if TSI_NUM_INLINE
+    if (!(rbits & TSI_NUM_MARK))
+#endif
+    {
+      void *rbare = (void *)(rbits & ~(uintptr_t)7);
+      if (rbare && tsi_unknown_slot[rbits & 7] == TSI_UNK_DESC) {
+        if (!described) ts_unknown_opaque();
+        (void)described(j, v);
+        return;
+      }
+    }
+  }
+
+  char *o = j->b.data ? j->b.data + j->b.len : NULL;
+  char *end = j->b.data ? j->b.data + j->b.cap : NULL;
+  int ascii = j->ascii;
+
+  // Pay whatever separator the enclosing writer owed for this root value.
+  if (j->pending) {
+    j->pending = 0;
+  } else {
+    if (!j->fresh) {
+      JW_NEED(j, o, end, 1);
+      *o++ = ',';
+    }
+    j->fresh = 0;
+  }
+
+  for (;;) {
+    int slot;
+    void *bare;
+    if (any == TSI_ANY_UNKNOWN) {
+      uintptr_t bits = (uintptr_t)v;
+#if TSI_NUM_INLINE
+      if (bits & TSI_NUM_MARK) {
+        JW_NEED(j, o, end, 40);
+        o = jw_put_num(o, tsi_num_get(v));
+        goto after_value;
+      }
+#endif
+      bare = (void *)(bits & ~(uintptr_t)7);
+      slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+    } else {
+      bare = (void *)(uintptr_t)word;
+      switch (any) {
+        case TSI_ANY_STR: slot = bare ? TSI_UNK_STR : TSI_UNK_NULL; break;
+        case TSI_ANY_BOOL: slot = TSI_UNK_BOOL; break;
+        case TSI_ANY_ARR: slot = bare ? TSI_UNK_ARR : TSI_UNK_NULL; break;
+        case TSI_ANY_REC: slot = bare ? TSI_UNK_REC : TSI_UNK_NULL; break;
+        case TSI_ANY_OPT_NUM:
+          slot = word == TS_OPT_NUM_UNDEF || word == TS_OPT_NUM_NULL ? TSI_UNK_NULL : TSI_UNK_NUM;
+          break;
+        case TSI_ANY_F64:
+        case TSI_ANY_INT: slot = TSI_UNK_NUM; break;
+        default: trap("a container reached an `unknown` without saying what it holds");
+      }
+    }
+    if (slot == TSI_UNK_NULL) {
+      JW_NEED(j, o, end, 4);
+      memcpy(o, "null", 4);
+      o += 4;
+    } else if (slot == TSI_UNK_STR) {
+      o = jw_put_str(j, o, &end, &ascii, bare);
+    } else if (slot == TSI_UNK_NUM) {
+      double d;
+      if (any == TSI_ANY_UNKNOWN) {
+        d = tsi_num_get(v);
+      } else if (any == TSI_ANY_INT) {
+        int64_t iv;
+        memcpy(&iv, &word, sizeof iv);
+        d = (double)iv;
+      } else {
+        memcpy(&d, &word, sizeof d);
+      }
+      JW_NEED(j, o, end, 40);
+      o = jw_put_num(o, d);
+    } else if (slot == TSI_UNK_BOOL) {
+      int bval = any == TSI_ANY_UNKNOWN ? bare == tsi_unknown_true : word != 0;
+      JW_NEED(j, o, end, 5);
+      if (bval) {
+        memcpy(o, "true", 4);
+        o += 4;
+      } else {
+        memcpy(o, "false", 5);
+        o += 5;
+      }
+    } else if (slot == TSI_UNK_DESC && described) {
+      j->b.len = o ? (size_t)(o - j->b.data) : 0;
+      j->ascii = ascii;
+      (void)described(j, v);
+      o = j->b.data ? j->b.data + j->b.len : NULL;
+      end = j->b.data ? j->b.data + j->b.cap : NULL;
+      ascii = j->ascii;
+      j->pending = 0;
+      j->fresh = 0;
+    } else if (slot == TSI_UNK_DESC) {
+      j->b.len = o ? (size_t)(o - j->b.data) : 0;
+      j->ascii = ascii;
+      if (held && held_drop) held_drop(held);
+      for (int64_t k = 0; k < n; k++) {
+        if (st[k].order) ts_array_drop(st[k].order);
+        if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
+      }
+      if (st != small) free(st);
+      ts_unknown_opaque();
+    } else {
+    push_container:
+      int is_obj = slot == TSI_UNK_REC;
+      JW_NEED(j, o, end, 1);
+      *o++ = is_obj ? '{' : '[';
+      if (__builtin_expect(n == cap, 0)) {
+        int64_t grown = cap * 2;
+        JsonW *next = st == small ? xalloc(sizeof(JsonW) * (size_t)grown)
+                                  : realloc(st, sizeof(JsonW) * (size_t)grown);
+        if (!next) trap("out of memory");
+        if (st == small) memcpy(next, small, sizeof(JsonW) * (size_t)n);
+        st = next;
+        cap = grown;
+      }
+      st[n].box = bare;
+      TsArray *ord = is_obj ? tsi_record_order(bare) : NULL;
+      st[n].order = ord;
+      st[n].owned = held;
+      st[n].owned_drop = held_drop;
+      held = NULL;
+      held_drop = NULL;
+      st[n].i = 0;
+      st[n].wrote = 0;
+      if (is_obj) {
+        st[n].slots = ord ? ord->len : tsi_map_slots(bare);
+        st[n].kind = ord ? JSON_W_ORDERED_OBJECT : JSON_W_OBJECT;
+        st[n].any = slots_hold(tsi_map_vops(bare));
+        if (st[n].any == TSI_ANY_INT) st[n].any = TSI_ANY_F64;
+      } else {
+        st[n].slots = ((TsArray *)bare)->len;
+        st[n].kind = JSON_W_ARRAY;
+        st[n].any = slots_hold(((TsArray *)bare)->eops);
+      }
+      n++;
+    }
+
+  after_value:
+    if (__builtin_expect(held != NULL, 0)) {
+      if (held_drop) held_drop(held);
+      held = NULL;
+      held_drop = NULL;
+    }
+
+    for (;;) {
+      if (n == 0) {
+        j->b.len = o ? (size_t)(o - j->b.data) : 0;
+        j->ascii = ascii;
+        j->fresh = 0;
+        j->pending = 0;
+        if (st != small) free(st);
+        return;
+      }
+      JsonW *f = &st[n - 1];
+      if (f->kind == JSON_W_OBJECT) {
+        TsMap *box = f->box;
+        int64_t idx = f->i;
+        int64_t slots = f->slots;
+        if (__builtin_expect(f->any == TSI_ANY_UNKNOWN, 1)) {
+          int wrote = f->wrote;
+          while (idx < slots) {
+            TsString *key;
+            void *val;
+            if (!tsi_map_at(box, idx++, &key, &val)) continue;
+            if (!val) continue;
+            uintptr_t bits = (uintptr_t)val;
+#if TSI_NUM_INLINE
+            if (bits & TSI_NUM_MARK) {
+              o = jw_put_key_compact(j, o, &end, &ascii, key, wrote);
+              wrote = 1;
+              JW_NEED(j, o, end, 40);
+              o = jw_put_num(o, tsi_num_get(val));
+              continue;
+            }
+#endif
+            void *vbare = (void *)(bits & ~(uintptr_t)7);
+            int vslot = vbare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+            if (__builtin_expect(vslot == TSI_UNK_DESC, 0)) {
+              if (described && !described(NULL, val)) continue;
+              if (!described) {
+                f->i = idx;
+                f->wrote = wrote;
+                v = val;
+                slot = TSI_UNK_DESC;
+                j->b.len = o ? (size_t)(o - j->b.data) : 0;
+                j->ascii = ascii;
+                for (int64_t k = 0; k < n; k++) {
+                  if (st[k].order) ts_array_drop(st[k].order);
+                  if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
+                }
+                if (st != small) free(st);
+                ts_unknown_opaque();
+              }
+              o = jw_put_key_compact(j, o, &end, &ascii, key, wrote);
+              wrote = 1;
+              j->hop_key = key;
+              j->b.len = o ? (size_t)(o - j->b.data) : 0;
+              j->ascii = ascii;
+              j->pending = 1;
+              j->fresh = 0;
+              (void)described(j, val);
+              o = j->b.data ? j->b.data + j->b.len : NULL;
+              end = j->b.data ? j->b.data + j->b.cap : NULL;
+              ascii = j->ascii;
+              j->pending = 0;
+              j->fresh = 0;
+              continue;
+            }
+            o = jw_put_key_compact(j, o, &end, &ascii, key, wrote);
+            wrote = 1;
+            if (vslot == TSI_UNK_STR) {
+              o = jw_put_str(j, o, &end, &ascii, vbare);
+              continue;
+            }
+            if (vslot == TSI_UNK_NUM) {
+              JW_NEED(j, o, end, 40);
+              o = jw_put_num(o, tsi_num_get(val));
+              continue;
+            }
+            if (vslot == TSI_UNK_BOOL) {
+              JW_NEED(j, o, end, 5);
+              if (vbare == tsi_unknown_true) {
+                memcpy(o, "true", 4);
+                o += 4;
+              } else {
+                memcpy(o, "false", 5);
+                o += 5;
+              }
+              continue;
+            }
+            if (vslot == TSI_UNK_NULL) {
+              JW_NEED(j, o, end, 4);
+              memcpy(o, "null", 4);
+              o += 4;
+              continue;
+            }
+            // Nested array or record: push directly.
+            f->i = idx;
+            f->wrote = 1;
+            bare = vbare;
+            slot = vslot;
+            goto push_container;
+          }
+          JW_NEED(j, o, end, 1);
+          *o++ = '}';
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+          n--;
+          continue;
+        }
+        // Typed-value record (non-unknown slots).
+        TsString *key = NULL;
+        void *val = NULL;
+        uint64_t wval = 0;
+        while (idx < slots) {
+          if (tsi_map_at(box, idx, &key, &val)) {
+            wval = json_map_slot_word(box, idx, f->any, val);
+            if (!json_w_absent(f->any, val, wval, described)) break;
+          }
+          idx++;
+        }
+        if (idx == slots) {
+          JW_NEED(j, o, end, 1);
+          *o++ = '}';
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+          n--;
+          continue;
+        }
+        f->i = idx + 1;
+        o = jw_put_key_compact(j, o, &end, &ascii, key, f->wrote);
+        f->wrote = 1;
+        j->hop_key = key;
+        j->pending = 1;
+        j->fresh = 0;
+        word = wval;
+        v = val;
+        any = f->any;
+        break;
+      }
+      if (f->kind == JSON_W_ORDERED_OBJECT) {
+        TsMap *box = f->box;
+        TsString *key = NULL;
+        void *val = NULL;
+        uint64_t wval = 0;
+        int64_t idx = f->i;
+        int64_t slots = f->slots;
+        while (idx < slots) {
+          int64_t pos = tsi_record_position(f->order, idx);
+          if (tsi_map_at(box, pos, &key, &val)) {
+            wval = json_map_slot_word(box, pos, f->any, val);
+            if (!json_w_absent(f->any, val, wval, described)) break;
+          }
+          idx++;
+        }
+        if (idx == slots) {
+          JW_NEED(j, o, end, 1);
+          *o++ = '}';
+          ts_array_drop(f->order);
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+          n--;
+          continue;
+        }
+        f->i = idx + 1;
+        o = jw_put_key_compact(j, o, &end, &ascii, key, f->wrote);
+        f->wrote = 1;
+        j->hop_key = key;
+        j->pending = 1;
+        j->fresh = 0;
+        word = wval;
+        v = val;
+        any = f->any;
+        break;
+      }
+      TsArray *a = f->box;
+      if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) == 0 && f->any == TSI_ANY_UNKNOWN, 1)) {
+        const char *data = a->data;
+        int64_t idx = f->i;
+        int64_t len = f->slots;
+        while (idx < len) {
+          void *elem = ts_load_ptr(data + idx * TS_PTR);
+          int comma = idx > 0;
+          idx++;
+          uintptr_t bits = (uintptr_t)elem;
+#if TSI_NUM_INLINE
+          if (bits & TSI_NUM_MARK) {
+            JW_NEED(j, o, end, 41);
+            if (comma) *o++ = ',';
+            o = jw_put_num(o, tsi_num_get(elem));
+            continue;
+          }
+#endif
+          void *vbare = (void *)(bits & ~(uintptr_t)7);
+          int vslot = vbare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
+          if (vslot == TSI_UNK_STR) {
+            if (comma) {
+              JW_NEED(j, o, end, 1);
+              *o++ = ',';
+            }
+            o = jw_put_str(j, o, &end, &ascii, vbare);
+            continue;
+          }
+          if (vslot == TSI_UNK_NUM) {
+            JW_NEED(j, o, end, 41);
+            if (comma) *o++ = ',';
+            o = jw_put_num(o, tsi_num_get(elem));
+            continue;
+          }
+          if (vslot == TSI_UNK_BOOL) {
+            JW_NEED(j, o, end, 6);
+            if (comma) *o++ = ',';
+            if (vbare == tsi_unknown_true) {
+              memcpy(o, "true", 4);
+              o += 4;
+            } else {
+              memcpy(o, "false", 5);
+              o += 5;
+            }
+            continue;
+          }
+          if (vslot == TSI_UNK_NULL) {
+            JW_NEED(j, o, end, 5);
+            if (comma) *o++ = ',';
+            memcpy(o, "null", 4);
+            o += 4;
+            continue;
+          }
+          if (vslot == TSI_UNK_DESC) {
+            if (!described) {
+              j->b.len = o ? (size_t)(o - j->b.data) : 0;
+              j->ascii = ascii;
+              for (int64_t k = 0; k < n; k++) {
+                if (st[k].order) ts_array_drop(st[k].order);
+                if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
+              }
+              if (st != small) free(st);
+              ts_unknown_opaque();
+            }
+            if (comma) {
+              JW_NEED(j, o, end, 1);
+              *o++ = ',';
+              j->pending = 1;
+              j->fresh = 0;
+            } else {
+              j->pending = 0;
+              j->fresh = 1;
+            }
+            j->hop_key = NULL;
+            j->hop_index = idx - 1;
+            j->b.len = o ? (size_t)(o - j->b.data) : 0;
+            j->ascii = ascii;
+            (void)described(j, elem);
+            o = j->b.data ? j->b.data + j->b.len : NULL;
+            end = j->b.data ? j->b.data + j->b.cap : NULL;
+            ascii = j->ascii;
+            j->pending = 0;
+            j->fresh = 0;
+            continue;
+          }
+          // Nested array or record.
+          if (comma) {
+            JW_NEED(j, o, end, 1);
+            *o++ = ',';
+          }
+          f->i = idx;
+          bare = vbare;
+          slot = vslot;
+          goto push_container;
+        }
+        JW_NEED(j, o, end, 1);
+        *o++ = ']';
+        if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+        n--;
+        continue;
+      }
+      if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+        TsArrayView *view = (TsArrayView *)(void *)a;
+        TsArray *raw = view->backing;
+        while (raw && ((uint32_t)raw->kind & TS_ARRAY_VIEW)) {
+          raw = ((TsArrayView *)(void *)raw)->backing;
+        }
+        int64_t len = raw ? raw->len : 0;
+        if (f->i == len) {
+          JW_NEED(j, o, end, 1);
+          *o++ = ']';
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+          n--;
+          continue;
+        }
+        if (f->i > 0) {
+          JW_NEED(j, o, end, 1);
+          *o++ = ',';
+          j->pending = 1;
+          j->fresh = 0;
+        } else {
+          j->pending = 0;
+          j->fresh = 1;
+        }
+        j->hop_key = NULL;
+        j->hop_index = f->i;
+        any = f->any;
+        v = view->read_ptr(view->backing, f->i);
+        word = (uint64_t)(uintptr_t)v;
+        if (a->eops && a->eops->drop && v) {
+          held = v;
+          held_drop = a->eops->drop;
+        }
+        if (any == TSI_ANY_DESC) {
+          if (v && v != tsi_null) {
+            if (a->eops && a->eops->dup) a->eops->dup(v);
+            void *boxed = tsi_unknown_desc(v, a->eops->desc);
+            if (held && held_drop) held_drop(held);
+            v = held = boxed;
+            held_drop = tsi_unknown_ops->drop;
+          }
+          any = TSI_ANY_UNKNOWN;
+        }
+        f->i++;
+        break;
+      }
+      if (f->i == a->len) {
+        JW_NEED(j, o, end, 1);
+        *o++ = ']';
+        if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+        n--;
+        continue;
+      }
+      if (f->i > 0) {
+        JW_NEED(j, o, end, 1);
+        *o++ = ',';
+        j->pending = 1;
+        j->fresh = 0;
+      } else {
+        j->pending = 0;
+        j->fresh = 1;
+      }
+      j->hop_key = NULL;
+      j->hop_index = f->i;
+      any = f->any;
+      const char *at = a->data + f->i * a->elem_size;
+      if (any == TSI_ANY_BOOL) {
+        word = (uint64_t)*(const uint8_t *)at;
+      } else if (any == TSI_ANY_F64 || any == TSI_ANY_INT || any == TSI_ANY_OPT_NUM) {
+        memcpy(&word, at, sizeof word);
+      } else {
+        word = (uint64_t)(uintptr_t)ts_load_ptr(at);
+      }
+      v = (void *)(uintptr_t)word;
+      if (any == TSI_ANY_DESC) {
+        if (v && v != tsi_null) {
+          if (a->eops->dup) a->eops->dup(v);
+          v = held = tsi_unknown_desc(v, a->eops->desc);
+          held_drop = tsi_unknown_ops->drop;
+        }
+        any = TSI_ANY_UNKNOWN;
+      }
+      f->i++;
+      break;
+    }
+  }
+}
+
+#undef JW_NEED
+
 void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
   if (!tsi_unknown_ready()) {
     trap("the `unknown` encoding was never handed over: `ts_json_unknown` needs "
          "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
+  Json *j = w;
+  if (__builtin_expect(j->indent_n == 0, 1)) {
+    ts_json_unknown_compact(j, v, described);
+    return;
+  }
   JsonW small[32];
   JsonW *st = small;
   int64_t n = 0;
   int64_t cap = (int64_t)(sizeof small / sizeof small[0]);
-  // The value to write is `v` where it is an `unknown`, and otherwise the
-  // slot word `word` read out of a typed container, as `any` says.
   int32_t any = TSI_ANY_UNKNOWN;
   uint64_t word = 0;
-  // The box built around an object read out of an array of them (or an owned
-  // value returned by a `TsArrayView` reader), which is this walk's own to let
-  // go of once the value is written or its frame is popped.
   void *held = NULL;
   void (*held_drop)(void *) = NULL;
 
@@ -2755,8 +4143,6 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
     if (any == TSI_ANY_UNKNOWN) {
       uintptr_t bits = (uintptr_t)v;
       bare = (void *)(bits & ~(uintptr_t)7);
-      // Tag zero is `null` and the null pointer is `undefined`, and JSON
-      // writes the same word for both in a value position.
       slot = bare ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
     } else {
       bare = (void *)(uintptr_t)word;
@@ -2815,16 +4201,17 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         cap = grown;
       }
       st[n].box = bare;
-      st[n].order = is_obj ? tsi_record_order(bare) : NULL;
+      TsArray *ord = is_obj ? tsi_record_order(bare) : NULL;
+      st[n].order = ord;
       st[n].owned = held;
       st[n].owned_drop = held_drop;
       held = NULL;
       held_drop = NULL;
       st[n].i = 0;
-      st[n].kind = st[n].order ? JSON_W_ORDERED_OBJECT : is_obj ? JSON_W_OBJECT : JSON_W_ARRAY;
+      st[n].wrote = 0;
+      st[n].slots = is_obj ? (ord ? ord->len : tsi_map_slots(bare)) : ((TsArray *)bare)->len;
+      st[n].kind = ord ? JSON_W_ORDERED_OBJECT : is_obj ? JSON_W_OBJECT : JSON_W_ARRAY;
       st[n].any = slots_hold(is_obj ? tsi_map_vops(bare) : ((TsArray *)bare)->eops);
-      // A table converts every number it stores to a double, where an array
-      // of integers keeps them as integers.
       if (is_obj && st[n].any == TSI_ANY_INT) st[n].any = TSI_ANY_F64;
       n++;
     }
@@ -2834,8 +4221,6 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
       held_drop = NULL;
     }
 
-    // Whatever comes next: the following element of the container on top, or
-    // the close of it and then the same question of the one under it.
     for (;;) {
       if (n == 0) {
         if (st != small) free(st);
@@ -2845,19 +4230,22 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
       if (f->kind == JSON_W_OBJECT) {
         TsString *key = NULL;
         void *val = NULL;
-        int64_t slots = tsi_map_slots(f->box);
-        while (f->i < slots && (!tsi_map_at(f->box, f->i, &key, &val) ||
-                                json_w_absent(f->any, val, tsi_map_word(f->box, f->i), described)))
+        uint64_t wval = 0;
+        int64_t slots = f->slots;
+        while (f->i < slots) {
+          if (tsi_map_at(f->box, f->i, &key, &val)) {
+            wval = json_map_slot_word(f->box, f->i, f->any, val);
+            if (!json_w_absent(f->any, val, wval, described)) break;
+          }
           f->i++;
+        }
         if (f->i == slots) {
           ts_json_obj_close(w);
           if (f->owned && f->owned_drop) f->owned_drop(f->owned);
           n--;
           continue;
         }
-        // The slot's whole word: a pointer is narrower than a double on a
-        // 32-bit target, so the value `tsi_map_at` hands back would halve it.
-        word = tsi_map_word(f->box, f->i);
+        word = wval;
         f->i++;
         ts_json_key_str(w, key);
         v = val;
@@ -2867,11 +4255,16 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
       if (f->kind == JSON_W_ORDERED_OBJECT) {
         TsString *key = NULL;
         void *val = NULL;
-        int64_t slots = f->order->len;
-        while (f->i < slots &&
-               (!tsi_map_at(f->box, tsi_record_position(f->order, f->i), &key, &val) ||
-                json_w_absent(f->any, val, tsi_map_word(f->box, tsi_record_position(f->order, f->i)), described)))
+        uint64_t wval = 0;
+        int64_t slots = f->slots;
+        while (f->i < slots) {
+          int64_t pos = tsi_record_position(f->order, f->i);
+          if (tsi_map_at(f->box, pos, &key, &val)) {
+            wval = json_map_slot_word(f->box, pos, f->any, val);
+            if (!json_w_absent(f->any, val, wval, described)) break;
+          }
           f->i++;
+        }
         if (f->i == slots) {
           ts_json_obj_close(w);
           ts_array_drop(f->order);
@@ -2879,7 +4272,7 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
           n--;
           continue;
         }
-        word = tsi_map_word(f->box, tsi_record_position(f->order, f->i));
+        word = wval;
         f->i++;
         ts_json_key_str(w, key);
         v = val;
@@ -2927,8 +4320,6 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         continue;
       }
       any = f->any;
-      // Each slot at its own width: a byte for a boolean, eight for a number,
-      // and a pointer's, which is four on a 32-bit target.
       const char *at = a->data + f->i * a->elem_size;
       if (any == TSI_ANY_BOOL) {
         word = (uint64_t)*(const uint8_t *)at;
@@ -2938,8 +4329,6 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         word = (uint64_t)(uintptr_t)ts_load_ptr(at);
       }
       v = (void *)(uintptr_t)word;
-      // An object the compiler laid out is written by the writer a described
-      // box of its type has, so it is put in one for as long as that takes.
       if (any == TSI_ANY_DESC) {
         if (v && v != tsi_null) {
           if (a->eops->dup) a->eops->dup(v);

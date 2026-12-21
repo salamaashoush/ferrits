@@ -225,7 +225,8 @@ members! {
 
     // Node 27 WebCrypto Modern Algorithms static feature-detection surface.
     "SubtleCrypto" {
-        opt2 supports(Str, Opts, _) -> Bool = Lower::Todo;
+        opt2 supports(Str, Opts, _) -> Bool =
+            Lower::Args(crate::build::lower::crypto::subtle_supports);
     }
 
     // What a key answers about itself. `algorithm` and `usages` are objects in

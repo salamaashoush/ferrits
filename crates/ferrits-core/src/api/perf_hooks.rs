@@ -91,8 +91,10 @@ members! {
             Lower::Rt("ts_perf_node_timing", &[Ops]);
         fn toJSON() -> _ from perf_json_ty =
             Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
-        opt0 clearResourceTimings(Str) -> Void = Lower::Todo;
-        fn setResourceTimingBufferSize(Num) -> Void = Lower::Todo;
+        opt0 clearResourceTimings(Str) -> Void =
+            Lower::Rt("ts_perf_clear_resource_timings", &[AtOr(0, U)]);
+        fn setResourceTimingBufferSize(Num) -> Void =
+            Lower::Rt("ts_perf_set_resource_timing_buffer_size", &[At(0)]);
         opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
         prop onresourcetimingbufferfull() -> _ = Lower::Todo;
         set onresourcetimingbufferfull(_) -> Void = Lower::Todo;
@@ -123,8 +125,10 @@ members! {
             Lower::Rt("ts_perf_node_timing", &[Ops]);
         fn toJSON() -> _ from perf_json_ty =
             Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
-        opt0 clearResourceTimings(Str) -> Void = Lower::Todo;
-        fn setResourceTimingBufferSize(Num) -> Void = Lower::Todo;
+        opt0 clearResourceTimings(Str) -> Void =
+            Lower::Rt("ts_perf_clear_resource_timings", &[AtOr(0, U)]);
+        fn setResourceTimingBufferSize(Num) -> Void =
+            Lower::Rt("ts_perf_set_resource_timing_buffer_size", &[At(0)]);
         opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
         prop onresourcetimingbufferfull() -> _ = Lower::Todo;
         set onresourcetimingbufferfull(_) -> Void = Lower::Todo;

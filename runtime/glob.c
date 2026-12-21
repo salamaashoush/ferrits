@@ -2158,6 +2158,8 @@ typedef struct Walk {
   Map dirs;
   Map results;
   Sv order;
+  Ent **order_ents;
+  size_t order_ents_n, order_ents_cap;
   Map sub_index;
   Item *subs;
   size_t nsubs, subcap;
@@ -2166,9 +2168,10 @@ typedef struct Walk {
   Ent **objs;
   size_t nobjs, objcap;
 
-  // Where the walk is, which is every local of node's two generators: a body
-  // that stops in the middle of three nested loops keeps them here.
+  // Where the walk is, which is every local of node's generator: a body
+  // that stops in the middle of nested loops keeps them here.
   int pc, ipc, r, tk, otk;
+  size_t yi;
   Item item;
   size_t pi;
   Pattern *pat;
@@ -2447,20 +2450,29 @@ static int seen_has(Walk *w, const char *path, const Pattern *p, long index) {
   return set && set_has(set, pat_key(p, index));
 }
 
-// `results.add(value)`: answers false only for a path the `exclude` patterns
-// name, and true whether or not the path was new.
-static int result_add(Walk *w, const char *value) {
-  if (w->nexcl) {
-    char full[TS_PATH_MAX];
-    tsi_path_resolve2(full, w->root, strlen(w->root), value, strlen(value));
-    if (is_excluded(w, full)) return 0;
+// Whether a matched path is excluded by any `exclude` pattern.
+static int result_excluded(Walk *w, const char *value) {
+  if (!w->nexcl) return 0;
+  char full[TS_PATH_MAX];
+  tsi_path_resolve2(full, w->root, strlen(w->root), value, strlen(value));
+  return is_excluded(w, full);
+}
+
+// Record a new matched path (and, for async `withFileTypes`, its cached entry).
+static void result_record(Walk *w, const char *value, Ent *ent) {
+  const char *kept = ar_str(&w->a, value);
+  set_add(&w->a, &w->results, kept);
+  sv_push(&w->a, &w->order, kept);
+  if (w->mode != M_SYNC && w->types) {
+    if (w->order_ents_n == w->order_ents_cap) {
+      size_t cap = w->order_ents_cap ? w->order_ents_cap * 2 : 8;
+      Ent **v = ar_alloc(&w->a, cap * sizeof *v);
+      if (w->order_ents_n) memcpy(v, w->order_ents, w->order_ents_n * sizeof *v);
+      w->order_ents = v;
+      w->order_ents_cap = cap;
+    }
+    w->order_ents[w->order_ents_n++] = ent;
   }
-  if (!set_has(&w->results, value)) {
-    const char *kept = ar_str(&w->a, value);
-    set_add(&w->a, &w->results, kept);
-    sv_push(&w->a, &w->order, kept);
-  }
-  return 1;
 }
 
 // The program's own `exclude`, asked about a name or about the entry.
@@ -2624,20 +2636,17 @@ static int is_directory(const Ent *stat, const Pattern *p) {
     }                                                         \
   } while (0)
 
-// A result. The synchronous walk only records it and answers them all at the
-// end; the generator hands each over as it is found, after the turn `yield`
-// spends awaiting its own operand. The entry is asked for only where it is
-// handed over, since asking can be a lookup node does not make otherwise.
-#define EMIT(label, pth, e)                                                         \
-  do {                                                                              \
-    w->out_path = (pth);                                                            \
-    if (w->mode == M_SYNC) {                                                        \
-      result_add(w, w->out_path);                                                   \
-    } else if (!set_has(&w->results, w->out_path) && result_add(w, w->out_path)) {  \
-      w->out_ent = w->types ? (e) : NULL;                                           \
-      TICK(label, 1);                                                               \
-      SUSPEND((label) + 1, W_YIELD);                                                \
-    }                                                                               \
+// A result. Node 27's `Glob.prototype.glob()` walks the entire tree first,
+// collecting every match into `results`, and only yields them after the walk
+// completes (passing each through `Glob.prototype.glob()` and
+// `fsPromises.glob()`'s `yield*`). The entry is asked for only for a new,
+// non-excluded async `withFileTypes` match.
+#define EMIT(pth, e)                                                               \
+  do {                                                                             \
+    w->out_path = (pth);                                                           \
+    if (!set_has(&w->results, w->out_path) && !result_excluded(w, w->out_path)) { \
+      result_record(w, w->out_path, (w->mode != M_SYNC && w->types) ? (e) : NULL); \
+    }                                                                              \
   } while (0)
 
 static int is_dot(const Part *p) { return p->kind == P_STR && !strcmp(p->str, "."); }
@@ -2676,12 +2685,12 @@ static int iter_run(Walk *w) {
         w->tmp = w_join(w, w->fullpath, plast->str);
         AWAIT_STAT(20, w->stat2, w->tmp);
         if (w->stat2 && (*plast->str || w->is_dir)) {
-          EMIT(24, w_join(w, w->path, plast->str), w->stat2);
+          EMIT(w_join(w, w->path, plast->str), w->stat2);
         }
         if (pat->indexes.n == 1 && iset_has(&pat->indexes, last)) return W_DONE;
       } else if (w->is_last && plast->kind == P_GLOBSTAR
                  && (strcmp(w->path, ".") != 0 || is_dot(p0) || (last == 0 && w->stat))) {
-        EMIT(28, w->path, w->stat);
+        EMIT(w->path, w->stat);
       }
       if (!w->is_dir) return W_DONE;
       // `#isCyclic` and `#nextRealpaths`, awaited each, which only following
@@ -2729,10 +2738,10 @@ static int iter_run(Walk *w) {
             if (!w->from_symlink && w->entry_is_dir) {
               iset_add(w, &w->sub, w->index);
             } else if (!w->from_symlink && w->index == last) {
-              EMIT(44, entry_path(w), w->entry);
+              EMIT(entry_path(w), w->entry);
             }
             if (w->next_matches && w->index + 1 == last && !w->is_last) {
-              EMIT(48, entry_path(w), w->entry);
+              EMIT(entry_path(w), w->entry);
             } else if (w->next_matches && w->entry_is_dir) {
               iset_add(w, &w->sub, w->index + 2);
             }
@@ -2756,12 +2765,12 @@ static int iter_run(Walk *w) {
               } else {
                 if (!seen_has(w, w->path, pat, w->index + 1)) {
                   seen_add(w, w->path, pat_at_index(w, pat, w->index + 1));
-                  EMIT(52, w->path, stat_sync(w, w->fullpath));
+                  EMIT(w->path, stat_sync(w, w->fullpath));
                 }
                 if (!seen_has(w, w->path, pat, w->index + 1)
                     || !seen_has(w, w->parent, pat, w->index + 1)) {
                   seen_add(w, w->parent, pat_at_index(w, pat, w->index + 1));
-                  EMIT(56, w->parent, stat_sync(w, w_join(w, w->root, w->parent)));
+                  EMIT(w->parent, stat_sync(w, w_join(w, w->root, w->parent)));
                 }
               }
             }
@@ -2771,7 +2780,7 @@ static int iter_run(Walk *w) {
               iset_add(w, &w->sub, w->index + 1);
             } else if (is_dot(w->cur) && pat_test(pat, w->index + 1, w->entry->name)) {
               if (w->index + 1 == last) {
-                EMIT(60, entry_path(w), w->entry);
+                EMIT(entry_path(w), w->entry);
               } else {
                 iset_add(w, &w->sub, w->index + 2);
               }
@@ -2779,7 +2788,7 @@ static int iter_run(Walk *w) {
           }
           if (w->cur && w->cur->kind == P_RE && pat_test(pat, w->index, w->entry->name)) {
             if (w->index == last) {
-              EMIT(64, entry_path(w), w->entry);
+              EMIT(entry_path(w), w->entry);
             } else if (w->entry_is_dir) {
               iset_add(w, &w->sub, w->index + 1);
             }
@@ -2806,8 +2815,10 @@ static void *walk_value(Walk *w) {
 }
 
 // node's `glob()`, the generator over the stack, and above it the one
-// `fsPromises.glob` is. Each is a `yield*` over the one below, and a value
-// passing up through a `yield*` spends a turn there, as its end does.
+// `fsPromises.glob` is. Node 27 collects all matches during the walk and then
+// yields each collected result through `Glob.prototype.glob()` and
+// `fsPromises.glob()`'s `yield*` (2 ticks here + 1 in the consumer's
+// `for await` = 3 turns between consecutive entries).
 static int walk_run(Walk *w) {
   switch (w->pc) {
     case 0:
@@ -2822,22 +2833,8 @@ static int walk_run(Walk *w) {
             case 1:
               w->r = iter_run(w);
               if (w->r == W_DONE) break;
-              if (w->r != W_YIELD) {
-                w->pc = 1;
-                return w->r;
-              }
-              for (w->otk = 2; w->otk > 0; w->otk--) {
-                w->pc = 2;
-                return W_TICK;
-                case 2:;
-              }
-              if (w->mode == M_TASK) {
-                void *v = walk_value(w);
-                if (v) ts_store_ptr(ts_array_push_slot(w->all), v);
-                continue;
-              }
               w->pc = 1;
-              return W_YIELD;
+              return w->r;
           }
           if (w->mode != M_SYNC) {
             w->pc = 3;
@@ -2849,11 +2846,31 @@ static int walk_run(Walk *w) {
         w->nsubs = 0;
         w->sub_index = (Map){NULL, NULL, 0, 0};
       }
-      if (w->mode != M_SYNC) {
-        w->pc = 4;
-        return W_TICK;
-        case 4:;
+      if (w->mode == M_SYNC) break;
+      if (w->mode == M_TASK) {
+        for (w->yi = 0; w->yi < w->order.n; w->yi++) {
+          w->out_path = w->order.v[w->yi];
+          w->out_ent = w->types ? w->order_ents[w->yi] : NULL;
+          void *v = walk_value(w);
+          if (v) ts_store_ptr(ts_array_push_slot(w->all), v);
+        }
+      } else {
+        for (w->yi = 0; w->yi < w->order.n; w->yi++) {
+          w->out_path = w->order.v[w->yi];
+          w->out_ent = w->types ? w->order_ents[w->yi] : NULL;
+          for (w->otk = 2; w->otk > 0; w->otk--) {
+            w->pc = 2;
+            return W_TICK;
+            case 2:;
+          }
+          w->pc = 5;
+          return W_YIELD;
+          case 5:;
+        }
       }
+      w->pc = 4;
+      return W_TICK;
+      case 4:;
       break;
     default:
       break;

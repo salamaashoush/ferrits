@@ -1358,7 +1358,7 @@ int32_t ts_has_uncaught_capture(void) {
 // `getEntries` sorts a copy of it by `startTime`, which is what node answers:
 // a measure takes its start mark's instant, so it comes out ahead of a mark
 // made after that one.
-enum { TS_PERF_MARK = 0, TS_PERF_MEASURE = 1 };
+enum { TS_PERF_MARK = 0, TS_PERF_MEASURE = 1, TS_PERF_RESOURCE = 2 };
 
 typedef struct TsPerfEntry {
   int32_t rc;
@@ -1375,6 +1375,8 @@ typedef struct TsPerfEntry {
 // The thread's own timeline, as a worker's `performance` is in node.
 static _Thread_local TsPerfEntry *perf_head;
 static _Thread_local TsPerfEntry *perf_tail;
+// W3C Resource Timing default buffer size (250), per-thread like the timeline.
+static _Thread_local uint32_t perf_resource_buffer_size = 250;
 
 void ts_perf_entry_drop(void *p);
 
@@ -1425,8 +1427,15 @@ static TsPerfEntry *perf_new(TsString *name, int what, double start,
   e->what = what;
   e->start = start;
   e->duration = duration;
-  // The buffer's own reference, given back by `clearMarks` and
-  // `clearMeasures`.
+  if (what == TS_PERF_RESOURCE) {
+    uint32_t count = 0;
+    for (TsPerfEntry *cur = perf_head; cur; cur = cur->next) {
+      if (cur->what == TS_PERF_RESOURCE) count++;
+    }
+    if (count >= perf_resource_buffer_size) return e;
+  }
+  // The buffer's own reference, given back by `clearMarks`, `clearMeasures`,
+  // and `clearResourceTimings`.
   ts_perf_entry_dup(e);
   if (!perf_head) tsi_thread_finisher(perf_finish);
   if (perf_tail) perf_tail->next = e;
@@ -1440,10 +1449,13 @@ TsString *ts_perf_entry_name(TsPerfEntry *e) {
   return e->name;
 }
 
-// `"mark"` or `"measure"`, which is what tells the two apart: node has a class
-// each and one surface, and the type is the only thing a program can ask.
+// `"mark"`, `"measure"`, or `"resource"`, which is what tells node's entry
+// classes apart and is the only thing a program can ask about which it is.
 TsString *ts_perf_entry_type(TsPerfEntry *e) {
-  return ts_str_new_lit(e->what == TS_PERF_MEASURE ? "measure" : "mark");
+  const char *s = e->what == TS_PERF_MEASURE    ? "measure"
+                  : e->what == TS_PERF_RESOURCE ? "resource"
+                                                : "mark";
+  return ts_str_new_lit(s);
 }
 
 double ts_perf_entry_start(TsPerfEntry *e) { return e->start; }
@@ -1529,22 +1541,21 @@ static TsArray *perf_collect(TsString *name, int what) {
 
 TsArray *ts_perf_entries(void) { return perf_collect(NULL, -1); }
 
+static int perf_type_of(const char *s) {
+  if (strcmp(s, "mark") == 0) return TS_PERF_MARK;
+  if (strcmp(s, "measure") == 0) return TS_PERF_MEASURE;
+  if (strcmp(s, "resource") == 0) return TS_PERF_RESOURCE;
+  // A type node has and this does not is nothing rather than every mark.
+  return -2;
+}
+
 TsArray *ts_perf_entries_by_name(TsString *name, TsString *type) {
-  int what = -1;
-  if (type) {
-    const char *s = tsi_cstr(type);
-    what = strcmp(s, "measure") == 0 ? TS_PERF_MEASURE : TS_PERF_MARK;
-    // A type node has and this does not is nothing rather than every mark.
-    if (strcmp(s, "measure") != 0 && strcmp(s, "mark") != 0) what = -2;
-  }
+  int what = type ? perf_type_of(tsi_cstr(type)) : -1;
   return perf_collect(name, what);
 }
 
 TsArray *ts_perf_entries_by_type(TsString *type) {
-  const char *s = tsi_cstr(type);
-  int what = strcmp(s, "measure") == 0 ? TS_PERF_MEASURE : TS_PERF_MARK;
-  if (strcmp(s, "measure") != 0 && strcmp(s, "mark") != 0) what = -2;
-  return perf_collect(NULL, what);
+  return perf_collect(NULL, perf_type_of(tsi_cstr(type)));
 }
 
 // The buffer gives its reference back; whatever the program kept stays alive,
@@ -1569,6 +1580,24 @@ void ts_perf_clear_marks(TsString *name) { perf_clear(name, TS_PERF_MARK); }
 
 void ts_perf_clear_measures(TsString *name) {
   perf_clear(name, TS_PERF_MEASURE);
+}
+
+void ts_perf_clear_resource_timings(TsString *name) {
+  perf_clear(name, TS_PERF_RESOURCE);
+}
+
+// WebIDL `unsigned long` (ToUint32) conversion, matching Node's
+// `converters['unsigned long']`: non-finite values map to 0 and finite values
+// wrap modulo 2^32, updating the cap without discarding buffered entries.
+void ts_perf_set_resource_timing_buffer_size(double max_size) {
+  if (!isfinite(max_size) || max_size == 0.0) {
+    perf_resource_buffer_size = 0;
+    return;
+  }
+  double t = trunc(max_size);
+  double m = fmod(t, 4294967296.0);
+  if (m < 0.0) m += 4294967296.0;
+  perf_resource_buffer_size = (uint32_t)m;
 }
 
 // `process.constrainedMemory()`: what the control group this process is in
