@@ -687,8 +687,10 @@ pub fn runtime_units(
         // nasm's include paths end in a separator; `-P` is the configuration
         // every file assumes, which Chromium passes the same way.
         let config = dav1d_dir.join("config").join(dav1d_config);
-        let asm: Vec<String> = ["-DPIC".to_string(), "-felf64".into(), "-P".into(), config.join("config.asm").display().to_string()]
+        let nasm_fmt = if apple { "-fmacho64" } else { "-felf64" };
+        let asm: Vec<String> = ["-DPIC".to_string(), nasm_fmt.into(), "-P".into(), config.join("config.asm").display().to_string()]
             .into_iter()
+            .chain(apple.then(|| "-DPREFIX".to_string()))
             .chain([dav1d_dir.join("src"), config].iter().map(|d| format!("-I{}/", d.display())))
             .collect();
         for name in DAV1D_X86_ASM {
@@ -728,10 +730,8 @@ pub fn runtime_units(
         vpx(&VPX_X86_64_SSE4_1, &features(&["sse4.1"]));
         vpx(&VPX_X86_64_AVX, &features(&["avx"]));
         vpx(&VPX_X86_64_AVX2, &features(&["avx", "avx2"]));
-        // Linux's object format, the only x86-64 system this compiler
-        // builds for. nasm's include paths end in a separator, which it joins
-        // as text.
-        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-DCHROMIUM"]
+        let nasm_fmt = if apple { "-fmacho64" } else { "-felf64" };
+        let asm_flags: Vec<String> = ["-DPIC", nasm_fmt, "-DCHROMIUM"]
             .map(String::from)
             .into_iter()
             .chain([vpx_dir.clone(), vpx_dir.join("config").join(vpx_config)].iter().map(|d| format!("-I{}/", d.display())))
@@ -762,7 +762,8 @@ pub fn runtime_units(
         aom(&AOM_X86_64_SSE4_2, &aom_kernel(&["sse4.2"]));
         aom(&AOM_X86_64_AVX, &aom_kernel(&["avx"]));
         aom(&AOM_X86_64_AVX2, &aom_kernel(&["avx", "avx2"]));
-        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-DCHROMIUM"]
+        let nasm_fmt = if apple { "-fmacho64" } else { "-felf64" };
+        let asm_flags: Vec<String> = ["-DPIC", nasm_fmt, "-DCHROMIUM"]
             .map(String::from)
             .into_iter()
             .chain([aom_dir.clone(), aom_dir.join("config").join(aom_config)].iter().map(|d| format!("-I{}/", d.display())))
@@ -773,11 +774,16 @@ pub fn runtime_units(
         units.push(Unit::new(&vendor_dir.join(name), name, &openh264_flags));
     }
     if x86_64 {
-        // Chromium's defines for Linux: the ABI, and every label hidden.
+        let (nasm_fmt, vis) = if apple {
+            ("-fmacho64", "-DWELS_PRIVATE_EXTERN=private_extern")
+        } else {
+            ("-felf64", "-DWELS_PRIVATE_EXTERN=hidden")
+        };
         let asm_flags: Vec<String> =
-            ["-DPIC", "-felf64", "-DUNIX64", "-DWELS_PRIVATE_EXTERN=hidden", "-Wno-number-deprecated-hex"]
+            ["-DPIC", nasm_fmt, "-DUNIX64", vis, "-Wno-number-deprecated-hex"]
                 .map(String::from)
                 .into_iter()
+                .chain(apple.then(|| "-DPREFIX".to_string()))
                 .chain(OPENH264_INCLUDES.iter().map(|d| format!("-I{}/", openh264_dir.join(d).display())))
                 .collect();
         for name in OPENH264_X86_64_ASM {
@@ -817,7 +823,8 @@ pub fn runtime_units(
     }
     if x86_64 {
         units.push(Unit::new(&vendor_dir.join(JPEG_X86_64_SIMD), JPEG_X86_64_SIMD, &jpeg8));
-        let asm_flags: Vec<String> = ["-DPIC", "-felf64", "-D__x86_64__", "-DELF"]
+        let (nasm_fmt, obj_def) = if apple { ("-fmacho64", "-DMACHO") } else { ("-felf64", "-DELF") };
+        let asm_flags: Vec<String> = ["-DPIC", nasm_fmt, "-D__x86_64__", obj_def]
             .map(String::from)
             .into_iter()
             .chain(["simd/nasm", "simd/x86_64"].iter().map(|d| format!("-I{}/", jpeg_dir.join(d).display())))

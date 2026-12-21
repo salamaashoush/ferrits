@@ -669,7 +669,7 @@ static void find_mac_for_iface(struct ifaddrs *head, const char *name,
     if (p->ifa_addr->sa_family == AF_LINK) {
       const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)(const void *)p->ifa_addr;
       if (sdl->sdl_alen == 6) {
-        const uint8_t *ll = (const uint8_t *)LLADDR(sdl);
+        const uint8_t *ll = (const uint8_t *)(sdl->sdl_data + sdl->sdl_nlen);
         snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
                  ll[0], ll[1], ll[2], ll[3], ll[4], ll[5]);
         return;

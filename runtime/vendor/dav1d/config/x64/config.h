@@ -69,7 +69,11 @@
 
 #define HAVE_IO_H 0
 
+#ifdef __APPLE__
+#define HAVE_MEMALIGN 0
+#else
 #define HAVE_MEMALIGN 1
+#endif
 
 #define HAVE_POSIX_MEMALIGN 1
 
