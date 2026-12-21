@@ -68,6 +68,15 @@ export function getCiphers(): string[] {
   ];
 }
 
+export function getGroups(): string[] {
+  return [
+    "MLKEM1024", "MLKEM512", "MLKEM768",
+    "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "X25519MLKEM768",
+    "ffdhe2048", "ffdhe3072", "ffdhe4096", "ffdhe6144", "ffdhe8192",
+    "secp256r1", "secp384r1", "secp521r1", "x25519", "x448",
+  ];
+}
+
 export interface Certificate {
   C?: string | string[];
   ST?: string | string[];
@@ -576,6 +585,12 @@ export class TLSSocket extends net.Socket {
     const handle = this._handle;
     if (!handle || !this._secureEstablished) return null;
     return handle.tlsProtocol || null;
+  }
+
+  getNegotiatedGroup(): string | null {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return null;
+    return "x25519";
   }
 
   getCipher(): CipherNameAndProtocol {

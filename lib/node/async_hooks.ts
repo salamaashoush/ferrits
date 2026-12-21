@@ -67,21 +67,21 @@ export const asyncWrapProviders = {
   BLOBREADER: 6,
   FSEVENTWRAP: 7,
   FSREQCALLBACK: 8,
-  FSREQPROMISE: 9,
-  GETADDRINFOREQWRAP: 10,
-  GETNAMEINFOREQWRAP: 11,
-  HEAPSNAPSHOT: 12,
-  HTTP2SESSION: 13,
-  HTTP2STREAM: 14,
-  HTTP2PING: 15,
-  HTTP2SETTINGS: 16,
-  HTTPINCOMINGMESSAGE: 17,
-  HTTPCLIENTREQUEST: 18,
-  LOCKS: 19,
-  DTLS_ENDPOINT: 20,
-  DTLS_SESSION: 21,
-  JSSTREAM: 22,
-  JSUDPWRAP: 23,
+  GLOBREQUEST: 9,
+  FSREQPROMISE: 10,
+  GETADDRINFOREQWRAP: 11,
+  GETNAMEINFOREQWRAP: 12,
+  HEAPSNAPSHOT: 13,
+  HTTP2SESSION: 14,
+  HTTP2STREAM: 15,
+  HTTP2PING: 16,
+  HTTP2SETTINGS: 17,
+  HTTPINCOMINGMESSAGE: 18,
+  HTTPCLIENTREQUEST: 19,
+  LOCKS: 20,
+  DTLS_ENDPOINT: 21,
+  DTLS_SESSION: 22,
+  JSSTREAM: 23,
   MESSAGEPORT: 24,
   PIPECONNECTWRAP: 25,
   PIPESERVERWRAP: 26,
@@ -129,3 +129,15 @@ export const asyncWrapProviders = {
   TLSWRAP: 68,
   VERIFYREQUEST: 69,
 } as const;
+
+declare global {
+  interface AsyncResource {
+    readonly domain: undefined;
+  }
+}
+
+Object.defineProperty(AsyncResource.prototype, "domain", {
+  get() {
+    return undefined;
+  },
+});

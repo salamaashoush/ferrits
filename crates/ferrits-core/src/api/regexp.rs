@@ -45,9 +45,20 @@
 
 use super::*;
 
+/// Why deprecated legacy `RegExp` static properties are not built.
+const LEGACY_REGEXP_STATICS: &str = "it is a deprecated non-standard legacy RegExp static property \
+                                     requiring hidden global mutable state on every match; read \
+                                     captures off the `exec`/`match` result instead";
+
 members! {
     "RegExp" {
         fn escape(Str) -> Str = Lower::Rt("ts_regexp_escape", &[Arg::At(0)]);
+        prop input() -> Str = Lower::Refused(LEGACY_REGEXP_STATICS);
+        prop lastMatch() -> Str = Lower::Refused(LEGACY_REGEXP_STATICS);
+        prop lastParen() -> Str = Lower::Refused(LEGACY_REGEXP_STATICS);
+        prop leftContext() -> Str = Lower::Refused(LEGACY_REGEXP_STATICS);
+        prop rightContext() -> Str = Lower::Refused(LEGACY_REGEXP_STATICS);
+        prop multiline() -> Bool = Lower::Refused(LEGACY_REGEXP_STATICS);
     }
 
     // The surface of a pattern built at run time. A pattern written down where

@@ -4,25 +4,35 @@
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
-# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
-# without mise activated would use whatever is on PATH instead. Resolving it
-# here is what keeps a number comparable with the last one.
-node_bin() {
+# The node and bun the benchmarks compare against are pinned in `mise.toml`, and
+# a shell without mise activated would use whatever is on PATH instead. Resolving
+# them here is what keeps a number comparable with the last one.
+resolve_tool() {
+  local name=$1
   if command -v mise >/dev/null 2>&1; then
     local pinned
-    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+    pinned=$(mise which "$name" 2>/dev/null) && [ -x "$pinned" ] && {
       echo "$pinned"
       return 0
     }
   fi
-  command -v node
+  command -v "$name"
 }
-NODE=$(node_bin) || NODE=node
-cargo build --release --quiet || exit 1
+NODE=${NODE:-$(resolve_tool node || echo node)}
+BUN=${BUN:-$(resolve_tool bun || true)}
+FERRITS_BIN=${FERRITS_BIN:-$PWD/target/release/ferrits}
+if [ -z "${FERRITS_SKIP_BUILD:-}" ] && [ ! -x "$FERRITS_BIN" ]; then
+  cargo build --release --quiet || exit 1
+fi
+[ -x "$FERRITS_BIN" ] || { echo "missing ferrits binary: $FERRITS_BIN" >&2; exit 1; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 APP=${APP:-examples/cli/wc.ts}
-./target/release/ferrits build --release "$APP" -o "$work/app" >/dev/null || exit 1
-npx --no-install tsc --target es2022 --module esnext --outDir "$work/js" "$APP" 2>/dev/null
+"$FERRITS_BIN" build --release "$APP" -o "$work/app" >/dev/null || exit 1
+if [ -n "$BUN" ] && [ -x "$BUN" ]; then
+  "$BUN" build --compile --aot --trim "$APP" --outfile "$work/app_bun_aot" >/dev/null 2>&1 || true
+  "$BUN" build --compile "$APP" --outfile "$work/app_bun_cmp" >/dev/null 2>&1 || true
+fi
+[ -x ./node_modules/.bin/tsc ] && ./node_modules/.bin/tsc --target es2022 --module esnext --outDir "$work/js" "$APP" >/dev/null 2>&1 || true
 JS="$work/js/$(basename "$APP" .ts).js"
 
 t() { local n=$1; shift
@@ -34,9 +44,15 @@ t() { local n=$1; shift
 }
 
 for input in "$@"; do
-  echo "== $input ($(stat -f%z "$input" 2>/dev/null || stat -c%s "$input") bytes)"
-  printf "   exec baseline  "; t 15 /usr/bin/true
-  printf "   ferrits         "; t 7 "$work/app" "$input"
-  command -v bun >/dev/null && { printf "   bun            "; t 7 bun "$APP" "$input"; }
-  [ -f "$JS" ] && { printf "   node           "; t 7 "$NODE" "$JS" "$input"; }
+  echo "== $input ($(stat -c%s "$input" 2>/dev/null || stat -f%z "$input") bytes)"
+  printf "   %-20s" "exec baseline"; t 15 /usr/bin/true
+  printf "   %-20s" "ferrits"; t 7 "$work/app" "$input"
+  [ -x "$work/app_bun_aot" ] && { printf "   %-20s" "bun --aot --trim"; t 7 "$work/app_bun_aot" "$input"; }
+  [ -x "$work/app_bun_cmp" ] && { printf "   %-20s" "bun --compile"; t 7 "$work/app_bun_cmp" "$input"; }
+  [ -n "$BUN" ] && [ -x "$BUN" ] && { printf "   %-20s" "bun"; t 7 "$BUN" "$APP" "$input"; }
+  if [ -f "$JS" ]; then
+    printf "   %-20s" "node"; t 7 "$NODE" --no-warnings "$JS" "$input"
+  else
+    printf "   %-20s" "node"; t 7 "$NODE" --no-warnings "$APP" "$input"
+  fi
 done

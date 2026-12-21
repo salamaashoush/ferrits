@@ -1140,6 +1140,7 @@ pub static MODULES: &[&str] = &[
     "diagnostics_channel",
     "dns",
     "dns/promises",
+    "domain",
     "events",
     "fs",
     "fs/promises",
@@ -1164,6 +1165,7 @@ pub static MODULES: &[&str] = &[
     // `node:sqlite` and `node:ffi`, and `node_modules` leaves both out of the
     // bare list.
     "ffi",
+    "sea",
     "sqlite",
     "stream",
     // The promise half of `node:stream`, `lib/node/stream/promises.ts`.
@@ -1184,11 +1186,13 @@ pub static MODULES: &[&str] = &[
     "timers",
     "timers/promises",
     "tls",
+    "trace_events",
     "tty",
     "url",
     "util",
     // `util.types`, likewise.
     "util/types",
+    "vfs",
     "worker_threads",
     // Not one of node's. `ws` is the package every WebSocket program in node
     // imports its server from, node having none of its own, and what it
@@ -1285,7 +1289,7 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.
-    ("sqlite", &["DatabaseSync", "Session", "StatementSync"]),
+    ("sqlite", &["Database", "DatabaseSync", "Session", "Statement", "StatementSync"]),
     ("ferrits:sql", &["SQL", "SQLConnection", "SQLStatement"]),
     ("readline/promises", &["Interface"]),
     ("string_decoder", &["StringDecoder"]),
@@ -1404,7 +1408,12 @@ pub fn nested_surface(base: &str, name: &str) -> Option<&'static str> {
 /// Resolve named builtin exports once for import binding and dependency discovery.
 /// TTY's two stream classes intentionally use the same implemented surface.
 pub fn module_export<'a>(module: &str, name: &'a str) -> Option<(&'a str, ModuleExport)> {
-    let name = if module == "tty" && name == "ReadStream" { "WriteStream" } else { name };
+    let name = match (module, name) {
+        ("tty", "ReadStream") => "WriteStream",
+        ("sqlite", "Database") => "DatabaseSync",
+        ("sqlite", "Statement") => "StatementSync",
+        _ => name,
+    };
     let kind = if let Some(nested) = nested_surface(module, name) {
         ModuleExport::Namespace(nested)
     } else if module_class(module, name)
@@ -2240,7 +2249,7 @@ pub fn internal_binding(spec: &str) -> Option<&'static str> {
 /// is the test runner, so `module.builtinModules` leaves it out while
 /// `module.isBuiltin` answers true for the prefixed spelling. That asymmetry
 /// is node's own and was read off `node -e` rather than out of a list.
-pub static PREFIX_ONLY: &[&str] = &["ffi", "sqlite", "test", "test/reporters"];
+pub static PREFIX_ONLY: &[&str] = &["ffi", "sea", "sqlite", "test", "test/reporters", "vfs"];
 
 /// The members a global-backed library adds to a surface *this* table laid
 /// out, and the global each one belongs to.

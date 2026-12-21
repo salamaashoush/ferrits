@@ -23,6 +23,9 @@ members! {
             Lower::Rt("ts_listen_async", &[AtOr(1, S("127.0.0.1")), At(0)]);
         opt1 connect(Num, Str) -> (Promise<Socket>) =
             Lower::Rt("ts_connect_async", &[AtOr(1, S("127.0.0.1")), At(0)]);
+        fn isIP(Str) -> Num = Lower::Rt("ts_net_is_ip", &[At(0)]);
+        fn isIPv4(Str) -> Bool = Lower::Rt("ts_net_is_ipv4", &[At(0)]);
+        fn isIPv6(Str) -> Bool = Lower::Rt("ts_net_is_ipv6", &[At(0)]);
     }
 
     "Listener.prototype" {

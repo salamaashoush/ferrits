@@ -3981,7 +3981,7 @@ impl<'a> Infer<'a> {
             }
             return Ty::Library;
         }
-        if cname == "DatabaseSync" {
+        if cname == "DatabaseSync" || cname == "Database" {
             match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let got = self.tc_expr(e, Some(&Ty::Str));

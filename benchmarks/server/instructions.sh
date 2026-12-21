@@ -15,20 +15,40 @@
 set -u
 cd "$(dirname "$0")/../.."
 
+resolve_tool() {
+  local name=$1
+  if command -v mise >/dev/null 2>&1; then
+    local pinned
+    pinned=$(mise which "$name" 2>/dev/null) && [ -x "$pinned" ] && { echo "$pinned"; return 0; }
+  fi
+  command -v "$name"
+}
+
 command -v oha >/dev/null || { echo "needs oha" >&2; exit 1; }
 command -v perf >/dev/null || { echo "needs perf" >&2; exit 1; }
 REQUESTS=${REQUESTS:-20000}
 CONNS=${CONNS:-32}
+BUN=${BUN:-$(resolve_tool bun || true)}
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
-cargo build --release --quiet || exit 1
-./target/release/ferrits build --release benchmarks/server/node_http.ts -o "$work/ferrits" > /dev/null || exit 1
+FERRITS_BIN=${FERRITS_BIN:-$PWD/target/release/ferrits}
+if [ -z "${FERRITS_SKIP_BUILD:-}" ] && [ ! -x "$FERRITS_BIN" ]; then
+  cargo build --release --quiet || exit 1
+fi
+[ -x "$FERRITS_BIN" ] || { echo "missing ferrits binary: $FERRITS_BIN" >&2; exit 1; }
+
+"$FERRITS_BIN" build --release benchmarks/server/node_http.ts -o "$work/ferrits" > /dev/null || exit 1
 builds=(ferrits)
 if [ -n "${SCRIPTC:-}" ] && "$SCRIPTC" build benchmarks/server/node_http.ts -o "$work/scriptc" > /dev/null; then
   builds+=(scriptc)
 fi
-if [ -n "${BUN:-}" ] && "$BUN" build --compile --aot benchmarks/server/node_http.ts --outfile "$work/bun-aot" > /dev/null; then
-  builds+=(bun-aot)
+if [ -n "$BUN" ] && [ -x "$BUN" ]; then
+  if "$BUN" build --compile --aot --trim benchmarks/server/node_http.ts --outfile "$work/bun-aot-trim" > /dev/null 2>&1; then
+    builds+=(bun-aot-trim)
+  fi
+  if "$BUN" build --compile benchmarks/server/node_http.ts --outfile "$work/bun-compile" > /dev/null 2>&1; then
+    builds+=(bun-compile)
+  fi
 fi
 
 port=$((20000 + RANDOM % 20000))
@@ -61,11 +81,11 @@ peak() { # <binary> <requests>
     sleep 0.02
   done
   wait
-  printf "%7.1f" "$(echo "$hwm / 1024" | bc -l)"
+  awk -v h="$hwm" 'BEGIN { printf "%7.1f", h / 1024 }'
 }
 
-printf "%-9s %8s %8s %9s %9s\n" build instr cycles "peak MB" "at 3x"
+printf "%-14s %8s %8s %9s %9s\n" build instr cycles "peak MB" "at 3x"
 for b in "${builds[@]}"; do
-  printf "%-9s %s %s %s\n" "$b" "$(count "$work/$b" "$REQUESTS")" \
+  printf "%-14s %s %9s %9s\n" "$b" "$(count "$work/$b" "$REQUESTS")" \
     "$(peak "$work/$b" "$REQUESTS")" "$(peak "$work/$b" $((REQUESTS * 3)))"
 done

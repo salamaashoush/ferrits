@@ -16,7 +16,7 @@
 # than transforming them and `--experimental-transform-types`, which generated
 # the code an enum needs, was removed. `just conformance` says so per file rather
 # than dropping node from the comparison quietly, which is what it used to do.
-node = "26.10.0"
+node = "27.0.0-alpha.0.4.0"
 
 # The second engine, and pinned for the same reason as the first. bun is
 # JavaScriptCore, which writes its own messages for a shared failure:
@@ -24,7 +24,7 @@ node = "26.10.0"
 # `URI error` there. Files declare that with `bun-diverges`, and
 # `just conformance` fails a declaration that has stopped being true, so a bun
 # upgrade that fixed one would break the gate rather than pass it quietly.
-bun = "1.4.2"
+bun = "1.5.0"
 
 # The task runner the whole gate is spelled in. Nothing here reads a version
 # from it, so it tracks the newest.

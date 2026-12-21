@@ -812,3 +812,192 @@ export class MIMEType {
     return this.toString();
   }
 }
+
+export function inherits(ctor: any, superCtor: any): void {
+  if (ctor === undefined || ctor === null) {
+    throw new NodeTypeError("ERR_INVALID_ARG_TYPE", 'The "ctor" argument must be of type function');
+  }
+  if (superCtor === undefined || superCtor === null) {
+    throw new NodeTypeError("ERR_INVALID_ARG_TYPE", 'The "superCtor" argument must be of type function');
+  }
+  if (superCtor.prototype === undefined) {
+    throw new NodeTypeError("ERR_INVALID_ARG_TYPE", 'The "superCtor.prototype" property must be an object');
+  }
+  ctor.super_ = superCtor;
+  Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+}
+
+export interface CallSiteObject {
+  functionName: string;
+  scriptId: string;
+  scriptName: string;
+  lineNumber: number;
+  columnNumber: number;
+  column: number;
+}
+
+export interface CallSiteOptions {
+  sourceMap?: boolean;
+}
+
+export function getCallSites(
+  frameCountOrOptions?: number | CallSiteOptions,
+  _options?: CallSiteOptions,
+): CallSiteObject[] {
+  let frameCount = 10;
+  if (typeof frameCountOrOptions === "number") {
+    if (!Number.isInteger(frameCountOrOptions) || frameCountOrOptions < 1 || frameCountOrOptions > 200) {
+      throw new RangeError(`The value of "frameCount" is out of range. It must be >= 1 and <= 200. Received ${frameCountOrOptions}`);
+    }
+    frameCount = frameCountOrOptions;
+  }
+  const stack = new Error().stack ?? "";
+  const lines = stack.split("\n");
+  const sites: CallSiteObject[] = [];
+  for (let i = 1; i < lines.length && sites.length < frameCount; i++) {
+    const raw = lines[i]!.trim();
+    if (!raw.startsWith("at ")) continue;
+    const body = raw.slice(3).trim();
+    let functionName = "";
+    let loc = body;
+    const open = body.lastIndexOf("(");
+    if (open !== -1 && body.endsWith(")")) {
+      functionName = body.slice(0, open).trim();
+      loc = body.slice(open + 1, -1);
+    }
+    if (functionName === "getCallSites") continue;
+    let scriptName = loc;
+    let lineNumber = 0;
+    let columnNumber = 0;
+    const lastColon = loc.lastIndexOf(":");
+    if (lastColon > 0) {
+      const colVal = Number(loc.slice(lastColon + 1));
+      const prevColon = loc.lastIndexOf(":", lastColon - 1);
+      if (!Number.isNaN(colVal) && prevColon > 0) {
+        const lineVal = Number(loc.slice(prevColon + 1, lastColon));
+        if (!Number.isNaN(lineVal)) {
+          scriptName = loc.slice(0, prevColon);
+          lineNumber = lineVal;
+          columnNumber = colVal;
+        }
+      }
+    }
+    const site: CallSiteObject = {
+      functionName,
+      scriptId: "0",
+      scriptName,
+      lineNumber,
+      columnNumber,
+      column: columnNumber,
+    };
+    sites.push(site);
+  }
+  return sites;
+}
+
+function partialMatchInner(a: unknown, b: unknown, seenA: unknown[], seenB: unknown[]): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  for (let i = 0; i < seenA.length; i++) {
+    if (seenA[i] === a && seenB[i] === b) return true;
+  }
+  seenA.push(a);
+  seenB.push(b);
+  try {
+    if (b instanceof Date) {
+      return a instanceof Date && Object.is(a.getTime(), b.getTime());
+    }
+    if (b instanceof RegExp) {
+      return a instanceof RegExp && a.source === b.source && a.flags === b.flags && a.lastIndex === b.lastIndex;
+    }
+    if (b instanceof Error) {
+      if (!(a instanceof Error)) return false;
+      if (a.name !== b.name || a.message !== b.message) return false;
+    }
+    if (ArrayBuffer.isView(b)) {
+      if (!ArrayBuffer.isView(a)) return false;
+      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      if (ub.length > ua.length) return false;
+      let ai = 0;
+      for (let bi = 0; bi < ub.length; bi++) {
+        const target = ub[bi]!;
+        while (ai < ua.length && ua[ai]! !== target) ai++;
+        if (ai >= ua.length) return false;
+        ai++;
+      }
+      return true;
+    }
+    if (Array.isArray(b)) {
+      if (!Array.isArray(a) || b.length > a.length) return false;
+      let ai = 0;
+      for (let bi = 0; bi < b.length; bi++) {
+        let matched = false;
+        while (ai < a.length) {
+          if (partialMatchInner(a[ai], b[bi], seenA, seenB)) {
+            ai++;
+            matched = true;
+            break;
+          }
+          ai++;
+        }
+        if (!matched) return false;
+      }
+      return true;
+    }
+    if (b instanceof Set) {
+      if (!(a instanceof Set) || b.size > a.size) return false;
+      const aItems: unknown[] = [];
+      for (const v of a) aItems.push(v);
+      const used: boolean[] = new Array(aItems.length).fill(false);
+      for (const bv of b) {
+        let found = false;
+        for (let i = 0; i < aItems.length; i++) {
+          if (!used[i] && partialMatchInner(aItems[i], bv, seenA, seenB)) {
+            used[i] = true;
+            found = true;
+            break;
+          }
+        }
+        if (!found) return false;
+      }
+      return true;
+    }
+    if (b instanceof Map) {
+      if (!(a instanceof Map) || b.size > a.size) return false;
+      for (const [bk, bv] of b) {
+        if (a.has(bk)) {
+          if (!partialMatchInner(a.get(bk), bv, seenA, seenB)) return false;
+        } else {
+          let found = false;
+          for (const [ak, av] of a) {
+            if (partialMatchInner(ak, bk, seenA, seenB) && partialMatchInner(av, bv, seenA, seenB)) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) return false;
+        }
+      }
+      return true;
+    }
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    const keys = Object.keys(rb);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (!Object.hasOwn(ra, k)) return false;
+      if (!partialMatchInner(ra[k], rb[k], seenA, seenB)) return false;
+    }
+    return true;
+  } finally {
+    seenA.pop();
+    seenB.pop();
+  }
+}
+
+export function isPartialDeepStrictEqual(a: unknown, b: unknown): boolean {
+  return partialMatchInner(a, b, [], []);
+}

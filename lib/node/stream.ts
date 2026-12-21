@@ -2991,6 +2991,24 @@ export class Writable<T = any> extends Stream {
     return writableToWeb(streamWritable);
   }
 
+  static writeKnownBuffer(stream: Writable, chunk: Buffer): boolean | undefined {
+    if (!stream || !stream._writableState) return undefined;
+    const state = stream._writableState;
+    if (state.length !== 0 || !Buffer.isBuffer(chunk)) return undefined;
+    if (
+      !state.constructed ||
+      state.corked > 0 ||
+      state.writing ||
+      state.ending ||
+      state.ended ||
+      state.destroyed ||
+      state.errored !== null
+    ) {
+      return undefined;
+    }
+    return stream.write(chunk);
+  }
+
   static fromWeb(writableStream: WritableStream<Uint8Array>, options?: WritableOptions<Uint8Array>): Writable<Uint8Array> {
     const writer = writableStream.getWriter();
     return new Writable<Uint8Array>({

@@ -1253,6 +1253,319 @@ export function createECDH(curveName: string): ECDH {
   return new ECDH(curveName);
 }
 
+// --------------------------------------------------------- ASN.1 DER helpers
+
+interface DerNode {
+  tag: number;
+  start: number;
+  contentStart: number;
+  end: number;
+}
+
+function derReadNode(buf: Buffer, offset: number): DerNode {
+  if (offset >= buf.length) throw new Error("DER: unexpected end of input");
+  const tag = buf[offset]!;
+  let pos = offset + 1;
+  if (pos >= buf.length) throw new Error("DER: truncated length");
+  let len = buf[pos++]!;
+  if ((len & 0x80) !== 0) {
+    const count = len & 0x7f;
+    len = 0;
+    for (let i = 0; i < count; i++) {
+      if (pos >= buf.length) throw new Error("DER: truncated length bytes");
+      len = len * 256 + buf[pos++]!;
+    }
+  }
+  const end = pos + len;
+  if (end > buf.length) throw new Error("DER: length out of bounds");
+  return { tag, start: offset, contentStart: pos, end };
+}
+
+function derChildren(buf: Buffer, node: DerNode): DerNode[] {
+  const out: DerNode[] = [];
+  let pos = node.contentStart;
+  while (pos < node.end) {
+    const child = derReadNode(buf, pos);
+    out.push(child);
+    pos = child.end;
+  }
+  return out;
+}
+
+function derDecodeOid(buf: Buffer, node: DerNode): string {
+  if (node.contentStart >= node.end) return "";
+  const first = buf[node.contentStart]!;
+  const parts: number[] = [Math.floor(first / 40), first % 40];
+  let pos = node.contentStart + 1;
+  while (pos < node.end) {
+    let val = 0;
+    while (pos < node.end) {
+      const b = buf[pos++]!;
+      val = val * 128 + (b & 0x7f);
+      if ((b & 0x80) === 0) break;
+    }
+    parts.push(val);
+  }
+  return parts.join(".");
+}
+
+function derDecodeString(buf: Buffer, node: DerNode): string {
+  const slice = buf.subarray(node.contentStart, node.end);
+  if (node.tag === 0x1e) {
+    // BMPString (UTF-16BE)
+    let out = "";
+    for (let i = 0; i + 1 < slice.length; i += 2) {
+      out += String.fromCharCode((slice[i]! << 8) | slice[i + 1]!);
+    }
+    return out;
+  }
+  return slice.toString("utf8");
+}
+
+export interface X509NameRdnAttribute {
+  oid: string;
+  value: string;
+}
+
+export interface X509Name {
+  raw: Buffer;
+  rdns: X509NameRdnAttribute[][];
+}
+
+export interface X509Extension {
+  oid: string;
+  critical: boolean;
+  value: Buffer;
+}
+
+export interface X509Signature {
+  algorithm: {
+    oid: string;
+    parameters?: Buffer;
+  };
+  value: Buffer;
+}
+
+function derParseName(buf: Buffer, node: DerNode): X509Name {
+  const raw = Buffer.from(buf.subarray(node.start, node.end));
+  const rdns: X509NameRdnAttribute[][] = [];
+  const sets = derChildren(buf, node);
+  for (let i = 0; i < sets.length; i++) {
+    const setNode = sets[i]!;
+    const attrs: X509NameRdnAttribute[] = [];
+    const seqs = derChildren(buf, setNode);
+    for (let j = 0; j < seqs.length; j++) {
+      const pair = derChildren(buf, seqs[j]!);
+      if (pair.length >= 2) {
+        attrs.push({
+          oid: derDecodeOid(buf, pair[0]!),
+          value: derDecodeString(buf, pair[1]!),
+        });
+      }
+    }
+    rdns.push(attrs);
+  }
+  return { raw, rdns };
+}
+
+function derParseAlgId(buf: Buffer, node: DerNode): { oid: string; parameters?: Buffer } {
+  const kids = derChildren(buf, node);
+  const oid = kids.length > 0 ? derDecodeOid(buf, kids[0]!) : "";
+  if (kids.length > 1) {
+    const p = kids[1]!;
+    return { oid, parameters: Buffer.from(buf.subarray(p.start, p.end)) };
+  }
+  return { oid };
+}
+
+interface ParsedX509Der {
+  version: number;
+  tbs: Buffer;
+  issuerName: X509Name;
+  subjectName: X509Name;
+  extensions: X509Extension[];
+  signature: X509Signature;
+}
+
+function parseX509Der(raw: Buffer): ParsedX509Der {
+  const emptyName: X509Name = { raw: Buffer.alloc(0), rdns: [] };
+  const fallback: ParsedX509Der = {
+    version: 1,
+    tbs: Buffer.alloc(0),
+    issuerName: emptyName,
+    subjectName: emptyName,
+    extensions: [],
+    signature: { algorithm: { oid: "" }, value: Buffer.alloc(0) },
+  };
+  try {
+    const cert = derReadNode(raw, 0);
+    const top = derChildren(raw, cert);
+    if (top.length < 3) return fallback;
+    const tbsNode = top[0]!;
+    const algNode = top[1]!;
+    const sigNode = top[2]!;
+    const tbs = Buffer.from(raw.subarray(tbsNode.start, tbsNode.end));
+    const sigAlgorithm = derParseAlgId(raw, algNode);
+    const sigStart = sigNode.contentStart < sigNode.end ? sigNode.contentStart + 1 : sigNode.contentStart;
+    const sigValue = Buffer.from(raw.subarray(sigStart, sigNode.end));
+
+    const tbsKids = derChildren(raw, tbsNode);
+    let idx = 0;
+    let version = 1;
+    if (tbsKids.length > 0 && tbsKids[0]!.tag === 0xa0) {
+      const vKids = derChildren(raw, tbsKids[0]!);
+      if (vKids.length > 0 && vKids[0]!.contentStart < vKids[0]!.end) {
+        version = raw[vKids[0]!.contentStart]! + 1;
+      }
+      idx = 1;
+    }
+    // TBS sequence: [version], serialNumber, signature, issuer, validity, subject, spki, ...
+    const issuerName = idx + 2 < tbsKids.length ? derParseName(raw, tbsKids[idx + 2]!) : emptyName;
+    const subjectName = idx + 4 < tbsKids.length ? derParseName(raw, tbsKids[idx + 4]!) : emptyName;
+    const extensions: X509Extension[] = [];
+    for (let i = idx + 6; i < tbsKids.length; i++) {
+      const k = tbsKids[i]!;
+      if (k.tag === 0xa3) {
+        const extSeqs = derChildren(raw, k);
+        if (extSeqs.length > 0) {
+          const extList = derChildren(raw, extSeqs[0]!);
+          for (let j = 0; j < extList.length; j++) {
+            const fields = derChildren(raw, extList[j]!);
+            if (fields.length >= 2) {
+              const oid = derDecodeOid(raw, fields[0]!);
+              let critical = false;
+              let valNode = fields[1]!;
+              if (fields.length >= 3 && fields[1]!.tag === 0x01) {
+                critical = raw[fields[1]!.contentStart]! !== 0;
+                valNode = fields[2]!;
+              }
+              extensions.push({
+                oid,
+                critical,
+                value: Buffer.from(raw.subarray(valNode.contentStart, valNode.end)),
+              });
+            }
+          }
+        }
+      }
+    }
+    return {
+      version,
+      tbs,
+      issuerName,
+      subjectName,
+      extensions,
+      signature: { algorithm: sigAlgorithm, value: sigValue },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+// --------------------------------------------------------- Certificate (SPKAC)
+
+const SPKAC_OID_TO_ALG: Record<string, string> = {
+  "1.2.840.113549.1.1.4": "md5",
+  "1.2.840.113549.1.1.5": "sha1",
+  "1.2.840.113549.1.1.11": "sha256",
+  "1.2.840.113549.1.1.12": "sha384",
+  "1.2.840.113549.1.1.13": "sha512",
+  "1.2.840.10045.4.3.2": "sha256",
+  "1.2.840.10045.4.3.3": "sha384",
+  "1.2.840.10045.4.3.4": "sha512",
+};
+
+function decodeSpkacBytes(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): Buffer {
+  if (typeof spkac === "string") {
+    return Buffer.from(spkac, (encoding ?? "base64") as BufferEncoding);
+  }
+  const raw = macKeyToBuf(spkac);
+  // If ASCII base64-encoded SPKAC in a Buffer (does not start with 0x30 SEQUENCE tag), decode base64.
+  if (raw.length > 0 && raw[0] !== 0x30) {
+    return Buffer.from(raw.toString("ascii").replace(/\s+/g, ""), "base64");
+  }
+  return raw;
+}
+
+function wrapPublicKeyPem(spkiDer: Buffer): Buffer {
+  const b64 = spkiDer.toString("base64");
+  const lines: string[] = ["-----BEGIN PUBLIC KEY-----"];
+  for (let i = 0; i < b64.length; i += 64) {
+    lines.push(b64.slice(i, i + 64));
+  }
+  lines.push("-----END PUBLIC KEY-----\n");
+  return Buffer.from(lines.join("\n"), "utf8");
+}
+
+export class Certificate {
+  static exportChallenge(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): Buffer {
+    try {
+      const der = decodeSpkacBytes(spkac, encoding);
+      const root = derReadNode(der, 0);
+      const top = derChildren(der, root);
+      if (top.length < 1) return Buffer.alloc(0);
+      const pkac = derChildren(der, top[0]!);
+      if (pkac.length < 2) return Buffer.alloc(0);
+      const challengeNode = pkac[1]!;
+      return Buffer.from(der.subarray(challengeNode.contentStart, challengeNode.end));
+    } catch {
+      return Buffer.alloc(0);
+    }
+  }
+
+  static exportPublicKey(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): Buffer {
+    try {
+      const der = decodeSpkacBytes(spkac, encoding);
+      const root = derReadNode(der, 0);
+      const top = derChildren(der, root);
+      if (top.length < 1) return Buffer.alloc(0);
+      const pkac = derChildren(der, top[0]!);
+      if (pkac.length < 1) return Buffer.alloc(0);
+      const spki = pkac[0]!;
+      return wrapPublicKeyPem(Buffer.from(der.subarray(spki.start, spki.end)));
+    } catch {
+      return Buffer.alloc(0);
+    }
+  }
+
+  static verifySpkac(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): boolean {
+    try {
+      const der = decodeSpkacBytes(spkac, encoding);
+      const root = derReadNode(der, 0);
+      const top = derChildren(der, root);
+      if (top.length < 3) return false;
+      const pkacNode = top[0]!;
+      const algNode = top[1]!;
+      const sigNode = top[2]!;
+      const pkacKids = derChildren(der, pkacNode);
+      if (pkacKids.length < 2) return false;
+      const spki = pkacKids[0]!;
+      const pem = wrapPublicKeyPem(Buffer.from(der.subarray(spki.start, spki.end)));
+      const pubKey = internal.createPublicKey(pem);
+      const algId = derParseAlgId(der, algNode);
+      const digest = SPKAC_OID_TO_ALG[algId.oid] ?? "sha256";
+      const pkacBytes = Buffer.from(der.subarray(pkacNode.start, pkacNode.end));
+      const sigStart = sigNode.contentStart < sigNode.end ? sigNode.contentStart + 1 : sigNode.contentStart;
+      const sigBytes = Buffer.from(der.subarray(sigStart, sigNode.end));
+      return internal._verifyKey(digest, pkacBytes, pubKey, sigBytes);
+    } catch {
+      return false;
+    }
+  }
+
+  exportChallenge(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): Buffer {
+    return Certificate.exportChallenge(spkac, encoding);
+  }
+
+  exportPublicKey(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): Buffer {
+    return Certificate.exportPublicKey(spkac, encoding);
+  }
+
+  verifySpkac(spkac: string | ArrayBuffer | ArrayBufferView, encoding?: TextEnc): boolean {
+    return Certificate.verifySpkac(spkac, encoding);
+  }
+}
+
 // --------------------------------------------------------- X509Certificate
 
 interface X509InfoJson {
@@ -1276,6 +1589,7 @@ interface X509InfoJson {
 export class X509Certificate {
   private readonly _bytes: Buffer;
   private readonly _info: X509InfoJson;
+  private readonly _der: ParsedX509Der;
   readonly subject: string;
   readonly issuer: string;
   readonly subjectAltName: string | undefined;
@@ -1312,10 +1626,35 @@ export class X509Certificate {
     this.fingerprint512 = parsed.fingerprint512;
     this.serialNumber = parsed.serialNumber.toUpperCase();
     this.raw = Buffer.from(parsed.rawB64, "base64");
+    this._der = parseX509Der(this.raw);
     this.ca = parsed.ca;
     this.signatureAlgorithm = parsed.signatureAlgorithm ?? undefined;
     this.signatureAlgorithmOid = parsed.signatureAlgorithmOid;
     this.publicKey = internal.createPublicKey(parsed.publicKeyPem);
+  }
+
+  get version(): number {
+    return this._der.version;
+  }
+
+  get subjectName(): X509Name {
+    return this._der.subjectName;
+  }
+
+  get issuerName(): X509Name {
+    return this._der.issuerName;
+  }
+
+  get extensions(): X509Extension[] {
+    return this._der.extensions;
+  }
+
+  get tbs(): Buffer {
+    return this._der.tbs;
+  }
+
+  get signature(): X509Signature {
+    return this._der.signature;
   }
 
   checkEmail(email: string): string | undefined {

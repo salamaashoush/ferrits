@@ -16,6 +16,7 @@ import * as uv from "ferrits:internal/uv";
 import * as pipe from "ferrits:internal/pipe_wrap";
 import * as tcp from "ferrits:internal/tcp_wrap";
 import { canonical, isIP, isIPv4, isIPv6 } from "ferrits:internal/net";
+import * as netPromisesBinding from "ferrits:internal/net/promises";
 import * as dns from "node:dns";
 import { EventEmitter } from "./events.ts";
 import { Duplex, _finishPushReadBuffer, _pushReadBuffer, getDefaultHighWaterMark } from "./stream.ts";
@@ -1685,6 +1686,44 @@ export class Server extends EventEmitter<ServerEventMap> {
     this.#handle?.unref();
     return this;
   }
+
+  async *[Symbol.asyncIterator](): AsyncGenerator<Socket> {
+    const queue: Socket[] = [];
+    let closed = false;
+    let notify: (() => void) | null = null;
+    const wake = (): void => {
+      if (notify) {
+        const fn = notify;
+        notify = null;
+        fn();
+      }
+    };
+    const onConn = (sock: Socket): void => {
+      queue.push(sock);
+      wake();
+    };
+    const onClose = (): void => {
+      closed = true;
+      wake();
+    };
+    this.on("connection", onConn);
+    this.once("close", onClose);
+    try {
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift()!;
+          continue;
+        }
+        if (closed) break;
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+    } finally {
+      this.off("connection", onConn);
+      this.off("close", onClose);
+    }
+  }
 }
 
 function isIpv6LinkLocal(ip: string): boolean {
@@ -2053,3 +2092,13 @@ export class BoundSocket {
     this.close();
   }
 }
+
+export const promises = {
+  connect: netPromisesBinding.connect,
+  listen: netPromisesBinding.listen,
+  isIP,
+  isIPv4,
+  isIPv6,
+  BlockList,
+  SocketAddress,
+};

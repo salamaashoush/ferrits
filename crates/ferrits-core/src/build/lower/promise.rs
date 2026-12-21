@@ -1616,6 +1616,816 @@ impl<'a> Builder<'a> {
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
+    fn unpack_unknown_value(&mut self, rv: RValue, got: Ty, repr: Repr, want: &Ty, want_repr: Repr) -> Operand {
+        let (rv, got, repr) = if let Ty::Array(_) | Ty::Dict(_) = want.inner()
+            && !want.is_opt()
+        {
+            let held = self.materialise(rv, got, repr);
+            let slots = match want.inner() {
+                Ty::Array(_) => Ty::Array(Arc::new(Ty::Unknown)),
+                _ => Ty::Dict(Arc::new(Ty::Unknown)),
+            };
+            let RValue::SumGet { value, slot, .. } = self.sum_get(&Ty::Unknown, &slots, held) else {
+                unreachable!("`sum_get` answers a `SumGet`");
+            };
+            let read = RValue::SumGet { value, ty: want.inner().clone(), slot };
+            self.convert(read, want.inner().clone(), Repr::F64, want, want_repr)
+        } else {
+            self.convert(rv, got, repr, want, want_repr)
+        };
+        self.materialise(rv, got, repr)
+    }
+
+    fn into_unknown_promise(&mut self, value: Operand, ty: Ty, repr: Repr, span: Span) -> R<Operand> {
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
+        let rv = if matches!(ty.inner(), Ty::Promise(_)) {
+            if ty.is_opt() {
+                let out = self.temp(promise.clone(), Repr::F64);
+                let gone = self.is_undefined(value.clone(), &ty);
+                let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: gone, then: yes, else_: no });
+                self.start(yes);
+                let made = self.resolved_promise(
+                    Operand::Const(Const::Undef),
+                    Ty::Undef,
+                    Repr::F64,
+                    promise.clone(),
+                    Repr::F64,
+                );
+                self.emit(StmtKind::Assign(Place::Local(out), made));
+                self.terminate(Term::Goto(join));
+                self.start(no);
+                let present = ty.inner().clone();
+                let (conv, _, _) = self.convert(RValue::Use(value), present, repr, &promise, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                RValue::Use(Operand::Copy(Place::Local(out)))
+            } else {
+                self.convert(RValue::Use(value), ty, repr, &promise, Repr::F64).0
+            }
+        } else if self.a.tagged_members(ty.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Promise(_)))) {
+            self.dispatch_members(value, &ty, promise.clone(), Repr::F64, span, |b, v, member| {
+                Ok(if matches!(member, Ty::Promise(_)) {
+                    b.convert(RValue::Use(v), member, Repr::F64, &promise, Repr::F64)
+                } else {
+                    (b.resolved_promise(v, member, Repr::F64, promise.clone(), Repr::F64), promise.clone(), Repr::F64)
+                })
+            })?.0
+        } else {
+            self.resolved_promise(value, ty, repr, promise.clone(), Repr::F64)
+        };
+        Ok(self.materialise(rv, promise, Repr::F64))
+    }
+
+    fn promise_shape_inputs(&mut self, source: Operand, shape: u32, keys: &[String], span: Span) -> R<Operand> {
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
+        let array = Ty::Array(Arc::new(promise.clone()));
+        let output = self.into_temp(
+            RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+            array,
+            Repr::F64,
+        );
+        let Some(base) = source.local() else {
+            return err(self.file, span, "keyed promise input needs a local object");
+        };
+        let sh = self.a.shapes[shape as usize].clone();
+        for key in keys {
+            let Some((index, field)) = sh.field(key) else { continue };
+            let loaded = self.into_temp(
+                RValue::Load(Place::Field { base, index: index as u32, owner: FieldOwner::Shape(shape) }),
+                field.ty.clone(),
+                field.repr,
+            );
+            let p = self.into_unknown_promise(loaded, field.ty.clone(), field.repr, span)?;
+            self.push_array(&output, p, &promise, Repr::F64);
+        }
+        Ok(output)
+    }
+
+    fn promise_dict_inputs(&mut self, source: Operand, keys: &Operand, val_ty: &Ty, span: Span) -> R<Operand> {
+        let promise = Ty::Promise(Arc::new(Ty::Unknown));
+        let array = Ty::Array(Arc::new(promise.clone()));
+        let output = self.into_temp(
+            RValue::Array { elem: promise.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+            array,
+            Repr::F64,
+        );
+        let Some(keys_l) = keys.local() else {
+            return err(self.file, span, "keyed promise keys need a local array");
+        };
+        let n = self.into_temp(RValue::Len(keys.clone()), Ty::Num, Repr::Int);
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (head, body_b, end) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: end });
+        self.start(body_b);
+        let k = self.into_temp(
+            RValue::Load(Place::Index { base: keys_l, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let read_ty = val_ty.clone().opt();
+        let raw = self.dict_get(source, k, val_ty, read_ty.clone(), Repr::F64);
+        let val = self.materialise(raw, read_ty.clone(), Repr::F64);
+        let p = self.into_unknown_promise(val, read_ty, Repr::F64, span)?;
+        self.push_array(&output, p, &promise, Repr::F64);
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(end);
+        Ok(output)
+    }
+
+    fn promise_all_keyed_finish(&mut self, name: &str, out_shape: u32, keys: &[String]) -> R<Body> {
+        let result = Ty::Shape(out_shape);
+        let array = Ty::Array(Arc::new(Ty::Unknown));
+        self.body = Body::new(name.into(), (result.clone(), Repr::F64));
+        let input = self.body.new_local(array.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let source = Operand::Copy(Place::Local(input));
+        let sh = self.a.shapes[out_shape as usize].clone();
+        let mut fields: Vec<(usize, Operand)> = Vec::with_capacity(keys.len());
+        for (pos, key) in keys.iter().enumerate() {
+            let Some((field_idx, field)) = sh.field(key) else { continue };
+            let (rv, got, repr) = self.element_of(source.clone(), &array, pos, self.span)?;
+            let val = self.unpack_unknown_value(rv, got, repr, &field.ty, field.repr);
+            fields.push((field_idx, val));
+        }
+        fields.sort_by_key(|(idx, _)| *idx);
+        let value = self.into_temp(
+            RValue::Object {
+                shape: out_shape,
+                fields: fields.into_iter().map(|(_, o)| o).collect(),
+                present: crate::mir::Presence::all(),
+                spread: Vec::new(),
+                on_stack: false,
+            },
+            result,
+            Repr::F64,
+        );
+        self.terminate(Term::Return(Some(value)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn all_keyed_dict_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        all_ty: &Ty,
+        keys_ty: &Ty,
+        out_val: &Ty,
+        dict_ty: &Ty,
+    ) -> R<Body> {
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (dict_ty.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let all_p = self.body.new_local(all_ty.clone(), Repr::F64, Some("wait".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(all_p),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let keys_l = self.body.new_local(keys_ty.clone(), Repr::F64, Some("keys".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(keys_l),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        let bits = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(all_p)),
+            dest: Some(Place::Local(bits)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+
+        let vals_ty = Ty::Array(Arc::new(Ty::Unknown));
+        let vals = self.unpack_promise_value(
+            Operand::Copy(Place::Local(all_p)),
+            Operand::Copy(Place::Local(bits)),
+            &vals_ty,
+            Repr::F64,
+        )?;
+        let Some(vals_l) = vals.local() else {
+            return err(self.file, Span::default(), "`Promise.allKeyed` values need a local");
+        };
+        let out_rv = self.dict_new(out_val, dict_ty.clone());
+        let out = self.materialise(out_rv, dict_ty.clone(), Repr::F64);
+        let n = self.into_temp(RValue::Len(Operand::Copy(Place::Local(keys_l))), Ty::Num, Repr::Int);
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (head, body_b, end) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: end });
+        self.start(body_b);
+        let k = self.into_temp(
+            RValue::Load(Place::Index { base: keys_l, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let raw = self.into_temp(
+            RValue::Load(Place::Index { base: vals_l, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let v = self.unpack_unknown_value(RValue::Use(raw), Ty::Unknown, Repr::F64, out_val, Repr::F64);
+        self.dict_set_at(out.clone(), k, v, out_val);
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(end);
+        self.terminate(Term::Return(Some(out)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn promise_all_keyed(
+        &mut self,
+        arg: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, at, ar) = self.expr(arg)?;
+        let src = self.materialise(rv, at.clone(), ar);
+        let Ty::Promise(inner) = ty.inner() else {
+            return err(self.file, span, "`Promise.allKeyed` answers with a promise");
+        };
+        match (at.inner().clone(), inner.inner().clone()) {
+            (Ty::Shape(in_shape), Ty::Shape(out_shape)) => {
+                let keys = self.a.shapes[in_shape as usize].keys.clone();
+                let arr = self.promise_shape_inputs(src, in_shape, &keys, span)?;
+                let name = format!("ts.all_keyed.finish.{}", self.extra.len());
+                let saved = self.swap_out();
+                let built = self.promise_all_keyed_finish(&name, out_shape, &keys);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                let store_name = format!("ts.all.store.{}", self.extra.len());
+                let saved = self.swap_out();
+                let store_body = self.promise_all_store(&store_name, &Ty::Unknown);
+                self.swap_in(saved);
+                self.extra.push(store_body?);
+                let call = self.rt_call(
+                    "ts_promise_all",
+                    vec![
+                        arr,
+                        Operand::Const(Const::ElemOps(Ty::Unknown)),
+                        Operand::Const(Const::FnRef(store_name)),
+                        Operand::Const(Const::ValueOps((**inner).clone())),
+                        Operand::Const(Const::FnRef(name)),
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((call, ty.clone(), repr))
+            }
+            (Ty::Dict(in_val), Ty::Dict(out_val)) => {
+                let keys_ty = Ty::Array(Arc::new(Ty::Str));
+                let keys_rv = self.rt_call("ts_record_keys", vec![src.clone()], keys_ty.clone(), Repr::F64);
+                let keys = self.materialise(keys_rv, keys_ty.clone(), Repr::F64);
+                let arr = self.promise_dict_inputs(src, &keys, &in_val, span)?;
+                let vals_ty = Ty::Array(Arc::new(Ty::Unknown));
+                let all_ty = Ty::Promise(Arc::new(vals_ty.clone()));
+                let store_name = format!("ts.all.store.{}", self.extra.len());
+                let saved = self.swap_out();
+                let store_body = self.promise_all_store(&store_name, &Ty::Unknown);
+                self.swap_in(saved);
+                self.extra.push(store_body?);
+                let all_rv = self.rt_call(
+                    "ts_promise_all",
+                    vec![
+                        arr,
+                        Operand::Const(Const::ElemOps(Ty::Unknown)),
+                        Operand::Const(Const::FnRef(store_name)),
+                        Operand::Const(Const::ValueOps(vals_ty)),
+                        Operand::Const(Const::Undef),
+                    ],
+                    all_ty.clone(),
+                    Repr::F64,
+                );
+                let all_p = self.materialise(all_rv, all_ty.clone(), Repr::F64);
+                let frame_idx = self.frames.len() as u32;
+                self.frames.push(vec![
+                    FrameSlot { ll: "ptr", ty: all_ty.clone(), cell: false, env: None },
+                    FrameSlot { ll: "ptr", ty: keys_ty.clone(), cell: false, env: None },
+                ]);
+                let name = format!("ts.all_keyed_dict.{frame_idx}");
+                let dict_ty = (**inner).clone();
+                let saved = self.swap_out();
+                let built = self.all_keyed_dict_body(&name, frame_idx, &all_ty, &keys_ty, &out_val, &dict_ty);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                let fr = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Runtime("ts_alloc"),
+                        args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+                    },
+                    Ty::Undef,
+                    Repr::F64,
+                );
+                self.used_rt.insert("ts_alloc");
+                let Some(fr_l) = fr.local() else {
+                    return err(self.file, span, "the reaction frame needs a local");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(all_p.clone()),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(keys),
+                ));
+                self.used_rt.insert("ts_spawn_reaction");
+                let call = self.rt_call(
+                    "ts_spawn_reaction",
+                    vec![
+                        Operand::Const(Const::FnRef(format!("{name}.body"))),
+                        fr,
+                        Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                        Operand::Const(Const::ValueOps(dict_ty)),
+                        all_p,
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((call, ty.clone(), repr))
+            }
+            _ => err(self.file, span, "`Promise.allKeyed` takes an object"),
+        }
+    }
+
+    fn settled_shapes_of(&mut self, elem: &Ty, span: Span) -> R<SettledShapes> {
+        let Ty::Union(u) = elem.inner().clone() else {
+            return err(self.file, span, "`Promise.allSettledKeyed` answers with a union");
+        };
+        let info = self.a.unions[u as usize].clone();
+        let shape_of = |m: Option<crate::mir::FieldOwner>| match m {
+            Some(crate::mir::FieldOwner::Shape(i)) => i,
+            _ => unreachable!("settled outcome answers a union of two shapes"),
+        };
+        let (ok_shape, bad_shape) = (
+            shape_of(info.member_of("fulfilled")),
+            shape_of(info.member_of("rejected")),
+        );
+        let field = |me: &Self, shape: u32, name: &str| -> (u32, Ty, Repr) {
+            let sh = &me.a.shapes[shape as usize];
+            let (i, f) = sh.field(name).expect("a member field");
+            (i as u32, f.ty.clone(), f.repr)
+        };
+        let (ok_status_i, _, _) = field(self, ok_shape, "status");
+        let (ok_value_i, ok_value_ty, ok_value_r) = field(self, ok_shape, "value");
+        let (bad_status_i, _, _) = field(self, bad_shape, "status");
+        let (bad_reason_i, bad_reason_ty, bad_reason_r) = field(self, bad_shape, "reason");
+        let ok_lit = self.intern("fulfilled");
+        let bad_lit = self.intern("rejected");
+        Ok(SettledShapes {
+            ok_shape,
+            bad_shape,
+            ok_status_i,
+            ok_value_i,
+            ok_value_ty,
+            ok_value_r,
+            bad_status_i,
+            bad_reason_i,
+            bad_reason_ty,
+            bad_reason_r,
+            ok_lit,
+            bad_lit,
+        })
+    }
+
+    /// Emit the fulfilled/rejected outcome object for a single settled `Promise<Unknown>`.
+    fn emit_settled_unknown_outcome(
+        &mut self,
+        p: Operand,
+        elem: &Ty,
+        sh: &SettledShapes,
+    ) -> R<Operand> {
+        let obj = self.body.new_local(elem.clone(), Repr::F64, Some("settled".into()));
+        let state = self.into_temp(
+            self.rt_call_args("ts_promise_await_settled", vec![p.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_await_settled");
+        let fulfilled = self.into_temp(
+            RValue::Binary(BinOp::Eq, state, Operand::Const(Const::Int(1))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (ok_b, bad_b, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: fulfilled, then: ok_b, else_: bad_b });
+
+        self.start(ok_b);
+        let bits = self.into_temp(
+            self.rt_call_args("ts_promise_take_value", vec![p.clone()]),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.used_rt.insert("ts_promise_take_value");
+        let raw = self.unpack_promise_value(p.clone(), bits, &Ty::Unknown, Repr::F64)?;
+        let v = self.unpack_unknown_value(
+            RValue::Use(raw),
+            Ty::Unknown,
+            Repr::F64,
+            &sh.ok_value_ty,
+            sh.ok_value_r,
+        );
+        let mut ok_fields: Vec<(u32, Operand)> = vec![
+            (sh.ok_status_i, Operand::Const(Const::Str(sh.ok_lit))),
+            (sh.ok_value_i, v),
+        ];
+        ok_fields.sort_by_key(|(i, _)| *i);
+        let built = RValue::Object {
+            shape: sh.ok_shape,
+            fields: ok_fields.into_iter().map(|(_, o)| o).collect(),
+            present: crate::mir::Presence::all(),
+            spread: Vec::new(),
+            on_stack: false,
+        };
+        let made = self.into_temp(built, Ty::Shape(sh.ok_shape), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(obj), RValue::Use(made)));
+        self.terminate(Term::Goto(join));
+
+        self.start(bad_b);
+        let raw = self.into_temp(
+            self.rt_call_args("ts_promise_take_reason", vec![p]),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        self.used_rt.insert("ts_promise_take_reason");
+        let (rv, et, er) = self.convert(
+            RValue::Use(raw),
+            Ty::Unknown,
+            Repr::F64,
+            &sh.bad_reason_ty,
+            sh.bad_reason_r,
+        );
+        let e = self.materialise(rv, et, er);
+        let mut bad_fields: Vec<(u32, Operand)> = vec![
+            (sh.bad_status_i, Operand::Const(Const::Str(sh.bad_lit))),
+            (sh.bad_reason_i, e),
+        ];
+        bad_fields.sort_by_key(|(i, _)| *i);
+        let built = RValue::Object {
+            shape: sh.bad_shape,
+            fields: bad_fields.into_iter().map(|(_, o)| o).collect(),
+            present: crate::mir::Presence::all(),
+            spread: Vec::new(),
+            on_stack: false,
+        };
+        let made = self.into_temp(built, Ty::Shape(sh.bad_shape), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(obj), RValue::Use(made)));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(obj)))
+    }
+
+    fn settled_keyed_shape_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        gp_ty: &Ty,
+        ps_ty: &Ty,
+        out_shape: u32,
+        keys: &[String],
+        outcomes: &[(usize, Ty, SettledShapes)],
+    ) -> R<Body> {
+        let result = Ty::Shape(out_shape);
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (result.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let gp = self.body.new_local(gp_ty.clone(), Repr::F64, Some("wait".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(gp),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let ps_l = self.body.new_local(ps_ty.clone(), Repr::F64, Some("inputs".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(ps_l),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        let bits0 = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(gp)),
+            dest: Some(Place::Local(bits0)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+
+        let p_ty = Ty::Promise(Arc::new(Ty::Unknown));
+        let mut fields: Vec<(usize, Operand)> = Vec::with_capacity(keys.len());
+        for (pos, (field_idx, elem, sh)) in outcomes.iter().enumerate() {
+            let p = self.into_temp(
+                RValue::Load(Place::Index {
+                    base: ps_l,
+                    index: Box::new(Operand::Const(Const::Int(pos as i64))),
+                }),
+                p_ty.clone(),
+                Repr::F64,
+            );
+            let outcome = self.emit_settled_unknown_outcome(p, elem, sh)?;
+            fields.push((*field_idx, outcome));
+        }
+        fields.sort_by_key(|(idx, _)| *idx);
+        let out = self.into_temp(
+            RValue::Object {
+                shape: out_shape,
+                fields: fields.into_iter().map(|(_, o)| o).collect(),
+                present: crate::mir::Presence::all(),
+                spread: Vec::new(),
+                on_stack: false,
+            },
+            result,
+            Repr::F64,
+        );
+        self.terminate(Term::Return(Some(out)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn settled_keyed_dict_body(
+        &mut self,
+        name: &str,
+        frame: u32,
+        gp_ty: &Ty,
+        ps_ty: &Ty,
+        keys_ty: &Ty,
+        dict_ty: &Ty,
+        elem: &Ty,
+        sh: &SettledShapes,
+    ) -> R<Body> {
+        let param_lls = vec!["ptr", "ptr"];
+        self.body = Body::new(format!("{name}.body"), (dict_ty.clone(), Repr::F64));
+        self.body.is_async = true;
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let gp = self.body.new_local(gp_ty.clone(), Repr::F64, Some("wait".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(gp),
+            RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) }),
+        ));
+        let ps_l = self.body.new_local(ps_ty.clone(), Repr::F64, Some("inputs".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(ps_l),
+            RValue::Load(Place::Field { base: fr, index: 1, owner: FieldOwner::Frame(frame) }),
+        ));
+        let keys_l = self.body.new_local(keys_ty.clone(), Repr::F64, Some("keys".into()));
+        self.emit(StmtKind::Assign(
+            Place::Local(keys_l),
+            RValue::Load(Place::Field { base: fr, index: 2, owner: FieldOwner::Frame(frame) }),
+        ));
+
+        let bits0 = self.body.new_temp(Ty::Num, Repr::Int);
+        let after = self.fresh();
+        let unwind = self.unwind_target();
+        self.terminate(Term::Await {
+            promise: Operand::Copy(Place::Local(gp)),
+            dest: Some(Place::Local(bits0)),
+            ret: after,
+            unwind,
+        });
+        self.start(after);
+
+        let out_rv = self.dict_new(elem, dict_ty.clone());
+        let out = self.materialise(out_rv, dict_ty.clone(), Repr::F64);
+        let n = self.into_temp(RValue::Len(Operand::Copy(Place::Local(keys_l))), Ty::Num, Repr::Int);
+        let i = self.body.new_local(Ty::Num, Repr::Int, Some("i".into()));
+        self.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (head, body_b, end) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let more = self.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), n),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.terminate(Term::If { cond: more, then: body_b, else_: end });
+        self.start(body_b);
+        let k = self.into_temp(
+            RValue::Load(Place::Index { base: keys_l, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let p = self.into_temp(
+            RValue::Load(Place::Index { base: ps_l, index: Box::new(Operand::Copy(Place::Local(i))) }),
+            Ty::Promise(Arc::new(Ty::Unknown)),
+            Repr::F64,
+        );
+        let outcome = self.emit_settled_unknown_outcome(p, elem, sh)?;
+        self.dict_set_at(out.clone(), k, outcome, elem);
+        self.emit(StmtKind::Assign(
+            Place::Local(i),
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+        ));
+        self.terminate(Term::Goto(head));
+        self.start(end);
+        self.terminate(Term::Return(Some(out)));
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    fn promise_all_settled_keyed(
+        &mut self,
+        arg: &'a Expression<'a>,
+        ty: &Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (rv, at, ar) = self.expr(arg)?;
+        let src = self.materialise(rv, at.clone(), ar);
+        let Ty::Promise(inner) = ty.inner() else {
+            return err(self.file, span, "`Promise.allSettledKeyed` answers with a promise");
+        };
+        let ps_ty = Ty::Array(Arc::new(Ty::Promise(Arc::new(Ty::Unknown))));
+        let gp_ty = Ty::Promise(Arc::new(Ty::Void));
+        match (at.inner().clone(), inner.inner().clone()) {
+            (Ty::Shape(in_shape), Ty::Shape(out_shape)) => {
+                let keys = self.a.shapes[in_shape as usize].keys.clone();
+                let out_sh = self.a.shapes[out_shape as usize].clone();
+                let mut outcomes = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    let Some((field_idx, field)) = out_sh.field(key) else { continue };
+                    let sh = self.settled_shapes_of(&field.ty, span)?;
+                    outcomes.push((field_idx, field.ty.clone(), sh));
+                }
+                let ps = self.promise_shape_inputs(src, in_shape, &keys, span)?;
+                self.used_rt.insert("ts_group_settled");
+                let gp_rv = self.rt_call("ts_group_settled", vec![ps.clone()], gp_ty.clone(), Repr::F64);
+                let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
+                let frame_idx = self.frames.len() as u32;
+                self.frames.push(vec![
+                    FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false, env: None },
+                    FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false, env: None },
+                ]);
+                let name = format!("ts.settled_keyed.{frame_idx}");
+                let saved = self.swap_out();
+                let built = self.settled_keyed_shape_body(&name, frame_idx, &gp_ty, &ps_ty, out_shape, &keys, &outcomes);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                let fr = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Runtime("ts_alloc"),
+                        args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+                    },
+                    Ty::Undef,
+                    Repr::F64,
+                );
+                self.used_rt.insert("ts_alloc");
+                let Some(fr_l) = fr.local() else {
+                    return err(self.file, span, "the reaction frame needs a local");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(gp.clone()),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(ps),
+                ));
+                self.used_rt.insert("ts_spawn_reaction");
+                let call = self.rt_call(
+                    "ts_spawn_reaction",
+                    vec![
+                        Operand::Const(Const::FnRef(format!("{name}.body"))),
+                        fr,
+                        Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                        Operand::Const(Const::ValueOps((**inner).clone())),
+                        gp,
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((call, ty.clone(), repr))
+            }
+            (Ty::Dict(in_val), Ty::Dict(out_val)) => {
+                let sh = self.settled_shapes_of(&out_val, span)?;
+                let keys_ty = Ty::Array(Arc::new(Ty::Str));
+                let keys_rv = self.rt_call("ts_record_keys", vec![src.clone()], keys_ty.clone(), Repr::F64);
+                let keys = self.materialise(keys_rv, keys_ty.clone(), Repr::F64);
+                let ps = self.promise_dict_inputs(src, &keys, &in_val, span)?;
+                self.used_rt.insert("ts_group_settled");
+                let gp_rv = self.rt_call("ts_group_settled", vec![ps.clone()], gp_ty.clone(), Repr::F64);
+                let gp = self.materialise(gp_rv, gp_ty.clone(), Repr::F64);
+                let frame_idx = self.frames.len() as u32;
+                self.frames.push(vec![
+                    FrameSlot { ll: "ptr", ty: gp_ty.clone(), cell: false, env: None },
+                    FrameSlot { ll: "ptr", ty: ps_ty.clone(), cell: false, env: None },
+                    FrameSlot { ll: "ptr", ty: keys_ty.clone(), cell: false, env: None },
+                ]);
+                let name = format!("ts.settled_keyed_dict.{frame_idx}");
+                let dict_ty = (**inner).clone();
+                let saved = self.swap_out();
+                let built = self.settled_keyed_dict_body(&name, frame_idx, &gp_ty, &ps_ty, &keys_ty, &dict_ty, &out_val, &sh);
+                self.swap_in(saved);
+                self.extra.push(built?);
+                let fr = self.into_temp(
+                    RValue::Call {
+                        func: Callee::Runtime("ts_alloc"),
+                        args: vec![Operand::Const(Const::FrameSize(frame_idx))],
+                    },
+                    Ty::Undef,
+                    Repr::F64,
+                );
+                self.used_rt.insert("ts_alloc");
+                let Some(fr_l) = fr.local() else {
+                    return err(self.file, span, "the reaction frame needs a local");
+                };
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 0, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(gp.clone()),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 1, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(ps),
+                ));
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: fr_l, index: 2, owner: FieldOwner::Frame(frame_idx) },
+                    RValue::Use(keys),
+                ));
+                self.used_rt.insert("ts_spawn_reaction");
+                let call = self.rt_call(
+                    "ts_spawn_reaction",
+                    vec![
+                        Operand::Const(Const::FnRef(format!("{name}.body"))),
+                        fr,
+                        Operand::Const(Const::FnRef(format!("ts.drop.Frame.{frame_idx}"))),
+                        Operand::Const(Const::ValueOps(dict_ty)),
+                        gp,
+                    ],
+                    ty.clone(),
+                    repr,
+                );
+                Ok((call, ty.clone(), repr))
+            }
+            _ => err(self.file, span, "`Promise.allSettledKeyed` takes an object"),
+        }
+    }
+
     /// The `Promise` statics. Each is control flow rather than a call: what a
     /// combinator answers depends on how many promises it was given and what
     /// they hold, which is a shape the table cannot describe.
@@ -1743,6 +2553,30 @@ impl<'a> Builder<'a> {
                         );
                     };
                     return self.all_settled(e, &ty, repr, span);
+                }
+                "allKeyed" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(
+                            self.file,
+                            span,
+                            "`Promise.allKeyed` takes an object",
+                        );
+                    };
+                    return self.promise_all_keyed(e, &ty, repr, span);
+                }
+                "allSettledKeyed" => {
+                    let Some(e) =
+                        c.arguments.first().and_then(|a| a.as_expression())
+                    else {
+                        return err(
+                            self.file,
+                            span,
+                            "`Promise.allSettledKeyed` takes an object",
+                        );
+                    };
+                    return self.promise_all_settled_keyed(e, &ty, repr, span);
                 }
                 "resolve" => {
                     let held = match ty.inner() {

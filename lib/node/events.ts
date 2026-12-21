@@ -1029,7 +1029,7 @@ export class EventEmitterAsyncResource<Events = any> extends EventEmitter<Events
   readonly asyncResource: { name: string; emitDestroy(): void };
 
   constructor(options?: string | EventEmitterAsyncResourceOptions) {
-    super();
+    super(typeof options === "object" && options !== null ? { captureRejections: options.captureRejections } : undefined);
     const name = typeof options === "string" ? options : (options?.name ?? "EventEmitterAsyncResource");
     this.asyncId = 1;
     this.triggerAsyncId = typeof options === "object" && options?.triggerAsyncId !== undefined ? options.triggerAsyncId : 0;
@@ -1038,5 +1038,9 @@ export class EventEmitterAsyncResource<Events = any> extends EventEmitter<Events
 
   emitDestroy(): void {
     this.asyncResource.emitDestroy();
+  }
+
+  override emit(eventName: string | symbol, ...args: any[]): boolean {
+    return super.emit(eventName, ...args);
   }
 }

@@ -116,6 +116,9 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("WritableStream.prototype", "new WritableStream<Uint8Array>({ write(chunk) {} })");
     m.insert("TransformStream.prototype", "new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, c) { c.enqueue(chunk); } })");
     m.insert("ReadableStreamDefaultReader.prototype", "new ReadableStream<Uint8Array>({ pull(c) { c.close(); } }).getReader()");
+    m.insert("ReadableStreamBYOBReader.prototype", "new ReadableStreamBYOBReader(new ReadableStream<Uint8Array>({ type: \"bytes\" }))");
+    m.insert("ReadableByteStreamController.prototype", "new ReadableByteStreamController()");
+    m.insert("ReadableStreamBYOBRequest.prototype", "new ReadableStreamBYOBRequest()");
     m.insert("WritableStreamDefaultWriter.prototype", "new WritableStream<Uint8Array>({ write(chunk) {} }).getWriter()");
     m.insert("ByteLengthQueuingStrategy.prototype", "new ByteLengthQueuingStrategy({ highWaterMark: 1 })");
     m.insert("CountQueuingStrategy.prototype", "new CountQueuingStrategy({ highWaterMark: 1 })");
@@ -134,6 +137,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("PerformanceObserverEntryList.prototype", "new PerformanceObserverEntryList([])");
     m.insert("PerformanceResourceTiming.prototype", "new PerformanceResourceTiming(\"r\")");
     m.insert("Crypto.prototype", "crypto");
+    m.insert("CryptoKey.prototype", "await crypto.subtle.generateKey({ name: \"AES-GCM\", length: 256 }, true, [\"encrypt\"])");
     m.insert("SubtleCrypto.prototype", "crypto.subtle");
     m.insert("Navigator.prototype", "navigator");
     m.insert("Storage.prototype", "(localStorage)");
@@ -154,6 +158,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:net.BlockList.prototype", "new net.BlockList()");
     m.insert("node:net.BoundSocket.prototype", "new net.BoundSocket()");
     m.insert("node:url.Url.prototype", "new url.Url()");
+    m.insert("node:url.URLPatternList.prototype", "new url.URLPatternList([new URLPattern(\"/a/:b\")])");
     m.insert("node:util.MIMEType.prototype", "new util.MIMEType(\"text/plain\")");
     m.insert("node:util.MIMEParams.prototype", "new util.MIMEType(\"text/plain;a=1\").params");
     m.insert("node:diagnostics_channel.BoundedChannel.prototype", "diagnostics_channel.boundedChannel(\"x\")");
@@ -162,6 +167,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:tty.ReadStream.prototype", "(process.stdin)");
     m.insert("node:tty.WriteStream.prototype", "(process.stdout)");
     m.insert("node:console.Console.prototype", "new console_.Console(process.stdout)");
+    m.insert("node:module.Module.prototype", "new module_.Module(\"a\")");
     m.insert("node:module.SourceMap.prototype", "new module_.SourceMap({ file: \"a.js\", version: 3, sources: [], names: [], mappings: \"\" })");
     m.insert("node:dns.Resolver.prototype", "new dns.Resolver()");
     m.insert("node:dns/promises.Resolver.prototype", "new dns_promises.Resolver()");
@@ -201,6 +207,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:crypto.ECDH.prototype", "crypto_.createECDH(\"prime256v1\")");
     m.insert("node:crypto.DiffieHellman.prototype", "crypto_.createDiffieHellman(64)");
     m.insert("node:crypto.DiffieHellmanGroup.prototype", "crypto_.createDiffieHellmanGroup(\"modp1\")");
+    m.insert("node:crypto.Certificate.prototype", "new crypto_.Certificate()");
     m.insert(
         "node:crypto.X509Certificate.prototype",
         "new crypto_.X509Certificate(\"-----BEGIN CERTIFICATE-----\\nMIIBgzCCATWgAwIBAgIUAOKTRr548eWJ5YGJ79j4wicco0QwBQYDK2VwMCgxFDAS\\nBgNVBAMMC2V4YW1wbGUuY29tMRAwDgYDVQQKDAdUZXN0T3JnMB4XDTI2MTIwNzE5\\nNTE0NloXDTM2MTIwNDE5NTE0NlowKDEUMBIGA1UEAwwLZXhhbXBsZS5jb20xEDAO\\nBgNVBAoMB1Rlc3RPcmcwKjAFBgMrZXADIQA8ZlO8JA8M2VaoB0HdR4Wr0FFZ7itU\\n3uBevpFC5shK8KNxMG8wHQYDVR0OBBYEFLqTt/5VZBU8nYtJDWzSkmvsHgUzMA8G\\nA1UdEwEB/wQFMAMBAf8wPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDCoudGVzdC5s\\nb2NhbIERYWRtaW5AZXhhbXBsZS5jb22HBH8AAAEwBQYDK2VwA0EAUTAhiMAwH+Ez\\n9g90KEGIcKZ/CSEtMXSixWtcjlqHiqFv+IJ6Avl58l3wOdTncl+9zXQgWtAtWmT4\\nUp4VRQ0yBQ==\\n-----END CERTIFICATE-----\")",
@@ -229,8 +236,10 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:child_process.ChildProcess.prototype", "child_process.spawn(\"true\")");
     m.insert("node:sqlite.DatabaseSync.prototype", "new DatabaseSync(\":memory:\")");
     m.insert("node:sqlite.StatementSync.prototype", "new DatabaseSync(\":memory:\").prepare(\"SELECT 1\")");
+    m.insert("node:sqlite.Database.prototype", "new sqlite.Database(\":memory:\")");
+    m.insert("node:sqlite.Statement.prototype", "new sqlite.Database(\":memory:\").prepare(\"SELECT 1\")");
     m.insert("node:sqlite.Session.prototype", "new DatabaseSync(\":memory:\").createSession()");
-    m.insert("node:async_hooks.AsyncLocalStorage.prototype", "new AsyncLocalStorage<number>()");
+    m.insert("node:async_hooks.AsyncLocalStorage.prototype", "new async_hooks.AsyncLocalStorage<number>()");
     m.insert("node:async_hooks.AsyncResource.prototype", "new AsyncResource(\"x\")");
     m.insert("node:diagnostics_channel.Channel.prototype", "diagnostics_channel.channel(\"x\")");
     m.insert("node:string_decoder.StringDecoder.prototype", "new StringDecoder(\"utf8\")");
@@ -240,7 +249,28 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     // The memory a `.wasm` import exports, `files` putting the module beside
     // the probe and `imports_for` naming it.
     m.insert("WebAssembly.Memory.prototype", "(m.memory)");
-    m.insert("node:ffi.DynamicLibrary.prototype", "ffi.dlopen(\"libc.so.6\", {})");
+    m.insert("WebAssembly.CompileError.prototype", "new WebAssembly.CompileError(\"e\")");
+    m.insert("WebAssembly.LinkError.prototype", "new WebAssembly.LinkError(\"e\")");
+    m.insert("WebAssembly.RuntimeError.prototype", "new WebAssembly.RuntimeError(\"e\")");
+    m.insert("WebAssembly.SuspendError.prototype", "new WebAssembly.SuspendError(\"e\")");
+    m.insert("WebAssembly.Exception.prototype", "new WebAssembly.Exception(new WebAssembly.Tag({ parameters: [] }), [])");
+    m.insert("WebAssembly.Global.prototype", "new WebAssembly.Global({ value: \"i32\" }, 0)");
+    m.insert("WebAssembly.Instance.prototype", "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(0)))");
+    m.insert("WebAssembly.Module.prototype", "new WebAssembly.Module(new Uint8Array(0))");
+    m.insert("WebAssembly.Suspending.prototype", "new WebAssembly.Suspending(() => {})");
+    m.insert("WebAssembly.Table.prototype", "new WebAssembly.Table({ initial: 0, element: \"anyfunc\" })");
+    m.insert("WebAssembly.Tag.prototype", "new WebAssembly.Tag({ parameters: [] })");
+    m.insert("node:ffi.DynamicLibrary.prototype", "new ffi.DynamicLibrary(\"libc.so.6\")");
+    m.insert("node:domain.Domain.prototype", "domain.create()");
+    m.insert("node:vfs.VirtualFileSystem.prototype", "vfs.create()");
+    m.insert("node:vfs.VirtualProvider.prototype", "new vfs.MemoryProvider()");
+    m.insert("node:vfs.MemoryProvider.prototype", "new vfs.MemoryProvider()");
+    m.insert("node:vfs.RealFSProvider.prototype", "new vfs.RealFSProvider(\"/tmp\")");
+    m.insert("node:vfs.ComposableProvider.prototype", "new vfs.ComposableProvider([new vfs.MemoryProvider()])");
+    m.insert("node:vfs.ZipProvider.prototype", "new vfs.ZipProvider(new Uint8Array(0))");
+    m.insert("node:zlib.ZipBuffer.prototype", "new zlib.ZipBuffer(zlib.createZipArchiveSync([]))");
+    m.insert("node:zlib.ZipEntry.prototype", "zlib.ZipEntry.createSync(\"a.txt\", \"hi\")");
+    m.insert("node:zlib.ZipFile.prototype", "zlib.ZipFile.openSync(\"a.zip\")");
     m
 }
 
@@ -254,6 +284,15 @@ pub fn wrapper(surface: &str) -> Option<(&'static str, &'static str)> {
         "node:http.ServerResponse.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "res")),
         "node:http2.Http2ServerRequest.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "req")),
         "node:http2.Http2ServerResponse.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "res")),
+        "ReadableStreamDefaultController.prototype" => {
+            Some(("new ReadableStream<Uint8Array>({ start(c) { {stmt} } });", "c"))
+        }
+        "WritableStreamDefaultController.prototype" => {
+            Some(("new WritableStream<Uint8Array>({ start(c) { {stmt} } });", "c"))
+        }
+        "TransformStreamDefaultController.prototype" => {
+            Some(("new TransformStream<Uint8Array, Uint8Array>({ start(c) { {stmt} } });", "c"))
+        }
         _ => None,
     }
 }
@@ -383,9 +422,9 @@ pub fn palette(surface: &str) -> Vec<&'static str> {
         "node:worker_threads" => &["\"./w.ts\""],
         "node:module" => &["\"node:fs\""],
         "node:tty" => &["1"],
-        "node:readline" | "node:readline/promises" => &["({ input: process.stdin })"],
-        "node:stream" => &["new Readable()"],
-        "node:stream/promises" => &["new Readable()", "new Writable()"],
+        "node:readline" | "node:readline/promises" | "node:readline.promises" => &["{ input: process.stdin }"],
+        "node:stream" => &["new stream.Readable()"],
+        "node:stream/promises" => &["new stream.Readable()", "new stream.Writable()"],
         "node:stream/consumers" => &["new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })"],
         "node:perf_hooks" | "performance" | "Performance.prototype" => &["\"a\""],
         "node:diagnostics_channel" => &["\"x\"", "() => {}"],
@@ -443,14 +482,17 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("AbortSignal", "any") => return Some(vec!["[new AbortController().signal]"]),
         ("AbortSignal", "abort") => return Some(vec!["new Error(\"x\")"]),
         ("Object", "is") => return Some(vec!["1", "2"]),
+        ("Object", "defineProperties") => return Some(vec!["{}", "{ a: { value: 1 } }"]),
         ("Object", "fromEntries") => return Some(vec!["[[\"a\", 1]]"]),
         ("Object", "groupBy") => return Some(vec!["[1, 2]", "(x: number) => x > 1 ? \"hi\" : \"lo\""]),
         ("Map", "groupBy") => return Some(vec!["[1, 2]", "(x: number) => x > 1"]),
         ("String", "raw") => return Some(vec!["({ raw: [\"a\", \"b\"] })", "1"]),
+        ("String.prototype", "replace") | ("String.prototype", "replaceAll") => return Some(vec!["\"b\"", "\"x\""]),
         ("Symbol", "keyFor") => return Some(vec!["Symbol.for(\"a\")"]),
         ("Promise", "withResolvers") => return Some(vec![]),
         ("Promise.prototype", "finally") => return Some(vec!["() => {}"]),
         ("Reflect", "apply") => return Some(vec!["(x: number) => x", "null", "[1]"]),
+        ("Reflect", "construct") => return Some(vec!["Error", "[\"e\"]"]),
         ("Reflect", "deleteProperty") => return Some(vec!["({ a: 1 } as Record<string, number>)", "\"a\""]),
         ("AsyncDisposableStack.prototype", "defer") => return Some(vec!["async () => {}"]),
         ("Temporal.PlainDate.prototype", "toZonedDateTime") => return Some(vec!["\"UTC\""]),
@@ -490,7 +532,10 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:buffer.Buffer", "compare") => return Some(vec!["Buffer.alloc(1)", "Buffer.alloc(1)"]),
         ("node:buffer.Buffer", "copyBytesFrom") => return Some(vec!["new Uint8Array(4)"]),
         ("node:buffer.Buffer.prototype", "compare") | ("node:buffer.Buffer.prototype", "equals") | ("node:buffer.Buffer.prototype", "copy") => return Some(vec!["Buffer.alloc(1)"]),
+        ("node:buffer", "Blob") => return Some(vec!["[\"a\"]"]),
+        ("node:buffer", "File") => return Some(vec!["[\"a\"]", "\"a.txt\""]),
         ("node:buffer", "transcode") => return Some(vec!["Buffer.from(\"a\")", "\"utf8\"", "\"latin1\""]),
+        ("node:crypto", "getRandomValues") => return Some(vec!["new Uint8Array(4)"]),
         ("node:crypto", "createCipheriv") | ("node:crypto", "createDecipheriv") => return Some(vec!["\"aes-128-cbc\"", "new Uint8Array(16)", "new Uint8Array(16)"]),
         ("node:crypto", "createMac") => return Some(vec!["\"hmac\"", "new Uint8Array(16)", "({ digest: \"sha256\" })"]),
         ("node:crypto", "generateKeyPair") => return Some(vec!["\"ed25519\"", "() => {}"]),
@@ -538,9 +583,8 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:crypto.X509Certificate.prototype", "checkPrivateKey") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").privateKey"]),
         ("node:crypto.X509Certificate.prototype", "verify") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").publicKey"]),
         ("node:crypto.X509Certificate.prototype", "checkIssued") => return Some(vec!["new crypto_.X509Certificate(\"-----BEGIN CERTIFICATE-----\\nMIIBgzCCATWgAwIBAgIUAOKTRr548eWJ5YGJ79j4wicco0QwBQYDK2VwMCgxFDAS\\nBgNVBAMMC2V4YW1wbGUuY29tMRAwDgYDVQQKDAdUZXN0T3JnMB4XDTI2MTIwNzE5\\nNTE0NloXDTM2MTIwNDE5NTE0NlowKDEUMBIGA1UEAwwLZXhhbXBsZS5jb20xEDAO\\nBgNVBAoMB1Rlc3RPcmcwKjAFBgMrZXADIQA8ZlO8JA8M2VaoB0HdR4Wr0FFZ7itU\\n3uBevpFC5shK8KNxMG8wHQYDVR0OBBYEFLqTt/5VZBU8nYtJDWzSkmvsHgUzMA8G\\nA1UdEwEB/wQFMAMBAf8wPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDCoudGVzdC5s\\nb2NhbIERYWRtaW5AZXhhbXBsZS5jb22HBH8AAAEwBQYDK2VwA0EAUTAhiMAwH+Ez\\n9g90KEGIcKZ/CSEtMXSixWtcjlqHiqFv+IJ6Avl58l3wOdTncl+9zXQgWtAtWmT4\\nUp4VRQ0yBQ==\\n-----END CERTIFICATE-----\")"]),
-        ("node:ffi", "dlopen") => return Some(vec!["\"libc.so.6\"", "({})"]),
-        ("node:ffi", "dlclose") => return Some(vec!["ffi.dlopen(\"libc.so.6\", {})"]),
-        ("node:ffi", "dlsym") => return Some(vec!["ffi.dlopen(\"libc.so.6\", {})", "\"strlen\""]),
+        ("node:ffi", "dlclose") => return Some(vec!["new ffi.DynamicLibrary(\"libc.so.6\")"]),
+        ("node:ffi", "dlsym") => return Some(vec!["new ffi.DynamicLibrary(\"libc.so.6\")", "\"strlen\""]),
         ("node:ffi", "getInt8") | ("node:ffi", "getUint8") | ("node:ffi", "getInt16") | ("node:ffi", "getUint16")
         | ("node:ffi", "getInt32") | ("node:ffi", "getUint32") | ("node:ffi", "getInt64") | ("node:ffi", "getUint64")
         | ("node:ffi", "getFloat32") | ("node:ffi", "getFloat64") | ("node:ffi", "toArrayBuffer") | ("node:ffi", "toBuffer") => return Some(vec!["0n", "0"]),
@@ -552,27 +596,48 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:ffi", "exportArrayBufferView") => return Some(vec!["new Uint8Array(4)", "0n", "4"]),
         ("node:ffi", "exportBuffer") => return Some(vec!["Buffer.alloc(4)", "0n", "4"]),
         ("node:ffi", "exportString") => return Some(vec!["\"a\"", "0n", "4"]),
-        ("node:ffi.DynamicLibrary.prototype", "getFunctions") => return Some(vec!["({})"]),
-        ("node:ffi.DynamicLibrary.prototype", "getFunction") => return Some(vec!["\"strlen\"", "({ parameters: [\"string\"], result: \"int32\" })"]),
+        ("node:ffi.DynamicLibrary.prototype", "getFunctions") => return Some(vec!["{ abs: { arguments: [\"int32\"], return: \"int32\" } }"]),
+        ("node:ffi.DynamicLibrary.prototype", "getFunction") => return Some(vec!["\"abs\"", "{ arguments: [\"int32\"], return: \"int32\" }"]),
         ("node:ffi.DynamicLibrary.prototype", "getSymbol") => return Some(vec!["\"strlen\""]),
+        ("node:ffi.DynamicLibrary.prototype", "registerCallback") => return Some(vec!["() => {}", "{ arguments: [], return: \"void\" }"]),
+        ("node:ffi.DynamicLibrary.prototype", "unregisterCallback")
+        | ("node:ffi.DynamicLibrary.prototype", "refCallback")
+        | ("node:ffi.DynamicLibrary.prototype", "unrefCallback") => return Some(vec!["0n"]),
         ("node:process", "setUncaughtExceptionCaptureCallback") => return Some(vec!["() => {}"]),
         ("node:dns", "lookup") => return Some(vec!["\"localhost\"", "() => {}"]),
         ("node:dns", "lookupService") => return Some(vec!["\"127.0.0.1\"", "80", "() => {}"]),
         ("node:dns/promises", "lookupService") => return Some(vec!["\"127.0.0.1\"", "80"]),
         ("node:sqlite", "backup") => return Some(vec!["new sqlite.DatabaseSync(\":memory:\")", "\":memory:\""]),
-        ("node:sqlite.StatementSync.prototype", "stat") => return Some(vec!["\"run\""]),
+        ("node:sqlite.StatementSync.prototype", "stat") | ("node:sqlite.Statement.prototype", "stat") => return Some(vec!["\"run\""]),
+        ("node:sqlite.DatabaseSync.prototype", "function") | ("node:sqlite.Database.prototype", "function") => return Some(vec!["\"f\"", "(x: number) => x"]),
+        ("node:sqlite.DatabaseSync.prototype", "aggregate") | ("node:sqlite.Database.prototype", "aggregate") => return Some(vec!["\"g\"", "{ start: 0, step: (acc: number, x: number) => acc + x }"]),
+        ("node:sqlite.DatabaseSync.prototype", "setAuthorizer") | ("node:sqlite.Database.prototype", "setAuthorizer") => return Some(vec!["(_a: number, _b: string | null, _c: string | null, _d: string | null, _e: string | null) => 0"]),
+        ("node:sqlite.DatabaseSync.prototype", "applyChangeset") | ("node:sqlite.Database.prototype", "applyChangeset")
+        | ("node:sqlite.DatabaseSync.prototype", "deserialize") | ("node:sqlite.Database.prototype", "deserialize") => return Some(vec!["new Uint8Array(4)"]),
         ("node:worker_threads", "isMarkedAsUntransferable") | ("node:worker_threads", "markAsUntransferable") | ("node:worker_threads", "markAsUncloneable") => return Some(vec!["({})"]),
+        ("node:worker_threads", "receiveMessageOnPort") => return Some(vec!["new MessageChannel().port1"]),
+        ("node:http", "IncomingMessage") => return Some(vec!["null"]),
+        ("node:http", "ServerResponse") => return Some(vec!["new http.IncomingMessage(null)"]),
+        ("node:http", "WebSocket") => return Some(vec!["\"ws://127.0.0.1:1/\""]),
+        ("node:http", "CloseEvent") | ("node:http", "MessageEvent") => return Some(vec!["\"x\""]),
+        ("node:http", "websocketMask") => return Some(vec!["new Uint8Array(4)", "new Uint8Array(4)", "new Uint8Array(4)", "0", "4"]),
+        ("node:http", "websocketUnmask") => return Some(vec!["new Uint8Array(4)", "new Uint8Array(4)"]),
         ("node:http.Agent.prototype", "createConnection") | ("node:https.Agent.prototype", "createConnection") => return Some(vec!["({ host: \"127.0.0.1\", port: 80 })"]),
-        ("node:http.Agent.prototype", "keepSocketAlive") | ("node:https.Agent.prototype", "keepSocketAlive")
-        | ("node:http.Agent.prototype", "reuseSocket") | ("node:http.Agent.prototype", "removeSocket") => return Some(vec!["new net.Socket()", "({ host: \"127.0.0.1\", port: 80 })"]),
+        ("node:http.Agent.prototype", "addRequest") | ("node:https.Agent.prototype", "addRequest") => return Some(vec!["http.request(\"http://127.0.0.1:1/\")", "({ host: \"127.0.0.1\", port: 80 })"]),
+        ("node:http.Agent.prototype", "createSocket") => return Some(vec!["http.request(\"http://127.0.0.1:1/\")", "({ host: \"127.0.0.1\", port: 80 })", "() => {}"]),
+        ("node:http.Agent.prototype", "keepSocketAlive") | ("node:https.Agent.prototype", "keepSocketAlive") => return Some(vec!["new net.Socket()"]),
+        ("node:http.Agent.prototype", "reuseSocket") => return Some(vec!["new net.Socket()", "http.request(\"http://127.0.0.1:1/\")"]),
+        ("node:http.Agent.prototype", "removeSocket") => return Some(vec!["new net.Socket()", "({ host: \"127.0.0.1\", port: 80 })"]),
         ("node:http.OutgoingMessage.prototype", "addTrailers") => return Some(vec!["({ \"x-a\": \"1\" })"]),
         ("node:http.OutgoingMessage.prototype", "setHeaders") => return Some(vec!["new Headers()"]),
-        ("node:http.OutgoingMessage.prototype", "pipe") => return Some(vec!["new stream.Writable()"]),
+        ("node:http.OutgoingMessage.prototype", "pipe") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
         ("node:http.ServerResponse.prototype", "assignSocket") | ("node:http.ServerResponse.prototype", "detachSocket")
         | ("node:http.ClientRequest.prototype", "onSocket") => return Some(vec!["new net.Socket()"]),
+        ("node:http2", "performServerHandshake") => return Some(vec!["new net.Socket()"]),
         ("node:http2.Http2ServerResponse.prototype", "setTrailer") => return Some(vec!["\"x-a\"", "\"1\""]),
         ("node:http2.Http2ServerResponse.prototype", "writeInformation") => return Some(vec!["102"]),
         ("node:http2.Http2ServerResponse.prototype", "createPushResponse") => return Some(vec!["({ \":path\": \"/a\" })", "() => {}"]),
+        ("node:tls", "checkServerIdentity") => return Some(vec!["\"example.com\"", "({ subject: { CN: \"example.com\" } })"]),
         ("node:tls", "convertALPNProtocols") => return Some(vec!["[\"h2\"]", "({ ALPNProtocols: Buffer.alloc(0) })"]),
         ("node:tls", "connect") => return Some(vec!["({ host: \"127.0.0.1\", port: 443 })"]),
         ("node:tls.Server.prototype", "addContext") => return Some(vec!["\"example.com\"", "({})"]),
@@ -580,8 +645,9 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:tls.Server.prototype", "setTicketKeys") => return Some(vec!["Buffer.alloc(48)"]),
         ("node:tls.TLSSocket.prototype", "renegotiate") => return Some(vec!["({})", "() => {}"]),
         ("node:tls.TLSSocket.prototype", "setKeyCert") => return Some(vec!["({})"]),
-        ("node:readline", "createInterface") | ("node:readline/promises", "createInterface") => return Some(vec!["({ input: process.stdin })"]),
-        ("node:fs", "exists") => return Some(vec!["\"a.txt\"", "() => {}"]),
+        ("node:readline", "createInterface") | ("node:readline/promises", "createInterface") | ("node:readline.promises", "createInterface") => return Some(vec!["{ input: process.stdin }"]),
+        ("node:fs", "exists") | ("node:fs", "glob") | ("node:fs", "open") => return Some(vec!["\"a.txt\"", "() => {}"]),
+        ("node:fs", "fdatasync") | ("node:fs", "fsync") => return Some(vec!["0", "() => {}"]),
         ("node:fs", "chmod") | ("node:fs", "lchmod") => return Some(vec!["\"a.txt\"", "0o644", "() => {}"]),
         ("node:fs", "chown") | ("node:fs", "lchown") => return Some(vec!["\"a.txt\"", "0", "0", "() => {}"]),
         ("node:fs", "fchmod") => return Some(vec!["0", "0o644", "() => {}"]),
@@ -611,6 +677,7 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:stream", "isDestroyed") | ("node:stream", "isDisturbed") | ("node:stream", "isErrored")
         | ("node:stream", "isReadable") | ("node:stream", "isWritable") | ("node:stream", "destroy") => return Some(vec!["new stream.Readable()"]),
         ("node:stream", "compose") => return Some(vec!["new stream.Readable()", "new stream.PassThrough()"]),
+        ("node:stream", "pipeline") => return Some(vec!["new stream.Readable()", "new stream.Writable()", "() => {}"]),
         ("node:stream/promises", "finished") => return Some(vec!["new stream.Readable()"]),
         ("node:stream.Readable", "from") => return Some(vec!["[1, 2]"]),
         ("node:stream.Readable", "toWeb") | ("node:stream.Readable", "wrap") => return Some(vec!["new stream.Readable()"]),
@@ -644,13 +711,29 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("EventTarget.prototype", "dispatchEvent") => return Some(vec!["new Event(\"x\")"]),
         ("ReadableStream.prototype", "pipeThrough") => return Some(vec!["new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, c) { c.enqueue(chunk); } })"]),
         ("ReadableStream.prototype", "pipeTo") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
+        ("ReadableStreamDefaultController.prototype", "enqueue")
+        | ("TransformStreamDefaultController.prototype", "enqueue") => return Some(vec!["new Uint8Array(1)"]),
+        ("ReadableStreamDefaultController.prototype", "error")
+        | ("WritableStreamDefaultController.prototype", "error")
+        | ("TransformStreamDefaultController.prototype", "error") => return Some(vec!["new Error(\"e\")"]),
         ("TextEncoder.prototype", "encodeInto") => return Some(vec!["\"a\"", "new Uint8Array(4)"]),
         ("URL", "createObjectURL") => return Some(vec!["new Blob([\"a\"])"]),
+        ("node:url", "URLPatternList") => return Some(vec!["[new URLPattern(\"/a/:b\")]"]),
+        ("node:url.URLPatternList.prototype", "exec") | ("node:url.URLPatternList.prototype", "test") => return Some(vec!["\"http://example.com/a/1\""]),
         ("globals", "clearTimeout") => return Some(vec!["setTimeout(() => {}, 1)"]),
         ("globals", "clearInterval") => return Some(vec!["setInterval(() => {}, 1)"]),
+        ("globals", "clearImmediate") => return Some(vec!["setImmediate(() => {})"]),
         ("globals", "fetch") => return Some(vec!["\"http://127.0.0.1:1/\""]),
-        ("node:perf_hooks", "createSlidingWindowHistogram") => return Some(vec!["({ windowMs: 1000 })"]),
+        ("node:perf_hooks", "PerformanceEntry") => return Some(vec!["\"m\"", "\"mark\"", "0", "1"]),
+        ("node:perf_hooks", "PerformanceMeasure") => return Some(vec!["\"m\"", "0", "1"]),
+        ("node:perf_hooks", "PerformanceObserver") => return Some(vec!["() => {}"]),
+        ("node:perf_hooks", "PerformanceObserverEntryList") => return Some(vec!["[]"]),
+        ("node:perf_hooks", "createSlidingWindowHistogram") => return Some(vec!["({ chunks: 4, recordsPerChunk: 100 })"]),
         ("node:perf_hooks", "timerify") => return Some(vec!["() => 1"]),
+        ("node:test", "before")
+        | ("node:test", "after")
+        | ("node:test", "beforeEach")
+        | ("node:test", "afterEach") => return Some(vec!["() => {}"]),
         ("node:console", "createTask") => return Some(vec!["\"t\""]),
         ("node:module", "wrap") => return Some(vec!["\"return 1;\""]),
         ("node:module", "findPackageJSON") => return Some(vec!["\".\""]),
@@ -824,8 +907,12 @@ pub fn imports_for(surface: &str) -> Vec<String> {
         || surface == "node:https.Agent.prototype"
         || surface == "node:http.ServerResponse.prototype"
         || surface == "node:http.ClientRequest.prototype"
+        || surface == "node:http2"
     {
         lines.push("import * as net from \"node:net\";".to_string());
+    }
+    if surface == "node:https.Agent.prototype" {
+        lines.push("import * as http from \"node:http\";".to_string());
     }
     if surface.starts_with("node:readline.promises") {
         lines.push("import * as readline_promises from \"node:readline/promises\";".to_string());
@@ -843,24 +930,92 @@ pub fn imports_for(surface: &str) -> Vec<String> {
     lines
 }
 
-/// How a program spells a member, or `None` where no probe can.
-pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
-    if !name.is_empty() && !is_ident(name) {
-        return None;
+/// A complete probe program for a member whose usage needs a syntactic context
+/// (an `async` function, a named import, or a test callback) that a single
+/// argument list cannot express.
+pub fn custom_probe(surface: &str, name: &str) -> Option<String> {
+    let s = match (surface, name) {
+        ("node:assert", "rejects") => {
+            "import * as assert from \"node:assert\";\nasync function _p() { await assert.rejects(async () => {}); }\nconsole.log(\"probed\");\n"
+        }
+        ("node:assert", "doesNotReject") => {
+            "import * as assert from \"node:assert\";\nasync function _p() { await assert.doesNotReject(async () => {}); }\nconsole.log(\"probed\");\n"
+        }
+        ("node:assert/strict", "rejects") => {
+            "import * as assert_strict from \"node:assert/strict\";\nasync function _p() { await assert_strict.rejects(async () => {}); }\nconsole.log(\"probed\");\n"
+        }
+        ("node:assert/strict", "doesNotReject") => {
+            "import * as assert_strict from \"node:assert/strict\";\nasync function _p() { await assert_strict.doesNotReject(async () => {}); }\nconsole.log(\"probed\");\n"
+        }
+        ("node:fs", "ReadStream") => {
+            "import { ReadStream } from \"node:fs\";\nconst v = new ReadStream(\"a.txt\");\nconsole.log(\"probed\");\n"
+        }
+        ("node:fs", "FileReadStream") => {
+            "import { FileReadStream } from \"node:fs\";\nconst v = new FileReadStream(\"a.txt\");\nconsole.log(\"probed\");\n"
+        }
+        ("node:ffi", "dlopen") => {
+            "import { dlopen } from \"node:ffi\";\nconst { lib } = dlopen(null, { abs: { arguments: [\"int32\"], return: \"int32\" } });\nconsole.log(\"probed\");\n"
+        }
+        ("node:test", "expectFailure") => {
+            "import * as test_ from \"node:test\";\ntest_.test(\"t\", async (ctx) => { await test_.expectFailure(ctx, () => { throw new Error(\"e\"); }); });\nconsole.log(\"probed\");\n"
+        }
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+fn prop_access(base: &str, name: &str) -> String {
+    if is_ident(name) {
+        format!("{base}.{name}")
+    } else {
+        let key = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""));
+        format!("{base}[{key}]")
     }
-    if surface.is_empty() || surface == "globals" {
-        return Some(name.to_string());
-    }
+}
+
+/// The holder expression a symbol probe indexes into, for both prototype
+/// surfaces (via `wrapper` or `receivers`) and static/module surfaces.
+pub fn symbol_holder(surface: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
     if let Some((_, recv)) = wrapper(surface) {
-        return Some(format!("{recv}.{name}"));
+        return Some(recv.to_string());
     }
     if surface.ends_with(".prototype") {
         return receivers.get(surface).map(|r| {
-            if bare(r) || r.starts_with("new ") {
-                format!("{r}.{name}")
-            } else {
-                format!("({r}).{name}")
-            }
+            if bare(r) || r.starts_with("new ") { (*r).to_string() } else { format!("({r})") }
+        });
+    }
+    if surface.is_empty() || surface == "globals" {
+        return None;
+    }
+    if let Some(module) = module_of(surface) {
+        let rest: Vec<&str> = surface.split('.').skip(1).collect();
+        if let Some(class) = class_of(surface) {
+            let mut path = vec![class];
+            path.extend(rest.iter().skip(1).copied());
+            return Some(path.join("."));
+        }
+        let mut path = vec![binding_of(module)];
+        path.extend(rest.iter().map(|s| (*s).to_string()));
+        return Some(path.join("."));
+    }
+    Some(surface.to_string())
+}
+
+/// How a program spells a member, or `None` where no probe can.
+pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
+    if surface.is_empty() || surface == "globals" {
+        if !name.is_empty() && !is_ident(name) {
+            return None;
+        }
+        return Some(name.to_string());
+    }
+    if let Some((_, recv)) = wrapper(surface) {
+        return Some(prop_access(recv, name));
+    }
+    if surface.ends_with(".prototype") {
+        return receivers.get(surface).map(|r| {
+            let base = if bare(r) || r.starts_with("new ") { (*r).to_string() } else { format!("({r})") };
+            prop_access(&base, name)
         });
     }
     if let Some(module) = module_of(surface) {
@@ -871,20 +1026,18 @@ pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) ->
         if let Some(class) = class_of(surface) {
             let mut path = vec![class];
             path.extend(rest.iter().skip(1).copied());
-            path.push(name);
-            return Some(path.join("."));
+            return Some(prop_access(&path.join("."), name));
         }
         let mut path = vec![binding_of(module)];
         path.extend(rest.iter().map(|s| (*s).to_string()));
-        path.push(name.to_string());
-        return Some(path.join("."));
+        return Some(prop_access(&path.join("."), name));
     }
     if surface == "Promise" && name == "withResolvers" {
         return Some("Promise.withResolvers<number>".to_string());
     }
     // A language static, a namespace or a global object: `Math.max`,
     // `Temporal.Now.instant`, `process.argv`, `URL.canParse`.
-    Some(format!("{surface}.{name}"))
+    Some(prop_access(surface, name))
 }
 
 /// A whole probe: the imports, the receiver's wrapper if any, the statement

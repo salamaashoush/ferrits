@@ -145,6 +145,7 @@ members! {
         // node's replacement, and `bytes()` copies them because the buffer
         // they are in belongs to the loop.
         fn text() -> (Promise<Str>) = Lower::Rt("ts_msg_text", &[Recv]);
+        fn textStream() -> (Stream<Str>) = Lower::Custom(crate::build::lower::blob::msg_text_stream);
         fn bytes() -> (Promise<Bytes>) = Lower::Rt("ts_msg_bytes", &[Recv]);
         // Reading a body disturbs it, which the standard says in terms of the
         // stream underneath and both engines agree on: a second read is a
@@ -211,6 +212,7 @@ members! {
         // from a string encodes to bytes and one built from bytes decodes to a
         // string, and neither needs a helper of its own.
         fn text() -> (Promise<Str>) = Lower::Rt("ts_msg_text", &[Recv]);
+        fn textStream() -> (Stream<Str>) = Lower::Custom(crate::build::lower::blob::msg_text_stream);
         fn bytes() -> (Promise<Bytes>) = Lower::Rt("ts_msg_bytes", &[Recv]);
         prop bodyUsed() -> Bool = Lower::Rt("ts_msg_body_used", &[Recv]);
 

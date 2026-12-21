@@ -472,17 +472,8 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answ
     let surface = m.surface.as_str();
     let run = probes::module_of(surface).is_some_and(|mo| LIB_MODULES.contains(&mo));
 
-    if m.symbol {
-        let inner = m.name.strip_prefix("Symbol(").and_then(|s| s.strip_suffix(')')).unwrap_or(&m.name);
-        let src = if surface == "Symbol" {
-            format!("const v = {inner};\nconsole.log(typeof v);\n")
-        } else {
-            let Some(recv) = receivers.get(surface) else {
-                return (Verdict::Unclear, "no receiver could be written for this surface".to_string(), None);
-            };
-            probes::program(surface, &format!("const v = ({recv})[{inner}];"))
-        };
-        let (ok, text) = probe(ctx, surface, &src, false);
+    if let Some(src) = probes::custom_probe(surface, &m.name) {
+        let (ok, text) = probe(ctx, surface, &src, run);
         return if ok {
             (Verdict::Built, String::new(), Some(src))
         } else {
@@ -490,20 +481,72 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answ
         };
     }
 
+    if m.symbol {
+        let inner = m.name.strip_prefix("Symbol(").and_then(|s| s.strip_suffix(')')).unwrap_or(&m.name);
+        if surface == "Symbol" {
+            let src = format!("const v = {inner};\nconsole.log(typeof v);\n");
+            let (ok, text) = probe(ctx, surface, &src, false);
+            return if ok {
+                (Verdict::Built, String::new(), Some(src))
+            } else {
+                (verdicts::classify(&text), verdicts::first_error(&text), None)
+            };
+        }
+        let Some(holder) = probes::symbol_holder(surface, receivers) else {
+            return (Verdict::Unclear, "no receiver could be written for this surface".to_string(), None);
+        };
+        let mut stmts = vec![format!("const v = {holder}[{inner}];")];
+        if inner == "Symbol.iterator" {
+            stmts.push(format!("{holder}[{inner}]();"));
+            stmts.push(format!("for (const _x of {holder}) {{}}"));
+        } else if inner == "Symbol.asyncIterator" {
+            stmts.push(format!("{holder}[{inner}]();"));
+            stmts.push(format!("async function _p() {{ for await (const _x of {holder}) {{}} }}"));
+        } else if inner == "Symbol.dispose" {
+            stmts.push(format!("{holder}[{inner}]();"));
+            stmts.push(format!("{{ using _d = {holder}; }}"));
+        }
+        let mut best: Option<Verdict> = None;
+        let mut why = String::new();
+        for stmt in stmts {
+            let src = probes::program(surface, &stmt);
+            let (ok, text) = probe(ctx, surface, &src, false);
+            if ok {
+                return (Verdict::Built, String::new(), Some(src));
+            }
+            let v = verdicts::classify(&text);
+            let b = Verdict::better(best, v);
+            if best != Some(b) {
+                why = verdicts::first_error(&text);
+            }
+            best = Some(b);
+            if v == Verdict::Declared {
+                break;
+            }
+        }
+        return (best.unwrap_or(Verdict::Unclear), why, None);
+    }
+
     if m.callable_module {
-        // `test("n", () => {})`: the module itself, called through a default
-        // import.
+        // `test("n", () => {})` or `new EventEmitter()`: the module itself,
+        // called or constructed through a default import.
         let module = surface;
         let mut best: Option<Verdict> = None;
         let mut why = String::new();
         for args in probes::first_round(surface, "") {
-            let src = format!(
-                "import called from \"{module}\";\ncalled({});\nconsole.log(\"probed\");\n",
-                args.join(", ")
-            );
+            let joined = args.join(", ");
+            let src = format!("import called from \"{module}\";\ncalled({joined});\nconsole.log(\"probed\");\n");
             let (ok, text) = probe(ctx, surface, &src, run);
             if ok {
                 return (Verdict::Built, String::new(), Some(src));
+            }
+            if text.contains("a constructor must be invoked with") {
+                let new_src =
+                    format!("import called from \"{module}\";\nnew called({joined});\nconsole.log(\"probed\");\n");
+                let (ok2, _) = probe(ctx, surface, &new_src, run);
+                if ok2 {
+                    return (Verdict::Built, String::new(), Some(new_src));
+                }
             }
             let v = verdicts::classify(&text);
             if Verdict::better(best, v) != best.unwrap_or(v) || best.is_none() {
@@ -523,14 +566,31 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answ
         return (Verdict::Unclear, why.to_string(), None);
     };
 
-    let looks_like_class = surface == "globals" && receivers.contains_key(format!("{}.prototype", m.name).as_str());
+    let pascal_accessor = m.kind == "accessor"
+        && surface.starts_with("node:")
+        && m.name.starts_with(|c: char| c.is_ascii_uppercase())
+        && m.name.chars().any(|c| c.is_ascii_lowercase());
+    let looks_like_class =
+        (surface == "globals" && receivers.contains_key(format!("{}.prototype", m.name).as_str())) || pascal_accessor;
     if m.kind == "class" || looks_like_class {
-        // A class is reached by the receiver written for its prototype, or by
-        // constructing one: whichever compiles says the class exists.
+        // A class is reached by constructing one, by its prototype's receiver,
+        // or (for callback-only classes like `Http2ServerRequest`) by an
+        // `instanceof` check inside that prototype's wrapper.
         let proto = if surface == "globals" { format!("{}.prototype", m.name) } else { format!("{surface}.{}.prototype", m.name) };
         let mut candidates: Vec<String> = Vec::new();
-        if let Some(recv) = receivers.get(proto.as_str()) {
+        if pascal_accessor {
+            candidates.push(format!("const v = {target};"));
+        }
+        if let Some(args) = probes::exact(surface, &m.name) {
+            candidates.push(format!("new {target}({});", args.join(", ")));
+        }
+        if let Some(recv) = receivers.get(proto.as_str())
+            && (surface == "globals" || recv.contains(&m.name))
+        {
             candidates.push(format!("const v = {recv};"));
+        }
+        if let Some((template, recv)) = probes::wrapper(&proto) {
+            candidates.push(template.replace("{stmt}", &format!("const v = {recv} instanceof {target};")));
         }
         let p = probes::palette(surface);
         for n in 0..=p.len().min(2) {
@@ -567,6 +627,19 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answ
         }
         best = Some(verdicts::classify(&text));
         why = verdicts::first_error(&text);
+        if text.contains("cannot declare a variable of type void") {
+            let expr_src = probes::program(surface, &format!("{target};"));
+            let (ok2, text2) = probe(ctx, surface, &expr_src, false);
+            if ok2 {
+                return (Verdict::Built, String::new(), Some(expr_src));
+            }
+            let v2 = verdicts::classify(&text2);
+            let b = Verdict::better(best, v2);
+            if best != Some(b) {
+                why = verdicts::first_error(&text2);
+            }
+            best = Some(b);
+        }
         if best == Some(Verdict::Declared) || m.kind == "value" {
             return (best.unwrap_or(Verdict::Unclear), why, None);
         }

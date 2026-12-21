@@ -22,7 +22,10 @@ members! {
         // asks this of a value it has not narrowed, and `Str` would have made
         // the question unaskable of anything else.
         fn isError(_) -> Bool = Lower::Custom(crate::build::lower::error::is_error);
-        fn captureStackTrace(Str) -> Void = Lower::Todo;
+        // Captures the frameless stack header onto `targetObject` (matching
+        // ferrits's `Error.prototype.stack` contract). Optional `constructorOpt`
+        // is evaluated and accepted as in Node/V8.
+        opt1 captureStackTrace(_, _) -> Void = Lower::Custom(crate::build::lower::error::capture_stack_trace);
 
         // V8's own, which node therefore has and which no edition of
         // ECMAScript does. They are here because the surface is measured

@@ -1,7 +1,11 @@
 // `node:os` overlay: exposes `os.networkInterfaces()` with Node's exact
-// IPv4 / IPv6 discriminated shapes (no `scopeid` property on IPv4 entries).
+// IPv4 / IPv6 discriminated shapes (no `scopeid` property on IPv4 entries)
+// and Node 27's `os.guessFileDescriptorType(fd)`.
 
 import * as binding from "ferrits:internal/os";
+import * as fsBinding from "ferrits:internal/fs";
+import * as tty from "node:tty";
+import { NodeRangeError } from "./internal/errors.ts";
 
 export * from "ferrits:internal/os";
 
@@ -60,4 +64,22 @@ export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
     }
   }
   return out;
+}
+
+export type FileDescriptorType = "TTY" | "FILE" | "PIPE" | "TCP" | "UDP" | "UNKNOWN";
+
+export function guessFileDescriptorType(fd: number): FileDescriptorType {
+  if (typeof fd !== "number" || !Number.isInteger(fd) || fd < 0) {
+    throw new NodeRangeError("ERR_INVALID_FD", `"fd" must be a positive integer: ${String(fd)}`);
+  }
+  if (tty.isatty(fd)) return "TTY";
+  try {
+    const st = fsBinding.fstatSync(fd);
+    if (st.isFile() || st.isCharacterDevice() || st.isBlockDevice()) return "FILE";
+    if (st.isFIFO()) return "PIPE";
+    if (st.isSocket()) return "TCP";
+    return "UNKNOWN";
+  } catch {
+    return "UNKNOWN";
+  }
 }

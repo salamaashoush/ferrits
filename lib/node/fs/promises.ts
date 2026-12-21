@@ -28,6 +28,50 @@ export async function mkdtempDisposable(prefix: string): Promise<DisposableTempD
   };
 }
 
+const MKSTEMP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function mkstempSuffix(): string {
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += MKSTEMP_CHARS[Math.floor(Math.random() * 62)]!;
+  }
+  return out;
+}
+
+export interface MkstempOptions {
+  encoding?: BufferEncoding | "buffer" | null;
+}
+
+export interface MkstempPromiseResult<P extends string | Buffer = string> {
+  path: P;
+  handle: Awaited<ReturnType<typeof fspBinding.open>>;
+}
+
+export async function mkstemp(prefix: string, options: "buffer" | { encoding: "buffer" }): Promise<MkstempPromiseResult<Buffer>>;
+export async function mkstemp(prefix: string, options?: BufferEncoding | MkstempOptions | null): Promise<MkstempPromiseResult<string>>;
+export async function mkstemp(
+  prefix: string,
+  options?: BufferEncoding | "buffer" | MkstempOptions | null,
+): Promise<MkstempPromiseResult<string | Buffer>> {
+  const enc = typeof options === "string" ? options : options?.encoding ?? "utf8";
+  for (let attempt = 0; attempt < 128; attempt++) {
+    const candidate = `${prefix}${mkstempSuffix()}`;
+    try {
+      const handle = await fspBinding.open(candidate, "wx+");
+      await handle.chmod(0o600);
+      return {
+        path: enc === "buffer" ? Buffer.from(candidate) : candidate,
+        handle,
+      };
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e && e.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  throw new NodeError("EEXIST", `file already exists, mkstemp '${prefix}XXXXXX'`);
+}
+
 export async function lchmod(_path: string, _mode: number): Promise<void> {
   throw new NodeError("ERR_METHOD_NOT_IMPLEMENTED", "The lchmod() method is not implemented");
 }

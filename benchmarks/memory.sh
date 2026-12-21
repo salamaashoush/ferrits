@@ -21,33 +21,81 @@
 # Every number here is a `--release` build; `benchmarks/run.sh` says why.
 set -u
 cd "$(dirname "$0")/.."
-# The node the benchmarks compare against is pinned in `mise.toml`, and a shell
-# without mise activated would use whatever is on PATH instead. Resolving it
-# here is what keeps a number comparable with the last one.
-node_bin() {
+# The node and bun the benchmarks compare against are pinned in `mise.toml`, and
+# a shell without mise activated would use whatever is on PATH instead. Resolving
+# them here is what keeps a number comparable with the last one.
+resolve_tool() {
+  local name=$1
   if command -v mise >/dev/null 2>&1; then
     local pinned
-    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && {
+    pinned=$(mise which "$name" 2>/dev/null) && [ -x "$pinned" ] && {
       echo "$pinned"
       return 0
     }
   fi
-  command -v node
+  command -v "$name"
 }
-NODE=$(node_bin) || NODE=node
-cargo build --release --quiet || exit 1
-T="./target/release/ferrits --release"
+NODE=${NODE:-$(resolve_tool node || echo node)}
+BUN=${BUN:-$(resolve_tool bun || true)}
+FERRITS_BIN=${FERRITS_BIN:-$PWD/target/release/ferrits}
+if [ -z "${FERRITS_SKIP_BUILD:-}" ] && [ ! -x "$FERRITS_BIN" ]; then
+  cargo build --release --quiet || exit 1
+fi
+[ -x "$FERRITS_BIN" ] || { echo "missing ferrits binary: $FERRITS_BIN" >&2; exit 1; }
+T="$FERRITS_BIN --release"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 
-# macOS reports max RSS in bytes, GNU time in kilobytes.
+# macOS reports max RSS in bytes, GNU time in kilobytes. Fall back to a tiny
+# C posix_spawnp + wait4 helper (so an interpreter's own RSS never floors the
+# child's ru_maxrss) when /usr/bin/time is not installed.
 if /usr/bin/time -l /bin/echo >/dev/null 2>&1; then
   rss_of() { /usr/bin/time -l "$@" 2>&1 >/dev/null \
              | awk '/maximum resident set size/ {print $1; exit}'; }
 elif /usr/bin/time -v /bin/echo >/dev/null 2>&1; then
   rss_of() { /usr/bin/time -v "$@" 2>&1 >/dev/null \
              | awk '/Maximum resident set size/ {print $NF * 1024; exit}'; }
+elif command -v cc >/dev/null 2>&1; then
+  cat > "$work/rss_helper.c" <<'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+extern char **environ;
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+  pid_t pid;
+  if (posix_spawnp(&pid, argv[1], &fa, NULL, argv + 1, environ) != 0) return 127;
+  posix_spawn_file_actions_destroy(&fa);
+  int status = 0;
+  struct rusage ru;
+  if (wait4(pid, &status, 0, &ru) < 0) return 127;
+#ifdef __APPLE__
+  printf("%ld\n", ru.ru_maxrss);
+#else
+  printf("%ld\n", ru.ru_maxrss * 1024L);
+#endif
+  return 0;
+}
+EOF
+  cc -O2 "$work/rss_helper.c" -o "$work/rss_helper" || exit 1
+  rss_of() { "$work/rss_helper" "$@"; }
+elif command -v python3 >/dev/null 2>&1; then
+  rss_of() { python3 -c '
+import os, sys
+pid = os.posix_spawnp(sys.argv[1], sys.argv[1:], os.environ,
+                      file_actions=[(os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+                                    (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0)])
+_, _, ru = os.wait4(pid, 0)
+print(ru.ru_maxrss if sys.platform == "darwin" else ru.ru_maxrss * 1024)
+' "$@"; }
 else
-  echo "need BSD or GNU /usr/bin/time to measure RSS" >&2; exit 1
+  echo "need BSD/GNU /usr/bin/time, cc, or python3 to measure RSS" >&2; exit 1
 fi
 
 human() { python3 -c '
@@ -63,23 +111,27 @@ for u in ("B","K","M","G"):
 # `bytes` and `live` come from the stats line the runtime prints on exit.
 stat_field() { sed -n 's/.*ferrits-stats .*'"$1"'=\([0-9]*\).*/\1/p' "$2" | tail -1; }
 
-row() { printf "  %-14s %10s %12s %12s\n" "$1" "$2" "$3" "$4"; }
+row() { printf "  %-18s %10s %12s %12s\n" "$1" "$2" "$3" "$4"; }
 
 report() {           # report <label> <ts-exe> <ts-stats-exe> <src> <args...>
   local label=$1 exe=$2 sexe=$3 src=$4; shift 4
   echo "== $label"
-  printf "  %-14s %10s %12s %12s\n" engine rss bytes live
+  printf "  %-18s %10s %12s %12s\n" engine rss bytes live
 
   "$sexe" "$@" >/dev/null 2>"$work/st"
   row ferrits "$(human "$(rss_of "$exe" "$@")")" \
              "$(human "$(stat_field bytes "$work/st")")" \
              "$(human "$(stat_field live  "$work/st")")"
 
-  command -v bun >/dev/null && \
-    row bun "$(human "$(rss_of bun "$src" "$@")")" - -
+  if [ -n "$BUN" ] && [ -x "$BUN" ]; then
+    if "$BUN" build --compile --aot --trim "$src" --outfile "$work/bun_aot" >/dev/null 2>&1; then
+      row "bun --aot --trim" "$(human "$(rss_of "$work/bun_aot" "$@")")" - -
+    fi
+    row bun "$(human "$(rss_of "$BUN" "$src" "$@")")" - -
+  fi
   # node 22.18 and later strip types from a .ts file directly, so the
   # comparison needs no transpile step.
-  row node "$(human "$(rss_of "$NODE" "$src" "$@")")" - -
+  row node "$(human "$(rss_of "$NODE" --no-warnings "$src" "$@")")" - -
   echo
 }
 

@@ -46,8 +46,6 @@ members! {
         // and says so rather than pretending to repair something.
         fn toUSVString(Str) -> Str = Lower::Rt("ts_str_to_well_formed", &[At(0)]);
 
-        // Prototype surgery on a class, and a class is not a value here.
-        fn inherits(Str, Str) -> Void = Lower::Todo;
         fn markPromiseAsHandled(_) -> Void from mark_promise_ty =
             Lower::Custom(crate::build::lower::util::mark_promise_as_handled);
         // The same walk `assert.deepStrictEqual` is, answering rather than
@@ -61,7 +59,6 @@ members! {
         // parser in `runtime/text.c`. `Record<string, string>` is exactly what
         // it answers, so this one needs no rule at all.
         fn parseEnv(Str) -> (Record<Str>) = Lower::Rt("ts_parse_env", &[At(0)]);
-        fn getCallSites() -> Str = Lower::Todo;
         // The same libuv table `fs` throws from, answered rather than raised.
         // Node numbers an entry by the negative of its `errno`, so `-2` is
         // `ENOENT`, and the fourteen the resolver invents carry libuv's own

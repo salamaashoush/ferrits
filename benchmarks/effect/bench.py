@@ -2,6 +2,7 @@
 """Benchmark Effect 4.2.1 workloads across ferrits, Bun AOT, Bun, Node, and C."""
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -10,9 +11,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent.parent
-FERRITS = REPO / "target" / "release" / "ferrits"
+FERRITS = Path(os.environ.get("FERRITS_BIN", str(REPO / "target" / "release" / "ferrits")))
 OUT = Path("/tmp/effect_bench_bins")
 OUT.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_tool(name: str) -> str:
+    env_key = name.upper()
+    if os.environ.get(env_key):
+        return os.environ[env_key]
+    if shutil.which("mise"):
+        r = subprocess.run(
+            ["mise", "which", name],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip() and Path(r.stdout.strip()).is_file():
+            return r.stdout.strip()
+    return shutil.which(name) or name
+
+
+NODE = resolve_tool("node")
+BUN = resolve_tool("bun")
 
 BENCHES = sys.argv[1:] if len(sys.argv) > 1 else [
     "flatmap", "gen_loop", "fibers", "stream", "schema", "services"
@@ -104,15 +125,27 @@ def build_ferrits(name):
         raise RuntimeError(f"ferrits build {name} failed ({bt:.1f}s):\n{r.stderr}")
     return dst, round(bt, 1), round(dst.stat().st_size / 1024.0, 1)
 
-def build_bun_aot(name):
+def build_bun_compile(name):
     src = ROOT / f"{name}.ts"
-    dst = OUT / f"bunaot_{name}"
+    dst = OUT / f"buncmp_{name}"
     r = subprocess.run(
-        ["bun", "build", "--compile", "--minify", str(src), "--outfile", str(dst)],
+        [BUN, "build", "--compile", "--minify", str(src), "--outfile", str(dst)],
         capture_output=True, text=True, timeout=120
     )
     if r.returncode != 0:
         raise RuntimeError(f"bun build --compile {name} failed:\n{r.stderr}")
+    return dst, round(dst.stat().st_size / 1024.0, 1)
+
+
+def build_bun_aot_trim(name):
+    src = ROOT / f"{name}.ts"
+    dst = OUT / f"bunaot_{name}"
+    r = subprocess.run(
+        [BUN, "build", "--compile", "--aot", "--trim", str(src), "--outfile", str(dst)],
+        capture_output=True, text=True, timeout=120
+    )
+    if r.returncode != 0:
+        return None, 0.0
     return dst, round(dst.stat().st_size / 1024.0, 1)
 
 def build_c(name):
@@ -132,10 +165,12 @@ rows = []
 for name in BENCHES:
     print(f"=== Benchmarking {name} ===", flush=True)
     src = str(ROOT / f"{name}.ts")
-    node_m = run_measured(["node", src])
-    bun_m = run_measured(["bun", "run", src])
-    bunaot_bin, bunaot_kb = build_bun_aot(name)
-    bunaot_m = run_measured([str(bunaot_bin)])
+    node_m = run_measured([NODE, "--no-warnings", src])
+    bun_m = run_measured([BUN, "run", src])
+    buncmp_bin, buncmp_kb = build_bun_compile(name)
+    buncmp_m = run_measured([str(buncmp_bin)])
+    bunaot_bin, bunaot_kb = build_bun_aot_trim(name)
+    bunaot_m = run_measured([str(bunaot_bin)]) if bunaot_bin else None
     ts_bin, ts_bt, ts_kb = build_ferrits(name)
     ts_m = run_measured([str(ts_bin)])
     assert ts_m["result"] == node_m["result"], f"{name} mismatch: ferrits={ts_m['result']} vs node={node_m['result']}"
@@ -144,20 +179,22 @@ for name in BENCHES:
     row = {
         "name": name,
         "ferrits": {**ts_m, "build_s": ts_bt, "bin_kb": ts_kb},
-        "bun_aot": {**bunaot_m, "bin_kb": bunaot_kb},
+        "bun_aot_trim": ({**bunaot_m, "bin_kb": bunaot_kb} if bunaot_m else None),
+        "bun_compile": {**buncmp_m, "bin_kb": buncmp_kb},
         "bun": bun_m,
         "node": node_m,
         "c": ({**c_m, "bin_kb": c_kb} if c_m else None),
     }
     rows.append(row)
     print(
-        f"  ferrits : compute={ts_m['compute_ms']:7.2f}ms  wall={ts_m['wall_ms']:7.2f}ms  RSS={ts_m['rss_mb']:6.2f}MB  bin={ts_kb:7.1f}KB  (build={ts_bt}s)\n"
-        f"  bunAOT : compute={bunaot_m['compute_ms']:7.2f}ms  wall={bunaot_m['wall_ms']:7.2f}ms  RSS={bunaot_m['rss_mb']:6.2f}MB  bin={bunaot_kb:7.1f}KB\n"
-        f"  bun    : compute={bun_m['compute_ms']:7.2f}ms  wall={bun_m['wall_ms']:7.2f}ms  RSS={bun_m['rss_mb']:6.2f}MB\n"
-        f"  node   : compute={node_m['compute_ms']:7.2f}ms  wall={node_m['wall_ms']:7.2f}ms  RSS={node_m['rss_mb']:6.2f}MB",
+        f"  ferrits    : compute={ts_m['compute_ms']:7.2f}ms  wall={ts_m['wall_ms']:7.2f}ms  RSS={ts_m['rss_mb']:6.2f}MB  bin={ts_kb:7.1f}KB  (build={ts_bt}s)\n"
+        + (f"  bunAOT+trim: compute={bunaot_m['compute_ms']:7.2f}ms  wall={bunaot_m['wall_ms']:7.2f}ms  RSS={bunaot_m['rss_mb']:6.2f}MB  bin={bunaot_kb:7.1f}KB\n" if bunaot_m else "")
+        + f"  bunCompile : compute={buncmp_m['compute_ms']:7.2f}ms  wall={buncmp_m['wall_ms']:7.2f}ms  RSS={buncmp_m['rss_mb']:6.2f}MB  bin={buncmp_kb:7.1f}KB\n"
+        f"  bun        : compute={bun_m['compute_ms']:7.2f}ms  wall={bun_m['wall_ms']:7.2f}ms  RSS={bun_m['rss_mb']:6.2f}MB\n"
+        f"  node       : compute={node_m['compute_ms']:7.2f}ms  wall={node_m['wall_ms']:7.2f}ms  RSS={node_m['rss_mb']:6.2f}MB",
         flush=True
     )
     if c_m:
-        print(f"  C -O3  : compute={c_m['compute_ms']:7.2f}ms  wall={c_m['wall_ms']:7.2f}ms  RSS={c_m['rss_mb']:6.2f}MB  bin={c_kb:7.1f}KB", flush=True)
+        print(f"  C -O3      : compute={c_m['compute_ms']:7.2f}ms  wall={c_m['wall_ms']:7.2f}ms  RSS={c_m['rss_mb']:6.2f}MB  bin={c_kb:7.1f}KB", flush=True)
 
 print("\nJSON_RESULTS=" + json.dumps(rows))

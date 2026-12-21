@@ -229,6 +229,14 @@ export class Agent extends HttpAgent {
     return new Agent();
   }
 
+  override addRequest(req: ClientRequest, options: RequestOptions): void {
+    super.addRequest(req, options);
+  }
+
+  override keepSocketAlive(socket: Socket): boolean {
+    return super.keepSocketAlive(socket);
+  }
+
   override _withOptions(options: RequestOptions): RequestOptions {
     const o = super._withOptions(options);
     const a = this.#tls;

@@ -119,4 +119,39 @@ export async function* lcov(source: AsyncIterable<TestEvent>): AsyncGenerator<st
   }
 }
 
-export default { tap, spec, dot, junit, lcov };
+export async function* tree(source: AsyncIterable<TestEvent>): AsyncGenerator<string> {
+  const failures: Array<{ name: string; error?: unknown }> = [];
+  for await (const event of source) {
+    const data = event.data;
+    const indent = "  ".repeat(data?.nesting ?? 0);
+    if (event.type === "test:start") {
+      if (data?.name) {
+        yield `${indent}▶ ${data.name}\n`;
+      }
+    } else if (event.type === "test:pass") {
+      const ms = data?.details?.duration_ms;
+      const dur = ms !== undefined ? ` (${ms}ms)` : "";
+      const mark = data?.skip ? "⊘" : data?.todo ? "✎" : "✔";
+      yield `${indent}${mark} ${data?.name ?? ""}${dur}\n`;
+    } else if (event.type === "test:fail") {
+      const ms = data?.details?.duration_ms;
+      const dur = ms !== undefined ? ` (${ms}ms)` : "";
+      const name = data?.name ?? "";
+      yield `${indent}✖ ${name}${dur}\n`;
+      if (data?.details?.error !== undefined) {
+        yield `${indent}  ${String(data.details.error)}\n`;
+      }
+      failures.push({ name, error: data?.details?.error });
+    } else if (event.type === "test:diagnostic") {
+      yield `${indent}ℹ ${data?.message ?? ""}\n`;
+    }
+  }
+  if (failures.length > 0) {
+    yield "\n✖ Failed tests:\n\n";
+    for (let i = 0; i < failures.length; i++) {
+      yield `  - ${failures[i]!.name}\n`;
+    }
+  }
+}
+
+export default { tap, spec, dot, junit, lcov, tree };

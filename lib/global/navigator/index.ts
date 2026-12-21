@@ -9,6 +9,7 @@
 // started by the first `getGamepads()` and not before.
 
 import { availableParallelism } from "node:os";
+import { locks, Lock, LockManager, type LockOptions, type LockInfo, type LockManagerSnapshot, type LockGrantedCallback, type LockMode } from "../locks.ts";
 import { gpu, type GPU } from "ferrits:webgpu";
 import { mediaDevices, type MediaDevices } from "ferrits:media/stream";
 import { serial, type Serial } from "ferrits:hardware/serial";
@@ -24,7 +25,8 @@ import {
   GamepadHapticActuator,
 } from "ferrits:window/gamepad";
 
-export { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator };
+export { Gamepad, GamepadButton, GamepadEvent, GamepadHapticActuator, Lock, LockManager };
+export type { LockOptions, LockInfo, LockManagerSnapshot, LockGrantedCallback, LockMode };
 
 // What node derives from ICU's default locale, which on Linux is the locale
 // the environment names: `LC_ALL`, then `LC_MESSAGES`, then `LANG`, as
@@ -66,6 +68,7 @@ export class Navigator {
   get hid(): HID { return hid; }
   get usb(): USB { return usb; }
   get bluetooth(): Bluetooth { return bluetooth; }
+  get locks(): LockManager { return locks; }
   requestMIDIAccess(options?: MIDIOptions): Promise<MIDIAccess> { return requestMIDIAccess(options); }
   getGamepads(): (Gamepad | null)[] { return getGamepads(); }
 }

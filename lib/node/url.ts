@@ -5,9 +5,58 @@
 
 import * as binding from "ferrits:internal/url";
 import * as qs from "./querystring.ts";
+import { URLPattern } from "../global/urlpattern.ts";
+import type { URLPatternInit, URLPatternResult } from "../global/urlpattern.ts";
+import { NodeTypeError } from "./internal/errors.ts";
 
 export * from "ferrits:internal/url";
-export { URLPattern } from "../global/urlpattern.ts";
+export { URLPattern };
+
+export interface URLPatternListResult extends URLPatternResult {
+  pattern: URLPattern;
+}
+
+export class URLPatternList {
+  readonly [Symbol.toStringTag] = "URLPatternList";
+  private readonly _patterns: URLPattern[];
+
+  constructor(patterns: Iterable<URLPattern>) {
+    if (patterns === null || patterns === undefined || typeof (patterns as any)[Symbol.iterator] !== "function") {
+      throw new NodeTypeError("ERR_INVALID_ARG_TYPE", 'The "patterns" argument must be an iterable of URLPattern instances');
+    }
+    const list: URLPattern[] = [];
+    let idx = 0;
+    for (const p of patterns) {
+      if (!(p instanceof URLPattern)) {
+        throw new NodeTypeError(
+          "ERR_INVALID_ARG_TYPE",
+          `The "patterns[${idx}]" argument must be an instance of URLPattern`,
+        );
+      }
+      list.push(p);
+      idx++;
+    }
+    this._patterns = list;
+  }
+
+  test(input?: string | URLPatternInit, baseURL?: string): boolean {
+    for (let i = 0; i < this._patterns.length; i++) {
+      if (this._patterns[i]!.test(input, baseURL)) return true;
+    }
+    return false;
+  }
+
+  exec(input?: string | URLPatternInit, baseURL?: string): URLPatternListResult | null {
+    for (let i = 0; i < this._patterns.length; i++) {
+      const p = this._patterns[i]!;
+      const res = p.exec(input, baseURL);
+      if (res !== null) {
+        return { ...res, pattern: p };
+      }
+    }
+    return null;
+  }
+}
 
 export interface URLFormatOptions {
   auth?: boolean | undefined;

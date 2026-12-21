@@ -42,5 +42,7 @@ members! {
                                          AtOr(2, Lit::Undef)]);
 
         fn stream() -> (Stream<Bytes>) = Lower::Rt("ts_blob_stream", &[Recv]);
+        // Node 27+: UTF-8 text stream over the blob's bytes (`stream().pipeThrough(new TextDecoderStream())`).
+        fn textStream() -> (Stream<Str>) = Lower::Custom(crate::build::lower::blob::text_stream);
     }
 }

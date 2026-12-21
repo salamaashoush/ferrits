@@ -68,6 +68,13 @@ pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("diagnostics_channel", "lib/node/diagnostics_channel.ts"),
     ("node:querystring", "lib/node/querystring.ts"),
     ("querystring", "lib/node/querystring.ts"),
+    ("node:domain", "lib/node/domain.ts"),
+    ("domain", "lib/node/domain.ts"),
+    // Prefix-only in Node (`isBuiltin("sea") === false`, `isBuiltin("vfs") === false`).
+    ("node:sea", "lib/node/sea.ts"),
+    ("node:vfs", "lib/node/vfs.ts"),
+    ("node:trace_events", "lib/node/trace_events.ts"),
+    ("trace_events", "lib/node/trace_events.ts"),
 ];
 
 /// The node modules that are a table and a file over it.
@@ -100,6 +107,7 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("readline", "lib/node/readline.ts"),
     ("console", "lib/node/console.ts"),
     ("worker_threads", "lib/node/worker_threads.ts"),
+    ("net/promises", "lib/node/net/promises.ts"),
 ];
 
 pub fn node_overlay(module: &str) -> Option<&'static str> {

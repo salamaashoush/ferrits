@@ -1756,7 +1756,7 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_pg_pool_new", vec![url, max], Ty::Sql, Repr::F64);
             return Ok((rv, Ty::Sql, Repr::F64));
         }
-        if cname == "DatabaseSync" {
+        if cname == "DatabaseSync" || cname == "Database" {
             let path = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (rv, t, r) = self.expr_as(e, &Ty::Str, Repr::F64)?;

@@ -38,20 +38,26 @@ fi
 HAVE_OHA=0
 command -v oha >/dev/null && HAVE_OHA=1
 
-# The node the benchmarks compare against is pinned in `mise.toml`. A shell
-# without mise activated would use whatever is on PATH, so which node this is
-# would decide the number.
-node_bin() {
+# The node and bun the benchmarks compare against are pinned in `mise.toml`. A
+# shell without mise activated would use whatever is on PATH, so which version
+# this is would decide the number.
+resolve_tool() {
+  local name=$1
   if command -v mise >/dev/null 2>&1; then
     local pinned
-    pinned=$(mise which node 2>/dev/null) && [ -x "$pinned" ] && { echo "$pinned"; return 0; }
+    pinned=$(mise which "$name" 2>/dev/null) && [ -x "$pinned" ] && { echo "$pinned"; return 0; }
   fi
-  command -v node
+  command -v "$name"
 }
-NODE=$(node_bin) || NODE=node
+NODE=${NODE:-$(resolve_tool node || echo node)}
+BUN=${BUN:-$(resolve_tool bun || true)}
 
-cargo build --release --quiet || exit 1
-T="./target/release/ferrits --release"
+FERRITS_BIN=${FERRITS_BIN:-$PWD/target/release/ferrits}
+if [ -z "${FERRITS_SKIP_BUILD:-}" ] && [ ! -x "$FERRITS_BIN" ]; then
+  cargo build --release --quiet || exit 1
+fi
+[ -x "$FERRITS_BIN" ] || { echo "missing ferrits binary: $FERRITS_BIN" >&2; exit 1; }
+T="$FERRITS_BIN --release"
 CONNS=${CONNS:-32}
 SECS=${SECS:-5}
 # Sixteen is TechEmpower's plaintext depth and is what makes the server rather
@@ -111,7 +117,7 @@ peak_rss() { # <pid>
   fi
 }
 
-printf "%-8s %-8s %12s %12s %8s %8s %9s   %s\n" \
+printf "%-8s %-12s %12s %12s %8s %8s %9s   %s\n" \
   case engine "req/s d=1" "req/s d=$DEPTH" "p50 us" "p99 us" "rss KiB" body
 fail=0
 for src in benchmarks/server/*.ferrits.ts; do
@@ -123,22 +129,28 @@ for src in benchmarks/server/*.ferrits.ts; do
   LOADBODY=$(sed -n 's|^// load-body: *\([0-9]*\).*|\1|p' "$src" | head -1)
   LOADBODY=${LOADBODY:-0}
   expected=""
-  for engine in ferrits bun node; do
+  for engine in ferrits bun-aot-trim bun node; do
     file="benchmarks/server/$case.$engine.ts"
     cmd=()
     case $engine in
       ferrits)
         file="$src"
         $T --unchecked-index "$file" -o "$work/$case" >"$work/cerr" 2>&1 \
-          || { printf "%-10s %-8s %12s\n" "$case" "$engine" "COMPILE"; sed -n 1p "$work/cerr"; fail=1; continue; }
+          || { printf "%-8s %-12s %12s\n" "$case" "$engine" "COMPILE"; sed -n 1p "$work/cerr"; fail=1; continue; }
         cmd=("$work/$case") ;;
-      bun) command -v bun >/dev/null || continue; [ -e "$file" ] || continue; cmd=(bun "$file") ;;
+      bun-aot-trim)
+        file="benchmarks/server/$case.bun.ts"
+        [ -n "$BUN" ] && [ -x "$BUN" ] && [ -e "$file" ] || continue
+        "$BUN" build --compile --aot --trim "$file" --outfile "$work/$case.bun-aot" >"$work/cerr" 2>&1 \
+          || { printf "%-8s %-12s %12s\n" "$case" "$engine" "COMPILE"; sed -n 1p "$work/cerr"; continue; }
+        cmd=("$work/$case.bun-aot") ;;
+      bun) [ -n "$BUN" ] && [ -x "$BUN" ] || continue; [ -e "$file" ] || continue; cmd=("$BUN" "$file") ;;
       node) [ -x "$NODE" ] || command -v "$NODE" >/dev/null || continue
             [ -e "$file" ] || continue; cmd=("$NODE" --no-warnings "$file") ;;
     esac
     read -r pid port <<<"$(start "$work/log" "${cmd[@]}")"
     if [ -z "${port:-}" ]; then
-      printf "%-10s %-8s %12s\n" "$case" "$engine" "NO PORT"; sed -n 1,3p "$work/log"; fail=1; continue
+      printf "%-8s %-12s %12s\n" "$case" "$engine" "NO PORT"; sed -n 1,3p "$work/log"; fail=1; continue
     fi
     url="http://127.0.0.1:$port/"
     body=$(curl -s --max-time 5 "$url")
@@ -166,7 +178,7 @@ for src in benchmarks/server/*.ferrits.ts; do
     fi
     # Anything short of every request succeeding makes the rate meaningless.
     [ "${rate:-0}" = "1.000" ] || { check="$check (success $rate)"; fail=1; }
-    printf "%-8s %-8s %12s %12s %8s %8s %9s   %s\n" "$case" "$engine" "${flat:--}" "${deep:--}" \
+    printf "%-8s %-12s %12s %12s %8s %8s %9s   %s\n" "$case" "$engine" "${flat:--}" "${deep:--}" \
       "${lat50:--}" "${lat99:--}" "${rss:--}" "$check"
   done
 done

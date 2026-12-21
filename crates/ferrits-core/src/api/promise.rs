@@ -14,6 +14,8 @@ members! {
         fn race(_) -> _ from race_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn any(_) -> _ from any_ty = Lower::Custom(crate::build::lower::promise::statik);
         fn allSettled(_) -> _ from all_settled_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn allKeyed(_) -> _ from all_keyed_ty = Lower::Custom(crate::build::lower::promise::statik);
+        fn allSettledKeyed(_) -> _ from all_settled_keyed_ty = Lower::Custom(crate::build::lower::promise::statik);
         // `opt0`, because `Promise.resolve()` is `Promise<void>` and is how a
         // turn is yielded without a value. The lowering has always handled the
         // empty case; the table said one argument was required, so the only
@@ -147,6 +149,114 @@ fn all_settled_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let e = element(r, "allSettled")?;
     let u = r.settled_union(e);
     Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(u)))))
+}
+
+/// Unwrap one keyed entry's value type: a `Promise<T>` yields `T`, a union
+/// containing promises settles each member, and any other value yields itself.
+/// `void` becomes `undefined`, matching `Promise.all` on tuples and Bun's
+/// `Promise.allKeyed({ v: Promise.resolve() })`.
+fn keyed_value(r: &mut dyn Ret, ty: &Ty, what: &str) -> Result<Ty, String> {
+    let raw = match ty.inner() {
+        Ty::Promise(v) => {
+            let v = (**v).clone();
+            if ty.is_opt() { v.opt() } else { v }
+        }
+        Ty::Sum(_) => settled_union(r, ty.clone()),
+        _ => ty.clone(),
+    };
+    let val = if raw == Ty::Void { Ty::Undef } else { raw };
+    let promise = Ty::Promise(Arc::new(val.clone()));
+    if !r.compatible(&promise, &Ty::Promise(Arc::new(Ty::Unknown))) {
+        return Err(format!("`Promise.{what}` cannot retain a `{val}` result"));
+    }
+    // Non-promise values are wrapped via `resolved_promise(..., Promise<Unknown>)`,
+    // and union members may be individually converted to `Unknown`.
+    let held = ty.inner().clone();
+    for m in r.tagged_members(&held).unwrap_or_else(|| vec![ty.clone()]) {
+        match m.inner() {
+            Ty::Promise(_) => {
+                let _ = r.compatible(&m, &Ty::Promise(Arc::new(Ty::Unknown)));
+            }
+            _ => {
+                let _ = r.compatible(&m, &Ty::Unknown);
+            }
+        }
+    }
+    let _ = r.compatible(&val, &Ty::Unknown);
+    Ok(val)
+}
+
+/// `Promise.allKeyed(obj)` (TC39 `proposal-await-dictionary`, shipped in Bun 1.5):
+/// resolves to a null-prototype object mapping each own enumerable key in `obj`
+/// to its awaited value, preserving key order.
+fn all_keyed_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(arg) = r.args().first().cloned() else {
+        return Err("`Promise.allKeyed` needs an object".into());
+    };
+    use crate::infer::Field;
+    use crate::ty::Repr;
+    match arg.inner().clone() {
+        Ty::Shape(shape) => {
+            let keys = r.keys_of(shape);
+            let fields = r.fields_of(shape);
+            let mut out_fields = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let Some(f) = fields.iter().find(|f| f.name == *key) else { continue };
+                let val = keyed_value(r, &f.ty, "allKeyed")?;
+                out_fields.push(Field {
+                    optional: f.optional,
+                    name: f.name.clone(),
+                    ty: val,
+                    repr: Repr::F64,
+                });
+            }
+            let out_shape = r.intern_row(out_fields);
+            Ok(Ty::Promise(Arc::new(Ty::Shape(out_shape))))
+        }
+        Ty::Dict(val_ty) => {
+            let val = keyed_value(r, &val_ty, "allKeyed")?;
+            Ok(Ty::Promise(Arc::new(Ty::Dict(Arc::new(val)))))
+        }
+        other => Err(format!("`Promise.allKeyed` takes an object, not a `{}`", r.show(&other))),
+    }
+}
+
+/// `Promise.allSettledKeyed(obj)` (TC39 `proposal-await-dictionary`, shipped in Bun 1.5):
+/// resolves to a null-prototype object mapping each own enumerable key in `obj`
+/// to its `{ status: "fulfilled", value } | { status: "rejected", reason }` outcome.
+fn all_settled_keyed_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    r.compatible(&Ty::Class("Error".into()), &Ty::Unknown);
+    let Some(arg) = r.args().first().cloned() else {
+        return Err("`Promise.allSettledKeyed` needs an object".into());
+    };
+    use crate::infer::Field;
+    use crate::ty::Repr;
+    match arg.inner().clone() {
+        Ty::Shape(shape) => {
+            let keys = r.keys_of(shape);
+            let fields = r.fields_of(shape);
+            let mut out_fields = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let Some(f) = fields.iter().find(|f| f.name == *key) else { continue };
+                let val = keyed_value(r, &f.ty, "allSettledKeyed")?;
+                let outcome = r.settled_union(val);
+                out_fields.push(Field {
+                    optional: f.optional,
+                    name: f.name.clone(),
+                    ty: outcome,
+                    repr: Repr::F64,
+                });
+            }
+            let out_shape = r.intern_row(out_fields);
+            Ok(Ty::Promise(Arc::new(Ty::Shape(out_shape))))
+        }
+        Ty::Dict(val_ty) => {
+            let val = keyed_value(r, &val_ty, "allSettledKeyed")?;
+            let outcome = r.settled_union(val);
+            Ok(Ty::Promise(Arc::new(Ty::Dict(Arc::new(outcome)))))
+        }
+        other => Err(format!("`Promise.allSettledKeyed` takes an object, not a `{}`", r.show(&other))),
+    }
 }
 
 /// `Promise.resolve<T>(x)` types `x` against the `T` written, which is what

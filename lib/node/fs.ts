@@ -5,7 +5,7 @@
 
 import * as fd from "ferrits:internal/fd";
 import * as fsBinding from "ferrits:internal/fs";
-import type { Stats } from "ferrits:internal/fs";
+import type { Dirent, Stats } from "ferrits:internal/fs";
 import * as fspBinding from "ferrits:internal/fs/promises";
 import { invalidArgType } from "./internal/errors.ts";
 
@@ -308,6 +308,130 @@ export function mkdtempDisposableSync(prefix: string): { path: string; remove():
     },
   };
 }
+
+const MKSTEMP_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function mkstempSuffix(): string {
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += MKSTEMP_CHARS[Math.floor(Math.random() * 62)]!;
+  }
+  return out;
+}
+
+export interface MkstempOptions {
+  encoding?: BufferEncoding | "buffer" | null;
+}
+
+export interface MkstempResult<P extends string | Buffer = string> {
+  path: P;
+  fd: number;
+}
+
+export function mkstempSync(prefix: string, options: "buffer" | { encoding: "buffer" }): MkstempResult<Buffer>;
+export function mkstempSync(prefix: string, options?: BufferEncoding | MkstempOptions | null): MkstempResult<string>;
+export function mkstempSync(
+  prefix: string,
+  options?: BufferEncoding | "buffer" | MkstempOptions | null,
+): MkstempResult<string | Buffer> {
+  if (typeof prefix !== "string") throw invalidArgType("prefix", "string", prefix);
+  const enc = typeof options === "string" ? options : options?.encoding ?? "utf8";
+  for (let attempt = 0; attempt < 128; attempt++) {
+    const candidate = `${prefix}${mkstempSuffix()}`;
+    try {
+      const descriptor = fsBinding.openSync(candidate, "wx+", 0o600);
+      return {
+        path: enc === "buffer" ? Buffer.from(candidate) : candidate,
+        fd: descriptor,
+      };
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e && e.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  const e = new Error(`EEXIST: file already exists, mkstemp '${prefix}XXXXXX'`) as NodeJS.ErrnoException;
+  e.code = "EEXIST";
+  throw e;
+}
+
+export function mkstemp(
+  prefix: string,
+  callback: (err: NodeJS.ErrnoException | null, result: MkstempResult<string>) => void,
+): void;
+export function mkstemp(
+  prefix: string,
+  options: "buffer" | { encoding: "buffer" },
+  callback: (err: NodeJS.ErrnoException | null, result: MkstempResult<Buffer>) => void,
+): void;
+export function mkstemp(
+  prefix: string,
+  options: BufferEncoding | MkstempOptions | null | undefined,
+  callback: (err: NodeJS.ErrnoException | null, result: MkstempResult<string>) => void,
+): void;
+export function mkstemp(
+  prefix: string,
+  optionsOrCb:
+    | BufferEncoding
+    | "buffer"
+    | MkstempOptions
+    | null
+    | undefined
+    | ((err: NodeJS.ErrnoException | null, result: MkstempResult<any>) => void),
+  callback?: (err: NodeJS.ErrnoException | null, result: MkstempResult<any>) => void,
+): void {
+  if (typeof prefix !== "string") throw invalidArgType("prefix", "string", prefix);
+  let enc: string = "utf8";
+  let done = callback;
+  if (typeof optionsOrCb === "function") {
+    done = optionsOrCb;
+  } else if (typeof optionsOrCb === "string") {
+    enc = optionsOrCb;
+  } else if (optionsOrCb && optionsOrCb.encoding) {
+    enc = optionsOrCb.encoding;
+  }
+  if (typeof done !== "function") throw invalidArgType("cb", "function", done);
+  const cb = done;
+  let attempts = 0;
+  const tryOpen = (): void => {
+    const candidate = `${prefix}${mkstempSuffix()}`;
+    fd.open(candidate, "wx+", 0o600).then(
+      (descriptor) => {
+        cb(null, {
+          path: enc === "buffer" ? Buffer.from(candidate) : candidate,
+          fd: descriptor,
+        });
+      },
+      (err) => {
+        const e = err as { code?: string };
+        if (e && e.code === "EEXIST" && ++attempts < 128) {
+          tryOpen();
+          return;
+        }
+        cb(fail(err), undefined as unknown as MkstempResult<any>);
+      },
+    );
+  };
+  tryOpen();
+}
+
+declare global {
+  interface Dir {
+    entries(): AsyncGenerator<Dirent>;
+  }
+}
+
+Dir.prototype.entries = async function* (): AsyncGenerator<Dirent> {
+  try {
+    while (true) {
+      const entry = await this.read();
+      if (entry === null) break;
+      yield entry;
+    }
+  } finally {
+    await this.close();
+  }
+};
 
 export function opendir(
   path: string,

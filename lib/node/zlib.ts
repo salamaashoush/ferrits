@@ -14,6 +14,7 @@
 // stream would have.
 
 import * as binding from "ferrits:internal/zlib";
+import * as fsBinding from "ferrits:internal/fs";
 import { Transform, eos, getHighWaterMark } from "./stream.ts";
 import type { TransformCallback, TransformOptions } from "./stream.ts";
 import { NodeError, NodeRangeError, invalidArgType, outOfRange } from "./internal/errors.ts";
@@ -218,6 +219,8 @@ export const constants = {
   BROTLI_DECODER_ERROR_FORMAT_PADDING_1: -14,
   BROTLI_DECODER_ERROR_FORMAT_PADDING_2: -15,
   BROTLI_DECODER_ERROR_FORMAT_DISTANCE: -16,
+  BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH: -17,
+  BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY: -18,
   BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET: -19,
   BROTLI_DECODER_ERROR_INVALID_ARGUMENTS: -20,
   BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES: -21,
@@ -1150,4 +1153,671 @@ export function crc32(data: string | ArrayBufferView, value: number = 0): number
   if (value < 0 || value > 4294967295) throw outOfRange("value", ">= 0 and <= 4294967295", value);
   const bytes = typeof data === "string" ? Buffer.from(data) : viewOf(data);
   return binding.crc32(bytes, value + 0);
+}
+
+// ------------------------------------------------------------- CRC-32C (Castagnoli)
+
+let crc32cTable: Uint32Array | null = null;
+
+function getCrc32cTable(): Uint32Array {
+  if (crc32cTable !== null) return crc32cTable;
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0x82f63b78 ^ (c >>> 1)) >>> 0 : (c >>> 1);
+    }
+    tbl[i] = c >>> 0;
+  }
+  crc32cTable = tbl;
+  return tbl;
+}
+
+export function crc32c(data: string | ArrayBufferView, value: number = 0): number {
+  if (typeof data !== "string" && !isArrayBufferView(data)) {
+    throw invalidArgType("data", ["Buffer", "TypedArray", "DataView", "string"], data);
+  }
+  if (typeof value !== "number") throw invalidArgType("value", "number", value);
+  if (!Number.isInteger(value)) throw outOfRange("value", "an integer", value);
+  if (value < 0 || value > 4294967295) throw outOfRange("value", ">= 0 and <= 4294967295", value);
+  const bytes = typeof data === "string" ? Buffer.from(data) : viewOf(data);
+  const tbl = getCrc32cTable();
+  let crc = (~value) >>> 0;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (tbl[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8)) >>> 0;
+  }
+  return (~crc) >>> 0;
+}
+
+// ------------------------------------------------------------- Node 27 ZIP Archive API
+
+let maxZipContentSize = 268435456; // 256 MiB default in Node 27
+
+export function getMaxZipContentSize(): number {
+  return maxZipContentSize;
+}
+
+export function setMaxZipContentSize(size: number): void {
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) {
+    throw outOfRange("size", "a non-negative integer", size);
+  }
+  maxZipContentSize = size;
+}
+
+export interface ZipEntryOptions {
+  compress?: boolean;
+  level?: number;
+  comment?: string;
+  modified?: Date;
+  mode?: number;
+}
+
+export interface ZipArchiveOptions {
+  comment?: string;
+}
+
+export interface ZipFileOptions {
+  writable?: boolean;
+  create?: boolean;
+}
+
+function toZipBytes(data: string | ArrayBuffer | ArrayBufferView | null | undefined): Buffer {
+  if (data === null || data === undefined) return Buffer.alloc(0);
+  if (typeof data === "string") return Buffer.from(data, "utf8");
+  if (data instanceof Uint8Array) return Buffer.from(data);
+  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data));
+  return Buffer.from(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
+}
+
+function encodeDosTimeDate(date: Date): [number, number] {
+  const year = Math.max(1980, Math.min(2107, date.getFullYear()));
+  const dosDate = ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
+  const dosTime = (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1);
+  return [dosTime & 0xffff, dosDate & 0xffff];
+}
+
+function decodeDosTimeDate(dosTime: number, dosDate: number): Date {
+  const year = ((dosDate >> 9) & 0x7f) + 1980;
+  const month = Math.max(1, (dosDate >> 5) & 0x0f) - 1;
+  const day = Math.max(1, dosDate & 0x1f);
+  const hour = (dosTime >> 11) & 0x1f;
+  const minute = (dosTime >> 5) & 0x3f;
+  const second = (dosTime & 0x1f) * 2;
+  return new Date(year, month, day, hour, minute, second);
+}
+
+export class ZipEntry {
+  readonly name: string;
+  readonly nameBuffer: Buffer;
+  readonly comment: string;
+  readonly size: number;
+  readonly compressedSize: number;
+  readonly crc32: number;
+  readonly method: number;
+  readonly flags: number;
+  readonly modified: Date;
+  readonly mode: number;
+  readonly isSymlink: boolean;
+  readonly isDirectory: boolean;
+  readonly isFile: boolean;
+  private readonly _raw: Buffer;
+
+  constructor(init: {
+    name: string;
+    nameBuffer?: Buffer;
+    comment?: string;
+    size: number;
+    compressedSize: number;
+    crc32: number;
+    method: number;
+    flags?: number;
+    modified?: Date;
+    mode?: number;
+    isSymlink?: boolean;
+    raw: Buffer;
+  }) {
+    this.name = init.name;
+    this.nameBuffer = init.nameBuffer ?? Buffer.from(init.name, "utf8");
+    this.comment = init.comment ?? "";
+    this.size = init.size;
+    this.compressedSize = init.compressedSize;
+    this.crc32 = init.crc32;
+    this.method = init.method;
+    this.flags = init.flags ?? 0x0800; // UTF-8 filename flag
+    this.modified = init.modified ?? new Date();
+    this.isSymlink = init.isSymlink ?? false;
+    this.isDirectory = !this.isSymlink && init.name.endsWith("/");
+    this.isFile = !this.isSymlink && !this.isDirectory;
+    this.mode = init.mode ?? (this.isDirectory ? 0o40755 : this.isSymlink ? 0o120777 : 0o100644);
+    this._raw = init.raw;
+  }
+
+  get compressed(): boolean {
+    return this.method !== 0;
+  }
+
+  rawContentSync(): Buffer {
+    return Buffer.from(this._raw);
+  }
+
+  async rawContent(): Promise<Buffer> {
+    return this.rawContentSync();
+  }
+
+  async *rawContentIterator(): AsyncGenerator<Buffer> {
+    yield this.rawContentSync();
+  }
+
+  contentSync(): Buffer {
+    if (this.size > maxZipContentSize) {
+      throw new NodeRangeError("ERR_ZLIB_ZIP_MAX_CONTENT_SIZE", `ZIP entry '${this.name}' exceeds maximum content size of ${maxZipContentSize}`);
+    }
+    if (this.method === 0) return Buffer.from(this._raw);
+    if (this.method === 8) return inflateRawSync(this._raw);
+    throw new NodeError("ERR_ZLIB_ZIP_UNSUPPORTED_METHOD", `Unsupported ZIP compression method: ${this.method}`);
+  }
+
+  async content(): Promise<Buffer> {
+    return this.contentSync();
+  }
+
+  async *contentIterator(): AsyncGenerator<Buffer> {
+    yield this.contentSync();
+  }
+
+  static createSync(
+    name: string,
+    data?: string | ArrayBuffer | ArrayBufferView | null,
+    options?: ZipEntryOptions,
+  ): ZipEntry {
+    const plain = toZipBytes(data);
+    const checksum = crc32(plain);
+    const wantCompress = options?.compress === true && plain.length > 0;
+    let method = 0;
+    let raw = plain;
+    if (wantCompress) {
+      const deflated = deflateRawSync(plain, options?.level !== undefined ? { level: options.level } : undefined);
+      if (deflated.length < plain.length) {
+        method = 8;
+        raw = deflated;
+      }
+    }
+    return new ZipEntry({
+      name,
+      comment: options?.comment ?? "",
+      size: plain.length,
+      compressedSize: raw.length,
+      crc32: checksum,
+      method,
+      modified: options?.modified ?? new Date(),
+      mode: options?.mode,
+      raw,
+    });
+  }
+
+  static async create(
+    name: string,
+    data?: string | ArrayBuffer | ArrayBufferView | null,
+    options?: ZipEntryOptions,
+  ): Promise<ZipEntry> {
+    return ZipEntry.createSync(name, data, options);
+  }
+
+  static async createStream(
+    name: string,
+    source: AsyncIterable<Uint8Array | string>,
+    options?: ZipEntryOptions,
+  ): Promise<ZipEntry> {
+    const parts: Buffer[] = [];
+    for await (const chunk of source) {
+      parts.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+    }
+    return ZipEntry.createSync(name, Buffer.concat(parts), options);
+  }
+
+  static createSymlink(name: string, target: string, options?: ZipEntryOptions): ZipEntry {
+    const targetBuf = Buffer.from(target, "utf8");
+    return new ZipEntry({
+      name,
+      comment: options?.comment ?? "",
+      size: targetBuf.length,
+      compressedSize: targetBuf.length,
+      crc32: crc32(targetBuf),
+      method: 0,
+      modified: options?.modified ?? new Date(),
+      mode: options?.mode ?? 0o120777,
+      isSymlink: true,
+      raw: targetBuf,
+    });
+  }
+
+  static read(buffer: ArrayBuffer | ArrayBufferView): ZipEntry[] {
+    return Array.from(new ZipBuffer(buffer).values());
+  }
+}
+
+function buildZipChunks(entries: ZipEntry[], comment = ""): Buffer[] {
+  const chunks: Buffer[] = [];
+  const cdRecords: Buffer[] = [];
+  let offset = 0;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const nameBuf = entry.nameBuffer;
+    const commentBuf = Buffer.from(entry.comment, "utf8");
+    const raw = entry.rawContentSync();
+    const [dosTime, dosDate] = encodeDosTimeDate(entry.modified);
+
+    // Local file header (30 bytes + name)
+    const lfh = Buffer.alloc(30 + nameBuf.length);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4); // version needed 2.0
+    lfh.writeUInt16LE(entry.flags, 6);
+    lfh.writeUInt16LE(entry.method, 8);
+    lfh.writeUInt16LE(dosTime, 10);
+    lfh.writeUInt16LE(dosDate, 12);
+    lfh.writeUInt32LE(entry.crc32 >>> 0, 14);
+    lfh.writeUInt32LE(entry.compressedSize >>> 0, 18);
+    lfh.writeUInt32LE(entry.size >>> 0, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28); // extra len
+    nameBuf.copy(lfh, 30);
+
+    // Central directory header (46 bytes + name + comment)
+    const cdh = Buffer.alloc(46 + nameBuf.length + commentBuf.length);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE((3 << 8) | 20, 4); // UNIX + 2.0
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(entry.flags, 8);
+    cdh.writeUInt16LE(entry.method, 10);
+    cdh.writeUInt16LE(dosTime, 12);
+    cdh.writeUInt16LE(dosDate, 14);
+    cdh.writeUInt32LE(entry.crc32 >>> 0, 16);
+    cdh.writeUInt32LE(entry.compressedSize >>> 0, 20);
+    cdh.writeUInt32LE(entry.size >>> 0, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30); // extra len
+    cdh.writeUInt16LE(commentBuf.length, 32);
+    cdh.writeUInt16LE(0, 34); // disk number
+    cdh.writeUInt16LE(0, 36); // internal attrs
+    cdh.writeUInt32LE((entry.mode << 16) >>> 0, 38); // external attrs
+    cdh.writeUInt32LE(offset >>> 0, 42);
+    nameBuf.copy(cdh, 46);
+    commentBuf.copy(cdh, 46 + nameBuf.length);
+
+    chunks.push(lfh);
+    if (raw.length > 0) chunks.push(raw);
+    cdRecords.push(cdh);
+    offset += lfh.length + raw.length;
+  }
+
+  const cdStart = offset;
+  let cdSize = 0;
+  for (let i = 0; i < cdRecords.length; i++) {
+    chunks.push(cdRecords[i]!);
+    cdSize += cdRecords[i]!.length;
+  }
+
+  const archiveComment = Buffer.from(comment, "utf8");
+  const eocd = Buffer.alloc(22 + archiveComment.length);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length & 0xffff, 8);
+  eocd.writeUInt16LE(entries.length & 0xffff, 10);
+  eocd.writeUInt32LE(cdSize >>> 0, 12);
+  eocd.writeUInt32LE(cdStart >>> 0, 16);
+  eocd.writeUInt16LE(archiveComment.length, 20);
+  archiveComment.copy(eocd, 22);
+  chunks.push(eocd);
+  return chunks;
+}
+
+function parseZipBuffer(buf: Buffer): { entries: Map<string, ZipEntry>; comment: string } {
+  const entries = new Map<string, ZipEntry>();
+  if (buf.length < 22) {
+    throw new NodeError("ERR_ZLIB_ZIP_INVALID", "Invalid ZIP archive: buffer too small");
+  }
+  let eocdPos = -1;
+  const minPos = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos === -1) {
+    throw new NodeError("ERR_ZLIB_ZIP_INVALID", "Invalid ZIP archive: End of Central Directory not found");
+  }
+  const totalEntries = buf.readUInt16LE(eocdPos + 10);
+  const cdOffset = buf.readUInt32LE(eocdPos + 16);
+  const commentLen = buf.readUInt16LE(eocdPos + 20);
+  const comment = commentLen > 0 ? buf.subarray(eocdPos + 22, eocdPos + 22 + commentLen).toString("utf8") : "";
+
+  let pos = cdOffset;
+  for (let i = 0; i < totalEntries && pos + 46 <= buf.length; i++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const flags = buf.readUInt16LE(pos + 8);
+    const method = buf.readUInt16LE(pos + 10);
+    const dosTime = buf.readUInt16LE(pos + 12);
+    const dosDate = buf.readUInt16LE(pos + 14);
+    const entryCrc = buf.readUInt32LE(pos + 16);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const uncompSize = buf.readUInt32LE(pos + 24);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const cmtLen = buf.readUInt16LE(pos + 32);
+    const extAttrs = buf.readUInt32LE(pos + 38);
+    const localOffset = buf.readUInt32LE(pos + 42);
+    const nameBuf = Buffer.from(buf.subarray(pos + 46, pos + 46 + nameLen));
+    const name = nameBuf.toString("utf8");
+    const entryComment = cmtLen > 0
+      ? buf.subarray(pos + 46 + nameLen + extraLen, pos + 46 + nameLen + extraLen + cmtLen).toString("utf8")
+      : "";
+    pos += 46 + nameLen + extraLen + cmtLen;
+
+    let raw = Buffer.alloc(0);
+    if (localOffset + 30 <= buf.length && buf.readUInt32LE(localOffset) === 0x04034b50) {
+      const lNameLen = buf.readUInt16LE(localOffset + 26);
+      const lExtraLen = buf.readUInt16LE(localOffset + 28);
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      raw = Buffer.from(buf.subarray(dataStart, dataStart + compSize));
+    }
+    const mode = (extAttrs >>> 16) & 0xffff;
+    const isSymlink = (mode & 0o170000) === 0o120000;
+    entries.set(
+      name,
+      new ZipEntry({
+        name,
+        nameBuffer: nameBuf,
+        comment: entryComment,
+        size: uncompSize,
+        compressedSize: compSize,
+        crc32: entryCrc,
+        method,
+        flags,
+        modified: decodeDosTimeDate(dosTime, dosDate),
+        mode: mode || undefined,
+        isSymlink,
+        raw,
+      }),
+    );
+  }
+  return { entries, comment };
+}
+
+export class ZipBuffer {
+  readonly writable: boolean;
+  comment: string;
+  private readonly _entries: Map<string, ZipEntry>;
+
+  constructor(buffer?: ArrayBuffer | ArrayBufferView, options?: { writable?: boolean; comment?: string }) {
+    this.writable = options?.writable ?? (buffer === undefined);
+    if (buffer !== undefined) {
+      const parsed = parseZipBuffer(toZipBytes(buffer));
+      this._entries = parsed.entries;
+      this.comment = options?.comment ?? parsed.comment;
+    } else {
+      this._entries = new Map<string, ZipEntry>();
+      this.comment = options?.comment ?? "";
+    }
+  }
+
+  get size(): number {
+    return this._entries.size;
+  }
+
+  has(name: string): boolean {
+    return this._entries.has(name);
+  }
+
+  get(name: string): ZipEntry | undefined {
+    return this._entries.get(name);
+  }
+
+  addEntry(entry: ZipEntry): this {
+    this._entries.set(entry.name, entry);
+    return this;
+  }
+
+  addSync(name: string, data?: string | ArrayBuffer | ArrayBufferView | null, options?: ZipEntryOptions): ZipEntry {
+    const entry = ZipEntry.createSync(name, data, options);
+    this._entries.set(name, entry);
+    return entry;
+  }
+
+  async add(name: string, data?: string | ArrayBuffer | ArrayBufferView | null, options?: ZipEntryOptions): Promise<ZipEntry> {
+    return this.addSync(name, data, options);
+  }
+
+  delete(name: string): boolean {
+    return this._entries.delete(name);
+  }
+
+  clear(): void {
+    this._entries.clear();
+  }
+
+  keys(): IterableIterator<string> {
+    return this._entries.keys();
+  }
+
+  values(): IterableIterator<ZipEntry> {
+    return this._entries.values();
+  }
+
+  entries(): IterableIterator<[string, ZipEntry]> {
+    return this._entries.entries();
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, ZipEntry]> {
+    return this._entries.entries();
+  }
+
+  forEach(cb: (entry: ZipEntry, name: string, archive: ZipBuffer) => void): void {
+    for (const [name, entry] of this._entries) {
+      cb(entry, name, this);
+    }
+  }
+
+  toBufferSync(): Buffer {
+    return Buffer.concat(buildZipChunks(Array.from(this._entries.values()), this.comment));
+  }
+
+  async toBuffer(): Promise<Buffer> {
+    return this.toBufferSync();
+  }
+}
+
+export class ZipFile {
+  readonly writable: boolean;
+  private readonly _path: string;
+  private readonly _buf: ZipBuffer;
+  private _closed = false;
+
+  private constructor(path: string, buf: ZipBuffer, writable: boolean) {
+    this._path = path;
+    this._buf = buf;
+    this.writable = writable;
+  }
+
+  static openSync(path: string, options?: ZipFileOptions): ZipFile {
+    const writable = options?.writable ?? false;
+    let buf: ZipBuffer;
+    if (fsBinding.existsSync(path)) {
+      const data = fsBinding.readFileSync(path);
+      buf = new ZipBuffer(data, { writable });
+    } else if (writable || options?.create) {
+      buf = new ZipBuffer(undefined, { writable: true });
+    } else {
+      const data = fsBinding.readFileSync(path);
+      buf = new ZipBuffer(data, { writable });
+    }
+    return new ZipFile(path, buf, writable);
+  }
+
+  static async open(path: string, options?: ZipFileOptions): Promise<ZipFile> {
+    return ZipFile.openSync(path, options);
+  }
+
+  get comment(): string {
+    return this._buf.comment;
+  }
+
+  set comment(v: string) {
+    this._buf.comment = v;
+  }
+
+  get size(): number {
+    return this._buf.size;
+  }
+
+  has(name: string): boolean {
+    return this._buf.has(name);
+  }
+
+  getSync(name: string): ZipEntry | undefined {
+    return this._buf.get(name);
+  }
+
+  async get(name: string): Promise<ZipEntry | undefined> {
+    return this._buf.get(name);
+  }
+
+  stream(name: string): AsyncGenerator<Buffer> {
+    const entry = this._buf.get(name);
+    if (!entry) {
+      throw new NodeError("ERR_ZLIB_ZIP_ENTRY_NOT_FOUND", `ZIP entry '${name}' not found`);
+    }
+    return entry.contentIterator();
+  }
+
+  addEntrySync(entry: ZipEntry): this {
+    this._buf.addEntry(entry);
+    return this;
+  }
+
+  async addEntry(entry: ZipEntry): Promise<this> {
+    return this.addEntrySync(entry);
+  }
+
+  addSync(name: string, data?: string | ArrayBuffer | ArrayBufferView | null, options?: ZipEntryOptions): ZipEntry {
+    return this._buf.addSync(name, data, options);
+  }
+
+  async add(name: string, data?: string | ArrayBuffer | ArrayBufferView | null, options?: ZipEntryOptions): Promise<ZipEntry> {
+    return this.addSync(name, data, options);
+  }
+
+  deleteSync(name: string): boolean {
+    return this._buf.delete(name);
+  }
+
+  async delete(name: string): Promise<boolean> {
+    return this.deleteSync(name);
+  }
+
+  compactSync(): void {
+    if (this.writable) {
+      fsBinding.writeFileSync(this._path, this._buf.toBufferSync());
+    }
+  }
+
+  async compact(): Promise<void> {
+    this.compactSync();
+  }
+
+  keys(): IterableIterator<string> {
+    return this._buf.keys();
+  }
+
+  valuesSync(): IterableIterator<ZipEntry> {
+    return this._buf.values();
+  }
+
+  async *values(): AsyncGenerator<ZipEntry> {
+    for (const entry of this._buf.values()) yield entry;
+  }
+
+  entriesSync(): IterableIterator<[string, ZipEntry]> {
+    return this._buf.entries();
+  }
+
+  async *entries(): AsyncGenerator<[string, ZipEntry]> {
+    for (const pair of this._buf.entries()) yield pair;
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, ZipEntry]> {
+    return this._buf.entries();
+  }
+
+  forEachSync(cb: (entry: ZipEntry, name: string, archive: ZipFile) => void): void {
+    for (const [name, entry] of this._buf.entries()) {
+      cb(entry, name, this);
+    }
+  }
+
+  async forEach(cb: (entry: ZipEntry, name: string, archive: ZipFile) => void | Promise<void>): Promise<void> {
+    for (const [name, entry] of this._buf.entries()) {
+      await cb(entry, name, this);
+    }
+  }
+
+  closeSync(): void {
+    if (this._closed) return;
+    this._closed = true;
+    if (this.writable) {
+      fsBinding.writeFileSync(this._path, this._buf.toBufferSync());
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closeSync();
+  }
+
+  [Symbol.dispose](): void {
+    this.closeSync();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close();
+  }
+}
+
+export function* createZipArchiveSync(entries: Iterable<ZipEntry>, options?: ZipArchiveOptions): Generator<Buffer> {
+  const list: ZipEntry[] = [];
+  for (const e of entries) list.push(e);
+  const chunks = buildZipChunks(list, options?.comment ?? "");
+  for (let i = 0; i < chunks.length; i++) {
+    yield chunks[i]!;
+  }
+}
+
+export async function* createZipArchive(
+  entries: Iterable<ZipEntry> | AsyncIterable<ZipEntry>,
+  options?: ZipArchiveOptions,
+): AsyncGenerator<Buffer> {
+  const list: ZipEntry[] = [];
+  if (typeof (entries as any)[Symbol.asyncIterator] === "function") {
+    for await (const e of entries as AsyncIterable<ZipEntry>) list.push(e);
+  } else {
+    for (const e of entries as Iterable<ZipEntry>) list.push(e);
+  }
+  const chunks = buildZipChunks(list, options?.comment ?? "");
+  for (let i = 0; i < chunks.length; i++) {
+    yield chunks[i]!;
+  }
+}
+
+export async function zipFiles(
+  files: Record<string, string | ArrayBuffer | ArrayBufferView>,
+  options?: ZipEntryOptions & ZipArchiveOptions,
+): Promise<Buffer> {
+  const entries: ZipEntry[] = [];
+  const names = Object.keys(files);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i]!;
+    entries.push(ZipEntry.createSync(name, files[name]!, options));
+  }
+  return Buffer.concat(buildZipChunks(entries, options?.comment ?? ""));
 }

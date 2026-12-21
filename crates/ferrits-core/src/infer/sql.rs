@@ -108,7 +108,7 @@ impl<'a> Infer<'a> {
             // A program cannot open one without writing the name, whichever
             // way it imports it, so this is the whole of the test that decides
             // whether the walk below runs at all.
-            if !unit.source.contains("DatabaseSync") {
+            if !unit.source.contains("Database") {
                 continue;
             }
             let mut w =
@@ -479,8 +479,10 @@ impl<'a> Visit<'a> for SqlWalk<'_, 'a> {
 /// `new DatabaseSync(...)`, however the name was imported.
 fn new_database(n: &NewExpression<'_>) -> bool {
     match &n.callee {
-        Expression::Identifier(id) => id.name == "DatabaseSync",
-        Expression::StaticMemberExpression(m) => m.property.name == "DatabaseSync",
+        Expression::Identifier(id) => id.name == "DatabaseSync" || id.name == "Database",
+        Expression::StaticMemberExpression(m) => {
+            m.property.name == "DatabaseSync" || m.property.name == "Database"
+        }
         _ => false,
     }
 }

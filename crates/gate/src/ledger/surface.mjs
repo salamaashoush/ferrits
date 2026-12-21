@@ -170,6 +170,13 @@ if (!BUN) {
     return p === Object.prototype || p === null;
   }
 
+  // Data objects whose own keys are host/build metadata rather than API
+  // namespaces: `process.config` holds Node's C++/GYP compile-time build flags
+  // (~145 keys varying by OS and build options) and `process.release` holds
+  // Node's binary download metadata. Treat each as a single value property on
+  // `node:process`, like `process.env`.
+  const NO_RECURSE = new Set(['node:process.config', 'node:process.release']);
+
   function walk(surface, holder, depth) {
     if (holder === undefined || holder === null) return;
     if (typeof holder === 'object' || typeof holder === 'function') {
@@ -187,7 +194,7 @@ if (!BUN) {
       } else if (kind === 'value' && depth < 2) {
         let v;
         try { v = holder[key]; } catch { continue; }
-        if (isNamespace(v) && Object.getOwnPropertyNames(v).length > 0) {
+        if (isNamespace(v) && Object.getOwnPropertyNames(v).length > 0 && !NO_RECURSE.has(`${surface}.${key}`)) {
           // The namespace's members are the rows; the object itself is not one.
           out.pop();
           walk(`${surface}.${key}`, v, depth + 1);
