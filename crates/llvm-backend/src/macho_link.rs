@@ -65,6 +65,19 @@ fn discover_host_macho_env() -> Option<HostMachOEnv> {
             }
         }
 
+        // Try `/usr/bin/xcrun` first so SDK discovery works even under
+        // minimal `PATH` environments (`env -i PATH=/nonexistent`).
+        for xcrun in ["/usr/bin/xcrun", "xcrun"] {
+            if let Ok(out) = Command::new(xcrun).args(["--sdk", "macosx", "--show-sdk-path"]).output()
+                && out.status.success()
+            {
+                let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if is_valid_sdk(&p) {
+                    return Some(HostMachOEnv { arch, sdk_root: p, min_version });
+                }
+            }
+        }
+
         let static_candidates = [
             "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
@@ -76,12 +89,24 @@ fn discover_host_macho_env() -> Option<HostMachOEnv> {
             }
         }
 
-        if let Ok(out) = Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output()
-            && out.status.success()
-        {
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if is_valid_sdk(&p) {
-                return Some(HostMachOEnv { arch, sdk_root: p, min_version });
+        // GitHub Actions and multi-Xcode macOS hosts install versioned
+        // `/Applications/Xcode_*.app` bundles.
+        if let Ok(entries) = std::fs::read_dir("/Applications") {
+            let mut xcodes: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("Xcode") && n.ends_with(".app"))
+                })
+                .collect();
+            xcodes.sort();
+            for app in xcodes.into_iter().rev() {
+                let p = app.join("Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk");
+                if is_valid_sdk(&p) {
+                    return Some(HostMachOEnv { arch, sdk_root: p, min_version });
+                }
             }
         }
         None
@@ -148,6 +173,7 @@ pub fn link_macho_executable(spec: &MachOLinkSpec<'_>) -> Result<(), String> {
 
     if spec.dead_strip {
         args.push("-dead_strip".into());
+        args.push("-dead_strip_dylibs".into());
     }
     if spec.icf_safe {
         args.push("--icf=safe".into());
@@ -212,6 +238,7 @@ pub fn link_macho_executable(spec: &MachOLinkSpec<'_>) -> Result<(), String> {
         }
     }
 
+    args.push("-lc++".into());
     args.push("-lSystem".into());
 
     crate::link_macho(&args)

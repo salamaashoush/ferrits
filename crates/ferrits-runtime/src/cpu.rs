@@ -314,13 +314,26 @@ impl Config {
 
 fn default_target_attributes(target: Option<&str>) -> Option<&'static str> {
     const X86_64_V2: &str = " \"target-cpu\"=\"x86-64-v2\" \"target-features\"=\"+cmov,+crc32,+cx16,+cx8,+fxsr,+mmx,+popcnt,+sahf,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87\"";
+    const APPLE_M1: &str = " \"target-cpu\"=\"apple-m1\"";
     match target {
         None if cfg!(all(target_os = "linux", target_arch = "x86_64")) => Some(X86_64_V2),
         None if cfg!(all(target_os = "linux", target_arch = "aarch64")) => {
             Some(" \"target-cpu\"=\"generic\"")
         }
+        None if cfg!(all(target_os = "macos", target_arch = "x86_64")) => Some(X86_64_V2),
+        None if cfg!(all(target_os = "macos", target_arch = "aarch64")) => Some(APPLE_M1),
         Some(t) if t.starts_with("x86_64-linux-") => Some(X86_64_V2),
         Some(t) if t.starts_with("aarch64-linux-") => Some(" \"target-cpu\"=\"generic\""),
+        Some(t) if t.starts_with("x86_64-apple-") || t.starts_with("x86_64-macos") => {
+            Some(X86_64_V2)
+        }
+        Some(t)
+            if t.starts_with("aarch64-apple-")
+                || t.starts_with("aarch64-macos")
+                || t.starts_with("arm64-apple-") =>
+        {
+            Some(APPLE_M1)
+        }
         _ => None,
     }
 }
