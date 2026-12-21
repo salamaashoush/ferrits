@@ -52,7 +52,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_map_values_are", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)),
     rt("ts_map_set_property_get", "void", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_global_record", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
-    rt("ts_map_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::NONE).own(Own::RUNS),
+    rt("ts_map_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::UNKNOWN).own(Own::RUNS),
     rt("ts_map_set_value", "void", &["ptr", "double", "ptr", "i64"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Into(&[2, 3])).contents(Contents::WritesValues)),
     rt("ts_map_set_int", "void", &["ptr", "i64", "i64"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Into(&[2])).contents(Contents::WritesValues)),
     rt("ts_map_set_f64", "void", &["ptr", "double", "i64"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Into(&[2])).contents(Contents::WritesValues)),

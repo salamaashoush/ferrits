@@ -17753,7 +17753,7 @@ fn literal_ty(e: &Expression<'_>) -> Option<Ty> {
 /// about `f1` against `f40`, and what they leave open the declaration
 /// decides. The latest declaration is the one kept, which is what re-reading
 /// a layout once its bases are known relies on.
-fn record_key_order(sh: &mut crate::infer::Shape, keys: Vec<String>, written: bool) {
+pub(super) fn record_key_order(sh: &mut crate::infer::Shape, keys: Vec<String>, written: bool) {
     // A layout pushed with its order and nothing more is one a value was
     // made in: the runtime's records are.
     if sh.written_keys.is_empty() && sh.declared_keys.is_empty() && !sh.keys.is_empty() {
@@ -18005,7 +18005,7 @@ fn this_writes(class: &Class<'_>) -> Vec<String> {
     f.found
 }
 
-fn js_key_order(names: Vec<String>) -> Vec<String> {
+pub(super) fn js_key_order(names: Vec<String>) -> Vec<String> {
     let mut indices: Vec<String> =
         names.iter().filter(|n| key_index(n).is_some()).cloned().collect();
     indices.sort_by_key(|s| key_index(s).unwrap_or(u64::MAX));

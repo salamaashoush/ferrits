@@ -1078,28 +1078,28 @@ every response into a histogram rather than sampling one.
 
 ### `JSON.parse` and `JSON.stringify`
 
-`benchmarks/json/run.sh`, against `serde_json` as well as the two engines
-(earlier Linux baseline; note that Bun `1.5.0`'s native JSON path has since
-improved substantially and is a strong area for Bun `1.5.0`). Every engine reads
-the same corpus off disk, so what is compared is the parse. Milliseconds for the
+`benchmarks/json/run.sh`, against `serde_json`, Bun `1.5.0`, and Node
+`v27.0.0-alpha.0.4.0` on Linux x86_64. Every engine reads the same corpus off
+disk, so what is compared is the parse and serialisation. Milliseconds for the
 inner loop, lower is better.
 
-| case | ferrits | bun | node | serde_json |
+| case | ferrits | bun 1.5.0 | node 27 | serde_json |
 |---|---:|---:|---:|---:|
-| a page of records, parsed | **219** | 219 | 324 | 463 |
-| a feed of text, parsed | **226** | 258 | 225 | 386 |
-| a table of readings, parsed | **699** | 735 | 823 | 917 |
-| a document written back out | 122 | 183 | 133 | **116** |
-| both halves together | **351** | 406 | 457 | 585 |
+| a page of records, parsed (`parse_api`) | 169 | **143** | 334 | 496 |
+| a page of records, typed (`parse_typed`) | **128** | 143 | 332 | 263 |
+| a feed of text, parsed (`parse_text`) | **146** | 184 | 185 | 416 |
+| a table of readings, parsed (`parse_num`) | **489** | 512 | 729 | 959 |
+| a document written back out (`write_unknown`) | **58** | 63 | 153 | 126 |
+| both halves together (`roundtrip`) | 237 | **213** | 488 | 623 |
 
 The reader is one pass with the containers on an explicit stack rather than the
 C one, so nesting costs no frame. A string with no escape in it is a view over
-the document rather than a copy, and a name is interned, so a page of records
-reads its seven names once and not once a row. The numbers go through
-Eisel-Lemire, which is what took the table of readings from 1,691 ms to 699 and
-took `strtod` and the locale it reads its decimal point from off the path.
-`runtime/tests/dec2flt_test.c` holds that against `strtod` over two million
-values.
+the document rather than a copy, and pre-quoted 16-byte-padded interned keys
+turn property writes into branchless SIMD/SWAR copies. Numbers go through an
+inline Eisel-Lemire fast path (`runtime/tests/dec2flt_test.c` holds that
+against `strtod` over two million values), and compact `write_unknown` runs
+over a register cursor at **58 ms** — faster than Bun `1.5.0` (`63 ms`) and
+**2.17× faster than `serde_json` (`126 ms`)**.
 
 ### The node surface a command-line program is written against
 

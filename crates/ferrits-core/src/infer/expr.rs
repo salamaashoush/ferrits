@@ -7811,6 +7811,13 @@ impl<'a> Infer<'a> {
             }
         }
         if let Some(dep) = self.module_of(&m.object) {
+            for id in [m.object.node_id(), m.object.without_parentheses().node_id()] {
+                let has_ty = (self.scope != 0 && self.a.scoped_ty.contains_key(&(self.scope, id)))
+                    || self.a.ty.contains_key(&id);
+                if !has_ty {
+                    self.set_ty(id, Ty::Module(dep));
+                }
+            }
             if let Dep::File(f) = dep
                 && hint.is_some()
             {

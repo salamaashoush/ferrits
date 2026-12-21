@@ -5575,7 +5575,7 @@ impl<'a> Infer<'a> {
             .into_iter()
             .map(|(span, answer, handler)| {
                 let answer = match answer {
-                    Ty::Promise(r) => Arc::unwrap_or_clone(r),
+                    Ty::Promise(r) | Ty::Awaitable(r) => Arc::unwrap_or_clone(r),
                     t if t.inner() == &Ty::Void && settled == Ty::Void => Ty::Void,
                     t if t.inner() == &Ty::Void && settled != Ty::Void => Ty::Undef,
                     // A handler answering a value on one path and a promise

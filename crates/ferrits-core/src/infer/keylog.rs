@@ -161,6 +161,26 @@ impl KeyLogWork {
     }
 }
 
+struct KeyLogCtx {
+    types: HashMap<NodeId, Vec<Ty>>,
+    var_types: HashMap<SymbolId, Vec<Ty>>,
+    call_params: HashMap<NodeId, Vec<(Vec<Ty>, bool)>>,
+    fn_rets: HashMap<NodeId, Vec<Ty>>,
+    class_by_node: HashMap<NodeId, Vec<String>>,
+}
+
+enum SpreadEntry {
+    Shape(u32),
+    Static(Vec<String>),
+}
+
+struct SpreadRefreshItem {
+    node: NodeId,
+    targets: Vec<u32>,
+    entries: Vec<SpreadEntry>,
+    entry_names: Vec<Vec<String>>,
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn settle_key_logs(&mut self) {
         let mut types: HashMap<NodeId, Vec<Ty>> = HashMap::default();
@@ -170,6 +190,60 @@ impl<'a> Infer<'a> {
         for ((_, node), t) in &self.a.scoped_ty {
             types.entry(*node).or_default().push(t.clone());
         }
+        // Recompute spread and rest order mappings now that every body has been
+        // typed and every layout's `key_orders` is complete, iterating to a
+        // fixed point so chained or self-typed spreads see all orders.
+        self.refresh_spread_orders(&types);
+
+        let mut var_types: HashMap<SymbolId, Vec<Ty>> = HashMap::default();
+        for (sym, t) in &self.a.var_ty {
+            var_types.entry(*sym).or_default().push(t.clone());
+        }
+        for ((_, sym), t) in &self.a.scoped_var_ty {
+            var_types.entry(*sym).or_default().push(t.clone());
+        }
+        let mut call_params: HashMap<NodeId, Vec<(Vec<Ty>, bool)>> = HashMap::default();
+        for ((_, node), key) in &self.a.call_target {
+            if let Some(sig) = self.a.fns.get(key) {
+                call_params.entry(*node).or_default().push((sig.params.clone(), sig.rest));
+            }
+        }
+        for ((_, node), key) in &self.a.ext_targets {
+            if let Some(sig) = self.a.fns.get(key) {
+                call_params.entry(*node).or_default().push((sig.params.clone(), sig.rest));
+            }
+        }
+        for ((_, node), lc) in &self.a.local_calls {
+            call_params.entry(*node).or_default().push((lc.sig.params.clone(), lc.sig.rest));
+        }
+        let mut fn_rets: HashMap<NodeId, Vec<Ty>> = HashMap::default();
+        for ((_, node), lam) in &self.a.lambdas {
+            fn_rets.entry(*node).or_default().push(lam.ret.clone());
+        }
+        for inst in &self.a.instances {
+            if let Some(sig) = self.a.fns.get(&inst.key) {
+                fn_rets.entry(inst.node).or_default().push(sig.ret.clone());
+            }
+        }
+        for ext in &self.a.ext_bodies {
+            if let Some(sig) = self.a.fns.get(&ext.key) {
+                fn_rets.entry(ext.body_node).or_default().push(sig.ret.clone());
+            }
+        }
+        for mi in &self.a.method_instances {
+            if let Some(sig) = self.a.classes.get(&mi.class).and_then(|c| c.methods.get(&mi.member)) {
+                fn_rets.entry(mi.node).or_default().push(sig.ret.clone());
+            }
+        }
+        let mut class_by_node: HashMap<NodeId, Vec<String>> = HashMap::default();
+        for ci in &self.a.class_instances {
+            class_by_node.entry(ci.node).or_default().push(ci.key.clone());
+        }
+        for ((_, node), key) in &self.a.local_class_nodes {
+            class_by_node.entry(*node).or_default().push(key.clone());
+        }
+        let ctx = KeyLogCtx { types, var_types, call_params, fn_rets, class_by_node };
+
         let mut marks: Vec<u32> = std::mem::take(&mut self.removable);
         // The record a `String` object's properties live in is made empty
         // and written one property at a time, which is the order node keeps.
@@ -178,8 +252,8 @@ impl<'a> Infer<'a> {
         let mut work = KeyLogWork::new(self, marks, edges);
         for f in self.code.clone() {
             self.file = f;
-            for node in self.sem().nodes().iter() {
-                self.key_log_node(node.kind(), &types, &mut work);
+            for (local_id, node) in self.sem().nodes().iter_enumerated() {
+                self.key_log_node(local_id, node.kind(), &ctx, &mut work);
             }
         }
         // Seed observation sets for layouts already open/ordered, viewed,
@@ -434,12 +508,133 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn resolved_key_name(&self, key: &PropertyKey<'_>) -> Option<String> {
+        if let Some(n) = field_name(key) {
+            return Some(n);
+        }
+        let expr = key.as_expression()?;
+        self.a
+            .key_names
+            .get(&expr.node_id())
+            .cloned()
+            .or_else(|| {
+                self.a
+                    .scoped_key_names
+                    .iter()
+                    .find(|((_, n), _)| *n == expr.node_id())
+                    .map(|(_, v)| v.clone())
+            })
+    }
+
+    fn refresh_spread_orders(&mut self, types: &HashMap<NodeId, Vec<Ty>>) {
+        let mut spread_items: Vec<SpreadRefreshItem> = Vec::new();
+        for f in self.code.clone() {
+            self.file = f;
+            for node in self.sem().nodes().iter() {
+                let AstKind::ObjectExpression(o) = node.kind() else { continue };
+                if !o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_))) {
+                    continue;
+                }
+                if self.a.spread_members.contains_key(&o.node_id()) {
+                    continue;
+                }
+                let mut targets: Vec<u32> = Vec::new();
+                for t in types.get(&o.node_id()).into_iter().flatten() {
+                    if let Ty::Shape(i) = t.inner()
+                        && !targets.contains(i)
+                    {
+                        targets.push(*i);
+                    }
+                }
+                if let Some(&acc) = self.a.accessor_layouts.get(&o.node_id())
+                    && !targets.contains(&acc)
+                {
+                    targets.push(acc);
+                }
+                if targets.is_empty() {
+                    continue;
+                }
+                let mut entries: Vec<SpreadEntry> = Vec::with_capacity(o.properties.len());
+                let mut entry_names: Vec<Vec<String>> = Vec::with_capacity(o.properties.len());
+                for prop in &o.properties {
+                    match prop {
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            let arg_id = sp.argument.node_id();
+                            let is_special = self.a.dynamic_spreads.contains(&arg_id)
+                                || self.a.conditional_spreads.contains(&arg_id)
+                                || (!self.a.ty.contains_key(&arg_id)
+                                    && (self.a.scoped_dynamic_spreads.iter().any(|(_, n)| *n == arg_id)
+                                        || self
+                                            .a
+                                            .scoped_conditional_spreads
+                                            .iter()
+                                            .any(|(_, n)| *n == arg_id)));
+                            let arg_ty = self.a.ty.get(&arg_id).or_else(|| {
+                                let list = types.get(&arg_id)?;
+                                list.iter()
+                                    .find(|t| {
+                                        matches!(
+                                            t.inner(),
+                                            Ty::Shape(si)
+                                                if self
+                                                    .a
+                                                    .shapes
+                                                    .get(*si as usize)
+                                                    .is_some_and(|sh| sh.key_orders.len() > 1)
+                                        )
+                                    })
+                                    .or_else(|| list.first())
+                            });
+                            let names: Vec<String> = arg_ty
+                                .and_then(|t| self.a.enumerable_fields(t.inner()))
+                                .map(|fs| fs.into_iter().map(|f| f.name).collect())
+                                .unwrap_or_default();
+                            let entry = if !is_special
+                                && let Some(Ty::Shape(si)) = arg_ty.map(Ty::inner)
+                            {
+                                SpreadEntry::Shape(*si)
+                            } else {
+                                SpreadEntry::Static(names.clone())
+                            };
+                            entries.push(entry);
+                            entry_names.push(names);
+                        }
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            let names: Vec<String> = self.resolved_key_name(&p.key).into_iter().collect();
+                            entries.push(SpreadEntry::Static(names.clone()));
+                            entry_names.push(names);
+                        }
+                    }
+                }
+                if entries.iter().any(|e| matches!(e, SpreadEntry::Shape(_))) {
+                    spread_items.push(SpreadRefreshItem {
+                        node: o.node_id(),
+                        targets,
+                        entries,
+                        entry_names,
+                    });
+                }
+            }
+        }
+        if spread_items.is_empty() && self.order_edges.is_empty() {
+            return;
+        }
+        settle_spread_and_rest_orders(
+            &mut self.a.shapes,
+            &mut self.a.spread_orders,
+            &spread_items,
+            &self.order_edges,
+        );
+    }
+
     fn key_log_node(
         &self,
+        local_id: oxc_syntax::node::NodeId,
         kind: AstKind<'a>,
-        types: &HashMap<NodeId, Vec<Ty>>,
+        ctx: &KeyLogCtx,
         work: &mut KeyLogWork,
     ) {
+        let types = &ctx.types;
         let mut writes: Vec<(NodeId, Option<String>)> = Vec::new();
         match kind {
             AstKind::AssignmentExpression(a) => {
@@ -448,6 +643,7 @@ impl<'a> Infer<'a> {
                 {
                     self.mark_node_open(a.right.node_id(), types, work);
                 }
+                self.observe_assign_dict_flow(a, ctx, work);
             }
             AstKind::UpdateExpression(u) => match &u.argument {
                 SimpleAssignmentTarget::StaticMemberExpression(m) => {
@@ -518,10 +714,18 @@ impl<'a> Infer<'a> {
                 self.mark_node_open(p.node_id(), types, work);
             }
             AstKind::VariableDeclarator(d) => {
-                if matches!(&d.id, BindingPattern::ObjectPattern(p) if p.rest.is_some())
-                    && let Some(init) = &d.init
-                {
-                    self.mark_node_open(init.node_id(), types, work);
+                if let Some(init) = &d.init {
+                    if matches!(&d.id, BindingPattern::ObjectPattern(p) if p.rest.is_some()) {
+                        self.mark_node_open(init.node_id(), types, work);
+                    }
+                    for src in types.get(&init.node_id()).into_iter().flatten() {
+                        self.observe_binding_dict_flow(&d.id, src, ctx, work);
+                    }
+                }
+            }
+            AstKind::AssignmentPattern(ap) => {
+                for src in types.get(&ap.right.node_id()).into_iter().flatten() {
+                    self.observe_binding_dict_flow(&ap.left, src, ctx, work);
                 }
             }
             AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => match u.argument.without_parentheses() {
@@ -536,9 +740,88 @@ impl<'a> Infer<'a> {
             AstKind::CallExpression(c) => {
                 self.key_log_call(c, types, work, &mut writes);
                 self.observe_call(c, types, work);
+                self.observe_call_dict_flow(c, ctx, work);
             }
-            AstKind::NewExpression(n) => self.observe_new(n, types, work),
-            AstKind::ObjectExpression(o) => self.key_log_literal(o, types, work),
+            AstKind::NewExpression(n) => {
+                self.observe_new(n, types, work);
+                self.observe_new_dict_flow(n, ctx, work);
+            }
+            AstKind::ObjectExpression(o) => {
+                self.key_log_literal(o, types, work);
+                self.observe_object_dict_flow(o, types, work);
+            }
+            AstKind::ArrayExpression(arr) => {
+                self.observe_array_dict_flow(arr, types, work);
+            }
+            AstKind::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    self.observe_return_dict_flow(local_id, arg.node_id(), ctx, work);
+                }
+            }
+            AstKind::ArrowFunctionExpression(af) => {
+                if let Some(expr) = af.body.as_expression() {
+                    let mut rets: Vec<Ty> = ctx.fn_rets.get(&af.node_id()).cloned().unwrap_or_default();
+                    for t in types.get(&af.node_id()).into_iter().flatten() {
+                        if let Ty::Fn(sig) = t.inner() {
+                            let ret = if af.r#async {
+                                match sig.ret.inner() {
+                                    Ty::Promise(inner) => (**inner).clone(),
+                                    _ => sig.ret.clone(),
+                                }
+                            } else {
+                                sig.ret.clone()
+                            };
+                            rets.push(ret);
+                        }
+                    }
+                    for src in types.get(&expr.node_id()).into_iter().flatten() {
+                        for dst in &rets {
+                            self.observe_dict_flow(src, dst, work);
+                        }
+                    }
+                }
+            }
+            AstKind::TSAsExpression(a) => {
+                for src in types.get(&a.expression.node_id()).into_iter().flatten() {
+                    for dst in types.get(&a.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                }
+            }
+            AstKind::TSTypeAssertion(a) => {
+                for src in types.get(&a.expression.node_id()).into_iter().flatten() {
+                    for dst in types.get(&a.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                }
+            }
+            AstKind::ConditionalExpression(c) => {
+                for dst in types.get(&c.node_id()).into_iter().flatten() {
+                    for src in types.get(&c.consequent.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                    for src in types.get(&c.alternate.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                }
+            }
+            AstKind::LogicalExpression(l) => {
+                for dst in types.get(&l.node_id()).into_iter().flatten() {
+                    for src in types.get(&l.left.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                    for src in types.get(&l.right.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                }
+            }
+            AstKind::PropertyDefinition(p) => {
+                if let Some(val) = &p.value
+                    && let Some(name) = self.resolved_key_name(&p.key)
+                {
+                    self.observe_class_prop_dict_flow(local_id, &name, p.r#static, val.node_id(), ctx, work);
+                }
+            }
             _ => {}
         }
         for (object, name) in writes {
@@ -955,6 +1238,577 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn observe_dict_flow(&self, src: &Ty, dst: &Ty, work: &mut KeyLogWork) {
+        observe_dict_flow_in(&self.a, src, dst, &mut work.obs_open, &mut work.obs_order, 0);
+    }
+
+    fn observe_binding_dict_flow(
+        &self,
+        pat: &BindingPattern<'a>,
+        src: &Ty,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(sym) = self.binding_sym(id) {
+                    for dst in ctx.var_types.get(&sym).into_iter().flatten() {
+                        self.observe_dict_flow(src, dst, work);
+                    }
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                self.observe_binding_dict_flow(&ap.left, src, ctx, work);
+            }
+            BindingPattern::ObjectPattern(op) => {
+                for prop in &op.properties {
+                    let Some(name) = self.resolved_key_name(&prop.key) else { continue };
+                    for ft in self.member_tys_of(src, &name) {
+                        self.observe_binding_dict_flow(&prop.value, &ft, ctx, work);
+                    }
+                }
+            }
+            BindingPattern::ArrayPattern(ap) => {
+                for (i, el) in ap.elements.iter().enumerate() {
+                    let Some(el) = el else { continue };
+                    for et in self.elem_tys_of(src, i) {
+                        self.observe_binding_dict_flow(el, &et, ctx, work);
+                    }
+                }
+            }
+        }
+    }
+
+    fn member_tys_of(&self, obj: &Ty, name: &str) -> Vec<Ty> {
+        let mut out = Vec::new();
+        match obj.inner() {
+            Ty::Shape(s) | Ty::Iface(s) => {
+                if let Some(sh) = self.a.shapes.get(*s as usize) {
+                    if let Some((_, f)) = sh.field(name) {
+                        out.push(f.ty.clone());
+                    } else if let Some(iv) = &sh.index_value {
+                        out.push(iv.clone());
+                    }
+                }
+            }
+            Ty::Class(cls) => {
+                let mut cur = Some(cls.as_str());
+                while let Some(c) = cur {
+                    let Some(ci) = self.a.classes.get(c) else { break };
+                    if let Some(f) = ci.fields.iter().find(|f| f.name == name) {
+                        out.push(f.ty.clone());
+                        break;
+                    }
+                    if let Some(sig) = ci.setters.get(name)
+                        && let Some(p) = sig.params.first()
+                    {
+                        out.push(p.clone());
+                        break;
+                    }
+                    if let Some(iv) = &ci.index_value {
+                        out.push(iv.clone());
+                        break;
+                    }
+                    cur = ci.base.as_deref();
+                }
+            }
+            Ty::Dict(v) => out.push((**v).clone()),
+            Ty::Indexed { object, value } => {
+                let mut from_obj = self.member_tys_of(object, name);
+                if from_obj.is_empty() {
+                    out.push((**value).clone());
+                } else {
+                    out.append(&mut from_obj);
+                }
+            }
+            Ty::Union(u) => {
+                if let Some(un) = self.a.unions.get(*u as usize) {
+                    for (_, owner) in &un.members {
+                        match owner {
+                            crate::mir::FieldOwner::Shape(i) => {
+                                out.extend(self.member_tys_of(&Ty::Shape(*i), name));
+                            }
+                            crate::mir::FieldOwner::Class(c) => {
+                                out.extend(self.member_tys_of(&Ty::Class(c.clone()), name));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ty::Sum(u) => {
+                if let Some(sum) = self.a.sums.get(*u as usize) {
+                    for m in &sum.members {
+                        out.extend(self.member_tys_of(m, name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn elem_tys_of(&self, seq: &Ty, index: usize) -> Vec<Ty> {
+        match seq.inner() {
+            Ty::Array(e) | Ty::ArrayMin(e, _) => vec![(**e).clone()],
+            Ty::Tuple(items) => items.get(index).cloned().into_iter().collect(),
+            Ty::OpenTuple(ot) => {
+                if let Some(h) = ot.head.get(index) {
+                    vec![h.clone()]
+                } else {
+                    vec![ot.rest.clone()]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn observe_assign_dict_flow(
+        &self,
+        a: &AssignmentExpression<'a>,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        let Some(srcs) = ctx.types.get(&a.right.node_id()) else { return };
+        let mut dsts: Vec<Ty> = Vec::new();
+        match &a.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(sym) = self.sym_of(id) {
+                    dsts.extend(ctx.var_types.get(&sym).into_iter().flatten().cloned());
+                }
+            }
+            AssignmentTarget::StaticMemberExpression(m) => {
+                dsts.extend(ctx.types.get(&m.node_id()).into_iter().flatten().cloned());
+                for ot in ctx.types.get(&m.object.node_id()).into_iter().flatten() {
+                    dsts.extend(self.member_tys_of(ot, m.property.name.as_str()));
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                dsts.extend(ctx.types.get(&m.node_id()).into_iter().flatten().cloned());
+                let key = literal_key(&m.expression);
+                for ot in ctx.types.get(&m.object.node_id()).into_iter().flatten() {
+                    match ot.inner() {
+                        Ty::Dict(v) | Ty::Array(v) | Ty::ArrayMin(v, _) => dsts.push((**v).clone()),
+                        _ => {
+                            if let Some(k) = key.as_deref() {
+                                dsts.extend(self.member_tys_of(ot, k));
+                            } else if let Ty::Shape(s) | Ty::Iface(s) = ot.inner()
+                                && let Some(iv) = self.a.shapes.get(*s as usize).and_then(|sh| sh.index_value.as_ref())
+                            {
+                                dsts.push(iv.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for src in srcs {
+            for dst in &dsts {
+                self.observe_dict_flow(src, dst, work);
+            }
+        }
+    }
+
+    fn observe_args_against_params(
+        &self,
+        args: &[Argument<'a>],
+        params: &[Ty],
+        rest: bool,
+        types: &HashMap<NodeId, Vec<Ty>>,
+        work: &mut KeyLogWork,
+    ) {
+        for (i, arg) in args.iter().enumerate() {
+            let param_ty = if rest && !params.is_empty() && i >= params.len() - 1 {
+                match params.last().map(Ty::inner) {
+                    Some(Ty::Array(e) | Ty::ArrayMin(e, _)) => Some((**e).clone()),
+                    _ => None,
+                }
+            } else {
+                params.get(i).cloned()
+            };
+            let Some(dst) = param_ty else { continue };
+            match arg {
+                Argument::SpreadElement(sp) => {
+                    let arr_dst = Ty::Array(Arc::new(dst));
+                    for src in types.get(&sp.argument.node_id()).into_iter().flatten() {
+                        self.observe_dict_flow(src, &arr_dst, work);
+                    }
+                }
+                _ => {
+                    if let Some(expr) = arg.as_expression() {
+                        for src in types.get(&expr.node_id()).into_iter().flatten() {
+                            self.observe_dict_flow(src, &dst, work);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe_call_dict_flow(
+        &self,
+        c: &CallExpression<'a>,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        if c.arguments.is_empty() {
+            return;
+        }
+        let types = &ctx.types;
+        let mut sigs: Vec<(Vec<Ty>, bool)> = ctx.call_params.get(&c.node_id()).cloned().unwrap_or_default();
+        for t in types.get(&c.callee.node_id()).into_iter().flatten() {
+            if let Ty::Fn(sig) = t.inner() {
+                sigs.push((sig.params.clone(), sig.rest));
+            }
+        }
+        match c.callee.without_parentheses() {
+            Expression::Identifier(id) => {
+                if let Some(key) = self.a.fn_scope[self.file as usize].get(id.name.as_str())
+                    && let Some(sig) = self.a.fns.get(key)
+                {
+                    sigs.push((sig.params.clone(), sig.rest));
+                }
+                if let Some(sym) = self.sym_of(id) {
+                    for t in ctx.var_types.get(&sym).into_iter().flatten() {
+                        if let Ty::Fn(sig) = t.inner() {
+                            sigs.push((sig.params.clone(), sig.rest));
+                        }
+                    }
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                if let Expression::Identifier(owner) = m.object.without_parentheses()
+                    && owner.name.as_str() == "Promise"
+                    && prop == "resolve"
+                    && let Some(arg0) = c.arguments.first().and_then(|a| a.as_expression())
+                {
+                    for rt in types.get(&c.node_id()).into_iter().flatten() {
+                        if let Ty::Promise(inner) = rt.inner() {
+                            for src in types.get(&arg0.node_id()).into_iter().flatten() {
+                                self.observe_dict_flow(src, inner, work);
+                            }
+                        }
+                    }
+                }
+                for ot in types.get(&m.object.node_id()).into_iter().flatten() {
+                    match ot.inner() {
+                        Ty::Class(cls) => {
+                            let mut cur = Some(cls.as_str());
+                            while let Some(cname) = cur {
+                                let Some(ci) = self.a.classes.get(cname) else { break };
+                                if let Some(sig) = ci.methods.get(prop) {
+                                    sigs.push((sig.params.clone(), sig.rest));
+                                    break;
+                                }
+                                cur = ci.base.as_deref();
+                            }
+                        }
+                        Ty::Shape(s) | Ty::Iface(s) => {
+                            if let Some((_, f)) = self.a.shapes.get(*s as usize).and_then(|sh| sh.field(prop))
+                                && let Ty::Fn(sig) = f.ty.inner()
+                            {
+                                sigs.push((sig.params.clone(), sig.rest));
+                            }
+                        }
+                        Ty::Array(elem) | Ty::ArrayMin(elem, _) => {
+                            if matches!(prop, "push" | "unshift") {
+                                sigs.push((vec![Ty::Array(Arc::clone(elem))], true));
+                            } else if prop == "fill" {
+                                sigs.push((vec![(**elem).clone()], false));
+                            }
+                        }
+                        Ty::Map(k, v) if prop == "set" => {
+                            sigs.push((vec![(**k).clone(), (**v).clone()], false));
+                        }
+                        Ty::Set(elem) if prop == "add" => {
+                            sigs.push((vec![(**elem).clone()], false));
+                        }
+                        Ty::Module(Dep::File(fid)) => {
+                            if let Some(key) = self
+                                .a
+                                .exports
+                                .get(*fid as usize)
+                                .and_then(|e| e.get(prop))
+                                .and_then(|ev| ev.func.as_deref())
+                                && let Some(sig) = self.a.fns.get(key)
+                            {
+                                sigs.push((sig.params.clone(), sig.rest));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (params, rest) in &sigs {
+            self.observe_args_against_params(&c.arguments, params, *rest, types, work);
+        }
+    }
+
+    fn observe_new_dict_flow(
+        &self,
+        n: &NewExpression<'a>,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        if n.arguments.is_empty() {
+            return;
+        }
+        let types = &ctx.types;
+        let mut sigs: Vec<(Vec<Ty>, bool)> = Vec::new();
+        for t in types.get(&n.node_id()).into_iter().flatten() {
+            if let Ty::Class(cls) = t.inner()
+                && let Some(ci) = self.a.classes.get(cls)
+                && let Some(params) = &ci.ctor
+            {
+                sigs.push((params.clone(), ci.ctor_rest));
+            }
+        }
+        for t in types.get(&n.callee.node_id()).into_iter().flatten() {
+            if let Ty::Fn(sig) = t.inner() {
+                sigs.push((sig.params.clone(), sig.rest));
+            }
+        }
+        for (params, rest) in &sigs {
+            self.observe_args_against_params(&n.arguments, params, *rest, types, work);
+        }
+    }
+
+    fn observe_object_dict_flow(
+        &self,
+        o: &ObjectExpression<'a>,
+        types: &HashMap<NodeId, Vec<Ty>>,
+        work: &mut KeyLogWork,
+    ) {
+        let Some(obj_tys) = types.get(&o.node_id()) else { return };
+        for ot in obj_tys {
+            match ot.inner() {
+                Ty::Dict(v) => {
+                    for prop in &o.properties {
+                        match prop {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                for src in types.get(&p.value.node_id()).into_iter().flatten() {
+                                    self.observe_dict_flow(src, v, work);
+                                }
+                            }
+                            ObjectPropertyKind::SpreadProperty(sp) => {
+                                for src in types.get(&sp.argument.node_id()).into_iter().flatten() {
+                                    self.observe_dict_flow(src, ot, work);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::Shape(s) | Ty::Iface(s) => {
+                    let Some(sh) = self.a.shapes.get(*s as usize) else { continue };
+                    for prop in &o.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = prop {
+                            let dst = self
+                                .resolved_key_name(&p.key)
+                                .and_then(|name| sh.field(&name).map(|(_, f)| &f.ty))
+                                .or(sh.index_value.as_ref());
+                            if let Some(dst) = dst {
+                                for src in types.get(&p.value.node_id()).into_iter().flatten() {
+                                    self.observe_dict_flow(src, dst, work);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn observe_array_dict_flow(
+        &self,
+        arr: &ArrayExpression<'a>,
+        types: &HashMap<NodeId, Vec<Ty>>,
+        work: &mut KeyLogWork,
+    ) {
+        let Some(arr_tys) = types.get(&arr.node_id()) else { return };
+        for at in arr_tys {
+            match at.inner() {
+                Ty::Array(elem) | Ty::ArrayMin(elem, _) => {
+                    for el in &arr.elements {
+                        match el {
+                            ArrayExpressionElement::SpreadElement(sp) => {
+                                for src in types.get(&sp.argument.node_id()).into_iter().flatten() {
+                                    self.observe_dict_flow(src, at, work);
+                                }
+                            }
+                            _ => {
+                                if let Some(expr) = el.as_expression() {
+                                    for src in types.get(&expr.node_id()).into_iter().flatten() {
+                                        self.observe_dict_flow(src, elem, work);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::Tuple(items) => {
+                    for (i, el) in arr.elements.iter().enumerate() {
+                        if let Some(expr) = el.as_expression()
+                            && let Some(dst) = items.get(i)
+                        {
+                            for src in types.get(&expr.node_id()).into_iter().flatten() {
+                                self.observe_dict_flow(src, dst, work);
+                            }
+                        }
+                    }
+                }
+                Ty::OpenTuple(ot) => {
+                    for (i, el) in arr.elements.iter().enumerate() {
+                        if let Some(expr) = el.as_expression() {
+                            let dst = ot.head.get(i).unwrap_or(&ot.rest);
+                            for src in types.get(&expr.node_id()).into_iter().flatten() {
+                                self.observe_dict_flow(src, dst, work);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn class_keys_for(&self, c: &Class<'a>, ctx: &KeyLogCtx) -> Vec<String> {
+        let mut keys = ctx.class_by_node.get(&c.node_id()).cloned().unwrap_or_default();
+        if let Some(id) = &c.id
+            && let Some(key) = self.a.class_scope[self.file as usize].get(id.name.as_str())
+            && !keys.contains(key)
+        {
+            keys.push(key.clone());
+        }
+        keys
+    }
+
+    fn observe_return_dict_flow(
+        &self,
+        local_id: oxc_syntax::node::NodeId,
+        arg_node: NodeId,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        let Some(srcs) = ctx.types.get(&arg_node) else { return };
+        let mut rets: Vec<Ty> = Vec::new();
+        let mut ancestors = self.sem().nodes().ancestor_kinds(local_id);
+        while let Some(kind) = ancestors.next() {
+            match kind {
+                AstKind::ArrowFunctionExpression(af) => {
+                    rets.extend(ctx.fn_rets.get(&af.node_id()).into_iter().flatten().cloned());
+                    for t in ctx.types.get(&af.node_id()).into_iter().flatten() {
+                        if let Ty::Fn(sig) = t.inner() {
+                            let ret = if af.r#async {
+                                match sig.ret.inner() {
+                                    Ty::Promise(inner) => (**inner).clone(),
+                                    _ => sig.ret.clone(),
+                                }
+                            } else {
+                                sig.ret.clone()
+                            };
+                            rets.push(ret);
+                        }
+                    }
+                    break;
+                }
+                AstKind::Function(f) => {
+                    rets.extend(ctx.fn_rets.get(&f.node_id()).into_iter().flatten().cloned());
+                    for t in ctx.types.get(&f.node_id()).into_iter().flatten() {
+                        if let Ty::Fn(sig) = t.inner() {
+                            let ret = if f.r#async {
+                                match sig.ret.inner() {
+                                    Ty::Promise(inner) => (**inner).clone(),
+                                    _ => sig.ret.clone(),
+                                }
+                            } else {
+                                sig.ret.clone()
+                            };
+                            rets.push(ret);
+                        }
+                    }
+                    if let Some(id) = &f.id
+                        && let Some(key) = self.a.fn_scope[self.file as usize].get(id.name.as_str())
+                        && let Some(sig) = self.a.fns.get(key)
+                    {
+                        rets.push(sig.ret.clone());
+                    }
+                    if let Some(AstKind::MethodDefinition(m)) = ancestors.next() {
+                        rets.extend(ctx.fn_rets.get(&m.node_id()).into_iter().flatten().cloned());
+                        if let Some(mname) = self.resolved_key_name(&m.key) {
+                            for anc in ancestors {
+                                if let AstKind::Class(cls) = anc {
+                                    for ckey in self.class_keys_for(cls, ctx) {
+                                        if let Some(ci) = self.a.classes.get(&ckey) {
+                                            if m.r#static {
+                                                let map = match m.kind {
+                                                    MethodDefinitionKind::Get => &ci.static_getters,
+                                                    _ => &ci.static_methods,
+                                                };
+                                                if let Some(fkey) = map.get(&mname)
+                                                    && let Some(sig) = self.a.fns.get(fkey)
+                                                {
+                                                    rets.push(sig.ret.clone());
+                                                }
+                                            } else {
+                                                let map = match m.kind {
+                                                    MethodDefinitionKind::Get => &ci.getters,
+                                                    _ => &ci.methods,
+                                                };
+                                                if let Some(sig) = map.get(&mname) {
+                                                    rets.push(sig.ret.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        for src in srcs {
+            for dst in &rets {
+                self.observe_dict_flow(src, dst, work);
+            }
+        }
+    }
+
+    fn observe_class_prop_dict_flow(
+        &self,
+        local_id: oxc_syntax::node::NodeId,
+        name: &str,
+        is_static: bool,
+        val_node: NodeId,
+        ctx: &KeyLogCtx,
+        work: &mut KeyLogWork,
+    ) {
+        let Some(srcs) = ctx.types.get(&val_node) else { return };
+        for anc in self.sem().nodes().ancestor_kinds(local_id) {
+            if let AstKind::Class(cls) = anc {
+                for ckey in self.class_keys_for(cls, ctx) {
+                    if let Some(ci) = self.a.classes.get(&ckey) {
+                        let fields = if is_static { &ci.statics } else { &ci.fields };
+                        if let Some(f) = fields.iter().find(|f| f.name == name) {
+                            for src in srcs {
+                                self.observe_dict_flow(src, &f.ty, work);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     fn mark_node_open(&self, node: NodeId, types: &HashMap<NodeId, Vec<Ty>>, work: &mut KeyLogWork) {
         for t in types.get(&node).into_iter().flatten() {
             for s in self.layouts_of(t) {
@@ -1360,6 +2214,219 @@ fn propagate_observations(
     changed
 }
 
+/// Recompute `spread_orders` and rest-pattern `key_orders` to a fixed point
+/// after all bodies have been typed and every layout's `key_orders` is final.
+fn settle_spread_and_rest_orders(
+    shapes: &mut [Shape],
+    spread_orders: &mut HashMap<NodeId, (u32, Vec<Vec<String>>)>,
+    spread_items: &[SpreadRefreshItem],
+    rest_edges: &[(u32, u32)],
+) {
+    for _ in 0..64 {
+        let mut changed = false;
+        for item in spread_items {
+            let Some((at, orders)) = item.entries.iter().enumerate().find_map(|(i, entry)| {
+                let SpreadEntry::Shape(si) = entry else { return None };
+                shapes
+                    .get(*si as usize)
+                    .filter(|sh| sh.key_orders.len() > 1)
+                    .map(|sh| (i, sh.key_orders.clone()))
+            }) else {
+                continue;
+            };
+            let variants: Vec<Vec<String>> = orders
+                .iter()
+                .map(|order| {
+                    let mut names: Vec<String> = Vec::new();
+                    for (i, entry) in item.entries.iter().enumerate() {
+                        let slice: &[String] = if i == at {
+                            order
+                        } else {
+                            match entry {
+                                SpreadEntry::Shape(_) => &item.entry_names[i],
+                                SpreadEntry::Static(ns) => ns,
+                            }
+                        };
+                        for n in slice {
+                            if !names.contains(n) {
+                                names.push(n.clone());
+                            }
+                        }
+                    }
+                    super::decl::js_key_order(names)
+                })
+                .collect();
+            for &target in &item.targets {
+                let Some(sh) = shapes.get_mut(target as usize) else { continue };
+                let prev_written = sh.written_keys.len();
+                let prev_orders = sh.key_orders.len();
+                for order in &variants {
+                    super::decl::record_key_order(sh, order.clone(), true);
+                }
+                if sh.written_keys.len() != prev_written || sh.key_orders.len() != prev_orders {
+                    changed = true;
+                }
+            }
+            let entry_changed = spread_orders
+                .get(&item.node)
+                .is_none_or(|(prev_at, prev_orders)| *prev_at as usize != at || prev_orders != &variants);
+            if entry_changed {
+                spread_orders.insert(item.node, (at as u32, variants));
+                changed = true;
+            }
+        }
+        for &(source, rest) in rest_edges {
+            let Some(orders) = shapes
+                .get(source as usize)
+                .filter(|sh| sh.key_orders.len() > 1)
+                .map(|sh| sh.key_orders.clone())
+            else {
+                continue;
+            };
+            let Some(rsh) = shapes.get_mut(rest as usize) else { continue };
+            let prev_written = rsh.written_keys.len();
+            let prev_orders = rsh.key_orders.len();
+            for order in orders {
+                let left: Vec<String> = order
+                    .into_iter()
+                    .filter(|n| rsh.field(n).is_some() || rsh.accessed(n).is_some())
+                    .collect();
+                super::decl::record_key_order(rsh, left, true);
+            }
+            if rsh.written_keys.len() != prev_written || rsh.key_orders.len() != prev_orders {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Mark every shape in `src` that flows into a `Ty::Dict(_)` position in `dst`
+/// as open-observed (`obs_open` + `obs_order`), since widening a layout into a
+/// record copies both declared and overflow properties in insertion order.
+fn observe_dict_flow_in(
+    a: &Analysis,
+    src: &Ty,
+    dst: &Ty,
+    obs_open: &mut [bool],
+    obs_order: &mut [bool],
+    depth: usize,
+) {
+    if depth >= 12 {
+        return;
+    }
+    let (s_inner, d_inner) = (src.inner(), dst.inner());
+    if s_inner == d_inner {
+        return;
+    }
+    match (s_inner, d_inner) {
+        (Ty::Sum(u), _) => {
+            if let Some(sum) = a.sums.get(*u as usize) {
+                for m in &sum.members {
+                    observe_dict_flow_in(a, m, dst, obs_open, obs_order, depth + 1);
+                }
+            }
+        }
+        (Ty::Union(u), _) => {
+            if let Some(un) = a.unions.get(*u as usize) {
+                for (_, owner) in &un.members {
+                    if let crate::mir::FieldOwner::Shape(i) = owner {
+                        observe_dict_flow_in(a, &Ty::Shape(*i), dst, obs_open, obs_order, depth + 1);
+                    }
+                }
+            }
+        }
+        (Ty::Indexed { object, .. }, Ty::Dict(_)) => {
+            observe_dict_flow_in(a, object, dst, obs_open, obs_order, depth + 1);
+        }
+        (_, Ty::Sum(u)) => {
+            if let Some(sum) = a.sums.get(*u as usize)
+                && !sum.members.iter().any(|m| m.inner() == s_inner)
+            {
+                for m in &sum.members {
+                    observe_dict_flow_in(a, src, m, obs_open, obs_order, depth + 1);
+                }
+            }
+        }
+        (_, Ty::Indexed { object, value }) => {
+            observe_dict_flow_in(a, src, object, obs_open, obs_order, depth + 1);
+            if let Ty::Shape(si) = s_inner
+                && let Some(sh) = a.shapes.get(*si as usize)
+            {
+                for f in &sh.fields {
+                    observe_dict_flow_in(a, &f.ty, value, obs_open, obs_order, depth + 1);
+                }
+            }
+        }
+        (Ty::Shape(si), Ty::Dict(dv)) => {
+            let idx = *si as usize;
+            if idx < obs_open.len() {
+                obs_open[idx] = true;
+            }
+            if idx < obs_order.len() {
+                obs_order[idx] = true;
+            }
+            if let Some(sh) = a.shapes.get(idx) {
+                for f in &sh.fields {
+                    observe_dict_flow_in(a, &f.ty, dv, obs_open, obs_order, depth + 1);
+                }
+                if let Some(iv) = &sh.index_value {
+                    observe_dict_flow_in(a, iv, dv, obs_open, obs_order, depth + 1);
+                }
+            }
+        }
+        (Ty::Dict(sv), Ty::Dict(dv))
+        | (Ty::Array(sv) | Ty::ArrayMin(sv, _), Ty::Array(dv) | Ty::ArrayMin(dv, _))
+        | (Ty::Promise(sv), Ty::Promise(dv))
+        | (Ty::Set(sv), Ty::Set(dv))
+        | (Ty::Iter(sv), Ty::Iter(dv)) => {
+            observe_dict_flow_in(a, sv, dv, obs_open, obs_order, depth + 1);
+        }
+        (Ty::Map(sk, sv), Ty::Map(dk, dv)) => {
+            observe_dict_flow_in(a, sk, dk, obs_open, obs_order, depth + 1);
+            observe_dict_flow_in(a, sv, dv, obs_open, obs_order, depth + 1);
+        }
+        (Ty::Tuple(ss), Ty::Tuple(ds)) => {
+            for (s, d) in ss.iter().zip(ds.iter()) {
+                observe_dict_flow_in(a, s, d, obs_open, obs_order, depth + 1);
+            }
+        }
+        (Ty::Tuple(ss), Ty::Array(de) | Ty::ArrayMin(de, _)) => {
+            for s in ss.iter() {
+                observe_dict_flow_in(a, s, de, obs_open, obs_order, depth + 1);
+            }
+        }
+        (Ty::OpenTuple(so), Ty::Array(de) | Ty::ArrayMin(de, _)) => {
+            for h in so.head.iter() {
+                observe_dict_flow_in(a, h, de, obs_open, obs_order, depth + 1);
+            }
+            observe_dict_flow_in(a, &so.rest, de, obs_open, obs_order, depth + 1);
+        }
+        (Ty::Shape(ss), Ty::Shape(ds) | Ty::Iface(ds)) => {
+            if let (Some(ssh), Some(dsh)) = (a.shapes.get(*ss as usize), a.shapes.get(*ds as usize)) {
+                for df in &dsh.fields {
+                    if let Some((_, sf)) = ssh.field(&df.name) {
+                        observe_dict_flow_in(a, &sf.ty, &df.ty, obs_open, obs_order, depth + 1);
+                    }
+                }
+                if let Some(div) = &dsh.index_value {
+                    for sf in &ssh.fields {
+                        if dsh.field(&sf.name).is_none() {
+                            observe_dict_flow_in(a, &sf.ty, div, obs_open, obs_order, depth + 1);
+                        }
+                    }
+                    if let Some(siv) = &ssh.index_value {
+                        observe_dict_flow_in(a, siv, div, obs_open, obs_order, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Gate layouts read out of `unknown` (`order_reads` and `described` fn params):
 /// only mark as `open` when excess properties can be observed, and only mark as
 /// `ordered` when key order can be observed.
@@ -1427,5 +2494,144 @@ mod tests {
         // Shape 6 is a twin of deep-observed 5: open (and deep).
         assert!(obs_deep[6]);
         assert!(opens.contains(&6));
+    }
+
+    #[test]
+    fn observe_dict_flow_marks_shapes_flowing_into_dict() {
+        let mut a = Analysis::default();
+        let make_shape = |fields: Vec<(&str, Ty)>| Shape {
+            fields: fields
+                .into_iter()
+                .map(|(name, ty)| Field {
+                    name: name.to_string(),
+                    ty,
+                    repr: Repr::F64,
+                    optional: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // 0: Loose -> direct flow into Record<string, unknown>
+        // 1: Optional Loose -> Opt(Shape(1)) into Record<string, unknown>
+        // 2: Sum member -> Sum([Shape(2), Str]) into Record<string, unknown>
+        // 3: Array element -> Shape(3)[] into Record<string, unknown>[]
+        // 4: Inner shape inside Shape(5) flowing into Record<string, Record<string, unknown>>
+        // 5: Outer shape with field `inner: Shape(4)`
+        // 6: Unrelated shape flowing into Shape(7) (must NOT be marked open)
+        // 7: Target shape with plain fields
+        a.shapes.push(make_shape(vec![("id", Ty::Num)]));
+        a.shapes.push(make_shape(vec![("id", Ty::Num)]));
+        a.shapes.push(make_shape(vec![("id", Ty::Num)]));
+        a.shapes.push(make_shape(vec![("id", Ty::Num)]));
+        a.shapes.push(make_shape(vec![("k", Ty::Str)]));
+        a.shapes.push(make_shape(vec![("inner", Ty::Shape(4))]));
+        a.shapes.push(make_shape(vec![("a", Ty::Num)]));
+        a.shapes.push(make_shape(vec![("a", Ty::Num), ("b", Ty::Str)]));
+        a.sums.push(SumInfo { members: vec![Ty::Shape(2), Ty::Str] });
+        a.sums.push(SumInfo { members: vec![Ty::Dict(Arc::new(Ty::Unknown)), Ty::Str] });
+
+        let mut obs_open = vec![false; a.shapes.len()];
+        let mut obs_order = vec![false; a.shapes.len()];
+        let dict_unknown = Ty::Dict(Arc::new(Ty::Unknown));
+        let dict_dict = Ty::Dict(Arc::new(dict_unknown.clone()));
+
+        observe_dict_flow_in(&a, &Ty::Shape(0), &dict_unknown, &mut obs_open, &mut obs_order, 0);
+        observe_dict_flow_in(&a, &Ty::Shape(1).opt(), &Ty::Sum(1), &mut obs_open, &mut obs_order, 0);
+        observe_dict_flow_in(&a, &Ty::Sum(0), &dict_unknown, &mut obs_open, &mut obs_order, 0);
+        observe_dict_flow_in(
+            &a,
+            &Ty::Array(Arc::new(Ty::Shape(3))),
+            &Ty::Array(Arc::new(dict_unknown)),
+            &mut obs_open,
+            &mut obs_order,
+            0,
+        );
+        observe_dict_flow_in(&a, &Ty::Shape(5), &dict_dict, &mut obs_open, &mut obs_order, 0);
+        observe_dict_flow_in(&a, &Ty::Shape(6), &Ty::Shape(7), &mut obs_open, &mut obs_order, 0);
+
+        for idx in 0..=5 {
+            assert!(obs_open[idx], "shape {idx} should be marked obs_open");
+            assert!(obs_order[idx], "shape {idx} should be marked obs_order");
+        }
+        assert!(!obs_open[6] && !obs_order[6], "shape 6 should stay unobserved");
+        assert!(!obs_open[7] && !obs_order[7], "shape 7 should stay unobserved");
+    }
+
+    #[test]
+    fn settle_spread_and_rest_orders_refreshes_stale_and_chained_spreads() {
+        let make_shape = |names: &[&str]| Shape {
+            fields: names
+                .iter()
+                .map(|n| Field {
+                    name: (*n).to_string(),
+                    ty: Ty::Num,
+                    repr: Repr::F64,
+                    optional: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // Shape 0 (Point): initially had 2 orders, then gained a 3rd later in the file.
+        // Shape 1 (copy1 = { ...p }): recorded stale 2-order spread snapshot.
+        // Shape 2 (copy2 = { ...copy1, w: 1 }): chained spread from copy1.
+        // Shape 3 (rest = const { x, ...rest } = p): rest shape with fields y, z.
+        let mut shapes = vec![
+            make_shape(&["x", "y", "z"]),
+            make_shape(&["x", "y", "z"]),
+            make_shape(&["x", "y", "z", "w"]),
+            make_shape(&["y", "z"]),
+        ];
+        super::decl::record_key_order(&mut shapes[0], vec!["x".into(), "y".into(), "z".into()], true);
+        super::decl::record_key_order(&mut shapes[0], vec!["z".into(), "y".into(), "x".into()], true);
+        // Simulate stale mid-pass snapshot when Point only had 2 orders.
+        let node1 = NodeId::from_usize(10);
+        let node2 = NodeId::from_usize(20);
+        let mut spread_orders: HashMap<NodeId, (u32, Vec<Vec<String>>)> = HashMap::default();
+        spread_orders.insert(
+            node1,
+            (
+                0,
+                vec![
+                    vec!["x".into(), "y".into(), "z".into()],
+                    vec!["z".into(), "y".into(), "x".into()],
+                ],
+            ),
+        );
+        // Later in the file, Point gains a 3rd order.
+        super::decl::record_key_order(&mut shapes[0], vec!["y".into(), "z".into(), "x".into()], true);
+        assert_eq!(shapes[0].key_orders.len(), 3);
+
+        let spread_items = vec![
+            SpreadRefreshItem {
+                node: node1,
+                targets: vec![1],
+                entries: vec![SpreadEntry::Shape(0)],
+                entry_names: vec![vec!["x".into(), "y".into(), "z".into()]],
+            },
+            SpreadRefreshItem {
+                node: node2,
+                targets: vec![2],
+                entries: vec![SpreadEntry::Shape(1), SpreadEntry::Static(vec!["w".into()])],
+                entry_names: vec![vec!["x".into(), "y".into(), "z".into()], vec!["w".into()]],
+            },
+        ];
+        let rest_edges = vec![(0, 3)];
+
+        settle_spread_and_rest_orders(&mut shapes, &mut spread_orders, &spread_items, &rest_edges);
+
+        // Both spread_orders entries now match their source's full 3 key_orders.
+        assert_eq!(spread_orders[&node1].0, 0);
+        assert_eq!(spread_orders[&node1].1.len(), 3);
+        assert_eq!(shapes[1].key_orders.len(), 3);
+
+        assert_eq!(spread_orders[&node2].0, 0);
+        assert_eq!(spread_orders[&node2].1.len(), 3);
+        assert_eq!(shapes[2].key_orders.len(), 3);
+        assert!(shapes[2]
+            .written_keys
+            .contains(&vec!["y".into(), "z".into(), "x".into(), "w".into()]));
+
+        // Rest shape has both distinct remaining orders of [y, z].
+        assert_eq!(shapes[3].key_orders.len(), 2);
     }
 }

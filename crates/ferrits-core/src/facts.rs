@@ -679,8 +679,9 @@ pub fn hoist_stable_loads(body: &mut Body, facts: &Facts) -> usize {
     replaced
 }
 
+#[derive(Clone, Copy)]
 enum GlobalWrite {
-    Stmt(BlockId),
+    Stmt { block: BlockId, stmt: usize },
     Call { block: BlockId, ret: BlockId, has_unwind: bool },
 }
 
@@ -691,7 +692,7 @@ fn global_write_dominates_header(
     idom: &[Option<BlockId>],
 ) -> bool {
     match *w {
-        GlobalWrite::Stmt(wb) => {
+        GlobalWrite::Stmt { block: wb, .. } => {
             wb != header && !loop_blocks.contains(&wb) && dominates(idom, wb, header)
         }
         GlobalWrite::Call { block: wb, ret, has_unwind } => {
@@ -703,22 +704,48 @@ fn global_write_dominates_header(
     }
 }
 
+fn nearest_common_dominator(idom: &[Option<BlockId>], a: BlockId, b: BlockId) -> Option<BlockId> {
+    let mut anc: HashSet<BlockId> = HashSet::default();
+    let mut cur = Some(a);
+    while let Some(x) = cur {
+        anc.insert(x);
+        cur = idom[x as usize];
+    }
+    let mut cur = Some(b);
+    while let Some(x) = cur {
+        if anc.contains(&x) {
+            return Some(x);
+        }
+        cur = idom[x as usize];
+    }
+    None
+}
+
 /// Hoists reads of stable module globals out of natural loops inside `main` or
 /// a worker top-level body when the global's single initialisation strictly
 /// dominates the loop header and lies outside the loop.
+///
+/// Allocates one shared temporary per `(global, ty, repr)` placed at a single
+/// dominating point right after the global's write so unswitched fast/slow loop
+/// pairs copy the same local and preserve `one_source` borrow classification.
 fn hoist_stable_loads_in_loops(body: &mut Body, facts: &Facts) -> usize {
     let loops = natural_loops(body);
     if loops.is_empty() {
         return 0;
     }
     let idom = immediate_dominators(body);
+    let preds = body.predecessors();
+    let reachable: HashSet<BlockId> = body.rpo().into_iter().collect();
     let pads: HashSet<BlockId> = pad_blocks(body).into_iter().collect();
+    let all_loop_blocks: HashSet<BlockId> =
+        loops.iter().flat_map(|(_, bs)| bs.iter().copied()).collect();
+
     let mut writes: HashMap<String, Vec<GlobalWrite>> = HashMap::default();
     for (bi, blk) in body.blocks.iter().enumerate() {
         let b = bi as BlockId;
-        for st in &blk.stmts {
+        for (si, st) in blk.stmts.iter().enumerate() {
             if let StmtKind::Assign(Place::Global(g), _) = &st.kind {
-                writes.entry(g.clone()).or_default().push(GlobalWrite::Stmt(b));
+                writes.entry(g.clone()).or_default().push(GlobalWrite::Stmt { block: b, stmt: si });
             }
         }
         if let Term::Call { dest: Some(Place::Global(g)), ret, unwind, .. }
@@ -734,12 +761,22 @@ fn hoist_stable_loads_in_loops(body: &mut Body, facts: &Facts) -> usize {
     if writes.is_empty() {
         return 0;
     }
-    let mut replaced = 0;
-    for (header, loop_blocks) in loops {
+
+    struct HoistGroup {
+        global: String,
+        ty: Ty,
+        repr: Repr,
+        write: GlobalWrite,
+        loop_indices: Vec<usize>,
+        blocks: HashSet<BlockId>,
+    }
+
+    let mut groups: Vec<HoistGroup> = Vec::new();
+    let mut group_idx: HashMap<(String, Ty, Repr), usize> = HashMap::default();
+
+    for (li, (header, loop_blocks)) in loops.iter().enumerate() {
         let mut sorted_blocks: Vec<BlockId> = loop_blocks.iter().copied().collect();
         sorted_blocks.sort_unstable();
-        let mut hoisted: Vec<(String, LocalId)> = Vec::new();
-        let mut by_name: HashMap<String, LocalId> = HashMap::default();
         for &b in &sorted_blocks {
             for st in &body.blocks[b as usize].stmts {
                 let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind
@@ -747,58 +784,221 @@ fn hoist_stable_loads_in_loops(body: &mut Body, facts: &Facts) -> usize {
                     continue;
                 };
                 let d = &body.locals[*l as usize];
-                if d.boxed || d.cell || by_name.contains_key(g) || !facts.stable_global(g) {
+                if d.boxed || d.cell || !facts.stable_global(g) {
                     continue;
                 }
                 let Some(ws) = writes.get(g) else { continue };
                 if ws.len() != 1
-                    || !global_write_dominates_header(&ws[0], header, &loop_blocks, &idom)
+                    || !global_write_dominates_header(&ws[0], *header, loop_blocks, &idom)
                 {
                     continue;
                 }
-                hoisted.push((g.clone(), *l));
-                by_name.insert(g.clone(), *l);
+                let key = (g.clone(), d.ty.clone(), d.repr);
+                let gi = *group_idx.entry(key).or_insert_with(|| {
+                    let idx = groups.len();
+                    groups.push(HoistGroup {
+                        global: g.clone(),
+                        ty: d.ty.clone(),
+                        repr: d.repr,
+                        write: ws[0],
+                        loop_indices: Vec::new(),
+                        blocks: HashSet::default(),
+                    });
+                    idx
+                });
+                let grp = &mut groups[gi];
+                if grp.loop_indices.last() != Some(&li) {
+                    grp.loop_indices.push(li);
+                    grp.blocks.extend(loop_blocks.iter().copied());
+                }
             }
         }
-        if hoisted.is_empty() {
-            continue;
-        }
-        let Some(pre) = ensure_preheader(body, header, &loop_blocks, &pads) else {
-            continue;
+    }
+    if groups.is_empty() {
+        return 0;
+    }
+
+    enum Placement {
+        InBlock { block: BlockId, idx: usize, span: oxc_span::Span },
+        SplitCallRet { wb: BlockId, ret: BlockId, span: oxc_span::Span },
+        Preheader { loop_idx: usize },
+    }
+
+    let mut in_block_groups: Vec<(HoistGroup, BlockId, usize, oxc_span::Span)> = Vec::new();
+    let mut split_groups: Vec<(HoistGroup, BlockId, BlockId, oxc_span::Span)> = Vec::new();
+    let mut preheader_groups: Vec<(HoistGroup, usize)> = Vec::new();
+
+    for grp in groups {
+        let placement = match grp.write {
+            GlobalWrite::Stmt { block: wb, stmt: wi } => Some(Placement::InBlock {
+                block: wb,
+                idx: wi + 1,
+                span: body.blocks[wb as usize].stmts[wi].span,
+            }),
+            GlobalWrite::Call { block: wb, ret, .. } => {
+                let ret_is_unwind = matches!(
+                    &body.blocks[wb as usize].term,
+                    Term::Call { unwind: Some(u), .. } | Term::Await { unwind: Some(u), .. }
+                        if *u == ret
+                );
+                let ret_preds: Vec<BlockId> = preds
+                    .get(&ret)
+                    .map(|ps| ps.iter().copied().filter(|p| reachable.contains(p)).collect())
+                    .unwrap_or_default();
+                let ret_doms_all =
+                    grp.loop_indices.iter().all(|&li| dominates(&idom, ret, loops[li].0));
+                if !ret_is_unwind
+                    && ret != ENTRY
+                    && !pads.contains(&ret)
+                    && ret_doms_all
+                    && !ret_preds.is_empty()
+                    && ret_preds.iter().all(|&p| p == wb)
+                    && !all_loop_blocks.contains(&ret)
+                {
+                    let span = body.blocks[ret as usize]
+                        .stmts
+                        .first()
+                        .map(|s| s.span)
+                        .unwrap_or(body.blocks[ret as usize].span);
+                    Some(Placement::InBlock { block: ret, idx: 0, span })
+                } else if !ret_is_unwind
+                    && ret != ENTRY
+                    && !pads.contains(&ret)
+                    && ret_doms_all
+                    && !ret_preds.is_empty()
+                    && ret_preds.iter().all(|&p| p == wb || dominates(&idom, ret, p))
+                {
+                    Some(Placement::SplitCallRet {
+                        wb,
+                        ret,
+                        span: body.blocks[ret as usize].span,
+                    })
+                } else {
+                    let mut lca = Some(loops[grp.loop_indices[0]].0);
+                    for &li in &grp.loop_indices[1..] {
+                        lca = lca.and_then(|a| nearest_common_dominator(&idom, a, loops[li].0));
+                    }
+                    let mut chosen = None;
+                    let mut cur = lca;
+                    while let Some(b) = cur {
+                        if b == wb || !dominates(&idom, ret, b) {
+                            break;
+                        }
+                        if !all_loop_blocks.contains(&b) && !pads.contains(&b) {
+                            chosen = Some(b);
+                            break;
+                        }
+                        cur = idom[b as usize];
+                    }
+                    if let Some(b) = chosen {
+                        Some(Placement::InBlock {
+                            block: b,
+                            idx: body.blocks[b as usize].stmts.len(),
+                            span: body.blocks[b as usize].span,
+                        })
+                    } else if grp.loop_indices.len() == 1 {
+                        Some(Placement::Preheader { loop_idx: grp.loop_indices[0] })
+                    } else {
+                        None
+                    }
+                }
+            }
         };
-        let mut at_pre = Vec::with_capacity(hoisted.len());
-        for (g, like) in &hoisted {
-            let ty = body.locals[*like as usize].ty.clone();
-            let repr = body.locals[*like as usize].repr;
-            let h = body.new_temp(ty, repr);
-            by_name.insert(g.clone(), h);
-            at_pre.push((g.clone(), h));
+        match placement {
+            Some(Placement::InBlock { block, idx, span }) => {
+                in_block_groups.push((grp, block, idx, span));
+            }
+            Some(Placement::SplitCallRet { wb, ret, span }) => {
+                split_groups.push((grp, wb, ret, span));
+            }
+            Some(Placement::Preheader { loop_idx }) => {
+                preheader_groups.push((grp, loop_idx));
+            }
+            None => {}
         }
+    }
+
+    let mut replaced = 0usize;
+    let rewrite_group = |body: &mut Body, grp: &HoistGroup, h: LocalId| -> usize {
+        let mut count = 0usize;
+        let mut sorted_blocks: Vec<BlockId> = grp.blocks.iter().copied().collect();
+        sorted_blocks.sort_unstable();
         for &b in &sorted_blocks {
             for st in &mut body.blocks[b as usize].stmts {
                 let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind
                 else {
                     continue;
                 };
-                let d = &body.locals[*l as usize];
-                if d.boxed || d.cell {
+                if g != &grp.global {
                     continue;
                 }
-                let Some(&h) = by_name.get(g) else { continue };
+                let d = &body.locals[*l as usize];
+                if d.boxed || d.cell || d.ty != grp.ty || d.repr != grp.repr {
+                    continue;
+                }
                 st.kind =
                     StmtKind::Assign(Place::Local(*l), RValue::Use(Operand::Copy(Place::Local(h))));
-                replaced += 1;
+                count += 1;
             }
         }
-        let span = body.blocks[header as usize].span;
-        let pre_blk = &mut body.blocks[pre as usize];
-        for (g, h) in at_pre {
-            pre_blk.stmts.push(Stmt::new(
-                StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))),
-                span,
-            ));
+        count
+    };
+
+    // 1. Direct in-block insertions (after Stmt write, start of unique Call ret, or dominating block).
+    let mut inserts_by_block: HashMap<BlockId, Vec<(usize, usize, Stmt)>> = HashMap::default();
+    for (order, (grp, block, idx, span)) in in_block_groups.into_iter().enumerate() {
+        let h = body.new_temp(grp.ty.clone(), grp.repr);
+        replaced += rewrite_group(body, &grp, h);
+        let stmt = Stmt::new(
+            StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(grp.global))),
+            span,
+        );
+        inserts_by_block.entry(block).or_default().push((idx, order, stmt));
+    }
+    let mut insert_blocks: Vec<BlockId> = inserts_by_block.keys().copied().collect();
+    insert_blocks.sort_unstable();
+    for b in insert_blocks {
+        let mut items = inserts_by_block.remove(&b).unwrap_or_default();
+        items.sort_by(|a, c| c.0.cmp(&a.0).then_with(|| c.1.cmp(&a.1)));
+        let stmts = &mut body.blocks[b as usize].stmts;
+        for (idx, _, stmt) in items {
+            stmts.insert(idx, stmt);
         }
     }
+
+    // 2. Split Call normal return edges (`wb -> split -> ret`).
+    let mut split_blocks: HashMap<BlockId, BlockId> = HashMap::default();
+    for (grp, wb, ret, span) in split_groups {
+        let h = body.new_temp(grp.ty.clone(), grp.repr);
+        replaced += rewrite_group(body, &grp, h);
+        let split = *split_blocks.entry(wb).or_insert_with(|| {
+            let s = body.new_block();
+            body.blocks[s as usize].term = Term::Goto(ret);
+            body.blocks[s as usize].span = span;
+            redirect_normal(&mut body.blocks[wb as usize].term, ret, s);
+            s
+        });
+        body.blocks[split as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(grp.global))),
+            span,
+        ));
+    }
+
+    // 3. Single-loop preheader fallback.
+    for (grp, loop_idx) in preheader_groups {
+        let (header, ref loop_blocks) = loops[loop_idx];
+        let Some(pre) = ensure_preheader(body, header, loop_blocks, &pads) else {
+            continue;
+        };
+        let h = body.new_temp(grp.ty.clone(), grp.repr);
+        replaced += rewrite_group(body, &grp, h);
+        let span = body.blocks[header as usize].span;
+        body.blocks[pre as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(grp.global))),
+            span,
+        ));
+    }
+
     replaced
 }
 
@@ -2108,5 +2308,201 @@ mod tests {
             &init.blocks[0].stmts[0].kind,
             StmtKind::Assign(Place::Global(g), _) if g == "g.self_read"
         ));
+    }
+
+    #[test]
+    fn hoist_stable_loads_in_loops_shares_one_temp_across_unswitched_loops_stmt_write() {
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let cond = main.new_local(Ty::Bool, Repr::Int, None);
+        let shared = main.new_local(Ty::Str, Repr::F64, None);
+
+        let b_entry = main.new_block();
+        let b_slow = main.new_block();
+        let b_fast = main.new_block();
+        let b_exit = main.new_block();
+
+        main.blocks[b_entry as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("g.shared".into()),
+                    RValue::Use(Operand::Const(Const::Str(0))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(cond), RValue::Use(Operand::Const(Const::Bool(true)))),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b_entry as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cond)),
+            then: b_fast,
+            else_: b_slow,
+        };
+        for b in [b_slow, b_fast] {
+            main.blocks[b as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(shared), RValue::Load(Place::Global("g.shared".into()))),
+                Span::default(),
+            ));
+            main.blocks[b as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b,
+                else_: b_exit,
+            };
+        }
+        main.blocks[b_exit as usize].term = Term::Return(None);
+
+        let facts = Facts::new(std::slice::from_ref(&main), HashSet::default());
+        assert!(facts.stable_global("g.shared"));
+        let orig_blocks = main.blocks.len();
+        let replaced = hoist_stable_loads(&mut main, &facts);
+        assert_eq!(replaced, 2);
+        // No extra preheader blocks needed for a Stmt write.
+        assert_eq!(main.blocks.len(), orig_blocks);
+
+        // Hoisted load is placed right after the global write at b_entry[1].
+        let hoisted_local = match &main.blocks[b_entry as usize].stmts[1].kind {
+            StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))) if g == "g.shared" => *h,
+            other => panic!("expected hoisted load right after write, got {other:?}"),
+        };
+        // Both unswitched loops copy the exact same shared temp local.
+        for b in [b_slow, b_fast] {
+            assert!(matches!(
+                &main.blocks[b as usize].stmts[0].kind,
+                StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(src))))
+                    if *l == shared && *src == hoisted_local
+            ));
+        }
+    }
+
+    #[test]
+    fn hoist_stable_loads_in_loops_shares_one_temp_for_call_write_and_splits_header_ret() {
+        // Case 1: Call write with unique ret block dominating two unswitched loops.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let cond = main.new_local(Ty::Bool, Repr::Int, None);
+            let shared = main.new_local(Ty::Str, Repr::F64, None);
+
+            let b_entry = main.new_block();
+            let b_ret = main.new_block();
+            let b_slow = main.new_block();
+            let b_fast = main.new_block();
+            let b_exit = main.new_block();
+
+            main.blocks[b_entry as usize].term = Term::Call {
+                func: Callee::Static("make_str".into()),
+                args: Vec::new(),
+                dest: Some(Place::Global("g.call".into())),
+                ret: b_ret,
+                unwind: None,
+            };
+            main.blocks[b_ret as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(cond), RValue::Use(Operand::Const(Const::Bool(true)))),
+                Span::default(),
+            ));
+            main.blocks[b_ret as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_fast,
+                else_: b_slow,
+            };
+            for b in [b_slow, b_fast] {
+                main.blocks[b as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(shared),
+                        RValue::Load(Place::Global("g.call".into())),
+                    ),
+                    Span::default(),
+                ));
+                main.blocks[b as usize].term = Term::If {
+                    cond: Operand::Copy(Place::Local(cond)),
+                    then: b,
+                    else_: b_exit,
+                };
+            }
+            main.blocks[b_exit as usize].term = Term::Return(None);
+
+            let facts = Facts::new(std::slice::from_ref(&main), HashSet::default());
+            assert!(facts.stable_global("g.call"));
+            let orig_blocks = main.blocks.len();
+            let replaced = hoist_stable_loads(&mut main, &facts);
+            assert_eq!(replaced, 2);
+            assert_eq!(main.blocks.len(), orig_blocks);
+
+            let hoisted_local = match &main.blocks[b_ret as usize].stmts[0].kind {
+                StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))) if g == "g.call" => *h,
+                other => panic!("expected hoisted load at start of ret, got {other:?}"),
+            };
+            for b in [b_slow, b_fast] {
+                assert!(matches!(
+                    &main.blocks[b as usize].stmts[0].kind,
+                    StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(src))))
+                        if *l == shared && *src == hoisted_local
+                ));
+            }
+        }
+
+        // Case 2: Call write whose ret target IS the loop header -> splits wb -> split -> ret.
+        {
+            let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let cond = main.new_local(Ty::Bool, Repr::Int, None);
+            let shared = main.new_local(Ty::Str, Repr::F64, None);
+
+            let b_entry = main.new_block();
+            let b_loop = main.new_block();
+            let b_exit = main.new_block();
+
+            main.blocks[b_entry as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(cond), RValue::Use(Operand::Const(Const::Bool(true)))),
+                Span::default(),
+            ));
+            main.blocks[b_entry as usize].term = Term::Call {
+                func: Callee::Static("make_str".into()),
+                args: Vec::new(),
+                dest: Some(Place::Global("g.header_ret".into())),
+                ret: b_loop,
+                unwind: None,
+            };
+            main.blocks[b_loop as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(shared),
+                    RValue::Load(Place::Global("g.header_ret".into())),
+                ),
+                Span::default(),
+            ));
+            main.blocks[b_loop as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_loop,
+                else_: b_exit,
+            };
+            main.blocks[b_exit as usize].term = Term::Return(None);
+
+            let facts = Facts::new(std::slice::from_ref(&main), HashSet::default());
+            assert!(facts.stable_global("g.header_ret"));
+            let replaced = hoist_stable_loads(&mut main, &facts);
+            assert_eq!(replaced, 1);
+
+            let split = match main.blocks[b_entry as usize].term {
+                Term::Call { ret, .. } => ret,
+                _ => panic!("expected Call terminator"),
+            };
+            assert_ne!(split, b_loop, "must split wb -> loop_header edge");
+            assert!(matches!(main.blocks[split as usize].term, Term::Goto(t) if t == b_loop));
+            let hoisted_local = match &main.blocks[split as usize].stmts[0].kind {
+                StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g)))
+                    if g == "g.header_ret" =>
+                {
+                    *h
+                }
+                other => panic!("expected hoisted load in split block, got {other:?}"),
+            };
+            assert!(matches!(
+                &main.blocks[b_loop as usize].stmts[0].kind,
+                StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Copy(Place::Local(src))))
+                    if *l == shared && *src == hoisted_local
+            ));
+        }
     }
 }

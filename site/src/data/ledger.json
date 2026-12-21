@@ -35,8 +35,8 @@
   ],
   "counts": {
     "all": {
-      "built": 6984,
-      "declared": 1027,
+      "built": 6987,
+      "declared": 1024,
       "undeclared": 27,
       "no-type": 66,
       "no-module": 114,
@@ -54,8 +54,8 @@
         "total": 954
       },
       "web": {
-        "built": 471,
-        "declared": 15,
+        "built": 474,
+        "declared": 12,
         "undeclared": 12,
         "no-type": 52,
         "no-module": 0,
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3927,
+        "built": 3930,
         "refused": 406,
         "failed": 0,
-        "probed": 4333
+        "probed": 4336
       },
       "wasm32-wasip2": {
-        "built": 4263,
+        "built": 4266,
         "refused": 70,
         "failed": 0,
-        "probed": 4333
+        "probed": 4336
       },
       "wasm32-wasip3": {
-        "built": 4263,
+        "built": 4266,
         "refused": 70,
         "failed": 0,
-        "probed": 4333
+        "probed": 4336
       },
       "wasm32-wasip1-threads": {
-        "built": 3952,
+        "built": 3955,
         "refused": 381,
         "failed": 0,
-        "probed": 4333
+        "probed": 4336
       }
     }
   },
@@ -111631,12 +111631,17 @@
       "surface": "Performance.prototype",
       "name": "clearResourceTimings",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`performance.clearResourceTimings` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -111814,12 +111819,17 @@
       "surface": "Performance.prototype",
       "name": "setResourceTimingBufferSize",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`performance.setResourceTimingBufferSize` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114273,12 +114283,17 @@
       "surface": "SubtleCrypto",
       "name": "supports",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`SubtleCrypto.supports` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

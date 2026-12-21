@@ -306,7 +306,7 @@ impl<'a> Infer<'a> {
                         any_valid = true;
                         self.collect_member(Ty::Num, &mut parts);
                     }
-                    found = if any_missed && !any_valid {
+                    found = if any_missed {
                         None
                     } else {
                         Some(if any_valid {

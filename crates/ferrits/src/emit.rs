@@ -1367,7 +1367,7 @@ impl<'a> Emitter<'a> {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
-        self.init_inline_desc_tables();
+        self.init_inline_desc_tables(bodies);
         self.precompute_bound_slots();
         self.precompute_pure_prop_helpers(bodies);
         self.precompute_unbox_sum_ic_helpers(bodies);
@@ -7386,7 +7386,53 @@ impl<'a> Emitter<'a> {
         unwrapped_shapes
     }
 
-    fn init_inline_desc_tables(&mut self) {
+    fn init_inline_desc_tables(&mut self, bodies: &[Body]) {
+        // Shapes allocated by C runtime helpers (`ts_alloc` without `TS_OBJ_PLAIN`
+        // layout-id stamping) cannot travel inline under `SumSlot::Desc` because
+        // `descid` reads `-4(ptr)` and would see kind `0` instead of `79`.
+        let mut c_shapes: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        let record_shapes = |ty: &Ty, out: &mut rustc_hash::FxHashSet<u32>| {
+            ty.any_part(&mut |part| {
+                if let Ty::Shape(s) = part {
+                    out.insert(*s);
+                }
+                false
+            });
+        };
+        for body in bodies {
+            if !self.live_bodies.is_empty() && !self.live_bodies.contains(&body.name) { continue; }
+            for blk in &body.blocks {
+                for stmt in &blk.stmts {
+                    if let StmtKind::Assign(dest, RValue::Call { func: Callee::Runtime(_), args }) = &stmt.kind {
+                        if let Place::Local(l) = dest {
+                            record_shapes(&body.locals[*l as usize].ty, &mut c_shapes);
+                        }
+                        for arg in args {
+                            if let Operand::Const(Const::ElemOps(t) | Const::ValueOps(t)) = arg {
+                                record_shapes(t, &mut c_shapes);
+                            }
+                        }
+                    }
+                }
+                if let Term::Call { func: Callee::Runtime(_), args, dest, .. } = &blk.term {
+                    if let Some(Place::Local(l)) = dest {
+                        record_shapes(&body.locals[*l as usize].ty, &mut c_shapes);
+                    }
+                    for arg in args {
+                        if let Operand::Const(Const::ElemOps(t) | Const::ValueOps(t)) = arg {
+                            record_shapes(t, &mut c_shapes);
+                        }
+                    }
+                }
+            }
+        }
+        let mut c_lids: HashSet<u32> = HashSet::default();
+        for &s in &c_shapes {
+            let rep = self.representative(&FieldOwner::Shape(s));
+            if let Some(lid) = self.layout_id(&rep) {
+                c_lids.insert(lid);
+            }
+        }
         let unwrapped_shapes = self.ensure_iface_descs();
         let mut shape_lid_counts: HashMap<u32, usize> = HashMap::default();
         for ty in self.desc_types.iter() {
@@ -7428,10 +7474,13 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 Ty::Shape(s)
-                    if !self.a.widened_layout(*s) && !self.a.widened.contains_key(s) =>
+                    if !self.a.widened_layout(*s)
+                        && !self.a.widened.contains_key(s)
+                        && !c_shapes.contains(s) =>
                 {
                     let rep = self.representative(&FieldOwner::Shape(*s));
                     if let Some(lid) = self.layout_id(&rep)
+                        && !c_lids.contains(&lid)
                         && shape_lid_counts.get(&lid).copied() == Some(1)
                     {
                         inline_ids.insert(did);

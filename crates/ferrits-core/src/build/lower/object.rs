@@ -1961,7 +1961,7 @@ impl<'a> Builder<'a> {
                 parent
             };
             let setter = self.dynamic_prototype_setter()?;
-            let call = RValue::Call { func: Callee::Static(setter), args: vec![function, parent] };
+            let call = self.user_call(setter, vec![function, parent], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(call));
             return Ok(());
         }
@@ -3653,7 +3653,7 @@ impl<'a> Builder<'a> {
             let mut buckets: std::collections::BTreeMap<i64, Vec<(String, T)>> =
                 std::collections::BTreeMap::new();
             for (name, value) in entries {
-                let len = name.encode_utf16().count() as i64;
+                let len = crate::ty::wtf8(&name).1 as i64;
                 buckets.entry(len).or_default().push((name, value));
             }
             if buckets.len() >= 2 {

@@ -2742,18 +2742,57 @@ pub fn reachable_bodies_cached(
         }
     };
 
+    let mark_shape_live = |shape: u32,
+                           live_shapes: &mut HashSet<u32>,
+                           waiting_view_shape: &mut HashMap<u32, Vec<String>>,
+                           waiting_elided_shape: &mut HashMap<u32, Vec<(String, String)>>,
+                           live: &mut HashSet<String>,
+                           queue: &mut Vec<String>| {
+        if live_shapes.insert(shape) {
+            if let Some(tables) = waiting_view_shape.remove(&shape) {
+                for t in tables {
+                    push_sym(t, live, queue);
+                }
+            }
+            if let Some(pairs) = waiting_elided_shape.remove(&shape) {
+                for (dst, recast_sym) in pairs {
+                    push_sym(dst, live, queue);
+                    push_sym(recast_sym, live, queue);
+                }
+            }
+        }
+    };
+
     let collect_const_meta = |c: &Const,
                                   classes: &HashSet<String>,
                                   boxed_class_bases: &mut HashSet<String>,
                                   live_descs: &mut HashSet<i64>,
                                   pending_descs: &mut Vec<i64>,
                                   builtins: &mut HashSet<Ty>,
-                                  callback_checked: &mut HashSet<String>| {
+                                  callback_checked: &mut HashSet<String>,
+                                  live_shapes: &mut HashSet<u32>,
+                                  waiting_view_shape: &mut HashMap<u32, Vec<String>>,
+                                  waiting_elided_shape: &mut HashMap<u32, Vec<(String, String)>>,
+                                  live: &mut HashSet<String>,
+                                  queue: &mut Vec<String>| {
         match c {
             Const::ValueOps(t) | Const::ElemOps(t) => {
                 mark_desc_ty(t, classes, boxed_class_bases, live_descs, pending_descs);
                 mark_container_descs(t, classes, boxed_class_bases, live_descs, pending_descs);
                 (input.collect_builtins)(t, builtins);
+                t.any_part(&mut |part| {
+                    if let Ty::Shape(s) = part {
+                        mark_shape_live(
+                            *s,
+                            live_shapes,
+                            waiting_view_shape,
+                            waiting_elided_shape,
+                            live,
+                            queue,
+                        );
+                    }
+                    false
+                });
             }
             Const::FnRef(f) => mark_callback(f, callback_checked, builtins),
             _ => {}
@@ -2766,9 +2805,27 @@ pub fn reachable_bodies_cached(
                                  live_descs: &mut HashSet<i64>,
                                  pending_descs: &mut Vec<i64>,
                                  builtins: &mut HashSet<Ty>,
-                                 callback_checked: &mut HashSet<String>| {
+                                 callback_checked: &mut HashSet<String>,
+                                 live_shapes: &mut HashSet<u32>,
+                                 waiting_view_shape: &mut HashMap<u32, Vec<String>>,
+                                 waiting_elided_shape: &mut HashMap<u32, Vec<(String, String)>>,
+                                 live: &mut HashSet<String>,
+                                 queue: &mut Vec<String>| {
         if let Operand::Const(c) = op {
-            collect_const_meta(c, classes, boxed_class_bases, live_descs, pending_descs, builtins, callback_checked);
+            collect_const_meta(
+                c,
+                classes,
+                boxed_class_bases,
+                live_descs,
+                pending_descs,
+                builtins,
+                callback_checked,
+                live_shapes,
+                waiting_view_shape,
+                waiting_elided_shape,
+                live,
+                queue,
+            );
         }
     };
 
@@ -2932,6 +2989,11 @@ pub fn reachable_bodies_cached(
                     &mut pending_descs,
                     &mut builtins,
                     &mut callback_checked,
+                    &mut live_shapes,
+                    &mut waiting_view_shape,
+                    &mut waiting_elided_shape,
+                    &mut live,
+                    &mut queue,
                 );
             }
             if let Some(p) = $dest {
@@ -3001,7 +3063,20 @@ pub fn reachable_bodies_cached(
                         {
                             record_fn_prop_edge(pt, vt, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         }
-                        scan_operand_meta(value, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        scan_operand_meta(
+                            value,
+                            &classes,
+                            &mut boxed_class_bases,
+                            &mut live_descs,
+                            &mut pending_descs,
+                            &mut builtins,
+                            &mut callback_checked,
+                            &mut live_shapes,
+                            &mut waiting_view_shape,
+                            &mut waiting_elided_shape,
+                            &mut live,
+                            &mut queue,
+                        );
                     }
                     RValue::SumGet { value, slot, .. } => {
                         if matches!(slot, crate::ty::SumSlot::Desc) {
@@ -3027,7 +3102,20 @@ pub fn reachable_bodies_cached(
                     RValue::Closure { func, env, kind, .. } => {
                         mark_callback(func, &mut callback_checked, &mut builtins);
                         for o in env {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                            scan_operand_meta(
+                                o,
+                                &classes,
+                                &mut boxed_class_bases,
+                                &mut live_descs,
+                                &mut pending_descs,
+                                &mut builtins,
+                                &mut callback_checked,
+                                &mut live_shapes,
+                                &mut waiting_view_shape,
+                                &mut waiting_elided_shape,
+                                &mut live,
+                                &mut queue,
+                            );
                         }
                         if *kind == ClosureKind::Adapter
                             && let Some(p) = dest
@@ -3039,11 +3127,37 @@ pub fn reachable_bodies_cached(
                     }
                     RValue::Member { func, of, .. } => {
                         mark_callback(func, &mut callback_checked, &mut builtins);
-                        scan_operand_meta(of, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        scan_operand_meta(
+                            of,
+                            &classes,
+                            &mut boxed_class_bases,
+                            &mut live_descs,
+                            &mut pending_descs,
+                            &mut builtins,
+                            &mut callback_checked,
+                            &mut live_shapes,
+                            &mut waiting_view_shape,
+                            &mut waiting_elided_shape,
+                            &mut live,
+                            &mut queue,
+                        );
                     }
                     RValue::Array { elem, items, .. } => {
                         for o in items {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                            scan_operand_meta(
+                                o,
+                                &classes,
+                                &mut boxed_class_bases,
+                                &mut live_descs,
+                                &mut pending_descs,
+                                &mut builtins,
+                                &mut callback_checked,
+                                &mut live_shapes,
+                                &mut waiting_view_shape,
+                                &mut waiting_elided_shape,
+                                &mut live,
+                                &mut queue,
+                            );
                         }
                         mark_desc_ty(elem, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         if let Some(p) = dest
@@ -3070,7 +3184,20 @@ pub fn reachable_bodies_cached(
                             &mut queue,
                         );
                         for o in args {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                            scan_operand_meta(
+                                o,
+                                &classes,
+                                &mut boxed_class_bases,
+                                &mut live_descs,
+                                &mut pending_descs,
+                                &mut builtins,
+                                &mut callback_checked,
+                                &mut live_shapes,
+                                &mut waiting_view_shape,
+                                &mut waiting_elided_shape,
+                                &mut live,
+                                &mut queue,
+                            );
                         }
                         if matches!(func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
                             let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
@@ -3111,29 +3238,63 @@ pub fn reachable_bodies_cached(
                         }
                     }
                     RValue::Use(o) => {
-                        scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                        scan_operand_meta(
+                            o,
+                            &classes,
+                            &mut boxed_class_bases,
+                            &mut live_descs,
+                            &mut pending_descs,
+                            &mut builtins,
+                            &mut callback_checked,
+                            &mut live_shapes,
+                            &mut waiting_view_shape,
+                            &mut waiting_elided_shape,
+                            &mut live,
+                            &mut queue,
+                        );
                     }
                     RValue::Object { shape, fields, spread, .. } => {
-                        if live_shapes.insert(*shape) {
-                            if let Some(tables) = waiting_view_shape.remove(shape) {
-                                for t in tables {
-                                    push_sym(t, &mut live, &mut queue);
-                                }
-                            }
-                            if let Some(pairs) = waiting_elided_shape.remove(shape) {
-                                for (dst, recast_sym) in pairs {
-                                    push_sym(dst, &mut live, &mut queue);
-                                    push_sym(recast_sym, &mut live, &mut queue);
-                                }
-                            }
-                        }
+                        mark_shape_live(
+                            *shape,
+                            &mut live_shapes,
+                            &mut waiting_view_shape,
+                            &mut waiting_elided_shape,
+                            &mut live,
+                            &mut queue,
+                        );
                         for o in fields.iter().chain(spread.iter().map(|(o, _)| o)) {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                            scan_operand_meta(
+                                o,
+                                &classes,
+                                &mut boxed_class_bases,
+                                &mut live_descs,
+                                &mut pending_descs,
+                                &mut builtins,
+                                &mut callback_checked,
+                                &mut live_shapes,
+                                &mut waiting_view_shape,
+                                &mut waiting_elided_shape,
+                                &mut live,
+                                &mut queue,
+                            );
                         }
                     }
                     RValue::Tuple { items, .. } => {
                         for o in items {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                            scan_operand_meta(
+                                o,
+                                &classes,
+                                &mut boxed_class_bases,
+                                &mut live_descs,
+                                &mut pending_descs,
+                                &mut builtins,
+                                &mut callback_checked,
+                                &mut live_shapes,
+                                &mut waiting_view_shape,
+                                &mut waiting_elided_shape,
+                                &mut live,
+                                &mut queue,
+                            );
                         }
                     }
                     _ => {}
@@ -3314,7 +3475,20 @@ pub fn reachable_bodies_cached(
                 Term::Throw { value: o, .. } => {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
-                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                    scan_operand_meta(
+                        o,
+                        &classes,
+                        &mut boxed_class_bases,
+                        &mut live_descs,
+                        &mut pending_descs,
+                        &mut builtins,
+                        &mut callback_checked,
+                        &mut live_shapes,
+                        &mut waiting_view_shape,
+                        &mut waiting_elided_shape,
+                        &mut live,
+                        &mut queue,
+                    );
                     if let Some(ot) = operand_ty_of(body, o, input.global_tys, input.field_ty) {
                         mark_desc_ty(ot, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                     }
@@ -3322,7 +3496,20 @@ pub fn reachable_bodies_cached(
                 Term::Return(Some(o)) | Term::Yield { value: o, .. } => {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
-                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
+                    scan_operand_meta(
+                        o,
+                        &classes,
+                        &mut boxed_class_bases,
+                        &mut live_descs,
+                        &mut pending_descs,
+                        &mut builtins,
+                        &mut callback_checked,
+                        &mut live_shapes,
+                        &mut waiting_view_shape,
+                        &mut waiting_elided_shape,
+                        &mut live,
+                        &mut queue,
+                    );
                 }
                 Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => {}
             }
@@ -7759,5 +7946,111 @@ mod tests {
             &body.blocks[0].stmts[0].kind,
             StmtKind::Assign(Place::Local(l), RValue::Binary(BinOp::Ge, ..)) if *l == below
         ));
+    }
+
+    #[test]
+    fn reachable_bodies_marks_shapes_in_elem_and_value_ops_and_wakes_waiters() {
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        main.new_block();
+        let out = main.new_temp(Ty::Shape(8), Repr::F64);
+        let opt_shape = Ty::Opt(Arc::new(Ty::Shape(9)), crate::ty::Nullish::UNDEF);
+        let arr_shape = Ty::Array(Arc::new(Ty::Shape(10)));
+        main.blocks[0].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(out),
+                RValue::Call {
+                    func: Callee::Runtime("ts_process_report"),
+                    args: vec![
+                        Operand::Const(Const::ElemOps(Ty::Shape(8))),
+                        Operand::Const(Const::ElemOps(Ty::Shape(7))),
+                        Operand::Const(Const::ValueOps(opt_shape)),
+                        Operand::Const(Const::ElemOps(arr_shape)),
+                    ],
+                },
+            ),
+            Span::default(),
+        ));
+        main.blocks[0].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("@ts.view.1".into()),
+                args: vec![],
+            }),
+            Span::default(),
+        ));
+        main.blocks[0].term = Term::Return(None);
+
+        let mut roots = std::collections::BTreeSet::new();
+        roots.insert("main".into());
+        let class_roots = std::collections::BTreeSet::new();
+        let shape_roots = HashSet::default();
+        let extra = HashMap::default();
+        let mut witnesses = std::collections::BTreeMap::new();
+        witnesses.insert(
+            "vt.1.s7".into(),
+            WitnessTable {
+                receiver: Ty::Shape(7),
+                value: None,
+                entries: vec![],
+                properties: vec![],
+                view: Some(1),
+                unwrapped: false,
+            },
+        );
+        witnesses.insert(
+            "vt.2.s9".into(),
+            WitnessTable {
+                receiver: Ty::Shape(9),
+                value: None,
+                entries: vec![],
+                properties: vec![],
+                view: Some(2),
+                unwrapped: false,
+            },
+        );
+        let mut views = std::collections::BTreeMap::new();
+        views.insert(
+            1,
+            vec![ViewArm { is_view: false, id: 7, table: "@vt.1.s7".into() }],
+        );
+        let mut recasts: Recasts = std::collections::BTreeMap::new();
+        recasts.insert(
+            (2, 2),
+            (vec![("@vt.2.s9".into(), "@vt.2.s9".into())], "*".into()),
+        );
+        let desc_ids = HashMap::default();
+        let desc_classes = HashMap::default();
+        let desc_roots = HashSet::default();
+        let global_tys = HashMap::default();
+
+        let reached = reachable_bodies(
+            &[main],
+            &ReachInput {
+                roots: &roots,
+                class_roots: &class_roots,
+                shape_roots: &shape_roots,
+                extra: &extra,
+                witnesses: &witnesses,
+                views: &views,
+                recasts: &recasts,
+                desc_ids: &desc_ids,
+                desc_classes: &desc_classes,
+                desc_roots: &desc_roots,
+                global_tys: &global_tys,
+                dispatch: &|_, _, _| None,
+                derives: &|_, _| false,
+                collect_builtins: &|_, _| {},
+                field_ty: &|_, _| None,
+                collect_rt_builtins: &|_, _| {},
+            },
+        );
+
+        assert!(reached.shapes.contains(&7));
+        assert!(reached.shapes.contains(&8));
+        assert!(reached.shapes.contains(&9));
+        assert!(reached.shapes.contains(&10));
+        assert!(reached.bodies.contains("vt.1.s7"));
+        assert!(reached.bodies.contains("vt.2.s9"));
+        assert!(reached.bodies.contains("ts.recast.2.2"));
     }
 }

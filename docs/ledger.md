@@ -9,8 +9,8 @@ counted is what the compiler does rather than what the API table says. The
 `ferrits:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@ferrits/`.
 
-- **6984** built
-- **1027** declared and refused by name
+- **6987** built
+- **1024** declared and refused by name
 - **27** refused, and not in the API table at all
 - **66** on a type that does not exist here
 - **114** on a module this compiler does not implement
@@ -31,7 +31,7 @@ surface's name. The `ferrits:` realm is the table's word and is not on this
 axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 `ferrits:parallel` except the threaded one, and `ferrits:sql` on preview 1.
 
-### `wasm32-wasip1`: 3927 of 4333 built members compile, 406 refused by name
+### `wasm32-wasip1`: 3930 of 4336 built members compile, 406 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
@@ -55,7 +55,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 4263 of 4333 built members compile, 70 refused by name
+### `wasm32-wasip2`: 4266 of 4336 built members compile, 70 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
@@ -69,7 +69,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 4263 of 4333 built members compile, 70 refused by name
+### `wasm32-wasip3`: 4266 of 4336 built members compile, 70 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
@@ -83,7 +83,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3952 of 4333 built members compile, 381 refused by name
+### `wasm32-wasip1-threads`: 3955 of 4336 built members compile, 381 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
@@ -525,13 +525,11 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `Navigator`: 6 of 6 built
 
 
-### `Performance`: 12 of 18 built
+### `Performance`: 14 of 18 built
 
 - `Performance.prototype.Symbol(Symbol.toStringTag)` undeclared: `performance.@@toStringTag` is not supported
-- `Performance.prototype.clearResourceTimings` declared: `performance.clearResourceTimings` is declared and not built yet
 - `Performance.prototype.markResourceTiming` declared: `performance.markResourceTiming` is declared and not built yet
 - `Performance.prototype.onresourcetimingbufferfull` declared: `performance.onresourcetimingbufferfull` is declared and not built yet
-- `Performance.prototype.setResourceTimingBufferSize` declared: `performance.setResourceTimingBufferSize` is declared and not built yet
 - `Performance.prototype.timerify` declared: `performance.timerify` is declared and not built yet
 
 ### `PerformanceEntry`: 4 of 4 built
@@ -591,9 +589,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `Storage`: 5 of 5 built
 
 
-### `SubtleCrypto`: 12 of 19 built
+### `SubtleCrypto`: 13 of 19 built
 
-- `supports` declared: `SubtleCrypto.supports` is declared and not built yet
 - `SubtleCrypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.subtle.@@toStringTag` is not supported
 - `SubtleCrypto.prototype.decapsulateBits` declared: `crypto.subtle.decapsulateBits` is declared and not built yet
 - `SubtleCrypto.prototype.decapsulateKey` declared: `crypto.subtle.decapsulateKey` is declared and not built yet

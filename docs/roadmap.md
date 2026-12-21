@@ -28,14 +28,14 @@ compiler ferrits 0.1.0, surface from node 27.0.0-alpha.0.4.0 and bun 1.5.0
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    856        43           6       10          0       39    954
-Web APIs                      471        15          12       52          0       37    587
+Web APIs                      474        12          12       52          0       37    587
 node modules and globals     3066        77           9        4        114       25   3295
 ferrits: modules             2591       892           0        0          0        0   3483
 
-wasm32-wasip1               3927 of 4333 built members compile, 406 refused by name, 0 failed
-wasm32-wasip2               4263 of 4333 built members compile, 70 refused by name, 0 failed
-wasm32-wasip3               4263 of 4333 built members compile, 70 refused by name, 0 failed
-wasm32-wasip1-threads       3952 of 4333 built members compile, 381 refused by name, 0 failed
+wasm32-wasip1               3930 of 4336 built members compile, 406 refused by name, 0 failed
+wasm32-wasip2               4266 of 4336 built members compile, 70 refused by name, 0 failed
+wasm32-wasip3               4266 of 4336 built members compile, 70 refused by name, 0 failed
+wasm32-wasip1-threads       3955 of 4336 built members compile, 381 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built

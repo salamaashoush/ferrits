@@ -1486,6 +1486,21 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
     // read the source would see it reassigned under a value that never came
     // from it. Constants alone need no source at all.
     let single = single_dominating_defs(body);
+    let is_frozen_global_def = |d: &Def| -> bool {
+        match d {
+            Def::Read(None, Loc::Frozen) => true,
+            Def::Copy(m) => {
+                let dm = &body.locals[*m as usize];
+                !dm.boxed
+                    && !dm.cell
+                    && !body.params.contains(m)
+                    && single[*m as usize]
+                    && defs[*m as usize].len() == 1
+                    && matches!(defs[*m as usize][0], Def::Read(None, Loc::Frozen))
+            }
+            _ => false,
+        }
+    };
     let mut cursors: Vec<Option<CursorSpec>> = std::iter::repeat_with(|| None).take(n).collect();
     for l in 0..n {
         if kind[l] != Kind::Borrowed || trusted[l] || body.params.contains(&(l as LocalId)) {
@@ -1497,12 +1512,17 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
         // Several definitions reading the same source are one source: every
         // read follows one of them, and each keeps the same base alive.
         // A constant on another path holds no reference and needs no source.
+        // Copies of single-def frozen-global locals all borrow from a frozen
+        // global directly and need no common keeper local.
         let sourced: Vec<&Def> = defs[l].iter().filter(|d| !matches!(d, Def::Persistent)).collect();
-        let one_source = sourced.windows(2).all(|w| match (w[0], w[1]) {
-            (Def::Read(a, x), Def::Read(b, y)) => a == b && x == y,
-            (Def::Copy(a), Def::Copy(b)) => a == b,
-            _ => false,
-        });
+        let all_frozen_global =
+            !sourced.is_empty() && sourced.iter().all(|d| is_frozen_global_def(d));
+        let one_source = all_frozen_global
+            || sourced.windows(2).all(|w| match (w[0], w[1]) {
+                (Def::Read(a, x), Def::Read(b, y)) => a == b && x == y,
+                (Def::Copy(a), Def::Copy(b)) => a == b,
+                _ => false,
+            });
         if !single[l] && !one_source {
             if let Some(spec) = detect_cursor(l as LocalId, defs, &kind, &trusted, &single, &moved, &body.params) {
                 cursors[l] = Some(spec);
@@ -1604,6 +1624,11 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
         }
         for d in &defs[l] {
             match d {
+                Def::Copy(_) if is_frozen_global_def(d) => {
+                    if !watch[l].contains(&(None, Loc::Frozen)) {
+                        watch[l].push((None, Loc::Frozen));
+                    }
+                }
                 Def::Copy(m) => {
                     if !keeps[l].contains(m) {
                         keeps[l].push(*m);
@@ -1616,7 +1641,9 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
                     {
                         keeps[l].push(*b);
                     }
-                    watch[l].push((*base, loc.clone()));
+                    if !watch[l].contains(&(*base, loc.clone())) {
+                        watch[l].push((*base, loc.clone()));
+                    }
                 }
                 Def::Persistent => {}
                 Def::Owned | Def::Other => unreachable!("not a borrow"),
@@ -4600,5 +4627,123 @@ mod tests {
         assert_eq!(r3.cancelled, 0);
         assert_eq!(r3.dups, 1);
         assert_eq!(r3.drops, 1);
+    }
+
+    #[test]
+    fn borrow_looks_through_single_def_frozen_global_copies() {
+        // Two separate single-def locals loaded from a stable global copied into one shared
+        // local across two branches/loops: `shared` must stay Borrowed with 0 dups/drops.
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let cond = main.new_local(Ty::Bool, Repr::Int, None);
+        let h1 = main.new_local(Ty::Str, Repr::F64, None);
+        let h2 = main.new_local(Ty::Str, Repr::F64, None);
+        let shared = main.new_local(Ty::Str, Repr::F64, None);
+        let len_sink = main.new_local(Ty::Num, Repr::Int, None);
+
+        let b_entry = main.new_block();
+        let b_left = main.new_block();
+        let b_right = main.new_block();
+        let b_join = main.new_block();
+
+        main.blocks[b_entry as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("g.frozen".into()),
+                    RValue::Use(Operand::Const(Const::Str(0))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(cond), RValue::Use(Operand::Const(Const::Bool(true)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(h1), RValue::Load(Place::Global("g.frozen".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(h2), RValue::Load(Place::Global("g.frozen".into()))),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b_entry as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cond)),
+            then: b_left,
+            else_: b_right,
+        };
+        main.blocks[b_left as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(shared), RValue::Use(Operand::Copy(Place::Local(h1)))),
+            Span::default(),
+        ));
+        main.blocks[b_left as usize].term = Term::Goto(b_join);
+        main.blocks[b_right as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(shared), RValue::Use(Operand::Copy(Place::Local(h2)))),
+            Span::default(),
+        ));
+        main.blocks[b_right as usize].term = Term::Goto(b_join);
+        main.blocks[b_join as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(len_sink), RValue::Len(Operand::Copy(Place::Local(shared)))),
+            Span::default(),
+        ));
+        main.blocks[b_join as usize].term = Term::Return(None);
+
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let program = Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&main),
+            &witnesses,
+            HashSet::default(),
+        );
+        assert!(program.facts.stable_global("g.frozen"));
+
+        let report = count(&mut main, &program);
+        assert!(main.locals[shared as usize].borrowed, "join of single-def frozen global copies must stay Borrowed");
+        assert_eq!(report.dups, 0);
+        assert_eq!(report.drops, 0);
+
+        // Negative case: mixing a frozen-global copy with a non-frozen parameter copy must stay Owned.
+        let mut neg = Body::new("neg".into(), (Ty::Void, Repr::Int));
+        let p_str = neg.new_local(Ty::Str, Repr::F64, None);
+        let p_cond = neg.new_local(Ty::Bool, Repr::Int, None);
+        neg.params.extend([p_str, p_cond]);
+        let nh = neg.new_local(Ty::Str, Repr::F64, None);
+        let nshared = neg.new_local(Ty::Str, Repr::F64, None);
+        let nsink = neg.new_local(Ty::Num, Repr::Int, None);
+        let ne = neg.new_block();
+        let nl = neg.new_block();
+        let nr = neg.new_block();
+        let nj = neg.new_block();
+        neg.blocks[ne as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(nh), RValue::Load(Place::Global("g.frozen".into()))),
+            Span::default(),
+        ));
+        neg.blocks[ne as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(p_cond)),
+            then: nl,
+            else_: nr,
+        };
+        neg.blocks[nl as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(nshared), RValue::Use(Operand::Copy(Place::Local(nh)))),
+            Span::default(),
+        ));
+        neg.blocks[nl as usize].term = Term::Goto(nj);
+        neg.blocks[nr as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(nshared), RValue::Use(Operand::Copy(Place::Local(p_str)))),
+            Span::default(),
+        ));
+        neg.blocks[nr as usize].term = Term::Goto(nj);
+        neg.blocks[nj as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(nsink), RValue::Len(Operand::Copy(Place::Local(nshared)))),
+            Span::default(),
+        ));
+        neg.blocks[nj as usize].term = Term::Return(None);
+
+        let _neg_report = count(&mut neg, &program);
+        assert!(!neg.locals[nshared as usize].borrowed, "join of frozen global copy and parameter must be Owned");
     }
 }

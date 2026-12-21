@@ -933,6 +933,22 @@ impl<'a> Builder<'a> {
             }
             _ => ty,
         };
+        // `any | Promise<any>` / `unknown | Promise<unknown>` is already held
+        // under the tagged `unknown` word (which carries both plain values and
+        // boxed `Promise<...>`), so converting between it and `any`/`unknown`
+        // is a representation identity.
+        if let Ty::Awaitable(inner) = want
+            && matches!(inner.inner(), Ty::Unknown | Ty::Any)
+            && matches!(ty.inner(), Ty::Unknown | Ty::Any)
+        {
+            return (rv, want.clone(), wr);
+        }
+        if let Ty::Awaitable(inner) = &ty
+            && matches!(inner.inner(), Ty::Unknown | Ty::Any)
+            && matches!(want.inner(), Ty::Unknown | Ty::Any)
+        {
+            return (rv, want.clone(), wr);
+        }
         // Out of a `T | Promise<T>` cell into the pointer an awaitable is,
         // which says itself which of the two it is.
         if let (Ty::Sum(_), Ty::Awaitable(_)) = (&ty, want) {
@@ -1410,7 +1426,20 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Dup(Operand::Copy(Place::Local(tmp))));
                 return (RValue::Use(Operand::Copy(Place::Local(tmp))), want.clone(), wr);
             }
-            Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
+            Ty::Null | Ty::Undef => {
+                if let Ty::Sum(_) = want
+                    && let Some((slot, tag)) = self.a.slot_of(want, &ty)
+                    && tag != 0
+                {
+                    let val = if matches!(ty, Ty::Null) { Const::Null } else { Const::Undef };
+                    return (
+                        RValue::SumNew { value: Operand::Const(val), slot, tag, desc: None, on_stack: false },
+                        want.clone(),
+                        wr,
+                    );
+                }
+                return (rv, want.clone(), wr);
+            }
             _ => {}
         }
         // A nullish-only option has no payload to unbox. Its two pointer
@@ -2085,9 +2114,8 @@ impl<'a> Builder<'a> {
                     })
             }
             g @ Ty::Sum(_) => {
-                (matches!(want.inner(), Ty::Shape(_))
-                    || (matches!(want.inner(), Ty::Iface(_) | Ty::Union(_))
-                        && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(&Ty::Described)))
+                ((matches!(want.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_))
+                    && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(&Ty::Described)))
                     || (self.graph.unit(self.file).program.source_type.is_javascript()
                         && matches!(want.inner(), Ty::Tuple(_))))
                     && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(want.inner()))
@@ -2898,13 +2926,19 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 });
             }
-            // An `object` where a layout or record is wanted is a record or a
-            // box of some other layout/class, read as an `unknown` holding one
-            // is: a property at a time, each asked what it is.
+            // An `object` (or any sum carrying a described box) where a layout
+            // or record is wanted is a record or a box of some other layout or
+            // class, read as an `unknown` holding one is: a property at a time,
+            // each asked what it is.
             if let (Ty::Sum(_), Ty::Shape(_) | Ty::Dict(_)) = (&g, want.inner())
                 && !self.guarded
                 && !ty.is_opt()
-                && self.a.tagged_members(&g).is_some_and(|members| crate::api::object::open_object(&members))
+                && self.a.tagged_members(&g).is_some_and(|members| {
+                    crate::api::object::open_object(&members)
+                        || (matches!(want.inner(), Ty::Shape(_))
+                            && members.contains(&Ty::Described)
+                            && !members.contains(want.inner()))
+                })
             {
                 let (urv, ut, ur) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
                 let u = self.materialise(urv, ut, ur);
@@ -4208,9 +4242,76 @@ impl<'a> Builder<'a> {
         let Some(sh) = self.a.shapes.get(view as usize) else {
             return false;
         };
-        let has_required = sh.fields.iter().any(|f| !f.optional && !f.ty.is_opt());
-        if !has_required || !matches!(source, Ty::Class(_) | Ty::Shape(_)) {
+        if !matches!(source, Ty::Class(_) | Ty::Shape(_)) {
             return false;
+        }
+        let field_ty_ok = |t: &Ty, fty: &Ty| -> bool {
+            relation.compatible(t, fty)
+                || (t.is_opt() && relation.compatible(t.inner(), fty))
+                || (has_js && js_rel.compatible(t, fty))
+                || matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Never)
+                || matches!(fty.inner(), Ty::Unknown | Ty::Any | Ty::Never)
+                || (matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_))
+                    && matches!(fty.inner(), Ty::Shape(_) | Ty::Iface(_)))
+                || relation.asserted(t, fty).is_some()
+                || {
+                    let elem_ok = |a: &Ty, b: &Ty| -> bool {
+                        relation.compatible(a, b)
+                            || relation.compatible(b, a)
+                            || relation.asserted(a, b).is_some()
+                            || matches!(a.inner(), Ty::Unknown | Ty::Any | Ty::Never)
+                            || matches!(b.inner(), Ty::Unknown | Ty::Any | Ty::Never)
+                    };
+                    match (t.inner(), fty.inner()) {
+                        (Ty::Array(fe), Ty::Array(te)) | (Ty::Set(fe), Ty::Set(te)) => {
+                            elem_ok(fe, te)
+                        }
+                        (Ty::Map(fk, fv), Ty::Map(tk, tv)) => {
+                            let val_ok = elem_ok(fv, tv)
+                                || matches!(
+                                    (fv.inner(), tv.inner()),
+                                    (Ty::Array(a), Ty::Array(b)) if elem_ok(a, b)
+                                );
+                            elem_ok(fk, tk) && val_ok
+                        }
+                        _ => false,
+                    }
+                }
+                || ((matches!(t.inner(), Ty::Sum(_) | Ty::Union(_))
+                    || matches!(fty.inner(), Ty::Sum(_) | Ty::Union(_)))
+                    && relation.compatible(fty, t))
+        };
+        let has_required = sh.fields.iter().any(|f| !f.optional && !f.ty.is_opt());
+        if !has_required {
+            if sh.fields.is_empty() {
+                return relation.satisfies_view(source, view);
+            }
+            let mut shared = false;
+            for f in &sh.fields {
+                if crate::api::record::omits(&self.a.shapes, source, &f.name) {
+                    return false;
+                }
+                if matches!(f.ty.inner(), Ty::Fn(_)) {
+                    if self.a.bound_method(source, &f.name).is_some() {
+                        shared = true;
+                    } else if let Some(t) = self.a.data_member(source, &f.name) {
+                        if matches!(t.inner(), Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Undef) {
+                            shared = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                } else if let Some(t) = self.a.data_member(source, &f.name) {
+                    if field_ty_ok(&t, &f.ty) {
+                        shared = true;
+                    } else {
+                        return false;
+                    }
+                } else if f.ty != Ty::Unknown && self.a.bound_method(source, &f.name).is_some() {
+                    return false;
+                }
+            }
+            return shared;
         }
         // An open shape or class (carrying a `rest` property bag or per-instance
         // prototype `@@instance_proto`, e.g. `Object.create(SuccessProto)` or
@@ -4237,42 +4338,7 @@ impl<'a> Builder<'a> {
                     }
             } else {
                 match self.a.data_member(source, &f.name) {
-                    Some(t) => {
-                        relation.compatible(&t, &f.ty)
-                            || (t.is_opt() && relation.compatible(t.inner(), &f.ty))
-                            || (has_js && js_rel.compatible(&t, &f.ty))
-                            || matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Never)
-                            || matches!(f.ty.inner(), Ty::Unknown | Ty::Any | Ty::Never)
-                            || (matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_))
-                                && matches!(f.ty.inner(), Ty::Shape(_) | Ty::Iface(_)))
-                            || relation.asserted(&t, &f.ty).is_some()
-                            || {
-                                let elem_ok = |a: &Ty, b: &Ty| -> bool {
-                                    relation.compatible(a, b)
-                                        || relation.compatible(b, a)
-                                        || relation.asserted(a, b).is_some()
-                                        || matches!(a.inner(), Ty::Unknown | Ty::Any | Ty::Never)
-                                        || matches!(b.inner(), Ty::Unknown | Ty::Any | Ty::Never)
-                                };
-                                match (t.inner(), f.ty.inner()) {
-                                    (Ty::Array(fe), Ty::Array(te)) | (Ty::Set(fe), Ty::Set(te)) => {
-                                        elem_ok(fe, te)
-                                    }
-                                    (Ty::Map(fk, fv), Ty::Map(tk, tv)) => {
-                                        let val_ok = elem_ok(fv, tv)
-                                            || matches!(
-                                                (fv.inner(), tv.inner()),
-                                                (Ty::Array(a), Ty::Array(b)) if elem_ok(a, b)
-                                            );
-                                        elem_ok(fk, tk) && val_ok
-                                    }
-                                    _ => false,
-                                }
-                            }
-                            || ((matches!(t.inner(), Ty::Sum(_) | Ty::Union(_))
-                                || matches!(f.ty.inner(), Ty::Sum(_) | Ty::Union(_)))
-                                && relation.compatible(&f.ty, &t))
-                    }
+                    Some(t) => field_ty_ok(&t, &f.ty),
                     None => open_shape,
                 }
             }
@@ -6787,6 +6853,19 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::F64(crate::ty::opt_num_absent(kind))))));
                 self.terminate(Term::Goto(join));
             }
+        } else if matches!(ty.inner(), Ty::Sum(_))
+            && self.a.slot_of(ty.inner(), &Ty::Undef).is_some_and(|(_, t)| t != 0)
+        {
+            let null = self.fresh();
+            let undefined = self.fresh();
+            let is_null = self.into_temp(RValue::Binary(BinOp::Eq, value.clone(), Operand::Const(Const::Null)), Ty::Bool, Repr::Int);
+            self.terminate(Term::If { cond: is_null, then: null, else_: undefined });
+            self.start(null);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Null))));
+            self.terminate(Term::Goto(join));
+            self.start(undefined);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            self.terminate(Term::Goto(join));
         } else {
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value.clone())));
             self.terminate(Term::Goto(join));
@@ -7659,7 +7738,11 @@ impl<'a> Builder<'a> {
         want: &Ty,
         fn_match: FnMatch,
     ) -> Option<Operand> {
-        if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Sum(_)) { return None; }
+        if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Never | Ty::Sum(_))
+            || matches!(want.inner(), Ty::Awaitable(inner) if matches!(inner.inner(), Ty::Any | Ty::Unknown))
+        {
+            return None;
+        }
         let of = got.inner().clone();
         if fn_match == FnMatch::Any
             && matches!((&of, want.inner()), (Ty::Sum(_), Ty::Fn(_)))
@@ -10336,7 +10419,19 @@ impl<'a> Builder<'a> {
             };
             // `=== null` and `=== undefined` already compare the word itself:
             // the singleton and the null pointer are what a tagged value holds
-            // for those, under a tag of zero.
+            // for those, under a tag of zero — except when `Ty::Sum` gave
+            // `Ty::Undef` its own non-zero tag.
+            if let Some(((tv, tt), (_, ot, _))) = &pair
+                && *ot == Ty::Undef
+                && matches!(tt.inner(), Ty::Sum(_))
+                && self.a.slot_of(tt.inner(), &Ty::Undef).is_some_and(|(_, t)| t != 0)
+            {
+                let is_u = self.is_undefined(tv.clone(), tt);
+                return Ok(match op {
+                    BinOp::Eq => (RValue::Use(is_u), Ty::Bool, Repr::Int),
+                    _ => (RValue::Unary(UnOp::Not, is_u), Ty::Bool, Repr::Int),
+                });
+            }
             if let Some(((tv, tt), (ov, ot, or_))) = pair
                 && !matches!(ot.inner(), Ty::Null | Ty::Undef | Ty::Never)
             {
@@ -11949,7 +12044,21 @@ impl<'a> Builder<'a> {
             n.null = true;
             n.undef = true;
         }
-        self.nullish_test(o, crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef })
+        let test = self.nullish_test(o.clone(), crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef });
+        if requested.undef
+            && matches!(ty.inner(), Ty::Sum(_))
+            && let Some((_, t)) = self.a.slot_of(ty.inner(), &Ty::Undef)
+            && t != 0
+        {
+            let tag = self.into_temp(RValue::SumTag(o), Ty::Num, Repr::Int);
+            let is_undef_tag = self.into_temp(
+                RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(t)))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            return self.into_temp(RValue::Binary(BinOp::BitOr, test, is_undef_tag), Ty::Bool, Repr::Int);
+        }
+        test
     }
 
     /// The check behind `x!`, where the assertion is written. Both `null`
@@ -12596,7 +12705,7 @@ impl<'a> Builder<'a> {
         let mut plan: Vec<(BlockId, Ty)> = Vec::new();
         for m in &members {
             let Some((slot, t)) = self.a.slot_of(&of, m) else { continue };
-            if slot == crate::ty::SumSlot::Null {
+            if slot == crate::ty::SumSlot::Null || *m == Ty::Undef {
                 continue;
             }
             let b = self.fresh();
