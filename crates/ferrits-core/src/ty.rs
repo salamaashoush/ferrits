@@ -3342,6 +3342,116 @@ pub fn builtin(t: &Ty) -> Option<&'static Builtin> {
     table.get(&std::mem::discriminant(t)).copied()
 }
 
+/// The `[Symbol.toStringTag]` value of a built-in module or namespace object,
+/// matching Node 27.
+pub fn builtin_module_to_string_tag(module: &str) -> Option<&'static str> {
+    match module {
+        "Math" => Some("Math"),
+        "JSON" => Some("JSON"),
+        "Atomics" => Some("Atomics"),
+        "Reflect" => Some("Reflect"),
+        "Intl" => Some("Intl"),
+        "process" => Some("process"),
+        "console" => Some("console"),
+        "performance" => Some("Performance"),
+        "crypto" => Some("Crypto"),
+        "crypto.subtle" => Some("SubtleCrypto"),
+        "Temporal" => Some("Temporal"),
+        "Temporal.Now" => Some("Temporal.Now"),
+        "WebAssembly" => Some("WebAssembly"),
+        _ => None,
+    }
+}
+
+/// The `[Symbol.toStringTag]` value of a built-in instance type, matching Node 27.
+///
+/// Types without a `Symbol.toStringTag` property in Node (such as `string`,
+/// `Date`, `RegExp`, `TextDecoderStream`) return `None`.
+pub fn builtin_to_string_tag(ty: &Ty) -> Option<&'static str> {
+    match ty.inner() {
+        Ty::ArrayBuffer => Some("ArrayBuffer"),
+        Ty::SharedArrayBuffer => Some("SharedArrayBuffer"),
+        Ty::DataView => Some("DataView"),
+        Ty::BigInt => Some("BigInt"),
+        Ty::Symbol | Ty::UniqueSym(_) => Some("Symbol"),
+        Ty::Map(..) => Some("Map"),
+        Ty::Set(_) => Some("Set"),
+        Ty::Promise(_) => Some("Promise"),
+        Ty::TypedArray(p) => Some(if *p == Prim::U8B { "Uint8Array" } else { p.name() }),
+        Ty::Iter(_) => Some("Iterator"),
+        Ty::Gen(..) => Some("Generator"),
+        Ty::AsyncGen(_) => Some("AsyncGenerator"),
+        Ty::Collator => Some("Intl.Collator"),
+        Ty::DateTimeFormat => Some("Intl.DateTimeFormat"),
+        Ty::DisplayNames => Some("Intl.DisplayNames"),
+        Ty::DurationFormat => Some("Intl.DurationFormat"),
+        Ty::ListFormat => Some("Intl.ListFormat"),
+        Ty::Locale => Some("Intl.Locale"),
+        Ty::NumberFormat => Some("Intl.NumberFormat"),
+        Ty::PluralRules => Some("Intl.PluralRules"),
+        Ty::RelativeFormat => Some("Intl.RelativeTimeFormat"),
+        Ty::Segmenter(_) => Some("Intl.Segmenter"),
+        Ty::Url => Some("URL"),
+        Ty::SearchParams => Some("URLSearchParams"),
+        Ty::Headers => Some("Headers"),
+        Ty::Request => Some("Request"),
+        Ty::Response => Some("Response"),
+        Ty::Blob => Some("Blob"),
+        Ty::File => Some("File"),
+        Ty::FormData(_) => Some("FormData"),
+        Ty::Controller => Some("AbortController"),
+        Ty::Signal => Some("AbortSignal"),
+        Ty::Event => Some("Event"),
+        Ty::CustomEvent => Some("CustomEvent"),
+        Ty::MessageEvent | Ty::PortEvent(_) => Some("MessageEvent"),
+        Ty::CloseEvent => Some("CloseEvent"),
+        Ty::ErrorEvent => Some("ErrorEvent"),
+        Ty::EventTarget => Some("EventTarget"),
+        Ty::TextEncoder => Some("TextEncoder"),
+        Ty::TextDecoder => Some("TextDecoder"),
+        Ty::ReadableStream(_) => Some("ReadableStream"),
+        Ty::StreamReader(_) => Some("ReadableStreamDefaultReader"),
+        Ty::StreamController(_) => Some("ReadableStreamDefaultController"),
+        Ty::WritableStream(_) => Some("WritableStream"),
+        Ty::StreamWriter(_) => Some("WritableStreamDefaultWriter"),
+        Ty::WritableController => Some("WritableStreamDefaultController"),
+        Ty::TransformStream(..) => Some("TransformStream"),
+        Ty::TransformController(_) => Some("TransformStreamDefaultController"),
+        Ty::MessageChannel(..) => Some("MessageChannel"),
+        Ty::MessagePort(..) => Some("MessagePort"),
+        Ty::WebSocket => Some("WebSocket"),
+        Ty::WasmMemory => Some("WebAssembly.Memory"),
+        Ty::CryptoKey => Some("CryptoKey"),
+        Ty::KeyObject => Some("KeyObject"),
+        Ty::Console => Some("console"),
+        _ => None,
+    }
+}
+
+/// Runtime helper and return type for a built-in type's `[Symbol.dispose]`
+/// or `[Symbol.asyncDispose]` method, matching Node 27.
+pub fn builtin_dispose_helper(ty: &Ty, async_dispose: bool) -> Option<(&'static str, Ty)> {
+    if async_dispose {
+        match ty.inner() {
+            Ty::Dir => Some(("ts_dir_close", Ty::Promise(Arc::new(Ty::Void)))),
+            Ty::DgramSocket => Some(("ts_udp_close", Ty::Promise(Arc::new(Ty::Void)))),
+            Ty::Worker(..) => Some(("ts_worker_terminate", Ty::Promise(Arc::new(Ty::Num)))),
+            _ => None,
+        }
+    } else {
+        match ty.inner() {
+            Ty::Dir => Some(("ts_dir_close_sync", Ty::Void)),
+            Ty::Iter(_) => Some(("ts_iter_close", Ty::Void)),
+            Ty::Gen(..) => Some(("ts_gen_close", Ty::Void)),
+            Ty::Database => Some(("ts_sqlite_db_close", Ty::Void)),
+            Ty::Session => Some(("ts_sqlite_session_close", Ty::Void)),
+            Ty::Statement(_) => Some(("ts_sqlite_stmt_close", Ty::Void)),
+            Ty::Library => Some(("ts_ffi_close", Ty::Void)),
+            _ => None,
+        }
+    }
+}
+
 /// The builtin type a bare name denotes on the right of `instanceof`.
 ///
 /// The surface is what names it, so this is the same row that holds the type's

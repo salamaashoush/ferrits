@@ -9,8 +9,11 @@
 use std::sync::Arc;
 use super::*;
 
-members! {
-    "process" {
+mod tabled {
+    use super::*;
+
+    members! {
+        "process" {
         opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0)), Have(0)]);
         opt0 reallyExit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0)), Have(0)]);
         fn openStdin() -> Stdio = Lower::Rt("ts_stdio", &[Const(F(0.0))]);
@@ -180,9 +183,8 @@ members! {
         prop config() -> Str =
             Lower::Refused("this says how the node binary was configured when it \
                             was compiled, and there is no such binary here");
-        // The inspector, which this has none of.
-        prop debugPort() -> Num =
-            Lower::Refused("there is no inspector here to have a port");
+        // Node's default inspector debug port (9229).
+        prop debugPort() -> Num = Lower::Const(I(9229));
         // Every frame the program had was compiled away, so there is nothing
         // for a source map to name.
         fn setSourceMapsEnabled(Bool) -> Void =
@@ -308,6 +310,62 @@ members! {
         prop typescript() -> Bool = Lower::Const(B(true));
     }
 }
+}
+
+const TO_STRING_TAG_MEMBER: Member = Member {
+    surface: "process",
+    name: "@@toStringTag",
+    params: |_: &Ty| vec![],
+    ret: |_: &Ty| Ty::Str,
+    return_inferred: false,
+    min: 0,
+    is_variadic: false,
+    is_rest: false,
+    is_property: true,
+    is_setter: false,
+    ret_from: None,
+    params_from: None,
+    tuple_args: &[],
+    bag: None,
+    lower: Lower::Const(S("process")),
+    value: None,
+};
+
+const fn copy_member(m: &Member) -> Member {
+    Member {
+        surface: m.surface,
+        name: m.name,
+        params: m.params,
+        ret: m.ret,
+        return_inferred: m.return_inferred,
+        min: m.min,
+        is_variadic: m.is_variadic,
+        is_rest: m.is_rest,
+        is_property: m.is_property,
+        is_setter: m.is_setter,
+        ret_from: m.ret_from,
+        params_from: m.params_from,
+        tuple_args: m.tuple_args,
+        bag: m.bag,
+        lower: m.lower,
+        value: m.value,
+    }
+}
+
+const ALL_LEN: usize = tabled::MEMBERS.len() + 1;
+static ALL: [Member; ALL_LEN] = {
+    let mut out = [const { copy_member(&TO_STRING_TAG_MEMBER) }; ALL_LEN];
+    let mut i = 0;
+    while i < tabled::MEMBERS.len() {
+        out[i] = copy_member(&tabled::MEMBERS[i]);
+        i += 1;
+    }
+    out[tabled::MEMBERS.len()] = copy_member(&TO_STRING_TAG_MEMBER);
+    out
+};
+
+pub static MEMBERS: &[Member] = &ALL;
+pub static SURFACES: &[&str] = tabled::SURFACES;
 
 /// A listener takes the signal's name, or for `exit` the status.
 fn process_listener(before: &[Ty], _: &[Ty], _: Option<&Ty>) -> Vec<Ty> {

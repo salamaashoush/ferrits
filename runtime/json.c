@@ -1280,16 +1280,31 @@ void ts_json_at(void *w, int64_t index) {
 // survives.
 
 #define TSI_JSON_MAX_DEPTH 10000
+#define JSON_SHAPE_MAX_DEPTH 8
+#define JSON_SHAPE_MAX_KEYS 16
+
+typedef struct JsonInternedKey JsonInternedKey;
+
+typedef struct JsonShape {
+  TsMap *tmpl;
+  int32_t nkeys;
+  int32_t hits;
+  const JsonInternedKey *keys[JSON_SHAPE_MAX_KEYS];
+} JsonShape;
 
 typedef struct {
-  // The `TsArray` or `TsMap` being filled.
+  // The `TsArray` or `TsMap` being filled (or `JsonShape *` when `is_obj == 2`).
   void *box;
   // Parallel source tree container when parsing for a reviver with context.
   void *src_box;
   // The property name read but not yet stored, which is the one thing a
   // half-built object holds that is not in the box.
   TsString *key;
+  // 0 = array, 1 = normal object, 2 = speculative shaped object.
   int32_t is_obj;
+  // For `is_obj == 1`: recorded distinct key count (`>= 0`) or `-1` if disabled.
+  // For `is_obj == 2`: number of filled values in `shape_vals[depth][0..field-1]`.
+  int32_t field;
 } JsonFrame;
 
 typedef struct {
@@ -1301,6 +1316,13 @@ typedef struct {
   JsonFrame *st;
   int64_t n;
   int64_t cap;
+  // Pre-reserved refcount budget on `src` (> 0: pre-added refs to decrement per
+  // view and refund on exit/error; < 0: `src` is persistent; 0: dup per view).
+  int32_t src_budget;
+  int32_t shapes_hi;
+  JsonShape *shapes;
+  void *(*shape_vals)[JSON_SHAPE_MAX_KEYS];
+  const JsonInternedKey *(*rec_keys)[JSON_SHAPE_MAX_KEYS];
   // Where to go instead of throwing, for the caller that has to answer rather
   // than raise: `res.json()` rejects where `JSON.parse` throws, and the two are
   // the same walk over the same bytes. Null for the throwing entry, which is
@@ -1316,10 +1338,35 @@ typedef struct {
   JsonFrame small[32];
 } JsonR;
 
+static inline void json_refund_src(JsonR *r) {
+  int32_t unused = r->src_budget;
+  if (unused > 0) {
+    r->src_budget = 0;
+    int32_t cur = tsi_rc_read(&r->src->rc);
+    if (cur > 0) r->src->rc = cur - unused;
+    else if (cur < 0) __atomic_fetch_add(&r->src->rc, unused, __ATOMIC_RELAXED);
+  }
+}
+
+static inline void json_release_shapes(JsonR *r) {
+  if (r->shapes) {
+    for (int32_t d = 0; d < r->shapes_hi; d++) {
+      if (r->shapes[d].tmpl) {
+        ts_map_drop(r->shapes[d].tmpl);
+        r->shapes[d].tmpl = NULL;
+      }
+    }
+    r->shapes_hi = 0;
+  }
+}
+
 static void json_release(JsonR *r) {
   for (int64_t i = 0; i < r->n; i++) {
     JsonFrame *f = &r->st[i];
-    if (f->is_obj) {
+    if (f->is_obj == 2) {
+      void **vals = r->shape_vals[i];
+      for (int32_t k = 0; k < f->field; k++) tsi_unknown_ops->drop(vals[k]);
+    } else if (f->is_obj) {
       ts_map_drop(f->box);
       if (f->src_box) ts_map_drop(f->src_box);
       if (f->key) ts_str_drop(f->key);
@@ -1329,6 +1376,8 @@ static void json_release(JsonR *r) {
     }
   }
   r->n = 0;
+  json_release_shapes(r);
+  json_refund_src(r);
   if (r->st != r->small) free(r->st);
   r->st = r->small;
 }
@@ -1630,7 +1679,16 @@ static inline __attribute__((always_inline)) double json_number_p(JsonR *r, cons
   int truncated = 0;
   if (*p == '0') {
     p++;
-    if (__builtin_expect(p < end && (unsigned)(*p - '0') <= 9u, 0)) {
+    if (p == end) {
+      *pp = p;
+      return neg ? -0.0 : 0.0;
+    }
+    char c1 = *p;
+    if (c1 != '.' && c1 != 'e' && c1 != 'E' && (unsigned)(c1 - '0') > 9u) {
+      *pp = p;
+      return neg ? -0.0 : 0.0;
+    }
+    if (__builtin_expect((unsigned)(c1 - '0') <= 9u, 0)) {
       r->p = p;
       json_at(r, p, "Unexpected number in JSON");
     }
@@ -1649,6 +1707,14 @@ static inline __attribute__((always_inline)) double json_number_p(JsonR *r, cons
         truncated |= d != 0;
       }
       p++;
+    }
+    if (p == end || (*p != '.' && *p != 'e' && *p != 'E')) {
+      *pp = p;
+      if (__builtin_expect(!truncated && sig < (1ull << 53), 1)) {
+        double v = (double)sig;
+        return neg ? -v : v;
+      }
+      return json_dec_finish(start, p, sig, exp10, truncated, neg);
     }
   }
   if (p < end && *p == '.') {
@@ -1793,7 +1859,11 @@ static inline TsString *json_view(JsonR *r, const char *from, int64_t n, int asc
   v->len = n;
   v->data = from;
   v->left = r->src;
-  json_str_dup_fast(r->src);
+  if (__builtin_expect(r->src_budget > 0, 1)) {
+    r->src_budget--;
+  } else if (r->src_budget == 0) {
+    json_str_dup_fast(r->src);
+  }
   v->right = NULL;
   v->u16len = ascii ? n : u16_len_of(from, n);
   v->hash = 0;
@@ -1927,24 +1997,25 @@ __attribute__((noinline)) static TsString *json_string_escaped(JsonR *r, const c
 // known ASCII plain keys with a single copy and zero escape scan.
 #define TSI_KEY_SLOTS 1024
 #define TSI_KEY_MAX 48
+// Bits stored in `TsString::pad_` (bit 0 is `TS_STR_OBJECT`).
+#define JSON_KEY_INTERNED 2
+#define JSON_KEY_DIGIT 4
 
-typedef struct {
+struct JsonInternedKey {
   TsString s;
-  uint16_t qoff; // offset of `,"<key>":` inside `buf` (>= 16 so buf[0..15] is always readable)
-  uint16_t qlen; // n + 4: length of `,"<key>":`
+  uint16_t qoff;  // offset of `,"<key>":` inside `buf` (>= 16 so buf[0..15] is always readable)
+  uint16_t qlen;  // n + 4: length of `,"<key>":`
+  uint16_t qmask; // bitmask for `"<key>":` when `qlen - 1 <= 16`, else 0
+  uint16_t plen;  // n + 3: length of `"<key>":`
   // buf[0..n] = `<key>\0` (padded to >= 16 bytes),
   // buf[qoff..qoff+qlen-1] = `,"<key>":` (followed by 16 bytes of zero padding).
   char buf[];
-} JsonInternedKey;
+};
 
 static TsString *tsi_keys[TSI_KEY_SLOTS];
 
 static inline const JsonInternedKey *json_interned_key(const TsString *k) {
-  if (__builtin_expect(tsi_rc_read(&k->rc) != TS_RC_PERSISTENT, 0)) return NULL;
-  uint32_t h = (uint32_t)__atomic_load_n(&k->hash, __ATOMIC_RELAXED);
-  if (!h) return NULL;
-  TsString *slot = __atomic_load_n(&tsi_keys[h & (TSI_KEY_SLOTS - 1)], __ATOMIC_ACQUIRE);
-  return slot == k ? (const JsonInternedKey *)k : NULL;
+  return __builtin_expect((k->pad_ & JSON_KEY_INTERNED) != 0, 1) ? (const JsonInternedKey *)k : NULL;
 }
 
 // Inline short-key hash matching `tsi_hash_bytes` in `collections.c` bit-for-bit
@@ -2031,8 +2102,11 @@ __attribute__((noinline)) static TsString *json_intern_slow(TsString **slot, con
   quoted[n + 3] = ':';
   ik->qoff = (uint16_t)qoff;
   ik->qlen = (uint16_t)qlen;
+  size_t plen = qlen - 1u;
+  ik->qmask = plen <= 16u ? (uint16_t)((1u << plen) - 1u) : 0u;
+  ik->plen = (uint16_t)plen;
   TsString *s = &ik->s;
-  s->pad_ = 0;
+  s->pad_ = JSON_KEY_INTERNED | ((n > 0 && p[0] >= '0' && p[0] <= '9') ? JSON_KEY_DIGIT : 0);
   s->rc = TS_RC_PERSISTENT;
   s->kind = TS_STR_FLAT;
   s->len = n;
@@ -2084,10 +2158,50 @@ static inline __attribute__((always_inline)) TsString *json_intern_sse2(const ch
 }
 #endif
 
+#if defined(__SSE2__) || defined(__aarch64__)
+__attribute__((noinline, cold)) static int json_match_key_pat_tail(const char *p, const char *end,
+                                                                   const JsonInternedKey *ik) {
+  size_t plen = (size_t)ik->plen;
+  return (size_t)(end - p) >= plen && json_same(p, ik->buf + 17u, (int64_t)plen);
+}
+#endif
+
+// Match `"<key>":` at `p` directly against a cached `JsonInternedKey` whose
+// `plen = n + 3 <= 16` (`n <= 13`, so `qoff == 16` and `pat == ik->buf + 17`),
+// validating quote, pure ASCII bytes, closing quote, and colon in one SIMD compare.
+static inline __attribute__((always_inline)) int json_match_key_pat(const char *p, const char *end,
+                                                                    const JsonInternedKey *ik) {
+#if defined(__SSE2__)
+  if (__builtin_expect(end - p >= 16, 1)) {
+    __m128i x = _mm_loadu_si128((const __m128i *)(const void *)p);
+    __m128i kv = _mm_loadu_si128((const __m128i *)(const void *)(ik->buf + 17u));
+    unsigned eq = (unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(x, kv));
+    unsigned want = (unsigned)ik->qmask;
+    return (eq & want) == want;
+  }
+  return json_match_key_pat_tail(p, end, ik);
+#elif defined(__aarch64__)
+  if (__builtin_expect(end - p >= 16, 1)) {
+    uint8x16_t x = vld1q_u8((const uint8_t *)p);
+    uint8x16_t kv = vld1q_u8((const uint8_t *)(ik->buf + 17u));
+    uint64_t diff = json_neon_mask4(vmvnq_u8(vceqq_u8(x, kv)));
+    size_t plen = (size_t)ik->plen;
+    uint64_t mask = plen == 16u ? ~UINT64_C(0) : ((UINT64_C(1) << (plen * 4u)) - 1u);
+    return (diff & mask) == 0;
+  }
+  return json_match_key_pat_tail(p, end, ik);
+#else
+  size_t plen = (size_t)ik->plen;
+  return (size_t)(end - p) >= plen && json_same(p, ik->buf + 17u, (int64_t)plen);
+#endif
+}
+
 // General string scanner (handles long strings, escapes, non-ASCII, and near-EOF).
-__attribute__((noinline)) static TsString *json_string_slow(JsonR *r, const char **pp,
+// Takes `p` by value and returns the updated position in `r->p` so callers
+// never have to take `&p` across a non-inlined call boundary.
+__attribute__((noinline)) static TsString *json_string_slow(JsonR *r, const char *start_quote,
                                                             const char *end, int key) {
-  const char *from = *pp + 1;
+  const char *from = start_quote + 1;
   const char *p = from;
   const char *first_esc = NULL;
   unsigned non_ascii = 0;
@@ -2162,10 +2276,9 @@ __attribute__((noinline)) static TsString *json_string_slow(JsonR *r, const char
     non_ascii |= (unsigned char)*p & 0x80u;
     p++;
   }
-  *pp = p + 1;
+  r->p = p + 1;
   int ascii = non_ascii == 0;
   if (__builtin_expect(first_esc != NULL, 0)) {
-    r->p = p + 1;
     return json_string_escaped(r, from, first_esc, p, ascii);
   }
 
@@ -2208,7 +2321,9 @@ static inline __attribute__((always_inline)) TsString *json_string_p(JsonR *r, c
         }
         return json_view(r, from, (int64_t)k, 1);
       }
-      return json_string_slow(r, pp, end, key);
+      TsString *s = json_string_slow(r, *pp, end, key);
+      *pp = r->p;
+      return s;
     }
     if (!key && hi == 0 && end - from >= 32) {
       __m128i x2 = _mm_loadu_si128((const __m128i *)(const void *)(from + 16));
@@ -2235,7 +2350,7 @@ static inline __attribute__((always_inline)) TsString *json_string_p(JsonR *r, c
         *pp = from + k + 1;
         if (key) {
           uint32_t h = json_hash_bytes(from, (int64_t)k);
-          TsString *interned = json_intern_sse2(from, k, h, x);
+          TsString *interned = json_intern(from, (int64_t)k, h);
           if (__builtin_expect(interned != NULL, 1)) return interned;
           TsString *v = json_view(r, from, (int64_t)k, 1);
           v->hash = (int32_t)h;
@@ -2243,11 +2358,17 @@ static inline __attribute__((always_inline)) TsString *json_string_p(JsonR *r, c
         }
         return json_view(r, from, (int64_t)k, 1);
       }
-      return json_string_slow(r, pp, end, key);
+      TsString *s = json_string_slow(r, *pp, end, key);
+      *pp = r->p;
+      return s;
     }
   }
 #endif
-  return json_string_slow(r, pp, end, key);
+  {
+    TsString *s = json_string_slow(r, *pp, end, key);
+    *pp = r->p;
+    return s;
+  }
 }
 
 static TsString *json_string(JsonR *r, int key) {
@@ -2268,26 +2389,102 @@ static int json_word(JsonR *r, const char *word, int n) {
   return 1;
 }
 
-static void json_push(JsonR *r, void *box, int is_obj) {
+__attribute__((noinline, cold)) static void json_push_grow(JsonR *r, void *box, int is_obj) {
   if (r->n == TSI_JSON_MAX_DEPTH) {
     if (is_obj) ts_map_drop(box);
     else ts_array_drop(box);
     json_deep(r, TSI_JSON_MAX_DEPTH);
   }
-  if (r->n == r->cap) {
-    int64_t cap = r->cap * 2;
-    JsonFrame *st = r->st == r->small ? xalloc(sizeof(JsonFrame) * (size_t)cap)
-                                      : realloc(r->st, sizeof(JsonFrame) * (size_t)cap);
-    if (!st) trap("out of memory");
-    if (r->st == r->small) memcpy(st, r->small, sizeof(JsonFrame) * (size_t)r->n);
-    r->st = st;
-    r->cap = cap;
+  int64_t cap = r->cap * 2;
+  if (cap > TSI_JSON_MAX_DEPTH) cap = TSI_JSON_MAX_DEPTH;
+  JsonFrame *st = r->st == r->small ? xalloc(sizeof(JsonFrame) * (size_t)cap)
+                                    : realloc(r->st, sizeof(JsonFrame) * (size_t)cap);
+  if (!st) trap("out of memory");
+  if (r->st == r->small) memcpy(st, r->small, sizeof(JsonFrame) * (size_t)r->n);
+  r->st = st;
+  r->cap = cap;
+  JsonFrame *f = &r->st[r->n++];
+  f->box = box;
+  f->src_box = NULL;
+  f->key = NULL;
+  f->is_obj = is_obj;
+  f->field = 0;
+}
+
+static inline void json_push(JsonR *r, void *box, int is_obj) {
+  if (__builtin_expect(r->n < r->cap, 1)) {
+    JsonFrame *f = &r->st[r->n++];
+    f->box = box;
+    f->src_box = NULL;
+    f->key = NULL;
+    f->is_obj = is_obj;
+    f->field = 0;
+    return;
   }
-  r->st[r->n].box = box;
-  r->st[r->n].src_box = NULL;
-  r->st[r->n].key = NULL;
-  r->st[r->n].is_obj = is_obj;
-  r->n++;
+  json_push_grow(r, box, is_obj);
+}
+
+__attribute__((noinline)) static TsMap *json_materialize_shape(const JsonShape *sh,
+                                                               void *const *vals) {
+  TsMap *m = tsi_map_dense_copy(sh->tmpl);
+  int32_t n = sh->nkeys;
+  for (int32_t i = 0; i < n; i++) {
+#if defined(TS_STATS)
+    ts_str_dup((TsString *)&sh->keys[i]->s);
+#endif
+    tsi_map_put_entry(m, i, (void *)&sh->keys[i]->s, vals[i]);
+  }
+  return m;
+}
+
+__attribute__((noinline, cold)) static TsMap *json_deopt_shape(const JsonShape *sh,
+                                                               void *const *vals, int32_t k) {
+  TsMap *m = ts_map_new(1, NULL, tsi_unknown_ops);
+  for (int32_t i = 0; i < k; i++) {
+    uint64_t *slot = ts_map_insert(m, 0, (TsString *)&sh->keys[i]->s);
+    memcpy(slot, &vals[i], sizeof(void *));
+  }
+  return m;
+}
+
+__attribute__((noinline)) static void json_record_shape_close(JsonR *r, int64_t depth,
+                                                              const JsonInternedKey *const *rec,
+                                                              int32_t n) {
+  while (r->shapes_hi <= depth) {
+    r->shapes[r->shapes_hi].tmpl = NULL;
+    r->shapes[r->shapes_hi].nkeys = 0;
+    r->shapes[r->shapes_hi].hits = 0;
+    r->shapes_hi++;
+  }
+  JsonShape *sh = &r->shapes[depth];
+  if (sh->hits > 0 && sh->nkeys == n) {
+    int same = 1;
+    for (int32_t i = 0; i < n; i++) {
+      if (sh->keys[i] != rec[i]) {
+        same = 0;
+        break;
+      }
+    }
+    if (same) {
+      if (!sh->tmpl) {
+        TsMap *tmpl = ts_map_new(1, NULL, tsi_unknown_ops);
+        for (int32_t i = 0; i < n; i++) {
+          uint64_t *slot = ts_map_insert(tmpl, 0, (TsString *)&sh->keys[i]->s);
+          *slot = 0;
+        }
+        sh->tmpl = tmpl;
+      }
+      sh->hits++;
+      return;
+    }
+  }
+  if (sh->tmpl) {
+    ts_map_drop(sh->tmpl);
+    sh->tmpl = NULL;
+  }
+  for (int32_t i = 0; i < n; i++) sh->keys[i] = rec[i];
+  sh->nkeys = n;
+  sh->hits = 1;
 }
 
 // The name of a property and the colon after it, left in the frame for the
@@ -2362,12 +2559,42 @@ static void *json_value(JsonR *rr) {
       }
       char c = *p;
       if (c == '"') {
-        value = tsi_unknown(json_string_p(rr, &p, end, 0), TSI_UNK_STR);
+        TsString *s = json_string_p(rr, &p, end, 0);
+        // Tight loop for arrays of strings (e.g. tags, labels).
+        if (rr->n > 0 && rr->st[rr->n - 1].is_obj == 0) {
+          TsArray *arr = rr->st[rr->n - 1].box;
+          for (;;) {
+            json_arr_push_ptr(arr, tsi_unknown(s, TSI_UNK_STR));
+            JSON_SKIP();
+            if (p < end && *p == ',') {
+              p++;
+              JSON_SKIP();
+              if (__builtin_expect(p < end && *p == '"', 1)) {
+                s = json_string_p(rr, &p, end, 0);
+                continue;
+              }
+              goto next_str_elem;
+            }
+            if (__builtin_expect(p == end || *p != ']', 0)) {
+              rr->p = p;
+              json_at(rr, p, "Expected ',' or ']' after array element in JSON");
+            }
+            p++;
+            value = tsi_unknown(arr, TSI_UNK_ARR);
+            rr->n--;
+            have = 1;
+            goto place_value;
+          }
+        next_str_elem:
+          have = 0;
+          continue;
+        }
+        value = tsi_unknown(s, TSI_UNK_STR);
         have = 1;
       } else if (c == '-' || (unsigned)(c - '0') <= 9u) {
         double v = json_number_p(rr, &p, end);
         // Tight loop for arrays of numbers (e.g. matrices, numeric series).
-        if (rr->n > 0 && !rr->st[rr->n - 1].is_obj) {
+        if (rr->n > 0 && rr->st[rr->n - 1].is_obj == 0) {
           TsArray *arr = rr->st[rr->n - 1].box;
           for (;;) {
             json_arr_push_ptr(arr, tsi_num_put(v, num_tag));
@@ -2399,15 +2626,147 @@ static void *json_value(JsonR *rr) {
         have = 1;
       } else if (c == '{') {
         p++;
-        json_push(rr, ts_map_new(1, NULL, tsi_unknown_ops), 1);
-        JSON_SKIP();
-        if (p < end && *p == '}') {
-          p++;
-          value = tsi_unknown(rr->st[--rr->n].box, TSI_UNK_REC);
-          have = 1;
+        // Speculative shaped-object fast path: match previously seen distinct
+        // persistent key sequence at this depth and fill via `tsi_map_dense_copy`.
+        int64_t depth = rr->n;
+        if (__builtin_expect(rr->shapes != NULL && depth < rr->shapes_hi
+                             && rr->shapes[depth].tmpl != NULL, 1)) {
+          JSON_SKIP();
+          JsonShape *sh = &rr->shapes[depth];
+          if (__builtin_expect(json_match_key_pat(p, end, sh->keys[0]), 1)) {
+            p += sh->keys[0]->plen;
+            JsonFrame *sf = &rr->st[depth];
+            sf->box = sh;
+            sf->src_box = NULL;
+            sf->key = NULL;
+            sf->is_obj = 2;
+            sf->field = 0;
+            rr->n = depth + 1;
+            void **vals = rr->shape_vals[depth];
+            int32_t k = 0;
+            int32_t nkeys = sh->nkeys;
+            for (;;) {
+              JSON_SKIP();
+              if (__builtin_expect(p == end, 0)) {
+                rr->p = p;
+                json_fail(rr, "Unexpected end of JSON input");
+              }
+              char vc = *p;
+              void *v;
+              if (vc == '"') {
+                v = tsi_unknown(json_string_p(rr, &p, end, 0), TSI_UNK_STR);
+              } else if (vc == '-' || (unsigned)(vc - '0') <= 9u) {
+                v = tsi_num_put(json_number_p(rr, &p, end), num_tag);
+              } else if (vc == 't') {
+                if (__builtin_expect(end - p >= 4 && memcmp(p, "true", 4) == 0, 1)) {
+                  p += 4;
+                } else {
+                  rr->p = p;
+                  json_word(rr, "true", 4);
+                  p = rr->p;
+                }
+                v = tsi_unknown(tsi_unknown_true, TSI_UNK_BOOL);
+              } else if (vc == 'f') {
+                if (__builtin_expect(end - p >= 5 && memcmp(p, "false", 5) == 0, 1)) {
+                  p += 5;
+                } else {
+                  rr->p = p;
+                  json_word(rr, "false", 5);
+                  p = rr->p;
+                }
+                v = tsi_unknown(tsi_unknown_false, TSI_UNK_BOOL);
+              } else if (vc == 'n') {
+                if (__builtin_expect(end - p >= 4 && memcmp(p, "null", 4) == 0, 1)) {
+                  p += 4;
+                } else {
+                  rr->p = p;
+                  json_word(rr, "null", 4);
+                  p = rr->p;
+                }
+                v = tsi_unknown(tsi_null, TSI_UNK_NULL);
+              } else if (vc == '[' || vc == '{') {
+                // Delegate nested container to main loop; `place_value` resumes this frame.
+                have = 0;
+                goto shaped_nested;
+              } else {
+                rr->p = p;
+                json_token(rr, p);
+              }
+              vals[k++] = v;
+              sf->field = k;
+              JSON_SKIP();
+              if (k < nkeys) {
+                if (__builtin_expect(p < end && *p == ',', 1)) {
+                  p++;
+                  JSON_SKIP();
+                  if (__builtin_expect(json_match_key_pat(p, end, sh->keys[k]), 1)) {
+                    p += sh->keys[k]->plen;
+                    continue;
+                  }
+                  // Different key or whitespace before colon: deopt to normal map.
+                  sf->box = json_deopt_shape(sh, vals, k);
+                  sf->is_obj = 1;
+                  sf->field = -1;
+                  json_member_p(rr, &p, end, "Expected double-quoted property name in JSON");
+                  have = 0;
+                  goto shaped_nested;
+                }
+                if (p < end && *p == '}') {
+                  p++;
+                  value = tsi_unknown(json_deopt_shape(sh, vals, k), TSI_UNK_REC);
+                  rr->n--;
+                  have = 1;
+                  goto place_value;
+                }
+                rr->p = p;
+                json_at(rr, p, "Expected ',' or '}' after property value in JSON");
+              }
+              if (__builtin_expect(p < end && *p == '}', 1)) {
+                p++;
+                value = tsi_unknown(json_materialize_shape(sh, vals), TSI_UNK_REC);
+                rr->n--;
+                have = 1;
+                goto place_value;
+              }
+              if (p < end && *p == ',') {
+                // More fields than shape: materialize template and continue normally.
+                sf->box = json_materialize_shape(sh, vals);
+                sf->is_obj = 1;
+                sf->field = -1;
+                p++;
+                JSON_SKIP();
+                json_member_p(rr, &p, end, "Expected double-quoted property name in JSON");
+                have = 0;
+                goto shaped_nested;
+              }
+              rr->p = p;
+              json_at(rr, p, "Expected ',' or '}' after property value in JSON");
+            }
+          shaped_nested:
+            continue;
+          }
+          // Missed predicted first key: fall through to normal empty/object handling.
+          json_push(rr, ts_map_new(1, NULL, tsi_unknown_ops), 1);
+          if (p < end && *p == '}') {
+            p++;
+            value = tsi_unknown(rr->st[--rr->n].box, TSI_UNK_REC);
+            have = 1;
+          } else {
+            json_member_p(rr, &p, end, "Expected property name or '}' in JSON");
+            continue;
+          }
         } else {
-          json_member_p(rr, &p, end, "Expected property name or '}' in JSON");
-          continue;
+          json_push(rr, ts_map_new(1, NULL, tsi_unknown_ops), 1);
+          if (rr->shapes == NULL || depth >= JSON_SHAPE_MAX_DEPTH) rr->st[rr->n - 1].field = -1;
+          JSON_SKIP();
+          if (p < end && *p == '}') {
+            p++;
+            value = tsi_unknown(rr->st[--rr->n].box, TSI_UNK_REC);
+            have = 1;
+          } else {
+            json_member_p(rr, &p, end, "Expected property name or '}' in JSON");
+            continue;
+          }
         }
       } else if (c == '[') {
         p++;
@@ -2459,15 +2818,78 @@ static void *json_value(JsonR *rr) {
   place_value:
     if (rr->n == 0) break;
     JsonFrame *f = &rr->st[rr->n - 1];
+    if (f->is_obj == 2) {
+      int64_t depth = rr->n - 1;
+      JsonShape *sh = f->box;
+      void **vals = rr->shape_vals[depth];
+      int32_t k = f->field;
+      int32_t nkeys = sh->nkeys;
+      vals[k++] = value;
+      f->field = k;
+      JSON_SKIP();
+      if (k < nkeys) {
+        if (__builtin_expect(p < end && *p == ',', 1)) {
+          p++;
+          JSON_SKIP();
+          if (__builtin_expect(json_match_key_pat(p, end, sh->keys[k]), 1)) {
+            p += sh->keys[k]->plen;
+            have = 0;
+            continue;
+          }
+          f->box = json_deopt_shape(sh, vals, k);
+          f->is_obj = 1;
+          f->field = -1;
+          json_member_p(rr, &p, end, "Expected double-quoted property name in JSON");
+          have = 0;
+          continue;
+        }
+        if (p < end && *p == '}') {
+          p++;
+          value = tsi_unknown(json_deopt_shape(sh, vals, k), TSI_UNK_REC);
+          rr->n--;
+          continue;
+        }
+        rr->p = p;
+        json_at(rr, p, "Expected ',' or '}' after property value in JSON");
+      }
+      if (__builtin_expect(p < end && *p == '}', 1)) {
+        p++;
+        value = tsi_unknown(json_materialize_shape(sh, vals), TSI_UNK_REC);
+        rr->n--;
+        continue;
+      }
+      if (p < end && *p == ',') {
+        f->box = json_materialize_shape(sh, vals);
+        f->is_obj = 1;
+        f->field = -1;
+        p++;
+        JSON_SKIP();
+        json_member_p(rr, &p, end, "Expected double-quoted property name in JSON");
+        have = 0;
+        continue;
+      }
+      rr->p = p;
+      json_at(rr, p, "Expected ',' or '}' after property value in JSON");
+    }
     if (f->is_obj) {
       // The last of a repeated name wins, which is what node does and what
       // `ts_map_insert` already arranges: it lets go of the value that was
       // there and hands back the same slot. `__proto__` is a name like any
       // other here, which is also what `JSON.parse` does and what an object
       // literal does not.
-      uint64_t *slot = ts_map_insert(f->box, 0, f->key);
+      TsString *kstr = f->key;
+      uint64_t *slot = ts_map_insert(f->box, 0, kstr);
       memcpy(slot, &value, sizeof value);
-      json_str_drop_key_fast(f->key);
+      if (f->field >= 0) {
+        const JsonInternedKey *ik = json_interned_key(kstr);
+        if (ik && ik->qmask != 0 && f->field < JSON_SHAPE_MAX_KEYS
+            && tsi_map_slots(f->box) == (int64_t)(f->field + 1)) {
+          rr->rec_keys[rr->n - 1][f->field++] = ik;
+        } else {
+          f->field = -1;
+        }
+      }
+      json_str_drop_key_fast(kstr);
       f->key = NULL;
       JSON_SKIP();
       if (p < end && *p == ',') {
@@ -2482,6 +2904,9 @@ static void *json_value(JsonR *rr) {
         json_at(rr, p, "Expected ',' or '}' after property value in JSON");
       }
       p++;
+      if (f->field >= 2) {
+        json_record_shape_close(rr, rr->n - 1, rr->rec_keys[rr->n - 1], f->field);
+      }
       value = tsi_unknown(f->box, TSI_UNK_REC);
     } else {
       json_arr_push_ptr(f->box, value);
@@ -2513,6 +2938,9 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
          "`Flag::UNKNOWN` in `crates/ferrits/src/rt/json.rs`");
   }
   JsonR r;
+  JsonShape shapes[JSON_SHAPE_MAX_DEPTH];
+  void *shape_vals[JSON_SHAPE_MAX_DEPTH][JSON_SHAPE_MAX_KEYS];
+  const JsonInternedKey *rec_keys[JSON_SHAPE_MAX_DEPTH][JSON_SHAPE_MAX_KEYS];
   r.base = tsi_bytes(text);
   r.p = r.base;
   r.end = r.base + text->len;
@@ -2520,11 +2948,35 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
   r.st = r.small;
   r.n = 0;
   r.cap = (int64_t)(sizeof r.small / sizeof r.small[0]);
+  r.src_budget = 0;
+  r.shapes_hi = 0;
+  r.shapes = shapes;
+  r.shape_vals = shape_vals;
+  r.rec_keys = rec_keys;
   r.bail = bail;
   r.bail_msg = err;
   r.bail_cap = err_cap;
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+  {
+    int32_t rc = tsi_rc_read(&text->rc);
+    if (rc == TS_RC_PERSISTENT) {
+      r.src_budget = -1;
+    } else if (text->len < (1ll << 28)) {
+      int32_t res = (int32_t)(text->len >> 1) + 1;
+      if (rc > 0 && rc < (1 << 28)) {
+        text->rc = rc + res;
+        r.src_budget = res;
+      } else if (rc < 0 && rc > -(1 << 28)) {
+        __atomic_fetch_sub(&text->rc, res, __ATOMIC_RELAXED);
+        r.src_budget = res;
+      }
+    }
+  }
+#endif
 
   void *value = json_value(&r);
+  json_release_shapes(&r);
+  json_refund_src(&r);
   json_skip(&r);
   if (r.p != r.end) {
     // The stack is empty here, so the document itself is what has to go back
@@ -2564,6 +3016,11 @@ TsArray *ts_json_parse_sources(TsString *text) {
   r.st = r.small;
   r.n = 0;
   r.cap = (int64_t)(sizeof r.small / sizeof r.small[0]);
+  r.src_budget = 0;
+  r.shapes_hi = 0;
+  r.shapes = NULL;
+  r.shape_vals = NULL;
+  r.rec_keys = NULL;
   r.bail = NULL;
   r.bail_msg = NULL;
   r.bail_cap = 0;
@@ -2961,6 +3418,11 @@ void *ts_json_read_begin(TsString *text) {
   r->st = r->small;
   r->n = 0;
   r->cap = (int64_t)(sizeof r->small / sizeof r->small[0]);
+  r->src_budget = 0;
+  r->shapes_hi = 0;
+  r->shapes = NULL;
+  r->shape_vals = NULL;
+  r->rec_keys = NULL;
   r->bail = NULL;
   r->bail_msg = NULL;
   r->bail_cap = 0;
@@ -3351,7 +3813,10 @@ enum { JSON_W_ARRAY, JSON_W_OBJECT, JSON_W_ORDERED_OBJECT };
 
 typedef struct {
   void *box;
-  TsArray *order;
+  union {
+    TsArray *order;
+    size_t obj_start;
+  };
   void *owned;
   void (*owned_drop)(void *);
   int64_t i;
@@ -3362,6 +3827,9 @@ typedef struct {
   // one `JSON.parse` built holds `unknown`s.
   int32_t any;
   int32_t wrote;
+  // Non-zero when compact object write deferred `tsi_record_order` assuming no
+  // integer-index keys; bit 1 carries saved `ascii` for rollback if needed.
+  int32_t obj_spec;
 } JsonW;
 
 // What a container's slots hold, by its operations: a null table is a bare
@@ -3411,18 +3879,17 @@ int32_t ts_json_unwritten(void *v, bool (*described)(void *w, void *v)) {
   return json_w_absent(TSI_ANY_UNKNOWN, v, 0, described);
 }
 
-__attribute__((noinline, cold)) static char *json_cursor_grow(Json *j, char *o, size_t need,
-                                                              char **end_out) {
+__attribute__((noinline, cold)) static char *json_cursor_grow(Json *j, char *o, size_t need) {
   j->b.len = o ? (size_t)(o - j->b.data) : 0;
   tsi_buf_grow(&j->b, need);
-  *end_out = j->b.data + j->b.cap;
   return j->b.data + j->b.len;
 }
 
 #define JW_NEED(j, o, end, need)                                          \
   do {                                                                    \
     if (__builtin_expect((size_t)((end) - (o)) < (size_t)(need), 0)) {    \
-      (o) = json_cursor_grow((j), (o), (size_t)(need), &(end));           \
+      (o) = json_cursor_grow((j), (o), (size_t)(need));                   \
+      (end) = (j)->b.data + (j)->b.cap;                                   \
     }                                                                     \
   } while (0)
 
@@ -3433,10 +3900,6 @@ static inline __attribute__((always_inline)) char *jw_put_num(char *o, double d)
   if (__builtin_expect(!isfinite(d), 0)) {
     memcpy(o, "null", 4);
     return o + 4;
-  }
-  if (d == 0.0) {
-    *o++ = '0';
-    return o;
   }
   double mag = d < 0 ? -d : d;
   if (mag < 1e14) {
@@ -3474,14 +3937,12 @@ static inline __attribute__((always_inline)) char *jw_put_num(char *o, double d)
   return o + tsi_num_to_buf(d, o);
 }
 
-__attribute__((noinline)) static char *jw_put_str_slow(Json *j, char *o, char **pend, int *ascii,
-                                                       TsString *s) {
-  char *end = *pend;
+__attribute__((noinline)) static char *jw_put_str_slow(Json *j, char *o, TsString *s) {
+  char *end = j->b.data ? j->b.data + j->b.cap : NULL;
   if (!s) {
     JW_NEED(j, o, end, 2);
     *o++ = '"';
     *o++ = '"';
-    *pend = end;
     return o;
   }
   size_t n = (size_t)s->len;
@@ -3495,19 +3956,17 @@ __attribute__((noinline)) static char *jw_put_str_slow(Json *j, char *o, char **
       plain = copy_plain_ascii(o, p, n);
       o += plain;
     } else {
-      *ascii = 0;
+      j->ascii = 0;
       plain = plain_run(p, n, 1);
       o = tsi_copy_small(o, p, plain);
     }
     if (plain != n) {
       j->b.len = (size_t)(o - j->b.data);
       write_escaped_slow(j, p, n, plain);
-      *pend = j->b.data + j->b.cap;
       return j->b.data + j->b.len;
     }
   }
   *o++ = '"';
-  *pend = end;
   return o;
 }
 
@@ -3530,12 +3989,15 @@ static inline __attribute__((always_inline)) char *jw_put_str(Json *j, char *o, 
     *pend = j->b.data + j->b.cap;
     return j->b.data + j->b.len;
   }
-  return jw_put_str_slow(j, o, pend, ascii, s);
+  j->ascii = *ascii;
+  o = jw_put_str_slow(j, o, s);
+  *pend = j->b.data ? j->b.data + j->b.cap : NULL;
+  *ascii = j->ascii;
+  return o;
 }
 
-__attribute__((noinline)) static char *jw_put_key_slow(Json *j, char *o, char **pend, int *ascii,
-                                                       TsString *k, int comma) {
-  char *end = *pend;
+__attribute__((noinline)) static char *jw_put_key_slow(Json *j, char *o, TsString *k, int comma) {
+  char *end = j->b.data ? j->b.data + j->b.cap : NULL;
   size_t n = k ? (size_t)k->len : 0;
   JW_NEED(j, o, end, n + 4);
   if (comma) *o++ = ',';
@@ -3548,7 +4010,7 @@ __attribute__((noinline)) static char *jw_put_key_slow(Json *j, char *o, char **
       plain = copy_plain_ascii(o, p, n);
       o += plain;
     } else {
-      *ascii = 0;
+      j->ascii = 0;
       plain = plain_run(p, n, 1);
       o = tsi_copy_small(o, p, plain);
     }
@@ -3559,12 +4021,32 @@ __attribute__((noinline)) static char *jw_put_key_slow(Json *j, char *o, char **
       end = j->b.data + j->b.cap;
       JW_NEED(j, o, end, 1);
       *o++ = ':';
-      *pend = end;
       return o;
     }
   }
   *o++ = '"';
   *o++ = ':';
+  return o;
+}
+
+static inline __attribute__((always_inline)) char *jw_put_interned_key(Json *j, char *o,
+                                                                       char **pend,
+                                                                       const JsonInternedKey *ik,
+                                                                       int comma) {
+  char *end = *pend;
+  size_t skip = comma ? 0u : 1u;
+  size_t len = (size_t)ik->qlen - skip;
+  if (__builtin_expect(len <= 16, 1)) {
+    // When `len <= 16`, `n <= 13 < 16`, so `ik->qoff` is always 16.
+    // Both `src` (16 bytes of zero padding in JsonInternedKey) and `o`
+    // (16 bytes reserved) allow a single branchless 16-byte copy.
+    JW_NEED(j, o, end, 16);
+    memcpy(o, ik->buf + 16u + skip, 16);
+    *pend = end;
+    return o + len;
+  }
+  JW_NEED(j, o, end, len);
+  o = tsi_copy_small(o, ik->buf + ik->qoff + skip, len);
   *pend = end;
   return o;
 }
@@ -3574,26 +4056,34 @@ static inline __attribute__((always_inline)) char *jw_put_key_compact(Json *j, c
                                                                       int comma) {
   if (__builtin_expect(k != NULL, 1)) {
     const JsonInternedKey *ik = json_interned_key(k);
-    if (__builtin_expect(ik != NULL, 1)) {
-      char *end = *pend;
-      size_t skip = comma ? 0u : 1u;
-      size_t len = (size_t)ik->qlen - skip;
-      const char *src = ik->buf + ik->qoff + skip;
-      if (__builtin_expect(len <= 16, 1)) {
-        // Both `src` (16 bytes of zero padding in JsonInternedKey) and `o`
-        // (16 bytes reserved) allow a single branchless 16-byte copy.
-        JW_NEED(j, o, end, 16);
-        memcpy(o, src, 16);
-        *pend = end;
-        return o + len;
-      }
-      JW_NEED(j, o, end, len);
-      o = tsi_copy_small(o, src, len);
-      *pend = end;
-      return o;
+    if (__builtin_expect(ik != NULL, 1)) return jw_put_interned_key(j, o, pend, ik, comma);
+  }
+  j->ascii = *ascii;
+  o = jw_put_key_slow(j, o, k, comma);
+  *pend = j->b.data ? j->b.data + j->b.cap : NULL;
+  *ascii = j->ascii;
+  return o;
+}
+
+__attribute__((noinline, cold)) static int jw_check_order_slow(Json *j, TsMap *box, TsString *key,
+                                                               JsonW *f) {
+  if (!key || !key->data
+      || (key->len > 0 && (unsigned)((unsigned char)key->data[0] - '0') <= 9u)) {
+    TsArray *ord = tsi_record_order(box);
+    int saved_ascii = f->obj_spec >> 1;
+    f->obj_spec = 0;
+    if (ord) {
+      j->b.len = f->obj_start;
+      j->ascii = saved_ascii;
+      f->order = ord;
+      f->slots = ord->len;
+      f->kind = JSON_W_ORDERED_OBJECT;
+      f->i = 0;
+      f->wrote = 0;
+      return 1;
     }
   }
-  return jw_put_key_slow(j, o, pend, ascii, k, comma);
+  return 0;
 }
 
 // Compact (`indent_n == 0`) fast path for `ts_json_unknown`, keeping the output
@@ -3712,7 +4202,7 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
       j->ascii = ascii;
       if (held && held_drop) held_drop(held);
       for (int64_t k = 0; k < n; k++) {
-        if (st[k].order) ts_array_drop(st[k].order);
+        if (st[k].kind == JSON_W_ORDERED_OBJECT && st[k].order) ts_array_drop(st[k].order);
         if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
       }
       if (st != small) free(st);
@@ -3732,8 +4222,6 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
         cap = grown;
       }
       st[n].box = bare;
-      TsArray *ord = is_obj ? tsi_record_order(bare) : NULL;
-      st[n].order = ord;
       st[n].owned = held;
       st[n].owned_drop = held_drop;
       held = NULL;
@@ -3741,14 +4229,29 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
       st[n].i = 0;
       st[n].wrote = 0;
       if (is_obj) {
-        st[n].slots = ord ? ord->len : tsi_map_slots(bare);
-        st[n].kind = ord ? JSON_W_ORDERED_OBJECT : JSON_W_OBJECT;
-        st[n].any = slots_hold(tsi_map_vops(bare));
-        if (st[n].any == TSI_ANY_INT) st[n].any = TSI_ANY_F64;
+        int64_t oslots = tsi_map_slots(bare);
+        int32_t oany = slots_hold(tsi_map_vops(bare));
+        if (oany == TSI_ANY_INT) oany = TSI_ANY_F64;
+        if (__builtin_expect(oslots <= 1 || (oany == TSI_ANY_UNKNOWN && !described), 1)) {
+          st[n].obj_start = (size_t)(o - j->b.data);
+          st[n].slots = oslots;
+          st[n].kind = JSON_W_OBJECT;
+          st[n].any = oany;
+          st[n].obj_spec = oslots > 1 ? (ascii ? 2 : 1) : 0;
+        } else {
+          TsArray *ord = tsi_record_order(bare);
+          st[n].order = ord;
+          st[n].slots = ord ? ord->len : oslots;
+          st[n].kind = ord ? JSON_W_ORDERED_OBJECT : JSON_W_OBJECT;
+          st[n].any = oany;
+          st[n].obj_spec = 0;
+        }
       } else {
+        st[n].order = NULL;
         st[n].slots = ((TsArray *)bare)->len;
         st[n].kind = JSON_W_ARRAY;
         st[n].any = slots_hold(((TsArray *)bare)->eops);
+        st[n].obj_spec = 0;
       }
       n++;
     }
@@ -3776,11 +4279,24 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
         int64_t slots = f->slots;
         if (__builtin_expect(f->any == TSI_ANY_UNKNOWN, 1)) {
           int wrote = f->wrote;
+          int spec = f->obj_spec;
           while (idx < slots) {
             TsString *key;
             void *val;
             if (!tsi_map_at(box, idx++, &key, &val)) continue;
             if (!val) continue;
+            if (__builtin_expect(spec != 0
+                                 && (!key
+                                     || (key->pad_ & (JSON_KEY_INTERNED | JSON_KEY_DIGIT))
+                                            != JSON_KEY_INTERNED),
+                                 0)) {
+              if (jw_check_order_slow(j, box, key, f)) {
+                o = j->b.data + j->b.len;
+                ascii = j->ascii;
+                goto restart_frame;
+              }
+              spec = f->obj_spec;
+            }
             uintptr_t bits = (uintptr_t)val;
 #if TSI_NUM_INLINE
             if (bits & TSI_NUM_MARK) {
@@ -3803,7 +4319,7 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
                 j->b.len = o ? (size_t)(o - j->b.data) : 0;
                 j->ascii = ascii;
                 for (int64_t k = 0; k < n; k++) {
-                  if (st[k].order) ts_array_drop(st[k].order);
+                  if (st[k].kind == JSON_W_ORDERED_OBJECT && st[k].order) ts_array_drop(st[k].order);
                   if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
                 }
                 if (st != small) free(st);
@@ -3832,7 +4348,17 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
             }
             if (vslot == TSI_UNK_NUM) {
               JW_NEED(j, o, end, 40);
+#if TSI_NUM_INLINE
+              double d = tsi_num_get(val);
+              if (__builtin_expect(!isfinite(d), 0)) {
+                memcpy(o, "null", 4);
+                o += 4;
+              } else {
+                o += tsi_num_to_buf(d, o);
+              }
+#else
               o = jw_put_num(o, tsi_num_get(val));
+#endif
               continue;
             }
             if (vslot == TSI_UNK_BOOL) {
@@ -3863,6 +4389,8 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
           *o++ = '}';
           if (f->owned && f->owned_drop) f->owned_drop(f->owned);
           n--;
+          continue;
+        restart_frame:
           continue;
         }
         // Typed-value record (non-unknown slots).
@@ -3959,7 +4487,17 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
           if (vslot == TSI_UNK_NUM) {
             JW_NEED(j, o, end, 41);
             if (comma) *o++ = ',';
+#if TSI_NUM_INLINE
+            double d = tsi_num_get(elem);
+            if (__builtin_expect(!isfinite(d), 0)) {
+              memcpy(o, "null", 4);
+              o += 4;
+            } else {
+              o += tsi_num_to_buf(d, o);
+            }
+#else
             o = jw_put_num(o, tsi_num_get(elem));
+#endif
             continue;
           }
           if (vslot == TSI_UNK_BOOL) {
@@ -3986,7 +4524,7 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
               j->b.len = o ? (size_t)(o - j->b.data) : 0;
               j->ascii = ascii;
               for (int64_t k = 0; k < n; k++) {
-                if (st[k].order) ts_array_drop(st[k].order);
+                if (st[k].kind == JSON_W_ORDERED_OBJECT && st[k].order) ts_array_drop(st[k].order);
                 if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
               }
               if (st != small) free(st);
@@ -4182,7 +4720,7 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
     } else if (slot == TSI_UNK_DESC) {
       if (held && held_drop) held_drop(held);
       for (int64_t k = 0; k < n; k++) {
-        if (st[k].order) ts_array_drop(st[k].order);
+        if (st[k].kind == JSON_W_ORDERED_OBJECT && st[k].order) ts_array_drop(st[k].order);
         if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
       }
       if (st != small) free(st);

@@ -356,6 +356,9 @@ static inline void array_set_eops(TsArray *a, const TsElemOps *eops) {
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
   // Small arrays up to 48 bytes of payload live in a single `TsHeapArray`
   // block (104 bytes) with zero separate payload allocation or free.
+  // Only the live prefix `[0, len)` needs zeroing (zero bytes for `[]`); slots
+  // past `len` are written before `len` advances or explicitly zeroed by
+  // `ts_array_ensure`.
   if (elem_size > 0 && elem_size <= TS_ARRAY_INLINE_BYTES && len >= 0
       && (size_t)len <= (size_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size)) {
     TsHeapArray *ha = tsi_bump_k(sizeof(TsHeapArray), TS_K_ARRAY_HDR);
@@ -367,7 +370,7 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
     a->elem_size = elem_size;
     a->data = (char *)ha->inline_data;
     a->owner = NULL;
-    memset(ha->inline_data, 0, sizeof ha->inline_data);
+    if (len > 0) memset(ha->inline_data, 0, (size_t)(len * elem_size));
     array_set_eops(a, eops);
     return a;
   }
@@ -555,15 +558,19 @@ void ts_array_drop(TsArray *a) {
   if ((a->kind & TS_KIND_MASK) != TS_OBJ_ARRAY)
     rc_fail("drop of an array with a corrupt kind, probably already freed", a);
 #endif
-  if (!tsi_rc_release_read(&a->rc, n)) {
+  if (n > 1) {
+    a->rc = n - 1;
     // Offered once until a collection takes it: the bit is the test the
     // collector would make first, made here so that an array already waiting
     // costs no call. A compiled checker's arrays of types were released
     // millions of times between collections, each a call that returned.
-    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner
+    if (!((uint32_t)a->kind & TS_BUFFERED) && !a->owner
         && (((uint32_t)a->kind & TS_ARRAY_VIEW) || (a->len != 0 && a->eops && a->eops->child)))
       array_maybe_buffer(a);
     return;
+  }
+  if (__builtin_expect(n < 0, 0)) {
+    if (__atomic_fetch_add(&a->rc, 1, __ATOMIC_ACQ_REL) != -1) return;
   }
   // At one, because `array_free` and everything under it read the count the
   // way a thread-local value carries it. A shared array reaches its last
@@ -571,14 +578,23 @@ void ts_array_drop(TsArray *a) {
   tsi_stat_rc(TS_RCS_ARR, TS_RCS_FREED);
   if (__builtin_expect((a->len == 0 || !a->eops || !a->eops->drop) && !a->owner
                        && ((uint32_t)a->kind
-                           & (TS_BUFFERED | TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE | TS_ARRAY_INLINE))
-                              == TS_ARRAY_INLINE
-                       && array_uses_inline(a), 0)) {
+                           & (TS_BUFFERED | TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE | TS_ARRAY_VIEW))
+                              == 0, 1)) {
+    if (__builtin_expect(array_uses_inline(a), 1)) {
 #ifdef TS_RC_CHECK
-    memset(a, TS_POISON, sizeof(TsHeapArray));
+      memset(a, TS_POISON, sizeof(TsHeapArray));
 #endif
-    tsi_bump_free(a, sizeof(TsHeapArray));
-    return;
+      tsi_bump_free(a, sizeof(TsHeapArray));
+      return;
+    }
+    if (a->data == tsi_no_payload) {
+      const size_t hdr_size = ((uint32_t)a->kind & TS_ARRAY_INLINE) ? sizeof(TsHeapArray) : sizeof(TsArray);
+#ifdef TS_RC_CHECK
+      memset(a, TS_POISON, hdr_size);
+#endif
+      tsi_bump_free(a, hdr_size);
+      return;
+    }
   }
   a->rc = 1;
   array_free(a);
@@ -686,12 +702,9 @@ TsArray *ts_template_strings_raw(TsArray *a) {
   return a;
 }
 
-// The blocks an array is made of, without touching the elements.
-//
-// Normal release and cycle collection both arrive after releasing elements.
-// Keeping block cleanup here also preserves buffered roots until collection.
-void tsi_array_free_blocks(TsArray *a) {
-  if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+__attribute__((noinline, cold)) static void array_free_blocks_special(TsArray *a) {
+  const uint32_t kind = (uint32_t)a->kind;
+  if (kind & TS_ARRAY_VIEW) {
     TsArrayView *v = (TsArrayView *)(void *)a;
 #ifdef TS_RC_CHECK
     memset(v, TS_POISON, sizeof(TsArrayView));
@@ -699,11 +712,11 @@ void tsi_array_free_blocks(TsArray *a) {
     tsi_bump_free(v, sizeof(TsArrayView));
     return;
   }
-  if ((uint32_t)a->kind & TS_ARRAY_MATCH) {
+  if (kind & TS_ARRAY_MATCH) {
     tsi_match_free_blocks(a);
     return;
   }
-  if ((uint32_t)a->kind & TS_ARRAY_TEMPLATE) {
+  if (kind & TS_ARRAY_TEMPLATE) {
     TsTemplateStrings *t = (TsTemplateStrings *)(void *)a;
     if (t->raw) ts_array_drop(t->raw);
     tsi_array_payload_free(a);
@@ -713,19 +726,30 @@ void tsi_array_free_blocks(TsArray *a) {
     tsi_bump_free(t, sizeof(TsTemplateStrings));
     return;
   }
-  const size_t hdr_size = ((uint32_t)a->kind & TS_ARRAY_INLINE) ? sizeof(TsHeapArray) : sizeof(TsArray);
+  const size_t hdr_size = (kind & TS_ARRAY_INLINE) ? sizeof(TsHeapArray) : sizeof(TsArray);
   // A view frees nothing of the payload: the bytes belong to the buffer and to
   // every other view of it, and what it gives back is the reference it holds.
-  if (a->owner) {
-    tsi_view_release(a->owner, a);
-    a->owner = NULL;
-    a->data = NULL;
+  tsi_view_release(a->owner, a);
+  a->owner = NULL;
+  a->data = NULL;
 #ifdef TS_RC_CHECK
-    memset(a, TS_POISON, hdr_size);
+  memset(a, TS_POISON, hdr_size);
 #endif
-    tsi_bump_free(a, hdr_size);
+  tsi_bump_free(a, hdr_size);
+}
+
+// The blocks an array is made of, without touching the elements.
+//
+// Normal release and cycle collection both arrive after releasing elements.
+// Keeping block cleanup here also preserves buffered roots until collection.
+void tsi_array_free_blocks(TsArray *a) {
+  const uint32_t kind = (uint32_t)a->kind;
+  if (__builtin_expect((kind & (TS_ARRAY_VIEW | TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE)) != 0
+                       || a->owner != NULL, 0)) {
+    array_free_blocks_special(a);
     return;
   }
+  const size_t hdr_size = (kind & TS_ARRAY_INLINE) ? sizeof(TsHeapArray) : sizeof(TsArray);
   tsi_array_payload_free(a);
 #ifdef TS_RC_CHECK
   memset(a, TS_POISON, hdr_size);
@@ -2671,6 +2695,19 @@ __attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
   return a->len == b->len && tsi_bytes_eq(tsi_bytes(a), tsi_bytes(b), (size_t)a->len);
 }
 
+__attribute__((noinline, cold)) static MapEntry *map_find_str_linear_slow(TsMap *m, TsString *ks, uint32_t khash) {
+  MapEntry *entries = m->entries;
+  const int64_t used = m->used;
+  for (int64_t i = 0; i < used; i++) {
+    MapEntry *e = &entries[i];
+    if (e->live != MAP_LIVE) continue;
+    if (e->ks == ks) return e;
+    if (khash && e->hash && e->hash != khash) continue;
+    if (e->ks->len == ks->len && str_key_eq(e->ks, ks)) return e;
+  }
+  return NULL;
+}
+
 // Small string-keyed tables stay in linear-inline mode (`index == map_no_index`,
 // `used <= TS_MAP_INLINE`) so tiny option objects and records never hash keys
 // or zero an index table.
@@ -2678,18 +2715,11 @@ static inline __attribute__((always_inline)) MapEntry *map_find_str_linear(TsMap
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
   const uint32_t khash = (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
-  if (__builtin_expect(m->len == used && m->poisoned == 0, 1)) {
-    for (int64_t i = 0; i < used; i++) {
-      MapEntry *e = &entries[i];
-      if (e->ks == ks) return e;
-      if (khash && e->hash && e->hash != khash) continue;
-      if (e->ks->len == ks->len && str_key_eq(e->ks, ks)) return e;
-    }
-    return NULL;
+  if (__builtin_expect(m->len != used || m->poisoned != 0, 0)) {
+    return map_find_str_linear_slow(m, ks, khash);
   }
   for (int64_t i = 0; i < used; i++) {
     MapEntry *e = &entries[i];
-    if (e->live != MAP_LIVE) continue;
     if (e->ks == ks) return e;
     if (khash && e->hash && e->hash != khash) continue;
     if (e->ks->len == ks->len && str_key_eq(e->ks, ks)) return e;
@@ -2758,11 +2788,14 @@ uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
 // itself, and `nan` says whether the probe is one so the test costs nothing
 // where the key came in as an integer.
 static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
-  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
   uint64_t slot = h & mask;
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->hash == h && (e->kn == kn || (nan && e->kn != e->kn))) return e;
+  uint32_t idx;
+  while ((idx = index[slot]) != 0) {
+    MapEntry *e = &entries[idx - 1];
+    if (e->kn == kn || (nan && e->kn != e->kn)) return e;
     slot = (slot + 1) & mask;
   }
   return NULL;
@@ -2771,11 +2804,15 @@ static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
 // A table keyed by strings never holds `undefined`, a store of one being a
 // read through null, so a probe by one finds nothing.
 static inline MapEntry *map_find_str(TsMap *m, uint32_t h, TsString *ks) {
-  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
   uint64_t slot = h & mask;
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->hash == h && (e->ks == ks || str_key_eq(e->ks, ks))) return e;
+  uint32_t idx;
+  while ((idx = index[slot]) != 0) {
+    MapEntry *e = &entries[idx - 1];
+    if (__builtin_expect(e->ks == ks, 1)) return e;
+    if (__builtin_expect(e->hash == h && str_key_eq(e->ks, ks), 0)) return e;
     slot = (slot + 1) & mask;
   }
   return NULL;
@@ -2792,14 +2829,12 @@ static void map_want_kind(TsMap *m, int32_t key_kind) {
 
 uint64_t *ts_map_slot_int(TsMap *m, int64_t key) {
   map_want_kind(m, TS_MAP_KEY_NUM);
-  if (m->len == 0) return NULL;
   MapEntry *entry = map_find_num(m, hash_int(key), (double)key, 0);
   return entry ? &entry->val : NULL;
 }
 
 uint64_t *ts_map_slot_f64(TsMap *m, double key) {
   map_want_kind(m, TS_MAP_KEY_NUM);
-  if (m->len == 0) return NULL;
   MapEntry *entry = map_find_num(m, tsi_hash_number(key), key, key != key);
   return entry ? &entry->val : NULL;
 }
@@ -2912,32 +2947,56 @@ __attribute__((noinline, cold)) static uint64_t *map_slot_str_miss(TsMap *m, TsS
   return NULL;
 }
 
-__attribute__((noinline)) static uint64_t *map_slot_str_indexed(TsMap *m, TsString *key) {
-  MapEntry *entry = map_find_str(m, str_hash(key), key);
-  if (!entry && __builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
-  return entry ? &entry->val : NULL;
-}
-
-uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
-  map_want_kind(m, TS_MAP_KEY_STR);
+__attribute__((noinline, cold)) static uint64_t *map_slot_str_slow(TsMap *m, TsString *key) {
   if (!key) return NULL;
-  if (m->len == 0) {
-    if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
-      map_materialize_view(m);
-      if (m->len == 0) return NULL;
-      goto search;
+  if (m->index == map_no_index) {
+    if (__builtin_expect(m->len == 0, 0)) {
+      if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
+        map_materialize_view(m);
+        if (m->len == 0) return NULL;
+        MapEntry *entry = m->index == map_no_index ? map_find_str_linear(m, key)
+                                                   : map_find_str(m, str_hash(key), key);
+        return entry ? &entry->val : NULL;
+      }
+      if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
+      return NULL;
     }
-    if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
-    return NULL;
-  }
-search:
-  if (__builtin_expect(m->index == map_no_index, 1)) {
     MapEntry *entry = map_find_str_linear(m, key);
     if (entry) return &entry->val;
     if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
     return NULL;
   }
-  return map_slot_str_indexed(m, key);
+  MapEntry *entry = map_find_str(m, str_hash(key), key);
+  if (entry) return &entry->val;
+  if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
+  return NULL;
+}
+
+uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
+  map_want_kind(m, TS_MAP_KEY_STR);
+#ifdef TS_RC_CHECK
+  return map_slot_str_slow(m, key);
+#else
+  if (__builtin_expect(!key, 0)) return NULL;
+  const uint32_t *const index = m->index;
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  MapEntry *const entries = m->entries;
+  const int32_t cached = __atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+  if (__builtin_expect(index == map_no_index || cached == 0, 0)) goto slow;
+  const uint32_t h = (uint32_t)cached;
+  uint64_t slot = h & mask;
+  uint32_t idx;
+  while ((idx = index[slot]) != 0) {
+    MapEntry *const e = &entries[idx - 1];
+    if (__builtin_expect(e->ks == key, 1)) return &e->val;
+    if (__builtin_expect(e->hash == h, 0)) goto slow;
+    slot = (slot + 1) & mask;
+  }
+  if (__builtin_expect(m->property_get != NULL, 0)) goto slow;
+  return NULL;
+slow:
+  return map_slot_str_slow(m, key);
+#endif
 }
 
 // A table keyed by a sum holds a number as a cell under the sum's tag for
@@ -2960,11 +3019,14 @@ static int sum_tag_of(int64_t slots, int kind) {
 // so a probe by a number compares the entry's own word rather than reading
 // the cell the key points at, exactly as the number-keyed probe does.
 static inline MapEntry *map_find_sum_num(TsMap *m, uint32_t h, double kn, int nan, uintptr_t tag) {
-  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
   uint64_t slot = h & mask;
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->hash == h && ((uintptr_t)e->ks & 7) == tag && (e->kn == kn || (nan && e->kn != e->kn)))
+  uint32_t idx;
+  while ((idx = index[slot]) != 0) {
+    MapEntry *e = &entries[idx - 1];
+    if (((uintptr_t)e->ks & 7u) == tag && (e->kn == kn || (nan && e->kn != e->kn)))
       return e;
     slot = (slot + 1) & mask;
   }
@@ -2972,14 +3034,18 @@ static inline MapEntry *map_find_sum_num(TsMap *m, uint32_t h, double kn, int na
 }
 
 static inline MapEntry *map_find_sum_str(TsMap *m, uint32_t h, TsString *ks, uintptr_t tag) {
-  uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
   uint64_t slot = h & mask;
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
+  uint32_t idx;
+  while ((idx = index[slot]) != 0) {
+    MapEntry *e = &entries[idx - 1];
     uintptr_t w = (uintptr_t)e->ks;
-    if (e->hash == h && (w & 7) == tag) {
-      TsString *held = (TsString *)(w & ~(uintptr_t)7);
-      if (held == ks || str_key_eq(held, ks)) return e;
+    if ((w & 7u) == tag) {
+      TsString *held = (TsString *)(w & ~(uintptr_t)7u);
+      if (__builtin_expect(held == ks, 1)) return e;
+      if (__builtin_expect(e->hash == h && str_key_eq(held, ks), 0)) return e;
     }
     slot = (slot + 1) & mask;
   }
@@ -3016,34 +3082,62 @@ __attribute__((noinline, pure)) static uint64_t *map_slot_sum_num(TsMap *m, uint
 // call and neither the kind nor the table is asked.
 uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
-  if (m->len == 0) return NULL;
   MapEntry *e = map_find_sum_num(m, hash_int(key), (double)key, 0, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
-  if (m->len == 0) return NULL;
   MapEntry *e = map_find_sum_num(m, tsi_hash_number(key), key, key != key, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
-  if (!key || m->len == 0) return NULL;
+  if (!key) return NULL;
   MapEntry *e = map_find_sum_str(m, str_hash(key), key, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_any_f64(TsMap *m, double key) {
+  const uint8_t kk = m->key_kind;
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
+  if (__builtin_expect(kk == TS_MAP_KEY_NUM, 1)) {
+    const uint32_t h = tsi_hash_number(key);
+    const int nan = key != key;
+    uint64_t slot = h & mask;
+    uint32_t idx;
+    while ((idx = index[slot]) != 0) {
+      MapEntry *e = &entries[idx - 1];
+      if (e->kn == key || (nan && e->kn != e->kn)) return &e->val;
+      slot = (slot + 1) & mask;
+    }
+    return NULL;
+  }
   if (m->len == 0) return NULL;
-  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_f64(m, key);
   return map_slot_sum_num(m, tsi_hash_number(key), key, key != key);
 }
 
 uint64_t *ts_map_slot_any_int(TsMap *m, int64_t key) {
+  const uint8_t kk = m->key_kind;
+  const uint64_t mask = (uint64_t)(m->index_cap - 1);
+  const uint32_t *const index = m->index;
+  MapEntry *const entries = m->entries;
+  if (__builtin_expect(kk == TS_MAP_KEY_NUM, 1)) {
+    const uint32_t h = hash_int(key);
+    const double kn = (double)key;
+    uint64_t slot = h & mask;
+    uint32_t idx;
+    while ((idx = index[slot]) != 0) {
+      MapEntry *e = &entries[idx - 1];
+      if (e->kn == kn) return &e->val;
+      slot = (slot + 1) & mask;
+    }
+    return NULL;
+  }
   if (m->len == 0) return NULL;
-  if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_int(m, key);
   return map_slot_sum_num(m, hash_int(key), (double)key, 0);
 }
 
@@ -3071,11 +3165,8 @@ uint64_t *ts_map_slot_any_str(TsMap *m, TsString *key) {
 // The two number tables are asked first and as a pair, because a table read
 // through `unknown` is nearly always one of them, and a compare is what a
 // loop can carry where a switch is a jump through a table.
-uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot) {
-  uint64_t bits = *slot;
-  const TsElemOps *ops = m->vops;
+__attribute__((noinline, pure)) static uint64_t map_slot_read_number_slow(const TsElemOps *ops, uint64_t bits) {
   int32_t any = ops ? ops->any : TSI_ANY_NONE;
-  if (__builtin_expect(any == TSI_ANY_F64 || any == TSI_ANY_INT, 1)) return bits;
   if (any == TSI_ANY_OPT_NUM) return bits;
   if (any == TSI_ANY_UNKNOWN) {
     uintptr_t w = (uintptr_t)bits;
@@ -3092,6 +3183,14 @@ uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot) {
   if (!bits) return TS_OPT_NUM_UNDEF;
   if ((const void *)(uintptr_t)bits == tsi_null) return TS_OPT_NUM_NULL;
   return TS_MAP_NOT_A_NUMBER;
+}
+
+uint64_t ts_map_slot_read_number(TsMap *m, const uint64_t *slot) {
+  const uint64_t bits = *slot;
+  const TsElemOps *ops = m->vops;
+  if (__builtin_expect(ops != NULL && (ops->any == TSI_ANY_F64 || ops->any == TSI_ANY_INT), 1))
+    return bits;
+  return map_slot_read_number_slow(ops, bits);
 }
 
 // The same question for `string | undefined`, in two halves: whether the slot

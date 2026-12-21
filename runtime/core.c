@@ -331,12 +331,21 @@ __attribute__((noinline, cold)) static char *bump_chunk(size_t bytes) {
 // correct because a chunk is never unmapped and the memory outlives every
 // thread in the process, and rare because the only values that cross are the
 // ones a `postMessage` hands over.
+typedef struct TsRegionFin {
+  void *obj;
+  void (*fin)(void *);
+} TsRegionFin;
+
 typedef struct TsArena {
   char *bump_ptr;
   size_t bump_left;
   void *free_list[TS_NCLASS];
   // Region blocks a freed region gave back, linked through their first word.
   void *region_blocks;
+  // Recycled finalizer table from the last freed region so repeated region
+  // loops avoid realloc/free churn on every iteration.
+  TsRegionFin *region_fins;
+  size_t region_fins_cap;
   // Only ever set while this arena is on the retired list below, which is to
   // say while no thread is allocating from it.
   struct TsArena *next;
@@ -496,7 +505,7 @@ static inline void *raw_alloc(size_t n) {  // `n` is already a multiple of TS_GR
 // be wrong, and without this a mistake is silent corruption rather than a
 // failing test.
 
-static void raw_free(void *p, size_t n) {
+static inline void raw_free(void *p, size_t n) {
   n = (n + (TS_GRAIN - 1)) & ~(size_t)(TS_GRAIN - 1);
 #ifdef TS_RC_CHECK
   // Past the tag, so a block freed twice still says what it was: poisoning the
@@ -507,7 +516,7 @@ static void raw_free(void *p, size_t n) {
 #ifdef TSI_ASAN
   c = TS_NCLASS;
 #endif
-  if (c < TS_NCLASS) {
+  if (__builtin_expect(c < TS_NCLASS, 1)) {
     TsArena *a = the_arena();
     ts_store_ptr(p, a->free_list[c]);
     a->free_list[c] = p;
@@ -1329,18 +1338,13 @@ void ts_free(void *p, int64_t size) {
 #define TS_REGION_BLOCK ((size_t)64 << 10)
 #define TS_REGION_HEAD (4 * sizeof(void *))
 
-typedef struct TsRegionFin {
-  void *obj;
-  void (*fin)(void *);
-} TsRegionFin;
-
 typedef struct TsRegion {
   char *bump;
   char *limit;
   char *blocks;
+  TsRegionFin *fin_cur;
+  TsRegionFin *fin_end;
   TsRegionFin *fins;
-  uint32_t nfin;
-  uint32_t capfin;
 } TsRegion;
 
 static void region_set_size(char *b, size_t n) { memcpy(b + sizeof(void *), &n, sizeof n); }
@@ -1382,13 +1386,22 @@ void *ts_region_new(void) {
   r->blocks = b;
   r->bump = b + TS_REGION_HEAD + TS_ROUND(sizeof(TsRegion));
   r->limit = b + TS_REGION_BLOCK;
-  r->fins = NULL;
-  r->nfin = 0;
-  r->capfin = 0;
+  TsArena *a = the_arena();
+  if (a->region_fins) {
+    r->fins = a->region_fins;
+    r->fin_cur = r->fins;
+    r->fin_end = r->fins + a->region_fins_cap;
+    a->region_fins = NULL;
+    a->region_fins_cap = 0;
+  } else {
+    r->fins = NULL;
+    r->fin_cur = NULL;
+    r->fin_end = NULL;
+  }
   return r;
 }
 
-__attribute__((noinline)) static void region_grow(TsRegion *r, size_t n) {
+__attribute__((noinline, cold)) static void region_grow(TsRegion *r, size_t n) {
   size_t size = n + TS_REGION_HEAD > TS_REGION_BLOCK ? n + TS_REGION_HEAD : TS_REGION_BLOCK;
   char *b = region_block(size);
   region_set_size(b, size);
@@ -1402,9 +1415,9 @@ __attribute__((noinline)) static void region_grow(TsRegion *r, size_t n) {
 void *ts_region_alloc(void *region, int64_t size) {
   TsRegion *r = region;
   size_t n = TS_ROUND((size_t)size + TS_HDR);
-  if (n > (size_t)(r->limit - r->bump)) region_grow(r, n);
+  if (__builtin_expect(n > (size_t)(r->limit - r->bump), 0)) region_grow(r, n);
   char *raw = r->bump;
-  r->bump += n;
+  r->bump = raw + n;
   memset(raw, 0, n);
   TsHeader *h = ts_header(raw + TS_HDR);
   h->rc = TS_RC_PERSISTENT;
@@ -1415,9 +1428,9 @@ void *ts_region_alloc(void *region, int64_t size) {
 void *tsi_region_raw(void *region, size_t size) {
   TsRegion *r = region;
   size_t n = TS_ROUND(size);
-  if (n > (size_t)(r->limit - r->bump)) region_grow(r, n);
+  if (__builtin_expect(n > (size_t)(r->limit - r->bump), 0)) region_grow(r, n);
   char *raw = r->bump;
-  r->bump += n;
+  r->bump = raw + n;
   return raw;
 }
 
@@ -1442,22 +1455,31 @@ void *tsi_region_realloc_raw(void *region, void *old, size_t old_cap_bytes, size
   return d;
 }
 
+__attribute__((noinline, cold)) static TsRegionFin *region_adopt_grow(TsRegion *r) {
+  const size_t len = (size_t)(r->fin_cur - r->fins);
+  const size_t old_cap = (size_t)(r->fin_end - r->fins);
+  const size_t cap = old_cap ? old_cap * 2 : 16;
+  TsRegionFin *fins = realloc(r->fins, cap * sizeof(TsRegionFin));
+  if (!fins) {
+    fputs("ferrits: out of memory\n", stderr);
+    exit(1);
+  }
+  r->fins = fins;
+  r->fin_cur = fins + len;
+  r->fin_end = fins + cap;
+  return r->fin_cur;
+}
+
 // A member whose fields may hold something outside the region, or whose
 // payload is its own allocation, says so here, and the region's free runs
 // `fin` on it before the blocks go.
 void ts_region_adopt(void *region, void *obj, void (*fin)(void *)) {
   TsRegion *r = region;
-  if (r->nfin == r->capfin) {
-    uint32_t cap = r->capfin ? r->capfin * 2 : 16;
-    TsRegionFin *fins = realloc(r->fins, cap * sizeof(TsRegionFin));
-    if (!fins) {
-      fputs("ferrits: out of memory\n", stderr);
-      exit(1);
-    }
-    r->fins = fins;
-    r->capfin = cap;
-  }
-  r->fins[r->nfin++] = (TsRegionFin){obj, fin};
+  TsRegionFin *p = r->fin_cur;
+  if (__builtin_expect(p == r->fin_end, 0)) p = region_adopt_grow(r);
+  p->obj = obj;
+  p->fin = fin;
+  r->fin_cur = p + 1;
 }
 
 // A region has one owner, the local that made it, so taking a second
@@ -1471,8 +1493,8 @@ void ts_region_dup(void *region) {
 void ts_region_reset(void *region) {
   if (!region) return;
   TsRegion *r = region;
-  for (uint32_t i = r->nfin; i-- > 0;) r->fins[i].fin(r->fins[i].obj);
-  r->nfin = 0;
+  for (TsRegionFin *p = r->fin_cur; p-- > r->fins;) p->fin(p->obj);
+  r->fin_cur = r->fins;
   char *base = (char *)r - TS_REGION_HEAD;
   char *b = r->blocks;
   if (b != base) {
@@ -1500,9 +1522,20 @@ void ts_region_reset(void *region) {
 void ts_region_free(void *region) {
   if (!region) return;
   TsRegion *r = region;
-  for (uint32_t i = r->nfin; i-- > 0;) r->fins[i].fin(r->fins[i].obj);
-  if (r->fins) free(r->fins);
+  for (TsRegionFin *p = r->fin_cur; p-- > r->fins;) p->fin(p->obj);
   TsArena *a = the_arena();
+  if (r->fins) {
+#if !defined(TSI_ASAN)
+    const size_t cap = (size_t)(r->fin_end - r->fins);
+    if (!a->region_fins && cap <= 65536) {
+      a->region_fins = r->fins;
+      a->region_fins_cap = cap;
+    } else
+#endif
+    {
+      free(r->fins);
+    }
+  }
   char *b = r->blocks;
   while (b) {
     char *next = ts_load_ptr(b);
@@ -2645,14 +2678,20 @@ void ts_obj_mark_traced(void *obj, void *val) {
 // Value-guarded lazy `TS_TRACED` promotion barrier for `TS_OBJ_PLAIN` shapes
 // and classes allocated without `TS_TRACED`: promotes `obj` iff `val` (decoded
 // via `child`) may participate in a collectable cycle.
-__attribute__((cold)) void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child) {
-  if (!obj || obj == tsi_null) return;
-  TsHeader *oh = ts_header(obj);
-  const uint32_t ok = (uint32_t)oh->kind;
-  if (__builtin_expect((ok & TS_TRACED) != 0 || tsi_rc_read(&oh->rc) <= 0, 0)) return;
+__attribute__((noinline, cold)) static void obj_promote_if_cyclic_slow(TsHeader *oh, void *val, int32_t child) {
   if (val_may_cycle_child(val, child)) {
     mark_traced_plain_fields(&oh->rc, &oh->kind, 0);
   }
+}
+
+void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child) {
+  if (!obj) return;
+  TsHeader *oh = ts_header(obj);
+  // `tsi_null`, region objects, persistent objects, and shared objects all
+  // carry `rc <= 0` and are never promoted.
+  if (tsi_rc_read(&oh->rc) <= 0) return;
+  if ((uint32_t)oh->kind & TS_TRACED) return;
+  obj_promote_if_cyclic_slow(oh, val, child);
 }
 
 static void closure_note_mutated(TsClosureRef *closure, void *val, const TsElemOps *ops) {

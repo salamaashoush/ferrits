@@ -290,10 +290,24 @@ static inline int traceable(const TsCounted *h) {
 
 int32_t tsi_traceable(TsCounted *h) { return traceable(h); }
 
+// An empty non-view array has out-degree zero in the cycle graph at collection
+// time, so it cannot lie on a cycle. Its owner's `release_white` sees it is not
+// doomed (`TS_BLACK != TS_GRAY`) and drops it normally via `ts_array_drop`.
+static inline int is_empty_plain_array(const TsCounted *h, uint32_t kind) {
+  return (kind & TS_KIND_MASK) == TS_OBJ_ARRAY
+         && (kind & TS_ARRAY_VIEW) == 0
+         && as_array(h)->len == 0;
+}
+
 // Whether the collection running now walks into a value. A traceable value
-// outside the walk is an old one during a young collection.
+// outside the walk is an old one during a young collection, or an empty array.
 static inline int followed(const struct Collector *k, const TsCounted *h) {
-  return traceable(h) && !(is_old(h) && k->young);
+  if (!h) return 0;
+  const uint32_t kind = (uint32_t)h->kind;
+  if (k->young && (kind & TS_OLD)) return 0;
+  if (is_empty_plain_array(h, kind)) return 0;
+  if (kind & TS_TRACED) return 1;
+  return traceable_by_kind(h);
 }
 
 // Whether a child is itself on the doomed list, which is what a doomed value's
@@ -347,12 +361,7 @@ static inline void trace_entry(const TsTraceEntry *e, TsCounted *h, TsTrace *t) 
   }
 }
 
-static void children(TsCounted *h, TsTrace *t) {
-  const TsTraceEntry *layout = layout_of(h);
-  if (layout) {
-    trace_entry(layout, h, t);
-    return;
-  }
+__attribute__((noinline, cold)) static void children_slow(TsCounted *h, TsTrace *t) {
   switch (h->kind & TS_KIND_MASK) {
   case TS_OBJ_DESC:
   case TS_OBJ_IFACE: {
@@ -367,8 +376,11 @@ static void children(TsCounted *h, TsTrace *t) {
       if (v->backing) tsi_trace_push(t, (TsCounted *)v->backing);
       return;
     }
-    for (int64_t i = 0; i < a->len; i++)
-      tsi_trace_push(t, tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child));
+    const char *at = a->data;
+    const int64_t w = a->elem_size;
+    const int32_t child = a->eops->child;
+    for (int64_t i = 0, n = a->len; i < n; i++, at += w)
+      tsi_trace_push(t, tsi_child_of(ts_load_ptr(at), child));
     return;
   }
   case TS_OBJ_MAP: tsi_map_trace((TsMap *)h, t); return;
@@ -383,6 +395,36 @@ static void children(TsCounted *h, TsTrace *t) {
     if (e) trace_entry(e, h, t);
   }
   }
+}
+
+static void children(TsCounted *h, TsTrace *t) {
+  const TsTraceEntry *layout = layout_of(h);
+  if (layout) {
+    trace_entry(layout, h, t);
+    return;
+  }
+  if (is_array(h) && !((uint32_t)h->kind & TS_ARRAY_VIEW)) {
+    TsArray *a = as_array(h);
+    const int64_t n = a->len;
+    const int32_t child = a->eops->child;
+    if (child == TS_CHILD_OBJECT && a->elem_size == TS_PTR) {
+      const char *at = a->data;
+      for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+        void *v = ts_load_ptr(at);
+        if (v) tsi_trace_push(t, (TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR));
+      }
+      return;
+    }
+    if (child == TS_CHILD_HEAD && a->elem_size == TS_PTR) {
+      const char *at = a->data;
+      for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+        TsCounted *v = (TsCounted *)ts_load_ptr(at);
+        if (v) tsi_trace_push(t, v);
+      }
+      return;
+    }
+  }
+  children_slow(h, t);
 }
 
 // The slow half of a push, out of line so the half every traversal inlines is
@@ -645,59 +687,310 @@ void tsi_cycle_free(TsCounted *h) {
 // visited in changes and nothing depends on it, each pass asking only which
 // values it reaches.
 
-static void doom(struct Collector *k, TsCounted *h);
+__attribute__((noinline, cold)) static void doom_grow(struct Collector *k) {
+  size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
+  TsCounted **grown = realloc(k->doomed, want * sizeof *grown);
+  if (!grown) {
+    fputs("ferrits: out of memory\n", stderr);
+    abort();
+  }
+  k->doomed = grown;
+  k->doomed_cap = want;
+}
 
-// The trial decrement from one root, which also answers whether what it
-// reached first is garbage on its own.
-//
-// It is when no value it reached first is still referenced from outside and
-// none of them points into what an earlier root reached. Every reference to a
-// value of the group is then an edge inside it: one from anywhere else would
-// have kept a count above zero, and one from an earlier group would have
-// reached the value first. So the scan and the collection that follow could
-// only turn the whole group white and doom it, and it is doomed here instead,
-// walked once rather than three times. That is the shape a server's request
-// leaves behind, a graph of objects and closures that all die together.
-//
-// The group goes straight onto the doomed list as it is reached, white, a
-// colour nothing has before the scan starts, which is also how it is told
-// from what earlier roots reached. `live` is how many of it still have a
-// count above zero, kept as the counts fall, so the answer needs no second
-// walk. Either way the group ends gray: doomed, or waiting for the scan like
-// any other, in which case it comes back off the list.
-static int mark_gray(struct Collector *k, TsCounted *root) {
+static inline void doom(struct Collector *k, TsCounted *h) {
+  if (__builtin_expect(k->doomed_len == k->doomed_cap, 0)) doom_grow(k);
+  k->doomed[k->doomed_len++] = h;
+}
+
+// For `mark_gray_fast` (`k->open.len == 0`): every `TS_GRAY` node from earlier
+// roots in this collection belongs to an already-closed garbage group
+// (`live == 0`), so no node outside it can hold an edge to it. Any `TS_GRAY`
+// child seen here is therefore internal to the current group, letting us colour
+// directly to `TS_GRAY` with zero `TS_WHITE -> TS_GRAY` second pass.
+
+__attribute__((noinline, cold)) static void move_doomed_to_open(struct Collector *k, size_t first) {
+  const size_t end = k->doomed_len;
+  const size_t cnt = end - first;
+  TsTrace *open = &k->open;
+  if (__builtin_expect(open->len + cnt > open->cap, 0)) {
+    size_t want = open->cap ? open->cap * 2 : 1024;
+    while (want < open->len + cnt) want *= 2;
+    TsCounted **grown = realloc(open->data, want * sizeof *grown);
+    if (!grown) {
+      fputs("ferrits: out of memory\n", stderr);
+      abort();
+    }
+    open->data = grown;
+    open->cap = want;
+  }
+  memcpy(open->data + open->len, k->doomed + first, cnt * sizeof *k->doomed);
+  open->len += cnt;
+  k->doomed_len = first;
+}
+
+static int mark_gray_fast(struct Collector *k, TsCounted *root) {
   if (colour_of(root) == TS_GRAY) return 0;
-  TsTrace *t = &k->walk;
   const size_t first = k->doomed_len;
+  const uint32_t old_mask = k->young ? TS_OLD : 0u;
+  set_colour(root, TS_GRAY);
+  doom(k, root);
+  TsCounted **doomed_arr = k->doomed;
+  size_t dlen = k->doomed_len;
+  size_t dcap = k->doomed_cap;
+  size_t live = 1;
+#define MARK_FAST_DOOM(node) do { \
+    if (__builtin_expect(dlen == dcap, 0)) { \
+      k->doomed_len = dlen; \
+      doom_grow(k); \
+      doomed_arr = k->doomed; \
+      dcap = k->doomed_cap; \
+    } \
+    doomed_arr[dlen++] = (node); \
+  } while (0)
+#define MARK_FAST_VISIT_OBJ(c_) do { \
+    TsCounted *const c = (c_); \
+    const uint32_t ck = (uint32_t)c->kind; \
+    if (__builtin_expect((ck & TS_TRACED) == 0, 0)) { \
+      if (!traceable_by_kind(c)) break; \
+    } \
+    if (__builtin_expect((ck & old_mask) != 0, 0)) break; \
+    const int32_t rc = --c->rc; \
+    if ((ck & TS_COLOUR_MASK) == TS_GRAY) { \
+      live -= (size_t)(rc == 0); \
+      break; \
+    } \
+    c->kind = (int32_t)((ck & ~TS_COLOUR_MASK) | TS_GRAY); \
+    MARK_FAST_DOOM(c); \
+    live += (size_t)(rc != 0); \
+  } while (0)
+#define MARK_FAST_VISIT_ANY(c_) do { \
+    TsCounted *const c = (c_); \
+    if (!c) break; \
+    const uint32_t ck = (uint32_t)c->kind; \
+    if (__builtin_expect((ck & TS_TRACED) != 0, 1)) { \
+      if (is_empty_plain_array(c, ck)) break; \
+    } else { \
+      if (is_empty_plain_array(c, ck) || !traceable_by_kind(c)) break; \
+    } \
+    if (__builtin_expect((ck & old_mask) != 0, 0)) break; \
+    const int32_t rc = --c->rc; \
+    if ((ck & TS_COLOUR_MASK) == TS_GRAY) { \
+      live -= (size_t)(rc == 0); \
+      break; \
+    } \
+    c->kind = (int32_t)((ck & ~TS_COLOUR_MASK) | TS_GRAY); \
+    MARK_FAST_DOOM(c); \
+    live += (size_t)(rc != 0); \
+  } while (0)
+  for (size_t qi = first; qi < dlen; qi++) {
+    TsCounted *cur = doomed_arr[qi];
+    const uint32_t kind = (uint32_t)cur->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_PLAIN && (kind & TS_TRACED)) {
+      const int32_t id = TS_KIND_TAG(kind);
+      if (__builtin_expect(id < tsi_trace_count, 1)) {
+        const TsTraceEntry *e = &tsi_trace_table[id];
+        if (__builtin_expect(e->trace == NULL, 1)) {
+          const char *obj = (const char *)cur + TS_HDR;
+          const TsTraceField *f = e->fields;
+          for (uint32_t i = 0, n = e->field_count; i < n; i++) {
+            void *v = ts_load_ptr(obj + f[i].offset);
+            if (!v) continue;
+            const int32_t fc = (int32_t)f[i].child;
+            if (fc == TS_CHILD_OBJECT) {
+              TsCounted *ch = (TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR);
+              MARK_FAST_VISIT_OBJ(ch);
+            } else if (fc == TS_CHILD_HEAD) {
+              MARK_FAST_VISIT_ANY((TsCounted *)v);
+            } else {
+              MARK_FAST_VISIT_ANY(tsi_child_of(v, fc));
+            }
+          }
+          continue;
+        }
+      }
+    } else if (tag == TS_OBJ_ARRAY && !(kind & TS_ARRAY_VIEW)) {
+      TsArray *a = as_array(cur);
+      const int64_t n = a->len;
+      const int32_t child = a->eops->child;
+      if (__builtin_expect(child == TS_CHILD_OBJECT && a->elem_size == TS_PTR, 1)) {
+        const char *at = a->data;
+        for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+          void *v = ts_load_ptr(at);
+          if (v) {
+            TsCounted *ch = (TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR);
+            MARK_FAST_VISIT_OBJ(ch);
+          }
+        }
+        continue;
+      }
+      if (child == TS_CHILD_HEAD && a->elem_size == TS_PTR) {
+        const char *at = a->data;
+        for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+          TsCounted *ch = (TsCounted *)ts_load_ptr(at);
+          if (ch) MARK_FAST_VISIT_ANY(ch);
+        }
+        continue;
+      }
+    }
+    TsTrace *t = &k->walk;
+    t->len = 0;
+    children_slow(cur, t);
+    for (size_t j = 0; j < t->len; j++) {
+      MARK_FAST_VISIT_ANY(t->data[j]);
+    }
+    t->len = 0;
+  }
+#undef MARK_FAST_VISIT_ANY
+#undef MARK_FAST_VISIT_OBJ
+#undef MARK_FAST_DOOM
+  k->doomed_len = dlen;
+  k->traced += dlen - first;
+  if (__builtin_expect(live == 0, 1)) return 1;
+  move_doomed_to_open(k, first);
+  return 0;
+}
+
+// General `mark_gray` used once `k->open.len > 0` in the current collection.
+__attribute__((noinline)) static int mark_gray_open(struct Collector *k, TsCounted *root) {
+  if (colour_of(root) == TS_GRAY) return 0;
+  const size_t first = k->doomed_len;
+  const uint32_t old_mask = k->young ? TS_OLD : 0u;
   set_colour(root, TS_WHITE);
   doom(k, root);
+  TsCounted **doomed_arr = k->doomed;
+  size_t dlen = k->doomed_len;
+  size_t dcap = k->doomed_cap;
   size_t live = 1;
   int closed = 1;
-  children(root, t);
-  while (t->len) {
-    TsCounted *c = trace_pop(t);
-    if (!followed(k, c)) continue;
-    const int32_t rc = --c->rc;
-    const uint32_t colour = colour_of(c);
-    if (colour == TS_WHITE) {
-      live -= rc == 0;
-      continue;
+#define MARK_OPEN_DOOM(node) do { \
+    if (__builtin_expect(dlen == dcap, 0)) { \
+      k->doomed_len = dlen; \
+      doom_grow(k); \
+      doomed_arr = k->doomed; \
+      dcap = k->doomed_cap; \
+    } \
+    doomed_arr[dlen++] = (node); \
+  } while (0)
+#define MARK_OPEN_VISIT_OBJ(c_) do { \
+    TsCounted *const c = (c_); \
+    const uint32_t ck = (uint32_t)c->kind; \
+    if (__builtin_expect((ck & TS_TRACED) == 0, 0)) { \
+      if (!traceable_by_kind(c)) break; \
+    } \
+    if (__builtin_expect((ck & old_mask) != 0, 0)) break; \
+    const int32_t rc = --c->rc; \
+    const uint32_t col = ck & TS_COLOUR_MASK; \
+    if (col == TS_WHITE) { \
+      live -= (size_t)(rc == 0); \
+      break; \
+    } \
+    if (__builtin_expect(col == TS_GRAY, 0)) { \
+      closed = 0; \
+      break; \
+    } \
+    c->kind = (int32_t)((ck & ~TS_COLOUR_MASK) | TS_WHITE); \
+    MARK_OPEN_DOOM(c); \
+    live += (size_t)(rc != 0); \
+  } while (0)
+#define MARK_OPEN_VISIT_ANY(c_) do { \
+    TsCounted *const c = (c_); \
+    if (!c) break; \
+    const uint32_t ck = (uint32_t)c->kind; \
+    if (__builtin_expect((ck & TS_TRACED) != 0, 1)) { \
+      if (is_empty_plain_array(c, ck)) break; \
+    } else { \
+      if (is_empty_plain_array(c, ck) || !traceable_by_kind(c)) break; \
+    } \
+    if (__builtin_expect((ck & old_mask) != 0, 0)) break; \
+    const int32_t rc = --c->rc; \
+    const uint32_t col = ck & TS_COLOUR_MASK; \
+    if (col == TS_WHITE) { \
+      live -= (size_t)(rc == 0); \
+      break; \
+    } \
+    if (__builtin_expect(col == TS_GRAY, 0)) { \
+      closed = 0; \
+      break; \
+    } \
+    c->kind = (int32_t)((ck & ~TS_COLOUR_MASK) | TS_WHITE); \
+    MARK_OPEN_DOOM(c); \
+    live += (size_t)(rc != 0); \
+  } while (0)
+  for (size_t qi = first; qi < dlen; qi++) {
+    TsCounted *cur = doomed_arr[qi];
+    const uint32_t kind = (uint32_t)cur->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_PLAIN && (kind & TS_TRACED)) {
+      const int32_t id = TS_KIND_TAG(kind);
+      if (__builtin_expect(id < tsi_trace_count, 1)) {
+        const TsTraceEntry *e = &tsi_trace_table[id];
+        if (__builtin_expect(e->trace == NULL, 1)) {
+          const char *obj = (const char *)cur + TS_HDR;
+          const TsTraceField *f = e->fields;
+          for (uint32_t i = 0, n = e->field_count; i < n; i++) {
+            void *v = ts_load_ptr(obj + f[i].offset);
+            if (!v) continue;
+            const int32_t fc = (int32_t)f[i].child;
+            if (fc == TS_CHILD_OBJECT) {
+              TsCounted *ch = (TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR);
+              MARK_OPEN_VISIT_OBJ(ch);
+            } else if (fc == TS_CHILD_HEAD) {
+              MARK_OPEN_VISIT_ANY((TsCounted *)v);
+            } else {
+              MARK_OPEN_VISIT_ANY(tsi_child_of(v, fc));
+            }
+          }
+          continue;
+        }
+      }
+    } else if (tag == TS_OBJ_ARRAY && !(kind & TS_ARRAY_VIEW)) {
+      TsArray *a = as_array(cur);
+      const int64_t n = a->len;
+      const int32_t child = a->eops->child;
+      if (__builtin_expect(child == TS_CHILD_OBJECT && a->elem_size == TS_PTR, 1)) {
+        const char *at = a->data;
+        for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+          void *v = ts_load_ptr(at);
+          if (v) {
+            TsCounted *ch = (TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR);
+            MARK_OPEN_VISIT_OBJ(ch);
+          }
+        }
+        continue;
+      }
+      if (child == TS_CHILD_HEAD && a->elem_size == TS_PTR) {
+        const char *at = a->data;
+        for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+          TsCounted *ch = (TsCounted *)ts_load_ptr(at);
+          if (ch) MARK_OPEN_VISIT_ANY(ch);
+        }
+        continue;
+      }
     }
-    if (colour == TS_GRAY) {
-      closed = 0;
-      continue;
+    TsTrace *t = &k->walk;
+    t->len = 0;
+    children_slow(cur, t);
+    for (size_t j = 0; j < t->len; j++) {
+      MARK_OPEN_VISIT_ANY(t->data[j]);
     }
-    set_colour(c, TS_WHITE);
-    doom(k, c);
-    live += rc != 0;
-    children(c, t);
+    t->len = 0;
   }
-  k->traced += k->doomed_len - first;
-  for (size_t i = first; i < k->doomed_len; i++) set_colour(k->doomed[i], TS_GRAY);
-  if (closed && live == 0) return 1;
-  for (size_t i = first; i < k->doomed_len; i++) tsi_trace_push(&k->open, k->doomed[i]);
-  k->doomed_len = first;
+#undef MARK_OPEN_VISIT_ANY
+#undef MARK_OPEN_VISIT_OBJ
+#undef MARK_OPEN_DOOM
+  k->doomed_len = dlen;
+  k->traced += dlen - first;
+  for (size_t i = first; i < dlen; i++) set_colour(doomed_arr[i], TS_GRAY);
+  if (__builtin_expect(closed && live == 0, 1)) return 1;
+  move_doomed_to_open(k, first);
   return 0;
+}
+
+static inline int mark_gray(struct Collector *k, TsCounted *root) {
+  if (__builtin_expect(k->open.len == 0, 1)) return mark_gray_fast(k, root);
+  return mark_gray_open(k, root);
 }
 
 static inline void blacken(const struct Collector *k, TsCounted *h) {
@@ -726,20 +1019,6 @@ static void scan_black(struct Collector *k, TsCounted *root) {
     blacken(k, c);
     children(c, t);
   }
-}
-
-static void doom(struct Collector *k, TsCounted *h) {
-  if (k->doomed_len == k->doomed_cap) {
-    size_t want = k->doomed_cap ? k->doomed_cap * 2 : 256;
-    TsCounted **grown = realloc(k->doomed, want * sizeof *grown);
-    if (!grown) {
-      fputs("ferrits: out of memory\n", stderr);
-      abort();
-    }
-    k->doomed = grown;
-    k->doomed_cap = want;
-  }
-  k->doomed[k->doomed_len++] = h;
 }
 
 // The counts a doomed value's trial decrement took from the survivors it
@@ -776,19 +1055,42 @@ static void release_white(TsCounted *h) {
   }
   if (is_array(h)) {
     TsArray *a = as_array(h);
-    if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+    if (__builtin_expect((uint32_t)a->kind & TS_ARRAY_VIEW, 0)) {
       TsArrayView *v = (TsArrayView *)(void *)a;
       TsArray *backing = v->backing;
       v->backing = NULL;
       if (backing && !doomed((TsCounted *)backing)) ts_array_drop(backing);
       return;
     }
-    for (int64_t i = 0; i < a->len; i++) {
-      void *e = ts_load_ptr(a->data + i * a->elem_size);
-      TsCounted *c = tsi_child_of(e, a->eops->child);
+    const int64_t n = a->len;
+    const char *at = a->data;
+    const int64_t w = a->elem_size;
+    const TsElemOps *ops = a->eops;
+    const int32_t child = ops->child;
+    void (*const drop)(void *) = ops->drop;
+    if (__builtin_expect(child == TS_CHILD_OBJECT && w == TS_PTR, 1)) {
+      for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+        void *e = ts_load_ptr(at);
+        if (!e) continue;
+        const TsCounted *c = (const TsCounted *)__builtin_assume_aligned((const char *)e - TS_HDR, TS_HDR);
+        if (colour_of(c) != TS_GRAY) drop(e);
+      }
+      return;
+    }
+    if (child == TS_CHILD_HEAD && w == TS_PTR) {
+      for (int64_t i = 0; i < n; i++, at += TS_PTR) {
+        void *e = ts_load_ptr(at);
+        if (!e) continue;
+        if (colour_of((const TsCounted *)e) != TS_GRAY) drop(e);
+      }
+      return;
+    }
+    for (int64_t i = 0; i < n; i++, at += w) {
+      void *e = ts_load_ptr(at);
+      TsCounted *c = tsi_child_of(e, child);
       // Exactly the elements not doomed, which are exactly the ones whose
       // count is still this array's.
-      if (!doomed(c)) a->eops->drop(e);
+      if (!doomed(c)) drop(e);
     }
     return;
   }
@@ -882,6 +1184,11 @@ static void collect(int full) {
     // keeps is never asked again, a shared value being nobody's candidate.
     if (h->rc < 0 || (h->rc == TS_RC_PERSISTENT && colour_of(h) == TS_WHITE)) continue;
     if (colour_of(h) == TS_PURPLE && h->rc > 0) {
+      if (__builtin_expect(is_empty_plain_array(h, (uint32_t)h->kind), 0)) {
+        set_colour(h, TS_BLACK);
+        set_buffered(h, 0);
+        continue;
+      }
       if (k->young && is_old(h)) {
         k->old_roots[old_kept++] = h;
         continue;
@@ -937,8 +1244,10 @@ static void collect(int full) {
   // alive is the difference and the blackening pays for no count of its own.
   const size_t blackened = k->traced - found;
   k->collecting = 2;
-  for (size_t i = 0; i < k->doomed_len; i++) release_white(k->doomed[i]);
-  for (size_t i = 0; i < k->doomed_len; i++) free_white(k->doomed[i]);
+  TsCounted **const doomed_arr = k->doomed;
+  const size_t doomed_n = k->doomed_len;
+  for (size_t i = 0; i < doomed_n; i++) release_white(doomed_arr[i]);
+  for (size_t i = 0; i < doomed_n; i++) free_white(doomed_arr[i]);
   k->doomed_len = 0;
 
   // A walk that found almost nothing waits much longer for the next: a

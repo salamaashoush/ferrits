@@ -14,6 +14,10 @@ type BroadcastListener = (ev: BroadcastMessageEvent) => void;
 const channels = new Map<string, Set<BroadcastChannel>>();
 
 export class BroadcastChannel {
+  get [Symbol.toStringTag](): string {
+    return "BroadcastChannel";
+  }
+
   readonly name: string;
   #closed = false;
   #listeners = new Map<string, Set<BroadcastListener>>();

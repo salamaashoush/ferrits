@@ -8364,6 +8364,12 @@ impl<'a> Infer<'a> {
         if let Ty::Module(dep) = obj.inner().clone() {
             let (k, named) = self.keyed_name(&m.expression);
             if let Some(name) = named {
+                if let Dep::Builtin(mod_name) = dep
+                    && name == super::decl::TO_STRING_TAG
+                    && crate::ty::builtin_module_to_string_tag(mod_name).is_some()
+                {
+                    return Ty::Str;
+                }
                 return self.module_member_ty(dep, &name, m.span, m.node_id());
             }
             if let Ty::StrSet(names) = k.inner().clone() {
@@ -8636,6 +8642,15 @@ impl<'a> Infer<'a> {
             self.a.any_reads.insert(m.node_id());
             return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
         }
+        // Built-in well-known `Symbol.*` properties and methods on primitive
+        // and built-in instance types (`[Symbol.toStringTag]`, `[Symbol.dispose]`,
+        // `[Symbol.asyncDispose]`, `[Symbol.toPrimitive]`, and `RegExp`'s
+        // `[Symbol.match/matchAll/replace/search/split]`).
+        if let Some(sym) = well_known_symbol_prop(&m.expression)
+            && let Some(t) = self.tc_builtin_symbol_member(&obj, sym, &m.expression, m.span)
+        {
+            return t;
+        }
         // `gen[Symbol.iterator]` / `iter[Symbol.iterator]`: generators and
         // iterators are their own iterables (`function() { return this }`).
         if matches!(obj.inner(), Ty::Gen(..) | Ty::Iter(_)) {
@@ -8783,6 +8798,69 @@ impl<'a> Infer<'a> {
                 Ty::Error
             }
         }
+    }
+
+    fn tc_builtin_symbol_member(
+        &mut self,
+        obj: &Ty,
+        sym: &str,
+        key_expr: &'a Expression<'a>,
+        span: Span,
+    ) -> Option<Ty> {
+        let out = match sym {
+            "toStringTag" => {
+                crate::ty::builtin_to_string_tag(obj.inner())?;
+                Ty::Str
+            }
+            "dispose" | "asyncDispose" => {
+                let (_, ret) = crate::ty::builtin_dispose_helper(obj.inner(), sym == "asyncDispose")?;
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), ret)))
+            }
+            "toPrimitive" => match obj.inner() {
+                Ty::Date => {
+                    let mut parts = UnionParts::default();
+                    self.collect_member(Ty::Str, &mut parts);
+                    self.collect_member(Ty::Num, &mut parts);
+                    let ret_ty = self.assemble_union(span, parts);
+                    let _ = self.compatible(&Ty::Str, &ret_ty);
+                    let _ = self.compatible(&Ty::Num, &ret_ty);
+                    Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Str], ret_ty)))
+                }
+                Ty::Symbol | Ty::UniqueSym(_) => {
+                    Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(vec![Ty::Str.opt()], Ty::Symbol, 0, false)))
+                }
+                _ => return None,
+            },
+            "match" if matches!(obj.inner(), Ty::RegExp | Ty::Regex) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                    vec![Ty::Str],
+                    Ty::MatchResult.opt_with(crate::ty::Nullish::NULL),
+                )))
+            }
+            "matchAll" if matches!(obj.inner(), Ty::RegExp | Ty::Regex) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                    vec![Ty::Str],
+                    Ty::Iter(Arc::new(Ty::MatchResult)),
+                )))
+            }
+            "replace" if matches!(obj.inner(), Ty::RegExp | Ty::Regex) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Str, Ty::Str], Ty::Str)))
+            }
+            "search" if matches!(obj.inner(), Ty::RegExp | Ty::Regex) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Str], Ty::Num)))
+            }
+            "split" if matches!(obj.inner(), Ty::RegExp | Ty::Regex) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
+                    vec![Ty::Str, Ty::Num.opt()],
+                    Ty::Array(Arc::new(Ty::Str)),
+                    1,
+                    false,
+                )))
+            }
+            _ => return None,
+        };
+        self.tc_expr(key_expr, None);
+        Some(out)
     }
 
     /// Dynamic `obj[key]` on a class lowers through `property_getter`, which
@@ -10206,5 +10284,26 @@ fn unify_generic_hint(
             }
         }
         _ => {}
+    }
+}
+
+fn well_known_symbol_prop(e: &Expression<'_>) -> Option<&'static str> {
+    let Expression::StaticMemberExpression(m) = e.without_parentheses() else {
+        return None;
+    };
+    if !m.object.is_specific_id("Symbol") {
+        return None;
+    }
+    match m.property.name.as_str() {
+        "toStringTag" => Some("toStringTag"),
+        "dispose" => Some("dispose"),
+        "asyncDispose" => Some("asyncDispose"),
+        "toPrimitive" => Some("toPrimitive"),
+        "match" => Some("match"),
+        "matchAll" => Some("matchAll"),
+        "replace" => Some("replace"),
+        "search" => Some("search"),
+        "split" => Some("split"),
+        _ => None,
     }
 }

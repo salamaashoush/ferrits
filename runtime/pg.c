@@ -121,6 +121,11 @@ typedef struct TsPgConn {
   unsigned char *wbuf;
   size_t wcap, wlen;
   int32_t named;
+  // Last `ReadyForQuery` transaction status byte (`'I'` idle, `'T'` in
+  // transaction block, `'E'` failed transaction block) and monotonic savepoint
+  // counter for nested `SQLConnection.prototype.begin`.
+  unsigned char tx_status;
+  int64_t savepoint_seq;
   // The `CopyData` message being filled, and whether the row in it is empty.
   size_t copy_at;
   int32_t copy_first;
@@ -281,6 +286,9 @@ static void drain_quiet(TsPgConn *c);
 static int32_t ts_pg_col_type(TsPgStatement *s, int at);
 static void pg_capture_note(TsPgConn *c, const unsigned char *body, uint32_t len);
 void ts_pg_simple(void *pv, TsString *sql);
+int64_t ts_pg_conn_begin(void *pv);
+void ts_pg_conn_commit(void *pv, int64_t sp);
+void ts_pg_conn_rollback(void *pv, int64_t sp);
 static void pg_watch(TsPgConn *c, int32_t want);
 static void pg_free_notes(TsPgConn *c);
 static void pg_nonblocking(TsPgConn *c, int on);
@@ -428,6 +436,7 @@ static int next(TsPgConn *c, unsigned char *tag, const unsigned char **body, uin
         *body = c->rbuf + c->rat + 5;
         *len = l - 4;
         c->rat += (size_t)l + 1;
+        if (*tag == 'Z' && *len >= 1) c->tx_status = (*body)[0];
         return 1;
       }
       // A message longer than the buffer: grow before asking for more, or the
@@ -798,6 +807,7 @@ static TsPgConn *pg_connect(TsString *url) {
   c->rbuf = malloc(c->rcap);
   if (!c->rbuf) fail("out of memory opening a postgres connection");
   c->open = 1;
+  c->tx_status = 'I';
   if (u.sslmode != SSL_DISABLE) ask_for_tls(c, &u);
   c->user = ts_str_new_lit(u.user);
   c->database = ts_str_new_lit(u.database);
@@ -1784,11 +1794,10 @@ void ts_pg_execute(void *p) {
 // text may hold several statements, none of them takes a parameter, and there
 // is no plan worth keeping. `BEGIN`, `COMMIT` and `ROLLBACK` are the same
 // shape and are what `begin` sends.
-void ts_pg_simple(void *pv, TsString *sql) {
-  TsPgConn *c = pv;
+static void pg_simple_cstr(TsPgConn *c, const char *sql) {
   if (!c->open) fail("the postgres connection is closed");
   size_t at = begin(c, 'Q');
-  wstr(c, ts_str_flatten(sql));
+  wstr(c, sql);
   end(c, at);
   flush(c);
   unsigned char tag;
@@ -1800,6 +1809,56 @@ void ts_pg_simple(void *pv, TsString *sql) {
       return;
     }
   fail("postgres closed the connection");
+}
+
+void ts_pg_simple(void *pv, TsString *sql) {
+  pg_simple_cstr(pv, ts_str_flatten(sql));
+}
+
+// `conn.begin(cb)`: starts a `BEGIN` transaction on an idle reserved
+// connection (returning 0), or a named `SAVEPOINT` when the connection is
+// already inside a transaction block (returning its positive savepoint id).
+int64_t ts_pg_conn_begin(void *pv) {
+  TsPgConn *c = pv;
+  if (!c->open) fail("the postgres connection is closed");
+  if (c->tx_status == 'T') {
+    int64_t sp = ++c->savepoint_seq;
+    char sql[48];
+    snprintf(sql, sizeof sql, "SAVEPOINT ferrits_sp_%lld", (long long)sp);
+    pg_simple_cstr(c, sql);
+    return sp;
+  }
+  pg_simple_cstr(c, "BEGIN");
+  return 0;
+}
+
+void ts_pg_conn_commit(void *pv, int64_t sp) {
+  TsPgConn *c = pv;
+  if (sp > 0) {
+    char sql[64];
+    snprintf(sql, sizeof sql, "RELEASE SAVEPOINT ferrits_sp_%lld", (long long)sp);
+    pg_simple_cstr(c, sql);
+  } else {
+    pg_simple_cstr(c, "COMMIT");
+  }
+}
+
+void ts_pg_conn_rollback(void *pv, int64_t sp) {
+  TsPgConn *c = pv;
+  if (!c->open) return;
+  if (sp > 0) {
+    char sql[128];
+    snprintf(
+      sql,
+      sizeof sql,
+      "ROLLBACK TO SAVEPOINT ferrits_sp_%lld; RELEASE SAVEPOINT ferrits_sp_%lld",
+      (long long)sp,
+      (long long)sp
+    );
+    pg_simple_cstr(c, sql);
+  } else {
+    pg_simple_cstr(c, "ROLLBACK");
+  }
 }
 
 // `pool.exec(sql)`: the same, on a connection borrowed for it.

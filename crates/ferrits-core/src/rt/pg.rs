@@ -92,6 +92,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // no plan worth keeping: `exec`, and the three words `begin` sends.
     rt("ts_pg_simple", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_pg_pool_simple", "void", &["ptr", "ptr"], Flag::NONE),
+    // Transaction / savepoint control on a held `SQLConnection`.
+    rt("ts_pg_conn_begin", "i64", &["ptr"], Flag::NONE),
+    rt("ts_pg_conn_commit", "void", &["ptr", "i64"], Flag::NONE),
+    rt("ts_pg_conn_rollback", "void", &["ptr", "i64"], Flag::NONE),
     // The same query with the socket on a pool thread, for a body that can
     // suspend. What comes back is a promise of nothing: the rows are built by
     // the emitted code afterwards out of the buffer this filled, because a

@@ -3715,6 +3715,21 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         if let Ty::Module(dep) = recv.1.inner() {
+            if let crate::loader::Dep::Builtin(mod_name) = *dep
+                && prop == "@@toStringTag"
+                && let Some(tag) = crate::ty::builtin_module_to_string_tag(mod_name)
+            {
+                let sym = self.intern(tag);
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                return Ok(self.convert(
+                    RValue::Use(Operand::Const(Const::Str(sym))),
+                    Ty::Str,
+                    Repr::F64,
+                    &want,
+                    wr,
+                ));
+            }
             return self.module_property(*dep, prop, span, node);
         }
         let ty = self.node_ty(node);
@@ -4485,6 +4500,15 @@ impl<'a> Builder<'a> {
         let o = self.snapshot(o, &ot, _or, impure);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // Built-in well-known `Symbol.*` properties and methods on primitive
+        // and built-in instance types (`[Symbol.toStringTag]`, `[Symbol.dispose]`,
+        // `[Symbol.asyncDispose]`, `[Symbol.toPrimitive]`, and `RegExp`'s
+        // `[Symbol.match/matchAll/replace/search/split]`).
+        if let Some(sym) = well_known_symbol_prop(index)
+            && let Some(done) = self.builtin_symbol_member((o.clone(), ot.clone(), _or), sym, &ty, repr, span)?
+        {
+            return Ok(done);
+        }
         // `gen[Symbol.iterator]` / `iter[Symbol.iterator]`: generators and
         // iterators are their own iterables (`function() { return this }`).
         if matches!(ot.inner(), Ty::Gen(..) | Ty::Iter(_))
@@ -5578,5 +5602,384 @@ impl<'a> Builder<'a> {
         );
         let back = self.coerce(back, Ty::Num, Repr::Int, Repr::F64);
         self.into_temp(RValue::Binary(BinOp::Eq, back, v), Ty::Bool, Repr::Int)
+    }
+
+    fn builtin_symbol_member(
+        &mut self,
+        recv: (Operand, Ty, Repr),
+        sym: &str,
+        want: &Ty,
+        want_repr: Repr,
+        span: Span,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let (o, ot, or_) = recv;
+        if sym == "toStringTag" {
+            let Some(tag) = crate::ty::builtin_to_string_tag(ot.inner()) else {
+                return Ok(None);
+            };
+            let s = self.intern(tag);
+            return Ok(Some(self.convert(
+                RValue::Use(Operand::Const(Const::Str(s))),
+                Ty::Str,
+                Repr::F64,
+                want,
+                want_repr,
+            )));
+        }
+        if matches!(sym, "dispose" | "asyncDispose") {
+            let is_async = sym == "asyncDispose";
+            let Some((helper, ret_ty)) = crate::ty::builtin_dispose_helper(ot.inner(), is_async) else {
+                return Ok(None);
+            };
+            let recv_ty = ot.inner().clone();
+            let (recv_rv, _, _) = self.convert(RValue::Use(o), ot, or_, &recv_ty, Repr::F64);
+            let captured = self.materialise(recv_rv, recv_ty.clone(), Repr::F64);
+            let env_shape = self.envs.len() as u32;
+            self.envs.push(vec![crate::mir::EnvSlot {
+                ll: "ptr",
+                ty: recv_ty.clone(),
+                cell: false,
+            }]);
+            let fn_ty = crate::ty::FnTy::new(Vec::new(), ret_ty.clone());
+            let func = format!("ts.builtin.{sym}.{env_shape}");
+            let meta_name = if is_async { "[Symbol.asyncDispose]" } else { "[Symbol.dispose]" };
+            self.record_fn_meta(&func, meta_name, 0, crate::build::FnKind::Plain, None);
+            let saved = self.swap_out();
+            let (env, _, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+            let val = self.into_temp(
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: 0,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+                recv_ty,
+                Repr::F64,
+            );
+            let call_repr = if ret_ty == Ty::Void { Repr::Int } else { Repr::F64 };
+            let call = self.rt_call(helper, vec![val], ret_ty.clone(), call_repr);
+            let body = self.finish_adapter_body(call, ret_ty, call_repr, &fn_ty.ret);
+            self.swap_in(saved);
+            self.extra.push(body);
+            let closure = RValue::Closure {
+                func,
+                env: vec![captured],
+                env_shape,
+                kind: ClosureKind::Fresh,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            };
+            let made_ty = Ty::Fn(Arc::new(fn_ty));
+            return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+        }
+        if sym == "toPrimitive" {
+            match ot.inner() {
+                Ty::Symbol | Ty::UniqueSym(_) => {
+                    let (recv_rv, _, _) = self.convert(RValue::Use(o), ot, or_, &Ty::Symbol, Repr::F64);
+                    let captured = self.materialise(recv_rv, Ty::Symbol, Repr::F64);
+                    let env_shape = self.envs.len() as u32;
+                    self.envs.push(vec![crate::mir::EnvSlot {
+                        ll: "ptr",
+                        ty: Ty::Symbol,
+                        cell: false,
+                    }]);
+                    let fn_ty = crate::ty::FnTy::with_rest(vec![Ty::Str.opt()], Ty::Symbol, 0, false);
+                    let func = format!("ts.symbol.to_primitive.{env_shape}");
+                    self.record_fn_meta(&func, "[Symbol.toPrimitive]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let (env, _, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+                    let load = RValue::Load(Place::Field {
+                        base: env,
+                        index: 0,
+                        owner: FieldOwner::Env(env_shape),
+                    });
+                    let body = self.finish_adapter_body(load, Ty::Symbol, Repr::F64, &fn_ty.ret);
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                    let closure = RValue::Closure {
+                        func,
+                        env: vec![captured],
+                        env_shape,
+                        kind: ClosureKind::Fresh,
+                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                    };
+                    let made_ty = Ty::Fn(Arc::new(fn_ty));
+                    return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+                }
+                Ty::Date => {
+                    let ret_ty = match want.inner() {
+                        Ty::Fn(f) => f.ret.clone(),
+                        _ => Ty::Unknown,
+                    };
+                    let (recv_rv, _, _) = self.convert(RValue::Use(o), ot, or_, &Ty::Date, Repr::F64);
+                    let captured = self.materialise(recv_rv, Ty::Date, Repr::F64);
+                    let env_shape = self.envs.len() as u32;
+                    self.envs.push(vec![crate::mir::EnvSlot {
+                        ll: "ptr",
+                        ty: Ty::Date,
+                        cell: false,
+                    }]);
+                    let fn_ty = crate::ty::FnTy::new(vec![Ty::Str], ret_ty.clone());
+                    let func = format!("ts.date.to_primitive.{env_shape}");
+                    self.record_fn_meta(&func, "[Symbol.toPrimitive]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let (env, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+                    let hint = Operand::Copy(Place::Local(params[0]));
+                    let date = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base: env,
+                            index: 0,
+                            owner: FieldOwner::Env(env_shape),
+                        }),
+                        Ty::Date,
+                        Repr::F64,
+                    );
+                    let out = self.temp(ret_ty.clone(), Repr::F64);
+                    let s_number = self.intern("number");
+                    let s_string = self.intern("string");
+                    let s_default = self.intern("default");
+                    let is_num_rv = self.rt_call(
+                        "ts_str_eq",
+                        vec![hint.clone(), Operand::Const(Const::Str(s_number))],
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let is_num = self.into_temp(is_num_rv, Ty::Bool, Repr::Int);
+                    let (num_bb, check_str_bb, check_def_bb, str_bb, bad_bb, join_bb) = (
+                        self.fresh(),
+                        self.fresh(),
+                        self.fresh(),
+                        self.fresh(),
+                        self.fresh(),
+                        self.fresh(),
+                    );
+                    self.terminate(Term::If { cond: is_num, then: num_bb, else_: check_str_bb });
+
+                    self.start(num_bb);
+                    let ms = self.rt_call("ts_date_time", vec![date.clone()], Ty::Num, Repr::F64);
+                    let (ms_box, _, _) = self.convert(ms, Ty::Num, Repr::F64, &ret_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), ms_box));
+                    self.terminate(Term::Goto(join_bb));
+
+                    self.start(check_str_bb);
+                    let is_str_rv = self.rt_call(
+                        "ts_str_eq",
+                        vec![hint.clone(), Operand::Const(Const::Str(s_string))],
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let is_str = self.into_temp(is_str_rv, Ty::Bool, Repr::Int);
+                    self.terminate(Term::If { cond: is_str, then: str_bb, else_: check_def_bb });
+
+                    self.start(check_def_bb);
+                    let is_def_rv = self.rt_call(
+                        "ts_str_eq",
+                        vec![hint.clone(), Operand::Const(Const::Str(s_default))],
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let is_def = self.into_temp(is_def_rv, Ty::Bool, Repr::Int);
+                    self.terminate(Term::If { cond: is_def, then: str_bb, else_: bad_bb });
+
+                    self.start(str_bb);
+                    let text = self.date_zone_string(date, "ts_intl_zone_date_string");
+                    let (text_box, _, _) = self.convert(text, Ty::Str, Repr::F64, &ret_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), text_box));
+                    self.terminate(Term::Goto(join_bb));
+
+                    self.start(bad_bb);
+                    let prefix = self.intern("Invalid hint: ");
+                    let msg_rv = self.rt_call(
+                        "ts_str_concat",
+                        vec![Operand::Const(Const::Str(prefix)), hint],
+                        Ty::Str,
+                        Repr::F64,
+                    );
+                    let msg = self.into_temp(msg_rv, Ty::Str, Repr::F64);
+                    let throws = self.rt_call("ts_type_error", vec![msg], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(throws));
+                    self.terminate(Term::Unreachable);
+
+                    self.start(join_bb);
+                    let body = self.finish_adapter_body(
+                        RValue::Use(Operand::Copy(Place::Local(out))),
+                        ret_ty,
+                        Repr::F64,
+                        &fn_ty.ret,
+                    );
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                    let closure = RValue::Closure {
+                        func,
+                        env: vec![captured],
+                        env_shape,
+                        kind: ClosureKind::Fresh,
+                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                    };
+                    let made_ty = Ty::Fn(Arc::new(fn_ty));
+                    return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        if matches!(ot.inner(), Ty::RegExp | Ty::Regex)
+            && matches!(sym, "match" | "matchAll" | "replace" | "search" | "split")
+        {
+            match sym {
+                "match" => self.runtime_array(&Ty::Str, "match", span)?,
+                "matchAll" => self.runtime_array(&Ty::MatchResult, "matchAll", span)?,
+                "split" => self.runtime_array(&Ty::Str, "split", span)?,
+                _ => {}
+            }
+            let (rx_rv, _, _) = self.convert(RValue::Use(o), ot, or_, &Ty::RegExp, Repr::F64);
+            let captured = self.materialise(rx_rv, Ty::RegExp, Repr::F64);
+            let env_shape = self.envs.len() as u32;
+            self.envs.push(vec![crate::mir::EnvSlot {
+                ll: "ptr",
+                ty: Ty::RegExp,
+                cell: false,
+            }]);
+            let (fn_ty, meta_name, meta_len) = match sym {
+                "match" => (
+                    crate::ty::FnTy::new(vec![Ty::Str], Ty::MatchResult.opt_with(crate::ty::Nullish::NULL)),
+                    "[Symbol.match]",
+                    1,
+                ),
+                "matchAll" => (
+                    crate::ty::FnTy::new(vec![Ty::Str], Ty::Iter(Arc::new(Ty::MatchResult))),
+                    "[Symbol.matchAll]",
+                    1,
+                ),
+                "replace" => (
+                    crate::ty::FnTy::new(vec![Ty::Str, Ty::Str], Ty::Str),
+                    "[Symbol.replace]",
+                    2,
+                ),
+                "search" => (
+                    crate::ty::FnTy::new(vec![Ty::Str], Ty::Num),
+                    "[Symbol.search]",
+                    1,
+                ),
+                "split" => (
+                    crate::ty::FnTy::with_rest(
+                        vec![Ty::Str, Ty::Num.opt()],
+                        Ty::Array(Arc::new(Ty::Str)),
+                        1,
+                        false,
+                    ),
+                    "[Symbol.split]",
+                    2,
+                ),
+                _ => unreachable!(),
+            };
+            let func = format!("ts.regexp.{sym}.{env_shape}");
+            self.record_fn_meta(&func, meta_name, meta_len, crate::build::FnKind::Plain, None);
+            let saved = self.swap_out();
+            let (env, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+            let rx = self.into_temp(
+                RValue::Load(Place::Field {
+                    base: env,
+                    index: 0,
+                    owner: FieldOwner::Env(env_shape),
+                }),
+                Ty::RegExp,
+                Repr::F64,
+            );
+            let subject = Operand::Copy(Place::Local(params[0]));
+            let fnref = Operand::Const(Const::Undef);
+            let result = match sym {
+                "match" => self.rt_call("ts_re_match_dyn", vec![subject, rx], fn_ty.ret.clone(), Repr::F64),
+                "matchAll" => self.rt_call(
+                    "ts_re_match_iter",
+                    vec![subject, fnref, rx, Operand::Const(Const::Int(0)), Operand::Const(Const::Undef)],
+                    fn_ty.ret.clone(),
+                    Repr::F64,
+                ),
+                "search" => self.rt_call("ts_re_search", vec![subject, fnref, rx], Ty::Num, Repr::F64),
+                "replace" => {
+                    let with = Operand::Copy(Place::Local(params[1]));
+                    let g = self.rt_call("ts_regexp_global", vec![rx.clone()], Ty::Bool, Repr::Int);
+                    let global = self.into_temp(g, Ty::Bool, Repr::Int);
+                    self.rt_call(
+                        "ts_re_replace",
+                        vec![subject, fnref, rx, Operand::Const(Const::Int(0)), with, global, Operand::Const(Const::Undef)],
+                        Ty::Str,
+                        Repr::F64,
+                    )
+                }
+                "split" => {
+                    let arr_ty = Ty::Array(Arc::new(Ty::Str));
+                    let limit = Operand::Copy(Place::Local(params[1]));
+                    let split_rv = self.rt_call("ts_re_split", vec![subject, fnref, rx], arr_ty.clone(), Repr::F64);
+                    let res = self.materialise(split_rv, arr_ty.clone(), Repr::F64);
+                    let out = self.temp(arr_ty.clone(), Repr::F64);
+                    let absent = self.is_nullish(limit.clone(), &Ty::Num.opt());
+                    let (keep_bb, check_bb, cut_bb, join_bb) =
+                        (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: absent, then: keep_bb, else_: check_bb });
+                    self.start(check_bb);
+                    let (lrv, _, _) = self.convert(RValue::Use(limit), Ty::Num.opt(), Repr::F64, &Ty::Num, Repr::F64);
+                    let lim = self.materialise(lrv, Ty::Num, Repr::F64);
+                    let apply = self.into_temp(
+                        RValue::Binary(BinOp::Ge, lim.clone(), Operand::Const(Const::F64(0.0f64.to_bits()))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond: apply, then: cut_bb, else_: keep_bb });
+                    self.start(cut_bb);
+                    let sliced = self.rt_call(
+                        "ts_array_slice",
+                        vec![
+                            res.clone(),
+                            Operand::Const(Const::F64(0.0f64.to_bits())),
+                            lim,
+                            Operand::Const(Const::Bool(true)),
+                        ],
+                        arr_ty,
+                        Repr::F64,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(out), sliced));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(keep_bb);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(res)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(join_bb);
+                    RValue::Use(Operand::Copy(Place::Local(out)))
+                }
+                _ => unreachable!(),
+            };
+            let body = self.finish_adapter_body(result, fn_ty.ret.clone(), Repr::F64, &fn_ty.ret);
+            self.swap_in(saved);
+            self.extra.push(body);
+            let closure = RValue::Closure {
+                func,
+                env: vec![captured],
+                env_shape,
+                kind: ClosureKind::Fresh,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            };
+            let made_ty = Ty::Fn(Arc::new(fn_ty));
+            return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+        }
+        Ok(None)
+    }
+}
+
+fn well_known_symbol_prop(e: &Expression<'_>) -> Option<&'static str> {
+    let Expression::StaticMemberExpression(m) = e.without_parentheses() else {
+        return None;
+    };
+    if !m.object.is_specific_id("Symbol") {
+        return None;
+    }
+    match m.property.name.as_str() {
+        "toStringTag" => Some("toStringTag"),
+        "dispose" => Some("dispose"),
+        "asyncDispose" => Some("asyncDispose"),
+        "toPrimitive" => Some("toPrimitive"),
+        "match" => Some("match"),
+        "matchAll" => Some("matchAll"),
+        "replace" => Some("replace"),
+        "search" => Some("search"),
+        "split" => Some("split"),
+        _ => None,
     }
 }

@@ -797,6 +797,53 @@ pub fn begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
 }
 
+/// `conn.begin(cb)` on an already-held `SQLConnection`.
+///
+/// Starts a transaction when idle or a savepoint when already inside a
+/// transaction block, commits or releases on normal return, and rolls back on
+/// unwind without releasing the connection back to the pool.
+pub fn conn_begin<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let conn = cx.receiver(b)?;
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`begin` needs a body to run in the transaction");
+    };
+    let (crv, ct, cr) = b.expr(e)?;
+    let Ty::Fn(f) = ct.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`begin` takes a function and this is a {}", ct),
+        );
+    };
+    let cb = b.materialise(crv, ct, cr);
+    let sp = b.rt_call("ts_pg_conn_begin", vec![conn.clone()], Ty::Num, Repr::Int);
+    let sp = b.into_temp(sp, Ty::Num, Repr::Int);
+    let pad = b.fresh();
+    let join = b.fresh();
+    b.body.blocks[pad as usize].catches = true;
+    b.unwind.push(pad);
+    let args = if f.params.is_empty() { Vec::new() } else { vec![conn.clone()] };
+    let n = args.len();
+    let call = b.closure_call(Callee::Closure(cb), args, n, f.ret.clone(), Repr::F64);
+    b.emit(StmtKind::Eval(call));
+    b.unwind.pop();
+    let commit = b.rt_call("ts_pg_conn_commit", vec![conn.clone(), sp.clone()], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(commit));
+    b.terminate(Term::Goto(join));
+
+    b.start(pad);
+    let rollback = b.rt_call("ts_pg_conn_rollback", vec![conn, sp], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(rollback));
+    let exc = b.rt_call("ts_current_exc_unknown", vec![], Ty::Unknown, Repr::F64);
+    let exc = b.into_temp(exc, Ty::Unknown, Repr::F64);
+    let unwind = b.catch_target();
+    b.terminate(Term::Throw { value: exc, unwind });
+    b.stop();
+
+    b.start(join);
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64))
+}
+
 /// One word of transaction control, through the simple query protocol.
 fn simple(b: &mut Builder<'_>, conn: &Operand, sql: &str) {
     let text = Operand::Const(Const::Str(b.intern(sql)));

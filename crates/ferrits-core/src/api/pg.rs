@@ -501,13 +501,12 @@ members! {
         fn exec(Str) -> Void = Lower::Custom(crate::build::lower::pg::exec);
         fn file(Str) -> Void = Lower::Custom(crate::build::lower::pg::file);
         rest copy() -> _ from copied = Lower::Custom(crate::build::lower::pg::copy);
-        // Declared and not built. A `BEGIN` inside a transaction is not a
-        // second transaction in postgres; what bun answers for one is a
-        // `SAVEPOINT` and a `ROLLBACK TO`, which is a different lowering from
-        // the one above and not this session's. Declared so that a program
-        // that writes it is told which member is missing rather than that a
-        // connection has no `begin`.
-        fn begin((Fn(SqlConn) -> Void)) -> Void = Lower::Todo;
+        // A transaction on a held connection: `BEGIN`/`COMMIT`/`ROLLBACK` when
+        // the connection is idle (e.g. from `reserve()`), or `SAVEPOINT` /
+        // `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT` when already inside a
+        // transaction block.
+        fn begin((Fn(SqlConn) -> Void)) -> Void =
+            Lower::Custom(crate::build::lower::pg::conn_begin);
         // Back to the pool. A connection inside a `begin` is released by the
         // lowering on both ways out, so this is `reserve`'s other half and not
         // a transaction's.

@@ -15,6 +15,10 @@ import { ZonedDateTime } from "./zoned.ts";
 const ZONEINFO = "/usr/share/zoneinfo/";
 
 export class Now {
+  static get [Symbol.toStringTag](): string {
+    return "Temporal.Now";
+  }
+
   /// The epoch clock, in nanoseconds.
   ///
   /// The whole milliseconds and the fraction are converted apart on purpose:
