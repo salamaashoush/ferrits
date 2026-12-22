@@ -463,11 +463,15 @@ fn format_of<'a>(b: &mut Builder<'a>, cx: &Args<'a>) -> R<(Operand, Option<f64>)
             "raw" => 0.0,
             "spki" => 1.0,
             "pkcs8" => 2.0,
+            "raw-public" => 3.0,
+            "raw-seed" => 4.0,
             other => {
                 return err(
                     b.file,
                     cx.span,
-                    format!("`{other}` is not a key format built here: raw, spki and pkcs8 are"),
+                    format!(
+                        "`{other}` is not a key format built here: raw, spki, pkcs8, raw-public and raw-seed are"
+                    ),
                 );
             }
         };
@@ -2629,5 +2633,109 @@ pub fn get_public_key<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, R
     let u = usages(b, &cx, 1)?;
     let out = promise(Ty::CryptoKey);
     let rv = b.rt_call("ts_subtle_get_public_key", vec![k, u], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}
+
+fn kem_alg_name<'a>(b: &mut Builder<'a>, cx: &Args<'a>, at: usize) -> R<Operand> {
+    if let Some(alg) = try_read_alg(b, cx, at) {
+        only(b, cx, &alg, &[])?;
+        return Ok(str_const(b, &alg.name));
+    }
+    Ok(DynAlg::open(b, cx, at)?.name)
+}
+
+fn kem_target_alg<'a>(b: &mut Builder<'a>, cx: &Args<'a>, at: usize) -> R<(Operand, Operand)> {
+    if let Some(to) = try_read_alg(b, cx, at) {
+        let known: &[&str] = match to.name.as_str() {
+            "AES-GCM" | "AES-CBC" | "AES-CTR" | "AES-KW" => &["length"],
+            "HMAC" => &["hash", "length"],
+            "HKDF" | "PBKDF2" => &[],
+            other => {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!("`{}` cannot make a `{other}` key: it makes a secret key", cx.name()),
+                );
+            }
+        };
+        only(b, cx, &to, known)?;
+        let to_name = str_const(b, &to.name);
+        let to_hash = opt_name(b, &to, "hash")?;
+        return Ok((to_name, to_hash));
+    }
+    let to = DynAlg::open(b, cx, at)?;
+    let to_hash = to.opt_str(b, "hash", cx.span)?;
+    Ok((to.name, to_hash))
+}
+
+/// `crypto.subtle.encapsulateBits(encapsulationAlgorithm, encapsulationKey)`.
+pub fn encapsulate_bits<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = kem_alg_name(b, &cx, 0)?;
+    let k = key(b, &cx, 1)?;
+    let Ty::Promise(ref inner) = cx.ty else {
+        return err(b.file, cx.span, "`encapsulateBits` result layout was not interned");
+    };
+    let ops = elem_ops_operand(inner);
+    let out = cx.ty.clone();
+    let rv = b.rt_call(
+        "ts_subtle_encapsulate_bits",
+        vec![name, k, ops],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `crypto.subtle.encapsulateKey(encapsulationAlgorithm, encapsulationKey, sharedKeyAlgorithm, extractable, keyUsages)`.
+pub fn encapsulate_key<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = kem_alg_name(b, &cx, 0)?;
+    let k = key(b, &cx, 1)?;
+    let (to_name, to_hash) = kem_target_alg(b, &cx, 2)?;
+    let extractable = flag(b, &cx, 3)?;
+    let used = usages(b, &cx, 4)?;
+    let Ty::Promise(ref inner) = cx.ty else {
+        return err(b.file, cx.span, "`encapsulateKey` result layout was not interned");
+    };
+    let ops = elem_ops_operand(inner);
+    let out = cx.ty.clone();
+    let rv = b.rt_call(
+        "ts_subtle_encapsulate_key",
+        vec![name, k, to_name, to_hash, extractable, used, ops],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `crypto.subtle.decapsulateBits(decapsulationAlgorithm, decapsulationKey, ciphertext)`.
+pub fn decapsulate_bits<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = kem_alg_name(b, &cx, 0)?;
+    let k = key(b, &cx, 1)?;
+    let ct = bytes_arg(b, &cx, 2)?;
+    let out = buffer();
+    let rv = b.rt_call(
+        "ts_subtle_decapsulate_bits",
+        vec![name, k, ct],
+        out.clone(),
+        Repr::F64,
+    );
+    Ok((rv, out, Repr::F64))
+}
+
+/// `crypto.subtle.decapsulateKey(decapsulationAlgorithm, decapsulationKey, ciphertext, sharedKeyAlgorithm, extractable, keyUsages)`.
+pub fn decapsulate_key<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = kem_alg_name(b, &cx, 0)?;
+    let k = key(b, &cx, 1)?;
+    let ct = bytes_arg(b, &cx, 2)?;
+    let (to_name, to_hash) = kem_target_alg(b, &cx, 3)?;
+    let extractable = flag(b, &cx, 4)?;
+    let used = usages(b, &cx, 5)?;
+    let out = promise(Ty::CryptoKey);
+    let rv = b.rt_call(
+        "ts_subtle_decapsulate_key",
+        vec![name, k, ct, to_name, to_hash, extractable, used],
+        out.clone(),
+        Repr::F64,
+    );
     Ok((rv, out, Repr::F64))
 }

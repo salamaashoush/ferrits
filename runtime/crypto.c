@@ -726,6 +726,427 @@ TsArray *ts_crypto_scrypt(TsArray *pass, TsArray *salt, double keylen, double co
   return out;
 }
 
+// --------------------------------------------------- RFC 9106 Argon2 + BLAKE2b
+
+static inline uint64_t argon2_rotr64(uint64_t x, unsigned n) {
+  return (x >> n) | (x << (64u - n));
+}
+
+static inline uint64_t argon2_load64_le(const uint8_t *p) {
+  return ((uint64_t)p[0]) | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+         ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+         ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static inline void argon2_store64_le(uint8_t *p, uint64_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+  p[4] = (uint8_t)((v >> 32) & 0xffu);
+  p[5] = (uint8_t)((v >> 40) & 0xffu);
+  p[6] = (uint8_t)((v >> 48) & 0xffu);
+  p[7] = (uint8_t)((v >> 56) & 0xffu);
+}
+
+static inline void argon2_store32_le(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+// RFC 7693 variable-length BLAKE2b (1..64 byte unkeyed digest).
+// BoringSSL's `openssl/blake2.h` only exposes BLAKE2b-256; Argon2 requires
+// BLAKE2b-512 and arbitrary 1..64 byte output lengths for H'_tau.
+typedef struct {
+  uint64_t h[8];
+  uint64_t t[2];
+  uint8_t buf[128];
+  size_t buflen;
+  size_t outlen;
+} Blake2bCtx;
+
+static const uint64_t BLAKE2B_IV[8] = {
+    0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL,
+    0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+    0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL,
+};
+
+static const uint8_t BLAKE2B_SIGMA[12][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+    {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+    {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+    {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+    {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+};
+
+static void blake2b_compress(Blake2bCtx *ctx, const uint8_t block[128], int last) {
+  uint64_t m[16], v[16];
+  for (int i = 0; i < 16; i++) m[i] = argon2_load64_le(block + i * 8);
+  for (int i = 0; i < 8; i++) {
+    v[i] = ctx->h[i];
+    v[i + 8] = BLAKE2B_IV[i];
+  }
+  v[12] ^= ctx->t[0];
+  v[13] ^= ctx->t[1];
+  if (last) v[14] = ~v[14];
+
+#define B2B_G(r, i, a, b, c, d)                                       \
+  do {                                                                \
+    a = a + b + m[BLAKE2B_SIGMA[r][2 * (i) + 0]];                     \
+    d = argon2_rotr64(d ^ a, 32);                                     \
+    c = c + d;                                                        \
+    b = argon2_rotr64(b ^ c, 24);                                     \
+    a = a + b + m[BLAKE2B_SIGMA[r][2 * (i) + 1]];                     \
+    d = argon2_rotr64(d ^ a, 16);                                     \
+    c = c + d;                                                        \
+    b = argon2_rotr64(b ^ c, 63);                                     \
+  } while (0)
+
+  for (int r = 0; r < 12; r++) {
+    B2B_G(r, 0, v[0], v[4], v[8], v[12]);
+    B2B_G(r, 1, v[1], v[5], v[9], v[13]);
+    B2B_G(r, 2, v[2], v[6], v[10], v[14]);
+    B2B_G(r, 3, v[3], v[7], v[11], v[15]);
+    B2B_G(r, 4, v[0], v[5], v[10], v[15]);
+    B2B_G(r, 5, v[1], v[6], v[11], v[12]);
+    B2B_G(r, 6, v[2], v[7], v[8], v[13]);
+    B2B_G(r, 7, v[3], v[4], v[9], v[14]);
+  }
+#undef B2B_G
+
+  for (int i = 0; i < 8; i++) ctx->h[i] ^= v[i] ^ v[i + 8];
+}
+
+static void blake2b_init(Blake2bCtx *ctx, size_t outlen) {
+  memset(ctx, 0, sizeof *ctx);
+  for (int i = 0; i < 8; i++) ctx->h[i] = BLAKE2B_IV[i];
+  ctx->h[0] ^= 0x01010000ULL ^ (uint64_t)outlen;
+  ctx->outlen = outlen;
+}
+
+static void blake2b_inc(Blake2bCtx *ctx, uint64_t inc) {
+  ctx->t[0] += inc;
+  if (ctx->t[0] < inc) ctx->t[1]++;
+}
+
+static void blake2b_update(Blake2bCtx *ctx, const uint8_t *in, size_t inlen) {
+  if (inlen == 0) return;
+  size_t left = ctx->buflen;
+  size_t fill = 128 - left;
+  if (inlen > fill) {
+    memcpy(ctx->buf + left, in, fill);
+    blake2b_inc(ctx, 128);
+    blake2b_compress(ctx, ctx->buf, 0);
+    ctx->buflen = 0;
+    in += fill;
+    inlen -= fill;
+    while (inlen > 128) {
+      blake2b_inc(ctx, 128);
+      blake2b_compress(ctx, in, 0);
+      in += 128;
+      inlen -= 128;
+    }
+  }
+  memcpy(ctx->buf + ctx->buflen, in, inlen);
+  ctx->buflen += inlen;
+}
+
+static void blake2b_update_u32(Blake2bCtx *ctx, uint32_t v) {
+  uint8_t b[4];
+  argon2_store32_le(b, v);
+  blake2b_update(ctx, b, 4);
+}
+
+static void blake2b_final(Blake2bCtx *ctx, uint8_t *out) {
+  blake2b_inc(ctx, (uint64_t)ctx->buflen);
+  if (ctx->buflen < 128) memset(ctx->buf + ctx->buflen, 0, 128 - ctx->buflen);
+  blake2b_compress(ctx, ctx->buf, 1);
+  uint8_t tmp[64];
+  for (int i = 0; i < 8; i++) argon2_store64_le(tmp + i * 8, ctx->h[i]);
+  memcpy(out, tmp, ctx->outlen);
+  OPENSSL_cleanse(tmp, sizeof tmp);
+}
+
+static void blake2b_long(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen) {
+  uint8_t len_le[4];
+  argon2_store32_le(len_le, (uint32_t)outlen);
+  if (outlen <= 64) {
+    Blake2bCtx ctx;
+    blake2b_init(&ctx, outlen);
+    blake2b_update(&ctx, len_le, 4);
+    blake2b_update(&ctx, in, inlen);
+    blake2b_final(&ctx, out);
+    return;
+  }
+  uint8_t v[64];
+  Blake2bCtx ctx;
+  blake2b_init(&ctx, 64);
+  blake2b_update(&ctx, len_le, 4);
+  blake2b_update(&ctx, in, inlen);
+  blake2b_final(&ctx, v);
+  memcpy(out, v, 32);
+  size_t pos = 32;
+  size_t rem = outlen - 32;
+  while (rem > 64) {
+    blake2b_init(&ctx, 64);
+    blake2b_update(&ctx, v, 64);
+    blake2b_final(&ctx, v);
+    memcpy(out + pos, v, 32);
+    pos += 32;
+    rem -= 32;
+  }
+  blake2b_init(&ctx, rem);
+  blake2b_update(&ctx, v, 64);
+  blake2b_final(&ctx, out + pos);
+  OPENSSL_cleanse(v, sizeof v);
+}
+
+typedef struct {
+  uint64_t v[128];
+} Argon2Block;
+
+static inline uint64_t argon2_fblamka(uint64_t x, uint64_t y) {
+  const uint64_t m = 0xffffffffULL;
+  return x + y + 2ULL * (x & m) * (y & m);
+}
+
+#define ARGON2_GB(a, b, c, d)            \
+  do {                                   \
+    a = argon2_fblamka(a, b);            \
+    d = argon2_rotr64(d ^ a, 32);        \
+    c = argon2_fblamka(c, d);            \
+    b = argon2_rotr64(b ^ c, 24);        \
+    a = argon2_fblamka(a, b);            \
+    d = argon2_rotr64(d ^ a, 16);        \
+    c = argon2_fblamka(c, d);            \
+    b = argon2_rotr64(b ^ c, 63);        \
+  } while (0)
+
+#define ARGON2_ROUND(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15) \
+  do {                                                                                     \
+    ARGON2_GB(v0, v4, v8, v12);                                                            \
+    ARGON2_GB(v1, v5, v9, v13);                                                            \
+    ARGON2_GB(v2, v6, v10, v14);                                                           \
+    ARGON2_GB(v3, v7, v11, v15);                                                           \
+    ARGON2_GB(v0, v5, v10, v15);                                                           \
+    ARGON2_GB(v1, v6, v11, v12);                                                           \
+    ARGON2_GB(v2, v7, v8, v13);                                                            \
+    ARGON2_GB(v3, v4, v9, v14);                                                            \
+  } while (0)
+
+static void argon2_fill_block(const Argon2Block *prev, const Argon2Block *ref,
+                              Argon2Block *next, int with_xor) {
+  Argon2Block r, z;
+  for (int i = 0; i < 128; i++) {
+    r.v[i] = ref->v[i] ^ prev->v[i];
+    z.v[i] = r.v[i];
+  }
+  // Apply permutation P row-wise (8 rows of 16 uint64_t).
+  for (int i = 0; i < 8; i++) {
+    uint64_t *p = &z.v[16 * i];
+    ARGON2_ROUND(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+                 p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
+  }
+  // Apply permutation P column-wise (8 columns of 16 uint64_t).
+  for (int i = 0; i < 8; i++) {
+    int c = 2 * i;
+    ARGON2_ROUND(z.v[c], z.v[c + 1], z.v[16 + c], z.v[16 + c + 1],
+                 z.v[32 + c], z.v[32 + c + 1], z.v[48 + c], z.v[48 + c + 1],
+                 z.v[64 + c], z.v[64 + c + 1], z.v[80 + c], z.v[80 + c + 1],
+                 z.v[96 + c], z.v[96 + c + 1], z.v[112 + c], z.v[112 + c + 1]);
+  }
+  if (with_xor) {
+    for (int i = 0; i < 128; i++) next->v[i] ^= r.v[i] ^ z.v[i];
+  } else {
+    for (int i = 0; i < 128; i++) next->v[i] = r.v[i] ^ z.v[i];
+  }
+}
+
+#undef ARGON2_ROUND
+#undef ARGON2_GB
+
+static void argon2_next_addresses(Argon2Block *addr, Argon2Block *input,
+                                  const Argon2Block *zero) {
+  input->v[6]++;
+  Argon2Block tmp;
+  argon2_fill_block(zero, input, &tmp, 0);
+  argon2_fill_block(zero, &tmp, addr, 0);
+}
+
+// `type`: 0 = argon2d, 1 = argon2i, 2 = argon2id (RFC 9106 Section 3.2).
+TsArray *ts_crypto_argon2(int32_t type, TsArray *msg, TsArray *nonce,
+                          TsArray *secret, TsArray *ad, double parallelism,
+                          double tag_len, double memory, double passes) {
+  if (type < 0 || type > 2) {
+    tsi_throw_named("TypeError", "Invalid Argon2 algorithm");
+  }
+  if (!(parallelism >= 1.0) || parallelism > 16777215.0 || parallelism != floor(parallelism)) {
+    tsi_throw_named("RangeError", "The value of \"parameters.parallelism\" is out of range");
+  }
+  if (!(tag_len >= 4.0) || tag_len > 2147483647.0 || tag_len != floor(tag_len)) {
+    tsi_throw_named("RangeError", "The value of \"parameters.tagLength\" is out of range");
+  }
+  if (!(passes >= 1.0) || passes > 4294967295.0 || passes != floor(passes)) {
+    tsi_throw_named("RangeError", "The value of \"parameters.passes\" is out of range");
+  }
+  uint32_t lanes = (uint32_t)parallelism;
+  uint32_t t_cost = (uint32_t)passes;
+  uint32_t outlen = (uint32_t)tag_len;
+  double min_mem = 8.0 * (double)lanes;
+  if (!(memory >= min_mem) || memory > 4294967295.0 || memory != floor(memory)) {
+    tsi_throw_named("RangeError", "The value of \"parameters.memory\" is out of range");
+  }
+  uint32_t m_cost = (uint32_t)memory;
+  size_t nonce_len = (nonce && nonce->len > 0) ? (size_t)nonce->len : 0;
+  if (nonce_len < 8) {
+    tsi_throw_named("RangeError", "The value of \"parameters.nonce.byteLength\" is out of range");
+  }
+  const uint8_t *msg_ptr = (msg && msg->data) ? (const uint8_t *)msg->data : (const uint8_t *)"";
+  size_t msg_len = (msg && msg->len > 0) ? (size_t)msg->len : 0;
+  const uint8_t *nonce_ptr = (const uint8_t *)nonce->data;
+  const uint8_t *sec_ptr = (secret && secret->data) ? (const uint8_t *)secret->data : (const uint8_t *)"";
+  size_t sec_len = (secret && secret->len > 0) ? (size_t)secret->len : 0;
+  const uint8_t *ad_ptr = (ad && ad->data) ? (const uint8_t *)ad->data : (const uint8_t *)"";
+  size_t ad_len = (ad && ad->len > 0) ? (size_t)ad->len : 0;
+
+  uint32_t seg_len = m_cost / (4u * lanes);
+  uint32_t lane_len = seg_len * 4u;
+  uint32_t mem_blocks = lane_len * lanes;
+
+  Argon2Block *blocks = calloc((size_t)mem_blocks, sizeof(Argon2Block));
+  if (!blocks) {
+    tsi_throw_named("Error", "Argon2 memory allocation failed");
+  }
+
+  // H0 = BLAKE2b-512(p, T, m, t, v=0x13, y, |P|, P, |S|, S, |K|, K, |X|, X).
+  uint8_t h0[72];
+  Blake2bCtx bctx;
+  blake2b_init(&bctx, 64);
+  blake2b_update_u32(&bctx, lanes);
+  blake2b_update_u32(&bctx, outlen);
+  blake2b_update_u32(&bctx, m_cost);
+  blake2b_update_u32(&bctx, t_cost);
+  blake2b_update_u32(&bctx, 0x13u);
+  blake2b_update_u32(&bctx, (uint32_t)type);
+  blake2b_update_u32(&bctx, (uint32_t)msg_len);
+  blake2b_update(&bctx, msg_ptr, msg_len);
+  blake2b_update_u32(&bctx, (uint32_t)nonce_len);
+  blake2b_update(&bctx, nonce_ptr, nonce_len);
+  blake2b_update_u32(&bctx, (uint32_t)sec_len);
+  blake2b_update(&bctx, sec_ptr, sec_len);
+  blake2b_update_u32(&bctx, (uint32_t)ad_len);
+  blake2b_update(&bctx, ad_ptr, ad_len);
+  blake2b_final(&bctx, h0);
+
+  uint8_t block_bytes[1024];
+  for (uint32_t l = 0; l < lanes; l++) {
+    argon2_store32_le(h0 + 64, 0u);
+    argon2_store32_le(h0 + 68, l);
+    blake2b_long(block_bytes, 1024, h0, 72);
+    for (int i = 0; i < 128; i++) {
+      blocks[(size_t)l * lane_len + 0].v[i] = argon2_load64_le(block_bytes + i * 8);
+    }
+    argon2_store32_le(h0 + 64, 1u);
+    blake2b_long(block_bytes, 1024, h0, 72);
+    for (int i = 0; i < 128; i++) {
+      blocks[(size_t)l * lane_len + 1].v[i] = argon2_load64_le(block_bytes + i * 8);
+    }
+  }
+  OPENSSL_cleanse(h0, sizeof h0);
+
+  Argon2Block zero_block;
+  memset(&zero_block, 0, sizeof zero_block);
+
+  for (uint32_t pass = 0; pass < t_cost; pass++) {
+    for (uint32_t slice = 0; slice < 4u; slice++) {
+      for (uint32_t lane = 0; lane < lanes; lane++) {
+        int data_indep = (type == 1) || (type == 2 && pass == 0 && slice < 2u);
+        Argon2Block addr_block, input_block;
+        if (data_indep) {
+          memset(&input_block, 0, sizeof input_block);
+          input_block.v[0] = pass;
+          input_block.v[1] = lane;
+          input_block.v[2] = slice;
+          input_block.v[3] = mem_blocks;
+          input_block.v[4] = t_cost;
+          input_block.v[5] = (uint64_t)type;
+        }
+        uint32_t start_idx = (pass == 0 && slice == 0) ? 2u : 0u;
+        if (data_indep && start_idx == 2u) {
+          argon2_next_addresses(&addr_block, &input_block, &zero_block);
+        }
+        for (uint32_t idx = start_idx; idx < seg_len; idx++) {
+          uint32_t curr_off = lane * lane_len + slice * seg_len + idx;
+          uint32_t prev_off = (curr_off % lane_len == 0)
+                                  ? (curr_off + lane_len - 1u)
+                                  : (curr_off - 1u);
+          uint64_t pseudo_rand;
+          if (data_indep) {
+            if (idx % 128u == 0) {
+              argon2_next_addresses(&addr_block, &input_block, &zero_block);
+            }
+            pseudo_rand = addr_block.v[idx % 128u];
+          } else {
+            pseudo_rand = blocks[prev_off].v[0];
+          }
+          uint32_t j1 = (uint32_t)(pseudo_rand & 0xffffffffULL);
+          uint32_t j2 = (uint32_t)(pseudo_rand >> 32);
+          uint32_t ref_lane = (pass == 0 && slice == 0) ? lane : (j2 % lanes);
+          uint32_t same_lane = (ref_lane == lane);
+          uint32_t ref_area_size;
+          if (pass == 0) {
+            if (slice == 0) {
+              ref_area_size = idx - 1u;
+            } else if (same_lane) {
+              ref_area_size = slice * seg_len + idx - 1u;
+            } else {
+              ref_area_size = slice * seg_len - (idx == 0 ? 1u : 0u);
+            }
+          } else {
+            if (same_lane) {
+              ref_area_size = lane_len - seg_len + idx - 1u;
+            } else {
+              ref_area_size = lane_len - seg_len - (idx == 0 ? 1u : 0u);
+            }
+          }
+          uint64_t rel = j1;
+          rel = (rel * rel) >> 32;
+          rel = (uint64_t)ref_area_size - 1ULL - (((uint64_t)ref_area_size * rel) >> 32);
+          uint32_t start_pos = (pass != 0 && slice != 3u) ? (slice + 1u) * seg_len : 0u;
+          uint32_t ref_idx = (uint32_t)(((uint64_t)start_pos + rel) % lane_len);
+          uint32_t ref_off = ref_lane * lane_len + ref_idx;
+          argon2_fill_block(&blocks[prev_off], &blocks[ref_off], &blocks[curr_off], pass > 0);
+        }
+      }
+    }
+  }
+
+  Argon2Block final_block = blocks[lane_len - 1u];
+  for (uint32_t l = 1; l < lanes; l++) {
+    const Argon2Block *last = &blocks[(size_t)l * lane_len + (lane_len - 1u)];
+    for (int i = 0; i < 128; i++) final_block.v[i] ^= last->v[i];
+  }
+  for (int i = 0; i < 128; i++) argon2_store64_le(block_bytes + i * 8, final_block.v[i]);
+
+  OPENSSL_cleanse(blocks, (size_t)mem_blocks * sizeof(Argon2Block));
+  free(blocks);
+
+  TsArray *out = ts_array_new(1, (int64_t)outlen, NULL);
+  blake2b_long((uint8_t *)out->data, outlen, block_bytes, 1024);
+  OPENSSL_cleanse(block_bytes, sizeof block_bytes);
+  OPENSSL_cleanse(&final_block, sizeof final_block);
+  return out;
+}
+
 // -------------------------------------------------- RSA public/private crypt
 
 enum {
@@ -982,6 +1403,32 @@ static int sup_derive_alg_ok(TsString *alg, TsString *hash, double alg_aux, int6
   return 0;
 }
 
+static int sup_is_mlkem_alg(TsString *s) {
+  return sup_str_ieq(s, "ML-KEM-768") || sup_str_ieq(s, "ML-KEM-1024");
+}
+
+static int sup_is_kem_derived_alg(TsString *third_name, TsString *third_hash,
+                                  double third_num, int64_t flags) {
+  if (!(flags & SUP_HAS_THIRD_ALG)) return 0;
+  if (sup_is_aes_alg(third_name)) {
+    if ((flags & SUP_THIRD_HAS_LEN) && third_num != SUP_ABSENT) {
+      return sup_is_aes_len(third_num);
+    }
+    return 1;
+  }
+  if (sup_str_ieq(third_name, "HMAC")) {
+    if (!sup_is_hash(third_hash)) return 0;
+    if ((flags & SUP_THIRD_HAS_LEN) && third_num != SUP_ABSENT) {
+      return sup_is_u32(third_num) && third_num >= 1.0;
+    }
+    return 1;
+  }
+  if (sup_str_ieq(third_name, "HKDF") || sup_str_ieq(third_name, "PBKDF2")) {
+    return 1;
+  }
+  return 0;
+}
+
 // `SubtleCrypto.supports(operation, algorithm, lengthOrAdditionalAlgorithm?)`.
 // Answers only for the algorithms and parameter shapes `crypto.subtle`
 // actually implements here.
@@ -1066,7 +1513,8 @@ int32_t ts_subtle_supports(TsString *op, TsString *alg_name, TsString *hash_name
     if (sup_str_ieq(alg_name, "ECDSA") || sup_str_ieq(alg_name, "ECDH")) {
       return sup_is_curve(curve_name);
     }
-    if (sup_str_ieq(alg_name, "Ed25519") || sup_str_ieq(alg_name, "X25519")) {
+    if (sup_str_ieq(alg_name, "Ed25519") || sup_str_ieq(alg_name, "X25519")
+        || sup_is_mlkem_alg(alg_name)) {
       return 1;
     }
     return 0;
@@ -1074,7 +1522,7 @@ int32_t ts_subtle_supports(TsString *op, TsString *alg_name, TsString *hash_name
   if (sup_str_eq(op, "importKey")) {
     if (sup_is_aes_alg(alg_name) || sup_str_ieq(alg_name, "HKDF")
         || sup_str_ieq(alg_name, "PBKDF2") || sup_str_ieq(alg_name, "Ed25519")
-        || sup_str_ieq(alg_name, "X25519")) {
+        || sup_str_ieq(alg_name, "X25519") || sup_is_mlkem_alg(alg_name)) {
       return 1;
     }
     if (sup_str_ieq(alg_name, "HMAC")) {
@@ -1096,7 +1544,22 @@ int32_t ts_subtle_supports(TsString *op, TsString *alg_name, TsString *hash_name
     return sup_is_aes_alg(alg_name) || sup_str_ieq(alg_name, "HMAC")
         || sup_is_rsa_alg(alg_name) || sup_str_ieq(alg_name, "ECDSA")
         || sup_str_ieq(alg_name, "ECDH") || sup_str_ieq(alg_name, "Ed25519")
-        || sup_str_ieq(alg_name, "X25519");
+        || sup_str_ieq(alg_name, "X25519") || sup_is_mlkem_alg(alg_name);
+  }
+  if (sup_str_eq(op, "encapsulateBits") || sup_str_eq(op, "decapsulateBits")) {
+    return sup_is_mlkem_alg(alg_name);
+  }
+  if (sup_str_eq(op, "encapsulateKey") || sup_str_eq(op, "decapsulateKey")) {
+    return sup_is_mlkem_alg(alg_name)
+        && sup_is_kem_derived_alg(third_name, third_hash, third_num, flags);
+  }
+  if (sup_str_eq(op, "getPublicKey")) {
+    if (sup_is_rsa_alg(alg_name)) return 1;
+    if (sup_str_ieq(alg_name, "ECDSA") || sup_str_ieq(alg_name, "ECDH")) {
+      return sup_is_curve(curve_name);
+    }
+    return sup_str_ieq(alg_name, "Ed25519") || sup_str_ieq(alg_name, "X25519")
+        || sup_is_mlkem_alg(alg_name);
   }
   return 0;
 }

@@ -45,6 +45,33 @@ export interface SpawnOptions extends CommonOptions {
   serialization?: "json" | "advanced" | undefined;
 }
 
+export interface ChildProcessSpawnOptions {
+  file: string;
+  args?: readonly string[] | undefined;
+  cwd?: string | undefined;
+  envPairs?: string[] | undefined;
+  stdio?: StdioOptions | undefined;
+  detached?: boolean | undefined;
+  uid?: number | undefined;
+  gid?: number | undefined;
+  windowsHide?: boolean | undefined;
+  windowsVerbatimArguments?: boolean | undefined;
+  serialization?: "json" | "advanced" | undefined;
+}
+
+export interface ForkOptions extends ProcessEnvOptions {
+  execPath?: string | undefined;
+  execArgv?: string[] | undefined;
+  silent?: boolean | undefined;
+  stdio?: StdioOptions | undefined;
+  detached?: boolean | undefined;
+  windowsVerbatimArguments?: boolean | undefined;
+  signal?: AbortSignal | undefined;
+  timeout?: number | undefined;
+  killSignal?: NodeJS.Signals | number | undefined;
+  serialization?: "json" | "advanced" | undefined;
+}
+
 export interface ExecOptions extends CommonOptions {
   shell?: string | undefined;
   signal?: AbortSignal | undefined;
@@ -94,11 +121,17 @@ interface ChildProcessEventMap {
 const PIPE = -1;
 const IGNORE = -2;
 
-function validStdio(stdio: StdioOptions): number[] {
+interface ValidatedStdio {
+  stdio: number[];
+  ipcFd: number;
+}
+
+function validStdio(stdio: StdioOptions): ValidatedStdio {
   const given: Array<IOType | "ipc" | number | null | undefined> =
     typeof stdio === "string" ? [stdio, stdio, stdio] : stdio.slice();
   while (given.length < 3) given.push(undefined);
   const out: number[] = [];
+  let ipcFd = -1;
   for (let i = 0; i < given.length; i++) {
     const s = given[i] ?? (i < 3 ? "pipe" : "ignore");
     if (s === "ignore") out.push(IGNORE);
@@ -106,13 +139,14 @@ function validStdio(stdio: StdioOptions): number[] {
     else if (s === "inherit") out.push(i);
     else if (typeof s === "number") out.push(s);
     else if (s === "ipc") {
-      throw new NodeError(
-        "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
-        "`stdio`'s \"ipc\" is an IPC channel to the child, which `fork` and `process.send` are, and is not built",
-      );
+      if (ipcFd !== -1) {
+        throw new NodeError("ERR_IPC_ONE_PIPE", "Child process can have only one IPC pipe");
+      }
+      ipcFd = i;
+      out.push(PIPE);
     } else throw invalidArgValue("stdio", s);
   }
-  return out;
+  return { stdio: out, ipcFd };
 }
 
 interface Normalized {
@@ -170,6 +204,7 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
   _closesNeeded = 1;
   _closesGot = 0;
   connected = false;
+  channel: Socket | null = null;
   signalCode: string | null = null;
   exitCode: number | null = null;
   killed = false;
@@ -181,6 +216,7 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
   #stdin: Socket | null = null;
   #stdout: Socket | null = null;
   #stderr: Socket | null = null;
+  #ipcBuf = "";
 
   constructor() {
     super();
@@ -237,7 +273,7 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
     }
   }
 
-  #spawn(n: Normalized, stdio: number[]): number {
+  #spawn(n: Normalized, stdio: number[], ipcFd: number): number {
     this.spawnfile = n.file;
     this.spawnargs = n.args;
     const handle = this.#handle!;
@@ -256,8 +292,42 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
       process.nextTick(() => this.emit("spawn"));
     }
     this.pid = err === 0 ? handle.pid : undefined;
+    this.stdio = [];
     for (let i = 0; i < stdio.length; i++) {
       if (stdio[i] !== PIPE) {
+        this.stdio.push(null);
+        continue;
+      }
+      if (i === ipcFd) {
+        if (err === 0) {
+          const ipcSocket = new Socket({ readable: true, writable: true }, handle.stdio(i));
+          this.channel = ipcSocket;
+          this.connected = true;
+          this._closesNeeded++;
+          ipcSocket.on("data", (chunk: string | Buffer) => {
+            this.#ipcBuf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+            let nl = this.#ipcBuf.indexOf("\n");
+            while (nl !== -1) {
+              const line = this.#ipcBuf.slice(0, nl);
+              this.#ipcBuf = this.#ipcBuf.slice(nl + 1);
+              if (line.length > 0) {
+                try {
+                  this.emit("message", JSON.parse(line), undefined);
+                } catch (e) {
+                  this.emit("error", e as Error);
+                }
+              }
+              nl = this.#ipcBuf.indexOf("\n");
+            }
+          });
+          ipcSocket.on("close", () => {
+            if (this.connected) {
+              this.connected = false;
+              this.emit("disconnect");
+            }
+            maybeClose(this);
+          });
+        }
         this.stdio.push(null);
         continue;
       }
@@ -274,8 +344,92 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
     return err;
   }
 
-  _spawnNormalized(n: Normalized, stdio: number[]): number {
-    return this.#spawn(n, stdio);
+  spawn(options: ChildProcessSpawnOptions): number {
+    if (options === null || typeof options !== "object") {
+      throw invalidArgType("options", "object", options);
+    }
+    if (typeof options.file !== "string") {
+      throw invalidArgType("options.file", "string", options.file);
+    }
+    if (options.uid != null || options.gid != null) {
+      throw new NodeError(
+        "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+        "`spawn`'s `uid` and `gid` are a set of credentials, which `posix_spawn` cannot set, and are not built",
+      );
+    }
+    if (options.serialization !== undefined && options.serialization !== "json" && options.serialization !== "advanced") {
+      throw invalidArgValue("options.serialization", options.serialization);
+    }
+    const serialization = options.serialization ?? "json";
+    const { stdio, ipcFd } = validStdio(options.stdio ?? "pipe");
+    const spawnargs = options.args === undefined ? [options.file] : options.args.slice();
+    if (spawnargs.length === 0) spawnargs.push(options.file);
+    let envPairs: string[];
+    let hasEnv: boolean;
+    if (options.envPairs !== undefined) {
+      envPairs = options.envPairs.slice();
+      hasEnv = true;
+    } else if (ipcFd !== -1) {
+      envPairs = [];
+      for (const key in process.env) {
+        const val = process.env[key];
+        if (val !== undefined) envPairs.push(`${key}=${val}`);
+      }
+      hasEnv = true;
+    } else {
+      envPairs = [];
+      hasEnv = false;
+    }
+    if (ipcFd !== -1) {
+      envPairs.push(`NODE_CHANNEL_FD=${ipcFd}`);
+      envPairs.push(`NODE_CHANNEL_SERIALIZATION_MODE=${serialization}`);
+    }
+    const n: Normalized = {
+      file: options.file,
+      args: spawnargs,
+      cwd: options.cwd ?? "",
+      envPairs,
+      hasEnv,
+      detached: !!options.detached,
+    };
+    const err = this.#spawn(n, stdio, ipcFd);
+    if (options.args === undefined) {
+      this.spawnargs = [];
+    }
+    return err;
+  }
+
+  _spawnNormalized(n: Normalized, stdio: number[], ipcFd = -1): number {
+    return this.#spawn(n, stdio, ipcFd);
+  }
+
+  send(message: unknown, callback?: (error: Error | null) => void): boolean {
+    if (!this.connected || !this.channel) {
+      const err = new NodeError("ERR_IPC_CHANNEL_CLOSED", "Channel closed");
+      if (typeof callback === "function") {
+        process.nextTick(() => callback(err));
+      } else {
+        this.emit("error", err);
+      }
+      return false;
+    }
+    const payload = JSON.stringify(message) + "\n";
+    if (typeof callback === "function") {
+      return this.channel.write(payload, "utf8", (e?: Error | null) => callback(e ?? null));
+    }
+    return this.channel.write(payload, "utf8");
+  }
+
+  disconnect(): void {
+    if (!this.connected) {
+      throw new NodeError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected");
+    }
+    this.connected = false;
+    if (this.channel) {
+      this.channel.end();
+      this.channel.destroy();
+    }
+    this.emit("disconnect");
   }
 
   kill(sig?: NodeJS.Signals | number): boolean {
@@ -346,9 +500,21 @@ export function spawn(file: string, args?: readonly string[] | SpawnOptions, opt
   const n = normalizeSpawnArguments(file, list, opts);
   validateTimeout(opts.timeout);
   const killSignal = sanitizeKillSignal(opts.killSignal);
-  const stdio = validStdio(opts.stdio ?? "pipe");
+  const { stdio, ipcFd } = validStdio(opts.stdio ?? "pipe");
+  if (ipcFd !== -1) {
+    const serialization = opts.serialization ?? "json";
+    if (!n.hasEnv) {
+      for (const key in process.env) {
+        const val = process.env[key];
+        if (val !== undefined) n.envPairs.push(`${key}=${val}`);
+      }
+      n.hasEnv = true;
+    }
+    n.envPairs.push(`NODE_CHANNEL_FD=${ipcFd}`);
+    n.envPairs.push(`NODE_CHANNEL_SERIALIZATION_MODE=${serialization}`);
+  }
   const child = new ChildProcess();
-  child._spawnNormalized(n, stdio);
+  child._spawnNormalized(n, stdio, ipcFd);
   const timeout = opts.timeout ?? 0;
   if (timeout > 0) {
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
@@ -585,4 +751,51 @@ export function exec(command: string, options?: ExecOptions | AnyCallback | null
   if (typeof options === "function") cb = options;
   else if (options) opts = options;
   return execFileWith(command, [], { ...opts, shell: typeof opts.shell === "string" ? opts.shell : true }, cb);
+}
+
+export function fork(modulePath: string, options?: ForkOptions): ChildProcess;
+export function fork(modulePath: string, args?: readonly string[], options?: ForkOptions): ChildProcess;
+export function fork(
+  modulePath: string,
+  args?: readonly string[] | ForkOptions,
+  options?: ForkOptions,
+): ChildProcess {
+  if (typeof modulePath !== "string") throw invalidArgType("modulePath", "string", modulePath);
+  let list: readonly string[] = [];
+  let opts: ForkOptions = {};
+  if (Array.isArray(args)) {
+    list = args;
+    opts = options ?? {};
+  } else if (args != null && typeof args === "object") {
+    opts = args as ForkOptions;
+  }
+  const execPath = opts.execPath || process.execPath;
+  const execArgv = opts.execArgv ?? process.execArgv;
+  const fullArgs: string[] = [...execArgv, modulePath, ...list];
+  let stdio: StdioOptions;
+  if (typeof opts.stdio === "string") {
+    stdio = [opts.stdio, opts.stdio, opts.stdio, "ipc"];
+  } else if (!Array.isArray(opts.stdio)) {
+    const mode: IOType = opts.silent ? "pipe" : "inherit";
+    stdio = [mode, mode, mode, "ipc"];
+  } else {
+    if (!opts.stdio.includes("ipc")) {
+      throw new NodeError("ERR_CHILD_PROCESS_IPC_REQUIRED", "Forked processes must have an IPC channel");
+    }
+    stdio = opts.stdio;
+  }
+  return spawn(execPath, fullArgs, {
+    cwd: opts.cwd,
+    env: opts.env,
+    uid: opts.uid,
+    gid: opts.gid,
+    detached: opts.detached,
+    windowsVerbatimArguments: opts.windowsVerbatimArguments,
+    signal: opts.signal,
+    timeout: opts.timeout,
+    killSignal: opts.killSignal,
+    serialization: opts.serialization,
+    shell: false,
+    stdio,
+  });
 }

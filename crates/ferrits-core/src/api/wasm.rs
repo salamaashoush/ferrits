@@ -14,5 +14,9 @@ members! {
         // In pages, which is what the instruction answers and what node
         // answers. `-1` where the module's own maximum forbids it.
         fn grow(Num) -> Num = Lower::Rt("ts_wasm_mem_grow", &[Recv, At(0)]);
+        fn toFixedLengthBuffer() -> ArrayBuffer =
+            Lower::Rt("ts_wasm_mem_to_fixed_length_buffer", &[Recv]);
+        fn toResizableBuffer() -> ArrayBuffer =
+            Lower::Rt("ts_wasm_mem_to_resizable_buffer", &[Recv]);
     }
 }

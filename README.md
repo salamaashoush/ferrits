@@ -973,8 +973,8 @@ and Node `v27.0.0-alpha.0.4.0`:
 
 | pipelined HTTP (`d=16`) | **ferrits** | Bun `1.5.0` (`--compile --aot --trim`) | Node `v27.0.0-alpha.0.4.0` |
 |---|---:|---:|---:|
-| `hello` throughput (RSS) | **4.70M req/s** (`5.7 MiB`) | 456k req/s (`27.7 MiB`) | 274k req/s (`136.5 MiB`) |
-| `body` throughput (RSS) | **3.08M req/s** (`5.9 MiB`) | 364k req/s (`31.3 MiB`) | 205k req/s (`142.6 MiB`) |
+| `hello` throughput (RSS) | **5.24M req/s** (`5.7 MiB`) | 449k req/s (`27.5 MiB`) | 267k req/s (`136.3 MiB`) |
+| `body` throughput (RSS) | **2.94M req/s** (`5.8 MiB`) | 363k req/s (`31.9 MiB`) | 205k req/s (`142.7 MiB`) |
 
 ### Domain suites (vs Bun `1.5.0` & Node `v27.0.0-alpha.0.4.0`)
 
@@ -985,7 +985,7 @@ Measured on Linux x86_64 against Bun `1.5.0` and Node `v27.0.0-alpha.0.4.0`:
 | `node:sqlite` (`sqlite_insert`) | **16 ms** | up to 2× slower | — | Matches hand-written C (`17 ms`) |
 | `node:ffi` | **129 ms** | 223 ms | 359 ms | Direct LLVM C-ABI call lowering |
 | `node:crypto` | **172 ms** | 191 ms | 274 ms | BoringSSL one-shot & streaming digests |
-| Dispatch / Objects / Micro | **37/41** micro wins | up to 4.88× slower (dispatch) | — | Up to 4× faster on objects, up to 61× on micro |
+| Dispatch / Objects / Values / Heap | **5/5 heap, 5/5 values, 10/10 dispatch, 6/6 objects** | up to 5× slower | — | Sweeps Bun `1.5.0` (incl. `--compile --aot --trim`) on both instructions and RSS |
 
 Where Bun `1.5.0` is strong, the numbers stay visible rather than hidden: Bun `1.5.0`'s
 native SIMD/JSC `JSON.parse` and `JSON.stringify` path is highly optimised and
@@ -1085,12 +1085,12 @@ inner loop, lower is better.
 
 | case | ferrits | bun 1.5.0 | node 27 | serde_json |
 |---|---:|---:|---:|---:|
-| a page of records, parsed (`parse_api`) | **110** | 144 | 335 | 492 |
-| a page of records, typed (`parse_typed`) | **131** | 143 | 335 | 263 |
-| a feed of text, parsed (`parse_text`) | **106** | 190 | 187 | 417 |
-| a table of readings, parsed (`parse_num`) | **483** | 512 | 729 | 964 |
-| a document written back out (`write_unknown`) | **60** | 63 | 152 | 127 |
-| both halves together (`roundtrip`) | **181** | 213 | 487 | 623 |
+| a page of records, parsed (`parse_api`) | **109** | 143 | 331 | 486 |
+| a page of records, typed (`parse_typed`) | **125** | 142 | 332 | 262 |
+| a feed of text, parsed (`parse_text`) | **103** | 184 | 184 | 417 |
+| a table of readings, parsed (`parse_num`) | **478** | 508 | 721 | 952 |
+| a document written back out (`write_unknown`) | **57** | 63 | 152 | 125 |
+| both halves together (`roundtrip`) | **181** | 212 | 485 | 617 |
 
 The reader is one pass with the containers on an explicit stack rather than the
 C one, so nesting costs no frame. Per-depth object shape templates with SIMD

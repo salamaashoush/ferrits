@@ -28,14 +28,14 @@ const httpInstrRss = [
 ];
 
 const httpHello = [
-  { label: 'ferrits', value: 4700000, display: '4.70M req/s', note: '5.7 MiB RSS', us: true },
-  { label: 'bun 1.5.0 --compile --aot --trim', value: 456000, display: '456k req/s', note: '27.7 MiB RSS' },
-  { label: 'node v27.0.0-alpha.0.4.0', value: 274000, display: '274k req/s', note: '136.5 MiB RSS' },
+  { label: 'ferrits', value: 5240000, display: '5.24M req/s', note: '5.7 MiB RSS', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 449000, display: '449k req/s', note: '27.5 MiB RSS' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 267000, display: '267k req/s', note: '136.3 MiB RSS' },
 ];
 const httpBody = [
-  { label: 'ferrits', value: 3080000, display: '3.08M req/s', note: '5.9 MiB RSS', us: true },
-  { label: 'bun 1.5.0 --compile --aot --trim', value: 364000, display: '364k req/s', note: '31.3 MiB RSS' },
-  { label: 'node v27.0.0-alpha.0.4.0', value: 205000, display: '205k req/s', note: '142.6 MiB RSS' },
+  { label: 'ferrits', value: 2940000, display: '2.94M req/s', note: '5.8 MiB RSS', us: true },
+  { label: 'bun 1.5.0 --compile --aot --trim', value: 363000, display: '363k req/s', note: '31.9 MiB RSS' },
+  { label: 'node v27.0.0-alpha.0.4.0', value: 205000, display: '205k req/s', note: '142.7 MiB RSS' },
 ];
 const httpHelloRss = [
   { label: 'ferrits', value: 5.7, display: '5.7 MiB', us: true },
@@ -122,9 +122,9 @@ const suite = [
 
 const json = [
   { label: 'ferrits (roundtrip)', value: 181, display: '181 ms', us: true },
-  { label: 'bun 1.5.0', value: 213, display: '213 ms' },
-  { label: 'node 27', value: 487, display: '487 ms' },
-  { label: 'serde_json', value: 623, display: '623 ms' },
+  { label: 'bun 1.5.0', value: 212, display: '212 ms' },
+  { label: 'node 27', value: 485, display: '485 ms' },
+  { label: 'serde_json', value: 617, display: '617 ms' },
 ];
 const threads = [
   { label: 'rust + rayon', value: 20, display: '20 ms' },
@@ -492,20 +492,23 @@ const sections = [
       </div>
       <div class="notes">
         <div class="bcard">
-          <h3>Dispatch, Objects &amp; Micro vs Bun 1.5.0</h3>
+          <h3>Dispatch, Objects, Values &amp; Heap vs Bun 1.5.0</h3>
           <p>
-            Closed-world devirtualisation and fixed struct layouts run up to 4.88× faster than Bun 1.5.0 on dispatch,
-            up to 4× faster on objects, and faster on 37 of 41 micro benchmarks (up to 61×).
+            Closed-world devirtualisation, fixed struct layouts, and sealed resettable regions sweep Bun 1.5.0 across
+            16/16 <code>core/*</code> (up to 5.7×), 6/6 <code>json/*</code>, 5/5 <code>heap/*</code> (both instructions
+            and peak RSS vs <code>--compile --aot --trim</code>: <code>parents</code> 46.4M vs 79.7M, <code>emitter</code>
+            829.3M vs 1,112.5M), 5/5 <code>values/*</code> (up to 5×), 10/10 <code>dispatch/*</code> (up to 5×), and
+            6/6 <code>objects/*</code> (up to 4×).
           </p>
         </div>
         <div class="bcard">
           <h3>Where Bun 1.5.0 shines</h3>
           <p>
             Honest benchmarking means naming where other runtimes excel: Bun 1.5.0's <code>--compile --aot --trim</code>
-            mode cuts its own compiled binary from 161.1 MB down to 19.4 MB and cold start to 0.94 ms, and a tracing
-            nursery GC still retires fewer instructions on allocation-heavy cyclic parent-pointer graphs (<code>heap/parents</code>:
-            79.6M vs 350.6M instr), whereas <code>ferrits</code> beats Bun 1.5.0 across all 16/16 <code>core/*</code>
-            benchmarks (up to 5.81×), all 6/6 <code>json/*</code> benchmarks, and <code>heap/trees</code> (141.0M vs 165.8M instr at 4.4× less RAM).
+            mode cuts its own compiled binary from 161.1 MB down to 19.4 MB and cold start to 0.99 ms, and JSC's runtime
+            JIT still wins on heavily dynamic, polymorphic metaprogramming workloads like Effect's service/schema
+            interpreters (while <code>ferrits</code> already beats Bun AOT on <code>effect/gen_loop</code> and
+            <code>effect/stream</code> at 3–4× lower RSS).
           </p>
         </div>
       </div>

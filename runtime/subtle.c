@@ -51,6 +51,7 @@
 #include <openssl/mem.h>
 #include <openssl/nid.h>
 #include <openssl/pem.h>
+#include <openssl/pkcs8.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
@@ -76,6 +77,8 @@ enum {
   ALG_ECDH,
   ALG_ED25519,
   ALG_X25519,
+  ALG_ML_KEM_768,
+  ALG_ML_KEM_1024,
 };
 
 // A name the standard registered matches whatever its letters' case:
@@ -110,6 +113,8 @@ static int alg_of(TsString *s) {
   A("ECDH", ALG_ECDH);
   A("Ed25519", ALG_ED25519);
   A("X25519", ALG_X25519);
+  A("ML-KEM-768", ALG_ML_KEM_768);
+  A("ML-KEM-1024", ALG_ML_KEM_1024);
 #undef A
   return ALG_NONE;
 }
@@ -164,6 +169,8 @@ static const char *alg_name(int a) {
     case ALG_ECDH: return "ECDH";
     case ALG_ED25519: return "Ed25519";
     case ALG_X25519: return "X25519";
+    case ALG_ML_KEM_768: return "ML-KEM-768";
+    case ALG_ML_KEM_1024: return "ML-KEM-1024";
     default: return "";
   }
 }
@@ -626,7 +633,9 @@ static void flag_done(TsWork *w) {
 // `["sign", "verify"]` ends up with one each. A secret key is not a half of
 // anything and keeps the lot.
 static int usage_is_public(const char *name, size_t n) {
-  static const char *const PUB[] = {"encrypt", "verify", "wrapKey"};
+  static const char *const PUB[] = {
+      "encrypt", "verify", "wrapKey", "encapsulateBits", "encapsulateKey",
+  };
   for (size_t i = 0; i < sizeof PUB / sizeof *PUB; i++) {
     if (strlen(PUB[i]) == n && memcmp(PUB[i], name, n) == 0) return 1;
   }
@@ -677,7 +686,9 @@ static TsCryptoKey *take_key(SubtleWork *s, int which) {
 
 static void key_done(TsWork *w) {
   SubtleWork *s = (SubtleWork *)w;
-  if (s->err[0]) {
+  if (s->err[0] && s->dom) {
+    tsi_promise_reject_owned(s->promise, tsi_dom_exception(s->dom, s->err));
+  } else if (s->err[0]) {
     tsi_promise_settle_error(s->promise, s->err);
   } else {
     void *v = take_key(s, 0);
@@ -1346,6 +1357,21 @@ static int gen_25519(int ed, EVP_PKEY **pub, EVP_PKEY **priv) {
   return 1;
 }
 
+static int gen_mlkem(int level, EVP_PKEY **pub, EVP_PKEY **priv) {
+  const EVP_PKEY_ALG *ka =
+      (level == 1024) ? EVP_pkey_ml_kem_1024() : EVP_pkey_ml_kem_768();
+  EVP_PKEY *sk = EVP_PKEY_generate_from_alg(ka);
+  if (!sk) return 0;
+  EVP_PKEY *pk = pkey_public_half(sk);
+  if (!pk) {
+    EVP_PKEY_free(sk);
+    return 0;
+  }
+  *pub = pk;
+  *priv = sk;
+  return 1;
+}
+
 static void run_gen_pair(SubtleWork *s) {
   if (s->err[0]) return;
   EVP_PKEY *pub = NULL, *priv = NULL;
@@ -1362,6 +1388,8 @@ static void run_gen_pair(SubtleWork *s) {
     case ALG_ECDH: ok = gen_ec(s->curve, &pub, &priv); break;
     case ALG_ED25519:
     case ALG_X25519: ok = gen_25519(s->alg == ALG_ED25519, &pub, &priv); break;
+    case ALG_ML_KEM_768: ok = gen_mlkem(768, &pub, &priv); break;
+    case ALG_ML_KEM_1024: ok = gen_mlkem(1024, &pub, &priv); break;
     default: fail(s, "this algorithm has no key to generate"); return;
   }
   if (!ok) {
@@ -1376,7 +1404,7 @@ static void run_gen_pair(SubtleWork *s) {
 
 // -------------------------------------------------------- import and export
 
-enum { FMT_RAW = 0, FMT_SPKI = 1, FMT_PKCS8 = 2 };
+enum { FMT_RAW = 0, FMT_SPKI = 1, FMT_PKCS8 = 2, FMT_RAW_PUBLIC = 3, FMT_RAW_SEED = 4 };
 
 double ts_subtle_format_of(TsString *fmt) {
   if (!fmt) return -1.0;
@@ -1385,6 +1413,8 @@ double ts_subtle_format_of(TsString *fmt) {
   if (len == 3 && memcmp(n, "raw", 3) == 0) return (double)FMT_RAW;
   if (len == 4 && memcmp(n, "spki", 4) == 0) return (double)FMT_SPKI;
   if (len == 5 && memcmp(n, "pkcs8", 5) == 0) return (double)FMT_PKCS8;
+  if (len == 10 && memcmp(n, "raw-public", 10) == 0) return (double)FMT_RAW_PUBLIC;
+  if (len == 8 && memcmp(n, "raw-seed", 8) == 0) return (double)FMT_RAW_SEED;
   return -1.0;
 }
 
@@ -1429,7 +1459,42 @@ static void run_import_secret(SubtleWork *s) {
 
 static void run_import_pkey(SubtleWork *s) {
   if (s->err[0]) return;
-  if (s->format == FMT_RAW) {
+  if (s->alg == ALG_ML_KEM_768 || s->alg == ALG_ML_KEM_1024) {
+    const EVP_PKEY_ALG *ka = (s->alg == ALG_ML_KEM_1024)
+                                 ? EVP_pkey_ml_kem_1024()
+                                 : EVP_pkey_ml_kem_768();
+    EVP_PKEY *p = NULL;
+    int ktype = KEY_PUBLIC;
+    if (s->format == FMT_RAW_PUBLIC || s->format == FMT_RAW) {
+      p = EVP_PKEY_from_raw_public_key(ka, s->data, s->data_len);
+      ktype = KEY_PUBLIC;
+    } else if (s->format == FMT_RAW_SEED) {
+      p = EVP_PKEY_from_private_seed(ka, s->data, s->data_len);
+      ktype = KEY_PRIVATE;
+    } else if (s->format == FMT_SPKI) {
+      p = EVP_PKEY_from_subject_public_key_info(s->data, s->data_len, &ka, 1);
+      ktype = KEY_PUBLIC;
+    } else if (s->format == FMT_PKCS8) {
+      p = EVP_PKEY_from_private_key_info(s->data, s->data_len, &ka, 1);
+      ktype = KEY_PRIVATE;
+    } else {
+      fail(s, "unsupported key format");
+      return;
+    }
+    if (!p) {
+      ERR_clear_error();
+      fail(s, "this is not a valid key");
+      return;
+    }
+    s->pkey[0] = p;
+    s->pkey_type[0] = ktype;
+    return;
+  }
+  if (s->format == FMT_RAW_SEED) {
+    fail(s, "unsupported key format");
+    return;
+  }
+  if (s->format == FMT_RAW || s->format == FMT_RAW_PUBLIC) {
     int raw_type = raw_pkey_type(s->alg);
     if (raw_type) {
       // Ed25519 and X25519 raw: the 32-byte public key. The private half has
@@ -1473,13 +1538,33 @@ static void run_import_pkey(SubtleWork *s) {
 }
 
 // The raw form: a secret key's bytes, an EC public point, or a 32-byte
-// Ed25519 or X25519 public key. Separate from the DER forms below so that a
-// program exporting a secret key never links a key marshaller.
+// Ed25519 or X25519 public key, or an ML-KEM raw-public / raw-seed.
 static void run_export_raw(SubtleWork *s) {
   if (s->err[0]) return;
   TsCryptoKey *k = s->key;
   if (!k->extractable) {
     fail(s, "key is not extractable");
+    return;
+  }
+  if (s->format == FMT_RAW_SEED) {
+    if (!k->pkey || k->type != KEY_PRIVATE) {
+      fail(s, "raw-seed export requires a private key");
+      return;
+    }
+    size_t n = 0;
+    if (!EVP_PKEY_get_private_seed(k->pkey, NULL, &n) || n == 0) {
+      fail(s, "this key has no raw-seed form");
+      return;
+    }
+    uint8_t *out = malloc(n);
+    if (!out) trap("out of memory exporting a key");
+    if (!EVP_PKEY_get_private_seed(k->pkey, out, &n)) {
+      free(out);
+      fail(s, "export failed");
+      return;
+    }
+    s->out = out;
+    s->out_len = n;
     return;
   }
   if (k->raw) {
@@ -1493,16 +1578,21 @@ static void run_export_raw(SubtleWork *s) {
     fail(s, "a private key has no raw form; export it as pkcs8");
     return;
   }
-  if (k->alg == ALG_ED25519 || k->alg == ALG_X25519) {
-    uint8_t pub[32];
-    size_t n = sizeof pub;
-    if (!EVP_PKEY_get_raw_public_key(k->pkey, pub, &n)) {
+  if (k->alg == ALG_ED25519 || k->alg == ALG_X25519
+      || k->alg == ALG_ML_KEM_768 || k->alg == ALG_ML_KEM_1024) {
+    size_t n = 0;
+    if (!EVP_PKEY_get_raw_public_key(k->pkey, NULL, &n) || n == 0) {
       fail(s, "export failed");
       return;
     }
-    s->out = malloc(n);
-    if (!s->out) trap("out of memory exporting a key");
-    memcpy(s->out, pub, n);
+    uint8_t *out = malloc(n);
+    if (!out) trap("out of memory exporting a key");
+    if (!EVP_PKEY_get_raw_public_key(k->pkey, out, &n)) {
+      free(out);
+      fail(s, "export failed");
+      return;
+    }
+    s->out = out;
     s->out_len = n;
     return;
   }
@@ -2023,7 +2113,7 @@ static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
   s->extractable = extractable;
   s->data = copy_bytes(data, &s->data_len);
   set_usages(s, usages);
-  if (s->format < FMT_RAW || s->format > FMT_PKCS8) {
+  if (s->format < FMT_RAW || s->format > FMT_RAW_SEED) {
     fail(s, "unsupported key format");
   }
   if (s->alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
@@ -2048,10 +2138,12 @@ TsPromise *ts_subtle_export(double format, TsCryptoKey *key) {
   s->format = (int)format;
   s->key = key;
   ts_cryptokey_dup(key);
-  if (s->format < FMT_RAW || s->format > FMT_PKCS8) {
+  if (s->format < FMT_RAW || s->format > FMT_RAW_SEED) {
     fail(s, "unsupported key format");
   }
-  return start_bytes(s, s->format == FMT_RAW ? run_export_raw_w : run_export_der_w);
+  int is_raw = (s->format == FMT_RAW || s->format == FMT_RAW_PUBLIC
+                || s->format == FMT_RAW_SEED);
+  return start_bytes(s, is_raw ? run_export_raw_w : run_export_der_w);
 }
 
 // ------------------------------------------------- node's own key objects
@@ -2127,6 +2219,16 @@ TsRecKeyObjectPair *ts_keyobject_gen_x25519(const TsElemOps *ops) {
   return pair_rec(pub, priv, ALG_X25519, NID_undef);
 }
 
+TsRecKeyObjectPair *ts_keyobject_gen_mlkem(int32_t level, const TsElemOps *ops) {
+  (void)ops;
+  if (level != 768 && level != 1024) {
+    tsi_throw_named("Error", "Unsupported ML-KEM parameter set");
+  }
+  EVP_PKEY *pub = NULL, *priv = NULL;
+  if (!gen_mlkem(level, &pub, &priv)) tsi_throw_named("Error", "key generation failed");
+  return pair_rec(pub, priv, level == 1024 ? ALG_ML_KEM_1024 : ALG_ML_KEM_768, NID_undef);
+}
+
 // `createSecretKey`, which is the bytes and nothing else: no algorithm is
 // named, because what a secret key is for is decided where it is used.
 TsCryptoKey *ts_keyobject_secret(TsArray *bytes) {
@@ -2150,6 +2252,8 @@ TsString *ts_keyobject_asym_type(TsCryptoKey *k) {
     case EVP_PKEY_EC: return ts_str_new_lit("ec");
     case EVP_PKEY_ED25519: return ts_str_new_lit("ed25519");
     case EVP_PKEY_X25519: return ts_str_new_lit("x25519");
+    case EVP_PKEY_ML_KEM_768: return ts_str_new_lit("ml-kem-768");
+    case EVP_PKEY_ML_KEM_1024: return ts_str_new_lit("ml-kem-1024");
     default: return ts_str_new_lit("");
   }
 }
@@ -2376,6 +2480,8 @@ static TsCryptoKey *key_from_pem(const char *text, size_t n, int type) {
       break;
     case EVP_PKEY_ED25519: alg = ALG_ED25519; break;
     case EVP_PKEY_X25519: alg = ALG_X25519; break;
+    case EVP_PKEY_ML_KEM_768: alg = ALG_ML_KEM_768; break;
+    case EVP_PKEY_ML_KEM_1024: alg = ALG_ML_KEM_1024; break;
     default:
       EVP_PKEY_free(pkey);
       key_unsupported();
@@ -2912,4 +3018,647 @@ TsPromise *ts_subtle_get_public_key(TsCryptoKey *key, TsString *usages) {
   }
   tsi_promise_settle_ptr(pr, out);
   return pr;
+}
+
+// ------------------------------------------------------------ parsePKCS12
+
+// Parse a PKCS #12 bundle via BoringSSL and return a JSON payload carrying the
+// unencrypted PKCS #8 private key PEM (or null), matching certificate PEM (or
+// null), and additional CA certificate PEMs. `lib/node/crypto.ts` turns these
+// into `KeyObject` and `X509Certificate` instances with Node 27's exact shape.
+TsString *ts_crypto_parse_pkcs12(TsArray *bundle, TsString *passphrase,
+                                 int32_t has_pass) {
+  if (!bundle || !bundle->data || bundle->len <= 0) {
+    tsi_throw_coded("Error", "ERR_CRYPTO_OPERATION_FAILED",
+                    "Input is not a valid PKCS#12 structure");
+  }
+  const uint8_t *p = (const uint8_t *)bundle->data;
+  PKCS12 *p12 = d2i_PKCS12(NULL, &p, (size_t)bundle->len);
+  if (!p12) {
+    ERR_clear_error();
+    tsi_throw_coded("Error", "ERR_CRYPTO_OPERATION_FAILED",
+                    "Input is not a valid PKCS#12 structure");
+  }
+  const char *pw = (has_pass && passphrase) ? tsi_cstr(passphrase) : "";
+  EVP_PKEY *pkey = NULL;
+  X509 *cert = NULL;
+  STACK_OF(X509) *ca = NULL;
+  int ok = PKCS12_parse(p12, pw, &pkey, &cert, &ca);
+  if (!ok && !has_pass) {
+    // When no passphrase was passed, try NULL as well (PKCS#12 empty-byte-string
+    // password vs two-zero-byte BMPString empty password).
+    ERR_clear_error();
+    ok = PKCS12_parse(p12, NULL, &pkey, &cert, &ca);
+  }
+  if (!ok) {
+    uint32_t err = ERR_peek_last_error();
+    int reason = ERR_GET_REASON(err);
+    ERR_clear_error();
+    PKCS12_free(p12);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (cert) X509_free(cert);
+    if (ca) sk_X509_pop_free(ca, X509_free);
+    if (reason == PKCS8_R_INCORRECT_PASSWORD) {
+      tsi_throw_coded("Error", "ERR_OSSL_PKCS12_MAC_VERIFY_FAILURE",
+                      "error:11800071:PKCS12 routines::mac verify failure");
+    }
+    tsi_throw_coded("Error", "ERR_CRYPTO_OPERATION_FAILED",
+                    "Input is not a valid PKCS#12 structure");
+  }
+  PKCS12_free(p12);
+
+  X509Buf b = {0};
+  x509_buf_put(&b, "{\"privateKeyPem\":", 17);
+  if (pkey) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio && PEM_write_bio_PKCS8PrivateKey(bio, pkey, NULL, NULL, 0, NULL, NULL)) {
+      char *ptr = NULL;
+      long len = BIO_get_mem_data(bio, &ptr);
+      x509_json_escape(&b, ptr ? ptr : "", len > 0 ? (size_t)len : 0);
+    } else {
+      x509_buf_put(&b, "null", 4);
+    }
+    if (bio) BIO_free(bio);
+    EVP_PKEY_free(pkey);
+  } else {
+    x509_buf_put(&b, "null", 4);
+  }
+
+  x509_buf_put(&b, ",\"certificatePem\":", 18);
+  if (cert) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio && PEM_write_bio_X509(bio, cert)) {
+      char *ptr = NULL;
+      long len = BIO_get_mem_data(bio, &ptr);
+      x509_json_escape(&b, ptr ? ptr : "", len > 0 ? (size_t)len : 0);
+    } else {
+      x509_buf_put(&b, "null", 4);
+    }
+    if (bio) BIO_free(bio);
+    X509_free(cert);
+  } else {
+    x509_buf_put(&b, "null", 4);
+  }
+
+  x509_buf_put(&b, ",\"additionalCertificatesPem\":[", 30);
+  if (ca) {
+    size_t n = sk_X509_num(ca);
+    for (size_t i = 0; i < n; i++) {
+      X509 *c = sk_X509_value(ca, i);
+      if (i > 0) x509_buf_put(&b, ",", 1);
+      BIO *bio = BIO_new(BIO_s_mem());
+      if (bio && PEM_write_bio_X509(bio, c)) {
+        char *ptr = NULL;
+        long len = BIO_get_mem_data(bio, &ptr);
+        x509_json_escape(&b, ptr ? ptr : "", len > 0 ? (size_t)len : 0);
+      } else {
+        x509_buf_put(&b, "\"\"", 2);
+      }
+      if (bio) BIO_free(bio);
+    }
+    sk_X509_pop_free(ca, X509_free);
+  }
+  x509_buf_put(&b, "]}", 2);
+  ERR_clear_error();
+  TsString *out = ts_str_new_lit(b.data ? b.data : "{}");
+  free(b.data);
+  return out;
+}
+
+// -------------------------------------------------- node:crypto KEM (encap/decap)
+
+// RFC 9180 Section 4.1 DHKEM ExtractAndExpand:
+//   suite_id = "KEM" || I2OSP(kem_id, 2)
+//   eae_prk = LabeledExtract("", "eae_prk", dh)
+//   shared_secret = LabeledExpand(eae_prk, "shared_secret", kem_context, Nsecret)
+static int dhkem_extract_and_expand(uint8_t *out, size_t nsecret,
+                                    uint16_t kem_id, const EVP_MD *md,
+                                    const uint8_t *dh, size_t dh_len,
+                                    const uint8_t *enc, size_t enc_len,
+                                    const uint8_t *pk_rm, size_t pk_rm_len) {
+  uint8_t suite_id[5] = {
+      'K', 'E', 'M', (uint8_t)(kem_id >> 8), (uint8_t)(kem_id & 0xffu),
+  };
+  // labeled_ikm = "HPKE-v1" (7) || suite_id (5) || "eae_prk" (7) || dh
+  size_t ikm_len = 7 + 5 + 7 + dh_len;
+  uint8_t *ikm = malloc(ikm_len);
+  if (!ikm) return 0;
+  size_t pos = 0;
+  memcpy(ikm + pos, "HPKE-v1", 7); pos += 7;
+  memcpy(ikm + pos, suite_id, 5); pos += 5;
+  memcpy(ikm + pos, "eae_prk", 7); pos += 7;
+  memcpy(ikm + pos, dh, dh_len);
+
+  uint8_t prk[EVP_MAX_MD_SIZE];
+  size_t prk_len = 0;
+  uint8_t zero_salt[EVP_MAX_MD_SIZE];
+  memset(zero_salt, 0, sizeof zero_salt);
+  size_t hash_len = EVP_MD_size(md);
+  int ok = HKDF_extract(prk, &prk_len, md, ikm, ikm_len, zero_salt, hash_len);
+  OPENSSL_cleanse(ikm, ikm_len);
+  free(ikm);
+  if (!ok) {
+    OPENSSL_cleanse(prk, sizeof prk);
+    return 0;
+  }
+
+  // labeled_info = I2OSP(Nsecret, 2) || "HPKE-v1" (7) || suite_id (5) ||
+  //                "shared_secret" (13) || enc || pkRm
+  size_t info_len = 2 + 7 + 5 + 13 + enc_len + pk_rm_len;
+  uint8_t *info = malloc(info_len);
+  if (!info) {
+    OPENSSL_cleanse(prk, sizeof prk);
+    return 0;
+  }
+  pos = 0;
+  info[pos++] = (uint8_t)(nsecret >> 8);
+  info[pos++] = (uint8_t)(nsecret & 0xffu);
+  memcpy(info + pos, "HPKE-v1", 7); pos += 7;
+  memcpy(info + pos, suite_id, 5); pos += 5;
+  memcpy(info + pos, "shared_secret", 13); pos += 13;
+  memcpy(info + pos, enc, enc_len); pos += enc_len;
+  memcpy(info + pos, pk_rm, pk_rm_len);
+
+  ok = HKDF_expand(out, nsecret, md, prk, prk_len, info, info_len);
+  OPENSSL_cleanse(prk, sizeof prk);
+  free(info);
+  return ok;
+}
+
+static int ec_dhkem_params(int nid, uint16_t *kem_id, const EVP_MD **md,
+                           size_t *nsecret, size_t *field_len, size_t *nenc) {
+  switch (nid) {
+    case NID_X9_62_prime256v1:
+      *kem_id = 0x0010;
+      *md = EVP_sha256();
+      *nsecret = 32;
+      *field_len = 32;
+      *nenc = 65;
+      return 1;
+    case NID_secp384r1:
+      *kem_id = 0x0011;
+      *md = EVP_sha384();
+      *nsecret = 48;
+      *field_len = 48;
+      *nenc = 97;
+      return 1;
+    case NID_secp521r1:
+      *kem_id = 0x0012;
+      *md = EVP_sha512();
+      *nsecret = 64;
+      *field_len = 66;
+      *nenc = 133;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+// Pack `[u32_le sk_len][sk][ct]` into a single `Buffer` for `lib/node/crypto.ts`.
+static TsArray *pack_kem_output(const uint8_t *sk, size_t sk_len,
+                                const uint8_t *ct, size_t ct_len) {
+  TsArray *out = ts_array_new(1, (int64_t)(4 + sk_len + ct_len), NULL);
+  uint8_t *dst = (uint8_t *)out->data;
+  uint32_t sl = (uint32_t)sk_len;
+  dst[0] = (uint8_t)(sl & 0xffu);
+  dst[1] = (uint8_t)((sl >> 8) & 0xffu);
+  dst[2] = (uint8_t)((sl >> 16) & 0xffu);
+  dst[3] = (uint8_t)((sl >> 24) & 0xffu);
+  memcpy(dst + 4, sk, sk_len);
+  memcpy(dst + 4 + sk_len, ct, ct_len);
+  return out;
+}
+
+TsArray *ts_crypto_encapsulate(TsCryptoKey *key) {
+  if (!key || key->kind != TS_OBJ_CRYPTOKEY || !key->pkey) {
+    tsi_throw_named("TypeError", "Invalid key for encapsulate");
+  }
+  int id = EVP_PKEY_id(key->pkey);
+  if (id == EVP_PKEY_ML_KEM_768 || id == EVP_PKEY_ML_KEM_1024) {
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key->pkey, NULL);
+    size_t ct_len = 0, sk_len = 0;
+    int ok = ctx && EVP_PKEY_encapsulate_init(ctx, NULL)
+             && EVP_PKEY_encapsulate(ctx, NULL, &ct_len, NULL, &sk_len);
+    uint8_t *ct = ok ? malloc(ct_len) : NULL;
+    uint8_t *sk = ok ? malloc(sk_len) : NULL;
+    ok = ok && ct && sk && EVP_PKEY_encapsulate(ctx, ct, &ct_len, sk, &sk_len);
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+      if (sk) { OPENSSL_cleanse(sk, sk_len); free(sk); }
+      free(ct);
+      ERR_clear_error();
+      tsi_throw_named("Error", "KEM encapsulation failed");
+    }
+    TsArray *out = pack_kem_output(sk, sk_len, ct, ct_len);
+    OPENSSL_cleanse(sk, sk_len);
+    free(sk);
+    free(ct);
+    return out;
+  }
+
+  if (id == EVP_PKEY_RSA) {
+    // RFC 5990 RSASVE: pick uniform z in [2, n - 1), c = z^e mod n.
+    RSA *rsa = EVP_PKEY_get0_RSA(key->pkey);
+    unsigned k = rsa ? RSA_size(rsa) : 0;
+    const BIGNUM *n = rsa ? RSA_get0_n(rsa) : NULL;
+    if (!rsa || k == 0 || !n) {
+      tsi_throw_named("Error", "Invalid RSA key for encapsulate");
+    }
+    BIGNUM *bound = BN_dup(n);
+    BIGNUM *z = BN_new();
+    uint8_t *sk = malloc(k);
+    uint8_t *ct = malloc(k);
+    int ok = bound && z && sk && ct && BN_sub_word(bound, 3) && BN_rand_range(z, bound)
+             && BN_add_word(z, 2) && BN_bn2bin_padded(sk, k, z)
+             && RSA_public_encrypt(k, sk, ct, rsa, RSA_NO_PADDING) == (int)k;
+    BN_free(bound);
+    BN_clear_free(z);
+    if (!ok) {
+      if (sk) { OPENSSL_cleanse(sk, k); free(sk); }
+      free(ct);
+      ERR_clear_error();
+      tsi_throw_named("Error", "RSA encapsulation failed");
+    }
+    TsArray *out = pack_kem_output(sk, k, ct, k);
+    OPENSSL_cleanse(sk, k);
+    free(sk);
+    free(ct);
+    return out;
+  }
+
+  if (id == EVP_PKEY_X25519) {
+    uint8_t pk_rm[32], enc[32], sk_e[32], dh[32], ss[32];
+    size_t pk_len = sizeof pk_rm;
+    if (!EVP_PKEY_get_raw_public_key(key->pkey, pk_rm, &pk_len) || pk_len != 32) {
+      ERR_clear_error();
+      tsi_throw_named("Error", "Failed to read X25519 public key");
+    }
+    X25519_keypair(enc, sk_e);
+    int ok = X25519(dh, sk_e, pk_rm)
+             && dhkem_extract_and_expand(ss, 32, 0x0020, EVP_sha256(),
+                                         dh, 32, enc, 32, pk_rm, 32);
+    OPENSSL_cleanse(sk_e, sizeof sk_e);
+    OPENSSL_cleanse(dh, sizeof dh);
+    if (!ok) {
+      OPENSSL_cleanse(ss, sizeof ss);
+      ERR_clear_error();
+      tsi_throw_named("Error", "X25519 encapsulation failed");
+    }
+    TsArray *out = pack_kem_output(ss, 32, enc, 32);
+    OPENSSL_cleanse(ss, sizeof ss);
+    return out;
+  }
+
+  if (id == EVP_PKEY_EC) {
+    EC_KEY *ec = EVP_PKEY_get0_EC_KEY(key->pkey);
+    const EC_GROUP *grp = ec ? EC_KEY_get0_group(ec) : NULL;
+    int nid = grp ? EC_GROUP_get_curve_name(grp) : NID_undef;
+    uint16_t kem_id = 0;
+    const EVP_MD *md = NULL;
+    size_t nsecret = 0, field_len = 0, nenc = 0;
+    if (!ec || !grp || !ec_dhkem_params(nid, &kem_id, &md, &nsecret, &field_len, &nenc)) {
+      tsi_throw_named("Error", "Unsupported EC curve for encapsulate");
+    }
+    uint8_t pk_rm[133], enc[133], dh[66], ss[64];
+    size_t pk_len = EC_POINT_point2oct(grp, EC_KEY_get0_public_key(ec),
+                                       POINT_CONVERSION_UNCOMPRESSED, pk_rm, nenc, NULL);
+    EC_KEY *eph = EC_KEY_new_by_curve_name(nid);
+    int ok = pk_len == nenc && eph && EC_KEY_generate_key(eph);
+    size_t enc_len = ok ? EC_POINT_point2oct(grp, EC_KEY_get0_public_key(eph),
+                                             POINT_CONVERSION_UNCOMPRESSED, enc, nenc, NULL)
+                        : 0;
+    int dh_got = (ok && enc_len == nenc)
+                     ? ECDH_compute_key(dh, field_len, EC_KEY_get0_public_key(ec), eph, NULL)
+                     : -1;
+    if (eph) EC_KEY_free(eph);
+    ok = ok && dh_got == (int)field_len
+         && dhkem_extract_and_expand(ss, nsecret, kem_id, md,
+                                     dh, field_len, enc, nenc, pk_rm, nenc);
+    OPENSSL_cleanse(dh, sizeof dh);
+    if (!ok) {
+      OPENSSL_cleanse(ss, sizeof ss);
+      ERR_clear_error();
+      tsi_throw_named("Error", "EC encapsulation failed");
+    }
+    TsArray *out = pack_kem_output(ss, nsecret, enc, nenc);
+    OPENSSL_cleanse(ss, sizeof ss);
+    return out;
+  }
+
+  tsi_throw_named("Error", "Unsupported key type for encapsulate");
+}
+
+TsArray *ts_crypto_decapsulate(TsCryptoKey *key, TsArray *ciphertext) {
+  if (!key || key->kind != TS_OBJ_CRYPTOKEY || !key->pkey || key->type != KEY_PRIVATE) {
+    tsi_throw_named("TypeError", "Key must be a private key for decapsulate");
+  }
+  const uint8_t *ct = (ciphertext && ciphertext->data) ? (const uint8_t *)ciphertext->data
+                                                       : (const uint8_t *)"";
+  size_t ct_len = (ciphertext && ciphertext->len > 0) ? (size_t)ciphertext->len : 0;
+  int id = EVP_PKEY_id(key->pkey);
+
+  if (id == EVP_PKEY_ML_KEM_768 || id == EVP_PKEY_ML_KEM_1024) {
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key->pkey, NULL);
+    size_t sk_len = 0;
+    int ok = ctx && EVP_PKEY_decapsulate_init(ctx, NULL)
+             && EVP_PKEY_decapsulate(ctx, NULL, &sk_len, ct, ct_len);
+    TsArray *out = ok ? ts_array_new(1, (int64_t)sk_len, NULL) : NULL;
+    ok = ok && out && EVP_PKEY_decapsulate(ctx, (uint8_t *)out->data, &sk_len, ct, ct_len);
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+      if (out) ts_array_drop(out);
+      ERR_clear_error();
+      tsi_throw_named("Error", "KEM decapsulation failed");
+    }
+    out->len = (int64_t)sk_len;
+    return out;
+  }
+
+  if (id == EVP_PKEY_RSA) {
+    RSA *rsa = EVP_PKEY_get0_RSA(key->pkey);
+    unsigned k = rsa ? RSA_size(rsa) : 0;
+    if (!rsa || k == 0 || ct_len != k) {
+      tsi_throw_named("Error", "Invalid RSA ciphertext length");
+    }
+    TsArray *out = ts_array_new(1, (int64_t)k, NULL);
+    int n = RSA_private_decrypt(k, ct, (uint8_t *)out->data, rsa, RSA_NO_PADDING);
+    if (n != (int)k) {
+      ts_array_drop(out);
+      ERR_clear_error();
+      tsi_throw_named("Error", "RSA decapsulation failed");
+    }
+    return out;
+  }
+
+  if (id == EVP_PKEY_X25519) {
+    if (ct_len != 32) {
+      tsi_throw_named("Error", "Invalid X25519 ciphertext length");
+    }
+    uint8_t sk_r[32], pk_rm[32], dh[32], ss[32];
+    size_t sk_len = sizeof sk_r, pk_len = sizeof pk_rm;
+    int ok = EVP_PKEY_get_raw_private_key(key->pkey, sk_r, &sk_len) && sk_len == 32
+             && EVP_PKEY_get_raw_public_key(key->pkey, pk_rm, &pk_len) && pk_len == 32
+             && X25519(dh, sk_r, ct)
+             && dhkem_extract_and_expand(ss, 32, 0x0020, EVP_sha256(),
+                                         dh, 32, ct, 32, pk_rm, 32);
+    OPENSSL_cleanse(sk_r, sizeof sk_r);
+    OPENSSL_cleanse(dh, sizeof dh);
+    if (!ok) {
+      OPENSSL_cleanse(ss, sizeof ss);
+      ERR_clear_error();
+      tsi_throw_named("Error", "X25519 decapsulation failed");
+    }
+    TsArray *out = ts_array_new(1, 32, NULL);
+    memcpy(out->data, ss, 32);
+    OPENSSL_cleanse(ss, sizeof ss);
+    return out;
+  }
+
+  if (id == EVP_PKEY_EC) {
+    EC_KEY *ec = EVP_PKEY_get0_EC_KEY(key->pkey);
+    const EC_GROUP *grp = ec ? EC_KEY_get0_group(ec) : NULL;
+    int nid = grp ? EC_GROUP_get_curve_name(grp) : NID_undef;
+    uint16_t kem_id = 0;
+    const EVP_MD *md = NULL;
+    size_t nsecret = 0, field_len = 0, nenc = 0;
+    if (!ec || !grp || !ec_dhkem_params(nid, &kem_id, &md, &nsecret, &field_len, &nenc)) {
+      tsi_throw_named("Error", "Unsupported EC curve for decapsulate");
+    }
+    if (ct_len != nenc) {
+      tsi_throw_named("Error", "Invalid EC ciphertext length");
+    }
+    uint8_t pk_rm[133], dh[66], ss[64];
+    size_t pk_len = EC_POINT_point2oct(grp, EC_KEY_get0_public_key(ec),
+                                       POINT_CONVERSION_UNCOMPRESSED, pk_rm, nenc, NULL);
+    EC_POINT *peer = EC_POINT_new(grp);
+    int ok = pk_len == nenc && peer && EC_POINT_oct2point(grp, peer, ct, ct_len, NULL);
+    int dh_got = ok ? ECDH_compute_key(dh, field_len, peer, ec, NULL) : -1;
+    if (peer) EC_POINT_free(peer);
+    ok = ok && dh_got == (int)field_len
+         && dhkem_extract_and_expand(ss, nsecret, kem_id, md,
+                                     dh, field_len, ct, ct_len, pk_rm, nenc);
+    OPENSSL_cleanse(dh, sizeof dh);
+    if (!ok) {
+      OPENSSL_cleanse(ss, sizeof ss);
+      ERR_clear_error();
+      tsi_throw_named("Error", "EC decapsulation failed");
+    }
+    TsArray *out = ts_array_new(1, (int64_t)nsecret, NULL);
+    memcpy(out->data, ss, nsecret);
+    OPENSSL_cleanse(ss, sizeof ss);
+    return out;
+  }
+
+  tsi_throw_named("Error", "Unsupported key type for decapsulate");
+}
+
+// ---------------------------------------------- SubtleCrypto WebCrypto KEM
+
+// Alphabetical layout matching `intern_shape([sharedKey, ciphertext])` /
+// `intern_shape([ciphertext, sharedKey])` in `crates/ferrits-core/src/api/crypto.rs`.
+typedef struct {
+  TsBuffer *ciphertext;
+  TsBuffer *sharedKey;
+} TsSubtleEncapBits;
+
+typedef struct {
+  TsBuffer *ciphertext;
+  TsCryptoKey *sharedKey;
+} TsSubtleEncapKey;
+
+static int subtle_is_mlkem(int alg) {
+  return alg == ALG_ML_KEM_768 || alg == ALG_ML_KEM_1024;
+}
+
+static int subtle_is_kem_target(int alg) {
+  return alg == ALG_AES_GCM || alg == ALG_AES_CBC || alg == ALG_AES_CTR
+         || alg == ALG_AES_KW || alg == ALG_HMAC || alg == ALG_HKDF
+         || alg == ALG_PBKDF2;
+}
+
+static void run_subtle_encap(SubtleWork *s) {
+  if (s->err[0]) return;
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(s->key->pkey, NULL);
+  size_t ct_len = 0, sk_len = 0;
+  int ok = ctx && EVP_PKEY_encapsulate_init(ctx, NULL)
+           && EVP_PKEY_encapsulate(ctx, NULL, &ct_len, NULL, &sk_len);
+  uint8_t *ct = ok ? malloc(ct_len) : NULL;
+  uint8_t *sk = ok ? malloc(sk_len) : NULL;
+  if (ok && (!ct || !sk)) trap("out of memory encapsulating");
+  ok = ok && EVP_PKEY_encapsulate(ctx, ct, &ct_len, sk, &sk_len);
+  if (ctx) EVP_PKEY_CTX_free(ctx);
+  if (!ok) {
+    if (sk) { OPENSSL_cleanse(sk, sk_len); free(sk); }
+    free(ct);
+    s->dom = "OperationError";
+    fail(s, "encapsulation failed");
+    return;
+  }
+  s->out = ct;
+  s->out_len = ct_len;
+  s->secret = sk;
+  s->secret_len = sk_len;
+}
+
+static void run_subtle_decap(SubtleWork *s) {
+  if (s->err[0]) return;
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(s->key->pkey, NULL);
+  size_t sk_len = 0;
+  int ok = ctx && EVP_PKEY_decapsulate_init(ctx, NULL)
+           && EVP_PKEY_decapsulate(ctx, NULL, &sk_len, s->data, s->data_len);
+  uint8_t *sk = ok ? malloc(sk_len) : NULL;
+  if (ok && !sk) trap("out of memory decapsulating");
+  ok = ok && EVP_PKEY_decapsulate(ctx, sk, &sk_len, s->data, s->data_len);
+  if (ctx) EVP_PKEY_CTX_free(ctx);
+  if (!ok) {
+    if (sk) { OPENSSL_cleanse(sk, sk_len); free(sk); }
+    s->dom = "OperationError";
+    fail(s, "decapsulation failed");
+    return;
+  }
+  s->out = sk;
+  s->out_len = sk_len;
+}
+
+static void encap_to_key(SubtleWork *s) {
+  if (s->err[0]) return;
+  s->alg = s->to_alg;
+  s->md = s->to_md;
+  s->pkey_type[0] = KEY_SECRET;
+}
+
+TS_SUBTLE_RUN(run_subtle_encap_bits_w, run_subtle_encap(s))
+TS_SUBTLE_RUN(run_subtle_encap_key_w, (run_subtle_encap(s), encap_to_key(s)))
+TS_SUBTLE_RUN(run_subtle_decap_bits_w, run_subtle_decap(s))
+TS_SUBTLE_RUN(run_subtle_decap_key_w, (run_subtle_decap(s), derived_to_key(s)))
+
+static void encap_bits_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0] && s->dom) {
+    tsi_promise_reject_owned(s->promise, tsi_dom_exception(s->dom, s->err));
+  } else if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    TsSubtleEncapBits *r = ts_alloc((int64_t)sizeof *r);
+    r->ciphertext = tsi_buffer_of(s->out, (int64_t)s->out_len);
+    r->sharedKey = tsi_buffer_of(s->secret, (int64_t)s->secret_len);
+    tsi_promise_settle_ptr(s->promise, r);
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  work_free(s);
+}
+
+static void encap_key_done(TsWork *w) {
+  SubtleWork *s = (SubtleWork *)w;
+  if (s->err[0] && s->dom) {
+    tsi_promise_reject_owned(s->promise, tsi_dom_exception(s->dom, s->err));
+  } else if (s->err[0]) {
+    tsi_promise_settle_error(s->promise, s->err);
+  } else {
+    TsSubtleEncapKey *r = ts_alloc((int64_t)sizeof *r);
+    r->ciphertext = tsi_buffer_of(s->out, (int64_t)s->out_len);
+    r->sharedKey = take_key(s, 0);
+    tsi_promise_settle_ptr(s->promise, r);
+  }
+  ts_promise_drop(s->promise);
+  if (s->key) ts_cryptokey_drop(s->key);
+  work_free(s);
+}
+
+static void validate_kem_target(SubtleWork *s, TsString *to_alg, TsString *to_hash,
+                                int32_t extractable, TsString *usages) {
+  s->to_alg = alg_of(to_alg);
+  s->to_md = md_of(to_hash);
+  s->extractable = extractable;
+  set_usages(s, usages);
+  if (!subtle_is_kem_target(s->to_alg)) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+    return;
+  }
+  if ((s->to_alg == ALG_HKDF || s->to_alg == ALG_PBKDF2) && extractable) {
+    s->dom = "SyntaxError";
+    fail(s, s->to_alg == ALG_HKDF ? "HKDF keys are not extractable"
+                                  : "PBKDF2 keys are not extractable");
+    return;
+  }
+  if (s->to_alg == ALG_HMAC && !s->to_md) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized hash algorithm name");
+  }
+}
+
+TsPromise *ts_subtle_encapsulate_bits(TsString *alg, TsCryptoKey *key,
+                                      const TsElemOps *ops) {
+  SubtleWork *s = work_new(OP_DERIVE);
+  s->alg = alg_of(alg);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  if (!subtle_is_mlkem(s->alg)) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+  } else if (!key || !key->pkey || key->alg != s->alg || key->type != KEY_PUBLIC) {
+    s->dom = "InvalidAccessError";
+    fail(s, "Invalid encapsulation key");
+  }
+  return start(s, ops, run_subtle_encap_bits_w, encap_bits_done);
+}
+
+TsPromise *ts_subtle_encapsulate_key(TsString *alg, TsCryptoKey *key,
+                                     TsString *to_alg, TsString *to_hash,
+                                     int32_t extractable, TsString *usages,
+                                     const TsElemOps *ops) {
+  SubtleWork *s = work_new(OP_DERIVE);
+  s->alg = alg_of(alg);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  if (!subtle_is_mlkem(s->alg)) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+  } else if (!key || !key->pkey || key->alg != s->alg || key->type != KEY_PUBLIC) {
+    s->dom = "InvalidAccessError";
+    fail(s, "Invalid encapsulation key");
+  } else {
+    validate_kem_target(s, to_alg, to_hash, extractable, usages);
+  }
+  return start(s, ops, run_subtle_encap_key_w, encap_key_done);
+}
+
+TsPromise *ts_subtle_decapsulate_bits(TsString *alg, TsCryptoKey *key,
+                                      TsArray *ciphertext) {
+  SubtleWork *s = work_new(OP_DERIVE);
+  s->alg = alg_of(alg);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  s->data = copy_bytes(ciphertext, &s->data_len);
+  if (!subtle_is_mlkem(s->alg)) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+  } else if (!key || !key->pkey || key->alg != s->alg || key->type != KEY_PRIVATE) {
+    s->dom = "InvalidAccessError";
+    fail(s, "Invalid decapsulation key");
+  }
+  return start_bytes(s, run_subtle_decap_bits_w);
+}
+
+TsPromise *ts_subtle_decapsulate_key(TsString *alg, TsCryptoKey *key,
+                                     TsArray *ciphertext, TsString *to_alg,
+                                     TsString *to_hash, int32_t extractable,
+                                     TsString *usages) {
+  SubtleWork *s = work_new(OP_DERIVE);
+  s->alg = alg_of(alg);
+  s->key = key;
+  ts_cryptokey_dup(key);
+  s->data = copy_bytes(ciphertext, &s->data_len);
+  if (!subtle_is_mlkem(s->alg)) {
+    s->dom = "NotSupportedError";
+    fail(s, "Unrecognized algorithm name");
+  } else if (!key || !key->pkey || key->alg != s->alg || key->type != KEY_PRIVATE) {
+    s->dom = "InvalidAccessError";
+    fail(s, "Invalid decapsulation key");
+  } else {
+    validate_kem_target(s, to_alg, to_hash, extractable, usages);
+  }
+  return start(s, &ts_elem_cryptokey, run_subtle_decap_key_w, key_done);
 }

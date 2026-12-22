@@ -4,6 +4,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as internalModule from "ferrits:internal/module";
 
 export * from "ferrits:internal/module";
 
@@ -110,4 +111,80 @@ export class SourceMap {
 
 export function findSourceMap(_path: string): SourceMap | undefined {
   return undefined;
+}
+
+export class Module {
+  id: string;
+  path: string;
+  exports: Record<string, unknown> = {};
+  filename: string | null = null;
+  loaded = false;
+  children: Module[] = [];
+  paths: string[] = [];
+  parent: Module | null = null;
+  isPreloading = false;
+
+  static get builtinModules(): string[] {
+    return internalModule.builtinModules;
+  }
+
+  static isBuiltin(moduleName: string): boolean {
+    return internalModule.isBuiltin(moduleName);
+  }
+
+  static syncBuiltinESMExports = syncBuiltinESMExports;
+  static wrap = wrap;
+  static wrapper = wrapper;
+  static globalPaths = globalPaths;
+  static enableCompileCache = enableCompileCache;
+  static flushCompileCache = flushCompileCache;
+  static getCompileCacheDir = getCompileCacheDir;
+  static findPackageJSON = findPackageJSON;
+  static findSourceMap = findSourceMap;
+  static SourceMap = SourceMap;
+  static _cache: Record<string, Module> = {};
+  static _extensions: Record<string, unknown> = {};
+
+  static get Module(): typeof Module {
+    return Module;
+  }
+
+  static _nodeModulePaths(from: string): string[] {
+    const resolved = path.resolve(from);
+    if (resolved === "/") return ["/node_modules"];
+    const paths: string[] = [];
+    let dir = resolved;
+    for (;;) {
+      if (path.basename(dir) !== "node_modules") {
+        paths.push(path.join(dir, "node_modules"));
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return paths;
+  }
+
+  constructor(id = "", parent?: Module | null) {
+    this.id = id;
+    this.path = path.dirname(id);
+    this.parent = parent ?? null;
+    if (parent && parent.children) {
+      parent.children.push(this);
+    }
+  }
+
+  load(filename: string): void {
+    this.filename = filename;
+    this.paths = Module._nodeModulePaths(path.dirname(filename));
+    const err = new Error(`Cannot find module '${filename}'`);
+    throw err;
+  }
+
+  require(id: string): unknown {
+    if (typeof id !== "string" || id.length === 0) {
+      throw new TypeError("The argument 'id' must be a non-empty string");
+    }
+    throw new Error(`Cannot find module '${id}'`);
+  }
 }

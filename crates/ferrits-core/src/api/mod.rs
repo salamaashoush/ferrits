@@ -1287,7 +1287,6 @@ pub static MODULE_CLASSES: &[(&str, &[&str])] = &[
     // hangs the Web socket classes on `node:http`.
     ("http", &["CloseEvent", "MessageEvent", "WebSocket"]),
     ("ffi", &["DynamicLibrary"]),
-    ("module", &["Module"]),
     ("readline", &["Interface"]),
     // `Session` is node's third and this declares its surface without building
     // it, so the name binds and every member of it refuses by name.

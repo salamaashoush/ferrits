@@ -35,9 +35,38 @@
 //! every read from then on rejects with that value, not with a sentence about
 //! it.
 
+use std::sync::Arc;
 use super::*;
 
+/// The chunk type of `ReadableStream.from(iterable)`.
+fn readable_from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(src) = r.args().first().cloned() else {
+        return Err("`ReadableStream.from` needs an iterable or async iterable".into());
+    };
+    let elem = match src.inner() {
+        Ty::Array(e)
+        | Ty::Set(e)
+        | Ty::Iter(e)
+        | Ty::Gen(e, _, _)
+        | Ty::AsyncGen(e)
+        | Ty::ReadableStream(e) => (**e).clone(),
+        Ty::TypedArray(p) => p.elem_ty(),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+        other => {
+            return Err(format!(
+                "`ReadableStream.from` takes an iterable or async iterable, and `{other}` is neither"
+            ));
+        }
+    };
+    Ok(Ty::ReadableStream(Arc::new(elem)))
+}
+
 members! {
+    "ReadableStream" {
+        fn from(_) -> _ from readable_from_ty =
+            Lower::Custom(crate::build::lower::stream::from);
+    }
+
     "ReadableStream.prototype" {
         // Whether a reader holds it. `for await` takes the lock for the length
         // of the loop and gives it back on the way out, which is what stops

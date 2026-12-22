@@ -278,6 +278,18 @@ pub fn cpu_usage<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, cx.ty, Repr::F64))
 }
 
+/// `worker.getHeapStatistics()`, returning a `Promise<HeapInfo>`.
+pub fn heap_statistics<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let inner = match cx.ty.inner() {
+        Ty::Promise(inner) => (**inner).clone(),
+        other => other.clone(),
+    };
+    let ops = Operand::Const(Const::ElemOps(inner));
+    let rv = b.rt_call("ts_worker_heap_stats", vec![recv, ops], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
 /// `worker_threads.postMessageToThread(threadId, value, transferList?, timeout?)`.
 pub fn post_to_thread<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let Some(e0) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {

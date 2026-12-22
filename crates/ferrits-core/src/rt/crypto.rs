@@ -40,6 +40,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `NOUNWIND`.
     rt("ts_crypto_pbkdf2", "ptr", &["ptr", "ptr", "double", "double", "ptr"], Flag::NONE),
     rt("ts_crypto_scrypt", "ptr", &["ptr", "ptr", "double", "double", "double", "double", "double"], Flag::NONE),
+    rt("ts_crypto_argon2", "ptr", &["i32", "ptr", "ptr", "ptr", "ptr", "double", "double", "double", "double"], Flag::NONE),
     rt("ts_crypto_rsa_crypt", "ptr", &["ptr", "ptr", "i32", "i32", "ptr", "ptr"], Flag::NONE),
     rt("ts_crypto_random_int", "double", &["double", "double"], Flag::NONE),
 

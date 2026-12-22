@@ -486,7 +486,12 @@ export function generateKeyPair(
       throw new NodeError("ERR_CRYPTO_INVALID_CURVE", "Invalid EC curve name");
     }
     ecCurve = normalized;
-  } else if (type !== "ed25519" && type !== "x25519") {
+  } else if (
+    type !== "ed25519" &&
+    type !== "x25519" &&
+    type !== "ml-kem-768" &&
+    type !== "ml-kem-1024"
+  ) {
     throw invalidArgValue("type", type, "must be a supported key type");
   }
 
@@ -502,7 +507,11 @@ export function generateKeyPair(
             ? internal._genKeyPairEc(ecCurve)
             : type === "ed25519"
               ? internal._genKeyPairEd25519()
-              : internal._genKeyPairX25519();
+              : type === "x25519"
+                ? internal._genKeyPairX25519()
+                : type === "ml-kem-768"
+                  ? internal._genKeyPairMlKem(768)
+                  : internal._genKeyPairMlKem(1024);
       let pubOut: any = pair.publicKey;
       if (pubFmt === "pem") pubOut = pair.publicKey.export({ format: "pem" });
       else if (pubFmt === "der") pubOut = pair.publicKey.export({ format: "der" });
@@ -2147,6 +2156,243 @@ export function generateX509Certificate(
     queueMicrotask(() => callback(null, cert));
   } catch (err) {
     queueMicrotask(() => callback(err as Error, undefined as unknown as X509Certificate));
+  }
+}
+
+// ------------------------------------------------------------------- argon2
+
+export type Argon2Algorithm = "argon2d" | "argon2i" | "argon2id";
+export type CryptoBinaryLike = string | Uint8Array | ArrayBuffer | ArrayBufferView;
+
+export interface Argon2Parameters {
+  message: CryptoBinaryLike;
+  nonce: CryptoBinaryLike;
+  parallelism: number;
+  tagLength: number;
+  memory: number;
+  passes: number;
+  secret?: CryptoBinaryLike;
+  associatedData?: CryptoBinaryLike;
+}
+
+function binaryLikeToBuf(val: CryptoBinaryLike | undefined, name: string): Buffer {
+  if (typeof val === "string") return Buffer.from(val, "utf8");
+  if (val instanceof Uint8Array) return Buffer.from(val);
+  if (val instanceof ArrayBuffer) return Buffer.from(new Uint8Array(val));
+  if (ArrayBuffer.isView(val)) {
+    return Buffer.from(val.buffer as ArrayBuffer, val.byteOffset, val.byteLength);
+  }
+  throw invalidArgType(name, ["string", "ArrayBuffer", "Buffer", "TypedArray", "DataView"], val);
+}
+
+function binaryOnlyToBuf(val: Uint8Array | ArrayBuffer | ArrayBufferView | unknown, name: string): Buffer {
+  if (val instanceof Uint8Array) return Buffer.from(val);
+  if (val instanceof ArrayBuffer) return Buffer.from(new Uint8Array(val));
+  if (ArrayBuffer.isView(val)) {
+    return Buffer.from(val.buffer as ArrayBuffer, val.byteOffset, val.byteLength);
+  }
+  throw invalidArgType(name, ["ArrayBuffer", "TypedArray", "DataView", "Buffer"], val);
+}
+
+export function argon2Sync(algorithm: string, parameters: Argon2Parameters): Buffer {
+  let typeId = -1;
+  if (algorithm === "argon2d") typeId = 0;
+  else if (algorithm === "argon2i") typeId = 1;
+  else if (algorithm === "argon2id") typeId = 2;
+  else {
+    throw invalidArgValue("algorithm", algorithm, "must be one of: 'argon2d', 'argon2i', 'argon2id'");
+  }
+  if (!parameters || typeof parameters !== "object") {
+    throw invalidArgType("parameters", "object", parameters);
+  }
+  const msgBuf = binaryLikeToBuf(parameters.message, "parameters.message");
+  const nonceBuf = binaryLikeToBuf(parameters.nonce, "parameters.nonce");
+  if (nonceBuf.byteLength < 8 || nonceBuf.byteLength > 4294967295) {
+    throw outOfRange("parameters.nonce.byteLength", ">= 8 && <= 4294967295", nonceBuf.byteLength);
+  }
+  const parallelism = parameters.parallelism;
+  if (typeof parallelism !== "number") {
+    throw invalidArgType("parameters.parallelism", "number", parallelism);
+  }
+  if (!Number.isInteger(parallelism) || parallelism < 1 || parallelism > 16777215) {
+    throw outOfRange("parameters.parallelism", ">= 1 && <= 16777215", parallelism);
+  }
+  const tagLength = parameters.tagLength;
+  if (typeof tagLength !== "number") {
+    throw invalidArgType("parameters.tagLength", "number", tagLength);
+  }
+  if (!Number.isInteger(tagLength) || tagLength < 4 || tagLength > 2147483647) {
+    throw outOfRange("parameters.tagLength", ">= 4 && <= 2147483647", tagLength);
+  }
+  const memory = parameters.memory;
+  if (typeof memory !== "number") {
+    throw invalidArgType("parameters.memory", "number", memory);
+  }
+  const minMem = 8 * parallelism;
+  if (!Number.isInteger(memory) || memory < minMem || memory > 4294967295) {
+    throw outOfRange("parameters.memory", `>= ${minMem} && <= 4294967295`, memory);
+  }
+  const passes = parameters.passes;
+  if (typeof passes !== "number") {
+    throw invalidArgType("parameters.passes", "number", passes);
+  }
+  if (!Number.isInteger(passes) || passes < 1 || passes > 4294967295) {
+    throw outOfRange("parameters.passes", ">= 1 && <= 4294967295", passes);
+  }
+  const secretBuf =
+    parameters.secret !== undefined
+      ? binaryLikeToBuf(parameters.secret, "parameters.secret")
+      : Buffer.alloc(0);
+  const adBuf =
+    parameters.associatedData !== undefined
+      ? binaryLikeToBuf(parameters.associatedData, "parameters.associatedData")
+      : Buffer.alloc(0);
+  return internal._argon2(
+    typeId,
+    msgBuf,
+    nonceBuf,
+    secretBuf,
+    adBuf,
+    parallelism,
+    tagLength,
+    memory,
+    passes,
+  );
+}
+
+export function argon2(
+  algorithm: string,
+  parameters: Argon2Parameters,
+  callback: (err: Error | null, derivedKey: Buffer) => void,
+): void {
+  if (typeof callback !== "function") {
+    throw invalidArgType("callback", "function", callback);
+  }
+  try {
+    const derived = argon2Sync(algorithm, parameters);
+    queueMicrotask(() => callback(null, derived));
+  } catch (err) {
+    queueMicrotask(() => callback(err as Error, Buffer.alloc(0)));
+  }
+}
+
+// -------------------------------------------------------------- parsePKCS12
+
+export interface ParsePKCS12Options {
+  passphrase?: CryptoBinaryLike;
+}
+
+export interface ParsedPKCS12 {
+  privateKey: KeyObj | null;
+  certificate: X509Certificate | null;
+  additionalCertificates: X509Certificate[];
+}
+
+interface ParsedPKCS12Json {
+  privateKeyPem: string | null;
+  certificatePem: string | null;
+  additionalCertificatesPem: string[];
+}
+
+export function parsePKCS12(
+  bundle: Uint8Array | ArrayBuffer | ArrayBufferView,
+  options?: ParsePKCS12Options,
+): ParsedPKCS12 {
+  const bundleBuf = binaryOnlyToBuf(bundle, "bundle");
+  let pass = "";
+  let hasPass = false;
+  if (options !== undefined) {
+    if (options === null || typeof options !== "object") {
+      throw invalidArgType("options", "object", options);
+    }
+    if (options.passphrase !== undefined) {
+      hasPass = true;
+      pass =
+        typeof options.passphrase === "string"
+          ? options.passphrase
+          : binaryLikeToBuf(options.passphrase, "options.passphrase").toString("utf8");
+    }
+  }
+  const parsed = JSON.parse(internal._parsePKCS12(bundleBuf, pass, hasPass)) as ParsedPKCS12Json;
+  const privateKey = parsed.privateKeyPem !== null ? internal.createPrivateKey(parsed.privateKeyPem) : null;
+  const certificate = parsed.certificatePem !== null ? new X509Certificate(parsed.certificatePem) : null;
+  const additionalCertificates: X509Certificate[] = [];
+  for (let i = 0; i < parsed.additionalCertificatesPem.length; i++) {
+    additionalCertificates.push(new X509Certificate(parsed.additionalCertificatesPem[i]!));
+  }
+  return { privateKey, certificate, additionalCertificates };
+}
+
+// ------------------------------------------------- encapsulate / decapsulate
+
+export interface EncapsulateResult {
+  sharedKey: Buffer;
+  ciphertext: Buffer;
+}
+
+function encapSync(key: KeyObj | string | Uint8Array): EncapsulateResult {
+  const keyObj = toPublicKeyObj(key);
+  const packed = internal._encapsulate(keyObj);
+  const skLen =
+    (packed[0]! | (packed[1]! << 8) | (packed[2]! << 16) | (packed[3]! << 24)) >>> 0;
+  const sharedKey = Buffer.from(packed.subarray(4, 4 + skLen));
+  const ciphertext = Buffer.from(packed.subarray(4 + skLen));
+  return { sharedKey, ciphertext };
+}
+
+export function encapsulate(key: KeyObj | string | Uint8Array): EncapsulateResult;
+export function encapsulate(
+  key: KeyObj | string | Uint8Array,
+  callback: (err: Error | null, result: EncapsulateResult) => void,
+): void;
+export function encapsulate(
+  key: KeyObj | string | Uint8Array,
+  callback?: (err: Error | null, result: EncapsulateResult) => void,
+): EncapsulateResult | void {
+  if (callback === undefined) {
+    return encapSync(key);
+  }
+  if (typeof callback !== "function") {
+    throw invalidArgType("callback", "function", callback);
+  }
+  try {
+    const res = encapSync(key);
+    queueMicrotask(() => callback(null, res));
+  } catch (err) {
+    queueMicrotask(() =>
+      callback(err as Error, { sharedKey: Buffer.alloc(0), ciphertext: Buffer.alloc(0) }),
+    );
+  }
+}
+
+function decapSync(key: KeyObj | string | Uint8Array, ciphertext: CryptoBinaryLike): Buffer {
+  const keyObj = toPrivateKeyObj(key);
+  const ctBuf = binaryLikeToBuf(ciphertext, "ciphertext");
+  return internal._decapsulate(keyObj, ctBuf);
+}
+
+export function decapsulate(key: KeyObj | string | Uint8Array, ciphertext: CryptoBinaryLike): Buffer;
+export function decapsulate(
+  key: KeyObj | string | Uint8Array,
+  ciphertext: CryptoBinaryLike,
+  callback: (err: Error | null, sharedKey: Buffer) => void,
+): void;
+export function decapsulate(
+  key: KeyObj | string | Uint8Array,
+  ciphertext: CryptoBinaryLike,
+  callback?: (err: Error | null, sharedKey: Buffer) => void,
+): Buffer | void {
+  if (callback === undefined) {
+    return decapSync(key, ciphertext);
+  }
+  if (typeof callback !== "function") {
+    throw invalidArgType("callback", "function", callback);
+  }
+  try {
+    const sk = decapSync(key, ciphertext);
+    queueMicrotask(() => callback(null, sk));
+  } catch (err) {
+    queueMicrotask(() => callback(err as Error, Buffer.alloc(0)));
   }
 }
 

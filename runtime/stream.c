@@ -58,9 +58,14 @@ static void pull_if_needed(TsStream *s);
 
 typedef struct StreamChunk {
   void *value;
+  uint64_t bits;
+  int32_t is_bits;
   int64_t size;
   struct StreamChunk *next;
 } StreamChunk;
+
+void ts_promise_resolve(TsPromise *p, uint64_t v);
+void ts_iter_close(void *value);
 
 // A read parked behind another one. A reader may ask again before its last
 // read is answered, and the standard answers them in the order they came.
@@ -272,7 +277,15 @@ static void chunks_free(TsStream *s) {
   StreamChunk *c = s->head;
   while (c) {
     StreamChunk *next = c->next;
-    s->chunk_ops->drop(c->value);
+    if (s->chunk_ops && s->chunk_ops->drop) {
+      if (c->is_bits) {
+        void *vp = NULL;
+        memcpy(&vp, &c->bits, sizeof vp);
+        if (vp) s->chunk_ops->drop(vp);
+      } else if (c->value) {
+        s->chunk_ops->drop(c->value);
+      }
+    }
     free(c);
     c = next;
   }
@@ -582,7 +595,7 @@ void tsi_stream_detach(TsStream *s) {
 int tsi_stream_push_value(TsStream *s, void *v, int64_t nbytes) {
   if (!s) return 0;
   if (s->state != STREAM_OPEN || s->closing) {
-    if (v) s->chunk_ops->drop(v);
+    if (v && s->chunk_ops && s->chunk_ops->drop) s->chunk_ops->drop(v);
     return 0;
   }
   // A read already waiting takes this chunk without it ever being queued,
@@ -600,7 +613,7 @@ int tsi_stream_push_value(TsStream *s, void *v, int64_t nbytes) {
   }
   StreamChunk *c = calloc(1, sizeof *c);
   if (!c) {
-    s->chunk_ops->drop(v);
+    if (v && s->chunk_ops && s->chunk_ops->drop) s->chunk_ops->drop(v);
     return 0;
   }
   c->value = v;
@@ -609,6 +622,44 @@ int tsi_stream_push_value(TsStream *s, void *v, int64_t nbytes) {
   else s->head = c;
   s->tail = c;
   s->queued += c->size;
+  tell_source(s);
+  return 1;
+}
+
+static int stream_push_bits(TsStream *s, uint64_t bits) {
+  if (!s) return 0;
+  if (s->state != STREAM_OPEN || s->closing) {
+    if (s->chunk_ops && s->chunk_ops->drop) {
+      void *vp = NULL;
+      memcpy(&vp, &bits, sizeof vp);
+      if (vp) s->chunk_ops->drop(vp);
+    }
+    return 0;
+  }
+  TsPromise *waiting = read_take(s);
+  if (waiting) {
+    ts_promise_resolve(waiting, bits);
+    ts_promise_drop(waiting);
+    tell_source(s);
+    linger_end(s);
+    return 1;
+  }
+  StreamChunk *c = calloc(1, sizeof *c);
+  if (!c) {
+    if (s->chunk_ops && s->chunk_ops->drop) {
+      void *vp = NULL;
+      memcpy(&vp, &bits, sizeof vp);
+      if (vp) s->chunk_ops->drop(vp);
+    }
+    return 0;
+  }
+  c->bits = bits;
+  c->is_bits = 1;
+  c->size = 1;
+  if (s->tail) s->tail->next = c;
+  else s->head = c;
+  s->tail = c;
+  s->queued += 1;
   tell_source(s);
   return 1;
 }
@@ -713,13 +764,16 @@ TsPromise *ts_stream_read(TsStream *s) {
     if (!s->head) s->tail = NULL;
     s->queued -= c->size;
     void *v = c->value;
+    uint64_t bits = c->bits;
+    int32_t is_bits = c->is_bits;
     free(c);
     if (!s->head && s->closing) {
       s->state = STREAM_CLOSED;
       stream_clear_algorithms(s);
       settle_closed(s);
     }
-    tsi_promise_settle_ptr(p, v);
+    if (is_bits) ts_promise_resolve(p, bits);
+    else tsi_promise_settle_ptr(p, v);
     tell_source(s);
     pull_if_needed(s);
     return p;
@@ -2388,6 +2442,14 @@ static void tee_chunk(void *ctx) {
     return;
   }
   uint64_t bits = ts_promise_take_value(w->promise);
+  if (!t->chunk_ops) {
+    for (int i = 0; i < 2; i++) {
+      if (!t->branch[i] || t->cancelled[i]) continue;
+      stream_push_bits(t->branch[i], bits);
+    }
+    tee_pump(t);
+    return;
+  }
   void *v = NULL;
   memcpy(&v, &bits, sizeof v);
   if (!v) return;
@@ -2691,3 +2753,437 @@ void tsi_ins_stream_parts(const TsStream *s, int32_t bytes, int32_t read) {
 }
 
 void ts_ins_stream(TsStream *s) { tsi_ins_stream_parts(s, 0, 0); }
+
+// ------------------------------------------------------------ ReadableStream.from
+
+// 1. From a dense TsArray (arrays, snapshotted sets, string chars, typed arrays).
+typedef struct {
+  TsStream *s;
+  TsArray *arr;
+  int64_t idx;
+  int32_t done;
+} StreamArraySrc;
+
+static void array_src_want(void *ctx, int on) {
+  StreamArraySrc *src = ctx;
+  if (!on || src->done || !src->s || !src->arr) return;
+  TsStream *s = src->s;
+  ts_stream_dup(s);
+  while (!src->done && tsi_stream_wants(s)) {
+    if (src->idx >= src->arr->len) {
+      src->done = 1;
+      tsi_stream_close(s);
+      break;
+    }
+    int64_t i = src->idx++;
+    int64_t esz = src->arr->elem_size;
+    uint64_t bits = 0;
+    size_t copy_n = (size_t)(esz < (int64_t)sizeof(bits) ? esz : (int64_t)sizeof(bits));
+    memcpy(&bits, src->arr->data + i * esz, copy_n);
+    if (s->chunk_ops && s->chunk_ops->dup) {
+      void *vp = NULL;
+      memcpy(&vp, &bits, sizeof vp);
+      if (vp) s->chunk_ops->dup(vp);
+    }
+    stream_push_bits(s, bits);
+  }
+  ts_stream_drop(s);
+}
+
+static TsPromise *array_src_cancel(void *ctx) {
+  StreamArraySrc *src = ctx;
+  src->done = 1;
+  src->s = NULL;
+  if (src->arr) {
+    ts_array_drop(src->arr);
+    src->arr = NULL;
+  }
+  return NULL;
+}
+
+static void array_src_drop(void *ctx) {
+  StreamArraySrc *src = ctx;
+  if (src->arr) ts_array_drop(src->arr);
+  free(src);
+}
+
+static const TsStreamSource array_src_ops = {array_src_want, array_src_cancel};
+
+TsStream *ts_stream_from_array(TsArray *arr, const TsElemOps *chunk_ops);
+TsStream *ts_stream_from_array(TsArray *arr, const TsElemOps *chunk_ops) {
+  StreamArraySrc *src = calloc(1, sizeof *src);
+  if (!src) trap("out of memory in ReadableStream.from");
+  if (arr) ts_array_dup(arr);
+  src->arr = arr;
+  TsStream *s = tsi_stream_new_of(src, &array_src_ops, 1, chunk_ops);
+  src->s = s;
+  tsi_stream_hold(s, src, array_src_drop);
+  return s;
+}
+
+// 2. From a TsIter (lazy iterator helper chain).
+typedef struct {
+  TsStream *s;
+  TsIter *it;
+  int32_t done;
+} StreamIterSrc;
+
+static void iter_src_want(void *ctx, int on) {
+  StreamIterSrc *src = ctx;
+  if (!on || src->done || !src->s || !src->it) return;
+  TsStream *s = src->s;
+  ts_stream_dup(s);
+  while (!src->done && tsi_stream_wants(s)) {
+    void *slot = ts_iter_next_slot(src->it);
+    if (!slot) {
+      src->done = 1;
+      tsi_stream_close(s);
+      break;
+    }
+    int64_t width = tsi_iter_slot_width(src->it);
+    uint64_t bits = 0;
+    size_t copy_n = (size_t)(width < (int64_t)sizeof(bits) ? width : (int64_t)sizeof(bits));
+    memcpy(&bits, slot, copy_n);
+    if (s->chunk_ops && s->chunk_ops->dup) {
+      void *vp = NULL;
+      memcpy(&vp, &bits, sizeof vp);
+      if (vp) s->chunk_ops->dup(vp);
+    }
+    stream_push_bits(s, bits);
+  }
+  ts_stream_drop(s);
+}
+
+static TsPromise *iter_src_cancel(void *ctx) {
+  StreamIterSrc *src = ctx;
+  src->done = 1;
+  src->s = NULL;
+  if (src->it) ts_iter_close(src->it);
+  return NULL;
+}
+
+static void iter_src_drop(void *ctx) {
+  StreamIterSrc *src = ctx;
+  if (src->it) ts_iter_drop(src->it);
+  free(src);
+}
+
+static const TsStreamSource iter_src_ops = {iter_src_want, iter_src_cancel};
+
+TsStream *ts_stream_from_iter(TsIter *it, const TsElemOps *chunk_ops);
+TsStream *ts_stream_from_iter(TsIter *it, const TsElemOps *chunk_ops) {
+  StreamIterSrc *src = calloc(1, sizeof *src);
+  if (!src) trap("out of memory in ReadableStream.from");
+  if (it) ts_iter_dup(it);
+  src->it = it;
+  TsStream *s = tsi_stream_new_of(src, &iter_src_ops, 1, chunk_ops);
+  src->s = s;
+  tsi_stream_hold(s, src, iter_src_drop);
+  return s;
+}
+
+// 3. From a synchronous generator (TsGen).
+typedef struct {
+  TsStream *s;
+  TsGen *g;
+  int32_t done;
+  int32_t yielded;
+} StreamGenSrc;
+
+static void gen_src_next_call(void *ctx) {
+  StreamGenSrc *src = ctx;
+  src->yielded = ts_gen_next(src->g);
+}
+
+static void gen_src_close_call(void *ctx) {
+  StreamGenSrc *src = ctx;
+  ts_gen_close(src->g);
+}
+
+static void gen_src_want(void *ctx, int on) {
+  StreamGenSrc *src = ctx;
+  if (!on || src->done || !src->s || !src->g) return;
+  TsStream *s = src->s;
+  ts_stream_dup(s);
+  while (!src->done && tsi_stream_wants(s)) {
+    src->yielded = 0;
+    if (tsi_guarded(gen_src_next_call, src)) {
+      src->done = 1;
+      stream_fail_with(s, thrown_taken());
+      break;
+    }
+    if (!src->yielded) {
+      src->done = 1;
+      tsi_stream_close(s);
+      break;
+    }
+    uint64_t bits = ts_gen_value(src->g);
+    stream_push_bits(s, bits);
+  }
+  ts_stream_drop(s);
+}
+
+static TsPromise *gen_src_cancel(void *ctx) {
+  StreamGenSrc *src = ctx;
+  if (src->done || !src->g) {
+    src->s = NULL;
+    return NULL;
+  }
+  src->done = 1;
+  src->s = NULL;
+  if (tsi_guarded(gen_src_close_call, src)) {
+    StreamReason thrown = thrown_taken();
+    TsPromise *p = tsi_promise_for_void();
+    tsi_promise_reject_with(p, thrown.value, thrown.ops);
+    return p;
+  }
+  return NULL;
+}
+
+static void gen_src_drop(void *ctx) {
+  StreamGenSrc *src = ctx;
+  if (src->g) ts_gen_drop(src->g);
+  free(src);
+}
+
+static const TsStreamSource gen_src_ops = {gen_src_want, gen_src_cancel};
+
+TsStream *ts_stream_from_gen(TsGen *g, const TsElemOps *chunk_ops);
+TsStream *ts_stream_from_gen(TsGen *g, const TsElemOps *chunk_ops) {
+  StreamGenSrc *src = calloc(1, sizeof *src);
+  if (!src) trap("out of memory in ReadableStream.from");
+  if (g) ts_gen_dup(g);
+  src->g = g;
+  TsStream *s = tsi_stream_new_of(src, &gen_src_ops, 1, chunk_ops);
+  src->s = s;
+  tsi_stream_hold(s, src, gen_src_drop);
+  return s;
+}
+
+// 4. From an async generator (TsAsyncGen).
+typedef struct {
+  TsStream *s;
+  TsAsyncGen *g;
+  TsPromise *step;
+  int32_t pulling;
+  int32_t done;
+} StreamAgenSrc;
+
+static void agen_src_pump(StreamAgenSrc *src);
+
+static void agen_src_step_call(void *ctx) {
+  StreamAgenSrc *src = ctx;
+  src->step = ts_agen_step(src->g);
+}
+
+typedef struct {
+  TsAsyncGen *g;
+  TsPromise *out;
+} AgenCancelCall;
+
+static void agen_src_cancel_call(void *ctx) {
+  AgenCancelCall *c = ctx;
+  c->out = ts_agen_resume(c->g, 1, 0, NULL);
+}
+
+static void agen_src_step_settled(void *ctx) {
+  TsStream *s = ctx;
+  StreamAgenSrc *src = s->holder;
+  if (!src) return;
+  src->pulling = 0;
+  TsPromise *step = src->step;
+  src->step = NULL;
+  if (!step) return;
+  if (src->done || s->state != STREAM_OPEN) {
+    ts_promise_drop(step);
+    return;
+  }
+  if (tsi_promise_state(step) == 2) {
+    src->done = 1;
+    stream_fail_with(s, reason_taken(step));
+    ts_promise_drop(step);
+    return;
+  }
+  if (ts_agen_step_done(step)) {
+    src->done = 1;
+    tsi_stream_close(s);
+    ts_promise_drop(step);
+    return;
+  }
+  uint64_t bits = ts_promise_take_value(step);
+  ts_promise_drop(step);
+  stream_push_bits(s, bits);
+  if (!src->done && tsi_stream_wants(s)) agen_src_pump(src);
+}
+
+static void agen_src_pump(StreamAgenSrc *src) {
+  if (src->pulling || src->done || !src->s || !src->g) return;
+  if (!tsi_stream_wants(src->s)) return;
+  TsStream *s = src->s;
+  src->pulling = 1;
+  ts_stream_dup(s);
+  if (tsi_guarded(agen_src_step_call, src)) {
+    src->pulling = 0;
+    src->done = 1;
+    stream_fail_with(s, thrown_taken());
+    ts_stream_drop(s);
+    return;
+  }
+  if (!src->step) {
+    src->pulling = 0;
+    src->done = 1;
+    tsi_stream_close(s);
+    ts_stream_drop(s);
+    return;
+  }
+  tsi_promise_continue(src->step, agen_src_step_settled, s, stream_unhold);
+}
+
+static void agen_src_want(void *ctx, int on) {
+  StreamAgenSrc *src = ctx;
+  if (!on) return;
+  agen_src_pump(src);
+}
+
+static void agen_cancel_settled(void *ctx) {
+  TsPromise *out = ctx;
+  tsi_promise_settle_void(out);
+}
+
+static void agen_cancel_drop(void *ctx) {
+  ts_promise_drop(ctx);
+}
+
+static TsPromise *agen_src_cancel(void *ctx) {
+  StreamAgenSrc *src = ctx;
+  if (src->done || !src->g) {
+    src->s = NULL;
+    return NULL;
+  }
+  src->done = 1;
+  src->s = NULL;
+  AgenCancelCall c = {src->g, NULL};
+  if (tsi_guarded(agen_src_cancel_call, &c)) {
+    StreamReason thrown = thrown_taken();
+    reason_release(&thrown);
+    return NULL;
+  }
+  if (!c.out) return NULL;
+  TsPromise *done = tsi_promise_for_void();
+  ts_promise_dup(done);
+  tsi_promise_continue(c.out, agen_cancel_settled, done, agen_cancel_drop);
+  ts_promise_drop(c.out);
+  return done;
+}
+
+static void agen_src_drop(void *ctx) {
+  StreamAgenSrc *src = ctx;
+  if (src->step) ts_promise_drop(src->step);
+  if (src->g) ts_agen_drop(src->g);
+  free(src);
+}
+
+static const TsStreamSource agen_src_ops = {agen_src_want, agen_src_cancel};
+
+TsStream *ts_stream_from_agen(TsAsyncGen *g, const TsElemOps *chunk_ops);
+TsStream *ts_stream_from_agen(TsAsyncGen *g, const TsElemOps *chunk_ops) {
+  StreamAgenSrc *src = calloc(1, sizeof *src);
+  if (!src) trap("out of memory in ReadableStream.from");
+  if (g) ts_agen_dup(g);
+  src->g = g;
+  TsStream *s = tsi_stream_new_of(src, &agen_src_ops, 1, chunk_ops);
+  s->lingers = 1;
+  src->s = s;
+  tsi_stream_hold(s, src, agen_src_drop);
+  return s;
+}
+
+// 5. From another ReadableStream (wraps and pulls lazily; forwards cancel).
+typedef struct {
+  TsStream *s;
+  TsStream *inner;
+  TsPromise *step;
+  int32_t pulling;
+  int32_t done;
+} StreamWrapSrc;
+
+static void wrap_src_pump(StreamWrapSrc *src);
+
+static void wrap_src_settled(void *ctx) {
+  TsStream *s = ctx;
+  StreamWrapSrc *src = s->holder;
+  if (!src) return;
+  src->pulling = 0;
+  TsPromise *step = src->step;
+  src->step = NULL;
+  if (!step) return;
+  if (src->done || s->state != STREAM_OPEN) {
+    ts_promise_drop(step);
+    return;
+  }
+  if (tsi_promise_state(step) == 2) {
+    src->done = 1;
+    stream_fail_with(s, reason_taken(step));
+    ts_promise_drop(step);
+    return;
+  }
+  if (ts_stream_read_done(step)) {
+    src->done = 1;
+    tsi_stream_close(s);
+    ts_promise_drop(step);
+    return;
+  }
+  uint64_t bits = ts_promise_take_value(step);
+  ts_promise_drop(step);
+  stream_push_bits(s, bits);
+  if (!src->done && tsi_stream_wants(s)) wrap_src_pump(src);
+}
+
+static void wrap_src_pump(StreamWrapSrc *src) {
+  if (src->pulling || src->done || !src->s || !src->inner) return;
+  if (!tsi_stream_wants(src->s)) return;
+  TsStream *s = src->s;
+  src->pulling = 1;
+  ts_stream_dup(s);
+  src->step = ts_stream_read(src->inner);
+  tsi_promise_continue(src->step, wrap_src_settled, s, stream_unhold);
+}
+
+static void wrap_src_want(void *ctx, int on) {
+  StreamWrapSrc *src = ctx;
+  if (!on) return;
+  wrap_src_pump(src);
+}
+
+static TsPromise *wrap_src_cancel(void *ctx) {
+  StreamWrapSrc *src = ctx;
+  if (src->done || !src->inner) {
+    src->s = NULL;
+    return NULL;
+  }
+  src->done = 1;
+  src->s = NULL;
+  return ts_stream_cancel(src->inner);
+}
+
+static void wrap_src_drop(void *ctx) {
+  StreamWrapSrc *src = ctx;
+  if (src->step) ts_promise_drop(src->step);
+  if (src->inner) ts_stream_drop(src->inner);
+  free(src);
+}
+
+static const TsStreamSource wrap_src_ops = {wrap_src_want, wrap_src_cancel};
+
+TsStream *ts_stream_from_stream(TsStream *inner, const TsElemOps *chunk_ops);
+TsStream *ts_stream_from_stream(TsStream *inner, const TsElemOps *chunk_ops) {
+  StreamWrapSrc *src = calloc(1, sizeof *src);
+  if (!src) trap("out of memory in ReadableStream.from");
+  if (inner) ts_stream_dup(inner);
+  src->inner = inner;
+  TsStream *s = tsi_stream_new_of(src, &wrap_src_ops, 1, chunk_ops);
+  s->lingers = 1;
+  src->s = s;
+  tsi_stream_hold(s, src, wrap_src_drop);
+  return s;
+}

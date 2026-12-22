@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `ferrits:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@ferrits/`.
 
-- **7126** built
-- **989** declared and refused by name
-- **14** refused, and not in the API table at all
-- **64** on a type that does not exist here
+- **7149** built
+- **977** declared and refused by name
+- **9** refused, and not in the API table at all
+- **60** on a type that does not exist here
 - **114** on a module this compiler does not implement
-- **12** known to the checker, no probe could call them
+- **10** known to the checker, no probe could call them
 - 8319 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,9 +31,9 @@ surface's name. The `ferrits:` realm is the table's word and is not on this
 axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 `ferrits:parallel` except the threaded one, and `ferrits:sql` on preview 1.
 
-### `wasm32-wasip1`: 4051 of 4474 built members compile, 423 refused by name
+### `wasm32-wasip1`: 4069 of 4497 built members compile, 428 refused by name
 
-- `node:child_process`, 11: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:child_process`, 13: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 30: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -49,46 +49,46 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 24: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 25: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 9: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 6: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 17: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 4390 of 4474 built members compile, 84 refused by name
+### `wasm32-wasip2`: 4408 of 4497 built members compile, 89 refused by name
 
-- `node:child_process`, 11: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 13: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 24: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 25: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 9: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 6: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 4390 of 4474 built members compile, 84 refused by name
+### `wasm32-wasip3`: 4408 of 4497 built members compile, 89 refused by name
 
-- `node:child_process`, 11: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:child_process`, 13: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 24: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 25: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 9: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 6: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 4087 of 4474 built members compile, 387 refused by name
+### `wasm32-wasip1-threads`: 4106 of 4497 built members compile, 391 refused by name
 
-- `node:child_process`, 11: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
+- `node:child_process`, 13: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 30: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
@@ -104,7 +104,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebAssembly`, 6: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 17: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 2: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
@@ -490,9 +490,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 6 members, one reason: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 
-### `ReadableStream`: 9 of 10 built
+### `ReadableStream`: 10 of 10 built
 
-- `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
 
 ### `ReadableStreamBYOBReader`: 0 of 5 built
 
@@ -517,13 +516,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `Storage`: 5 of 5 built
 
 
-### `SubtleCrypto`: 14 of 19 built
+### `SubtleCrypto`: 19 of 19 built
 
-- `SubtleCrypto.prototype.decapsulateBits` declared: `crypto.subtle.decapsulateBits` is declared and not built yet
-- `SubtleCrypto.prototype.decapsulateKey` declared: `crypto.subtle.decapsulateKey` is declared and not built yet
-- `SubtleCrypto.prototype.encapsulateBits` declared: `crypto.subtle.encapsulateBits` is declared and not built yet
-- `SubtleCrypto.prototype.encapsulateKey` declared: `crypto.subtle.encapsulateKey` is declared and not built yet
-- `SubtleCrypto.prototype.getPublicKey` unclear: expected `CryptoKey`, found `number`
 
 ### `TextDecoder`: 5 of 5 built
 
@@ -552,7 +546,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `URLSearchParams`: 15 of 15 built
 
 
-### `WebAssembly`: 4 of 48 built
+### `WebAssembly`: 6 of 48 built
 
 - `CompileError` no-type: unknown class `WebAssembly.CompileError`
 - `Exception` no-type: unknown class `WebAssembly.Exception`
@@ -584,8 +578,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebAssembly.Instance.prototype.Symbol(Symbol.toStringTag)` no-type: unknown class `WebAssembly.Instance`
 - `WebAssembly.Instance.prototype.exports` no-type: unknown class `WebAssembly.Instance`
 - `WebAssembly.LinkError.prototype.message` no-type: unknown class `WebAssembly.LinkError`
-- `WebAssembly.Memory.prototype.toFixedLengthBuffer` undeclared: `WebAssembly.Memory` has no method `toFixedLengthBuffer`
-- `WebAssembly.Memory.prototype.toResizableBuffer` undeclared: `WebAssembly.Memory` has no method `toResizableBuffer`
 - `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.exports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WebAssembly.Module.imports` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
@@ -637,10 +629,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:buffer`: 124 of 124 built
 
 
-### `node:child_process`: 11 of 13 built
+### `node:child_process`: 13 of 13 built
 
-- `fork` declared: `child_process.fork` is declared and not built yet
-- `node:child_process.ChildProcess.prototype.spawn` undeclared: `ChildProcess` has no method `spawn`
 
 ### `node:cluster`: 19 of 19 built
 
@@ -648,13 +638,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:console`: 46 of 46 built
 
 
-### `node:crypto`: 202 of 207 built
+### `node:crypto`: 207 of 207 built
 
-- `argon2` declared: `crypto.argon2` is declared and not built yet
-- `argon2Sync` declared: `crypto.argon2Sync` is declared and not built yet
-- `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
-- `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
-- `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
 
 ### `node:dgram`: 30 of 30 built
 
@@ -707,10 +692,9 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 7 members, one reason: `node:inspector/promises` is not one of the node modules this compiler implements
 
-### `node:module`: 20 of 33 built
+### `node:module`: 25 of 33 built
 
 - `(the module itself, called)` declared: `module` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `Module` declared: `Module` is declared but not implemented yet
 - `createRequire` declared: `module.createRequire` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `getSourceMapsSupport` declared: `module.getSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `register` declared: `module.register` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
@@ -718,10 +702,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `runMain` declared: `module.runMain` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `setSourceMapsSupport` declared: `module.setSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `stripTypeScriptTypes` declared: `module.stripTypeScriptTypes` is declared and not built: types are erased by the checker here rather than by a transform, so there is no JavaScript text to answer with
-- `node:module.Module.prototype.isPreloading` no-type: `Module` is declared but not implemented yet
-- `node:module.Module.prototype.load` no-type: `Module` is declared but not implemented yet
-- `node:module.Module.prototype.parent` no-type: `Module` is declared but not implemented yet
-- `node:module.Module.prototype.require` no-type: `Module` is declared but not implemented yet
 
 ### `node:net`: 57 of 57 built
 
@@ -770,10 +750,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:sqlite.Database.prototype.createModule` declared: `DatabaseSync.prototype.createModule` is declared and not built yet
 - `node:sqlite.Statement.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 
-### `node:stream`: 169 of 171 built
+### `node:stream`: 171 of 171 built
 
-- `node:stream.Readable.ReadableState` undeclared: `Readable$unknown` has no static `ReadableState`
-- `node:stream.Writable.WritableState` undeclared: `Writable$unknown` has no static `WritableState`
 
 ### `node:stream/consumers`: 6 of 6 built
 
@@ -833,11 +811,10 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:wasi.WASI.prototype.finalizeBindings` unclear: `prog` is not supported yet in the MIR builder
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 32 of 37 built
+### `node:worker_threads`: 33 of 37 built
 
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
-- `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet
 - `node:worker_threads.Worker.prototype.startCpuProfile` undeclared: `Worker` has no method `startCpuProfile`
 - `node:worker_threads.Worker.prototype.startHeapProfile` undeclared: `Worker` has no method `startHeapProfile`
 

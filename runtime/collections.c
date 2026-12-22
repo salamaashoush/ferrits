@@ -504,7 +504,8 @@ static inline int unknown_is_live_traced(void *v, int32_t child) {
   }
   if (tag == tsi_unknown_tag[TSI_UNK_ARR]) {
     TsArray *a = (TsArray *)bare;
-    return tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child;
+    return tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child
+           && (a->len != 0 || ((uint32_t)a->kind & TS_ARRAY_VIEW) != 0);
   }
   return child_is_live_traced(tsi_child_of(v, child));
 }
@@ -525,6 +526,21 @@ static inline int array_has_traced_child(const TsArray *a) {
   if (a->eops->any == TSI_ANY_UNKNOWN) {
     for (int64_t i = 0, n = a->len; i < n; i++, at += w) {
       if (unknown_is_live_traced(ts_load_ptr(at), child)) return 1;
+    }
+    return 0;
+  }
+  if (child == TS_CHILD_OBJECT && w == TS_PTR) {
+    for (int64_t i = 0, n = a->len; i < n; i++, at += TS_PTR) {
+      void *v = ts_load_ptr(at);
+      if (v && child_is_live_traced((TsCounted *)__builtin_assume_aligned((char *)v - TS_HDR, TS_HDR)))
+        return 1;
+    }
+    return 0;
+  }
+  if (child == TS_CHILD_HEAD && w == TS_PTR) {
+    for (int64_t i = 0, n = a->len; i < n; i++, at += TS_PTR) {
+      TsCounted *v = (TsCounted *)ts_load_ptr(at);
+      if (v && child_is_live_traced(v)) return 1;
     }
     return 0;
   }
@@ -2374,7 +2390,20 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
         if (tsi_rc_read(&h->rc) <= 0) return 0;
         const uint32_t kind = (uint32_t)h->kind;
         const uint32_t tag = kind & TS_KIND_MASK;
-        if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
+        if (tag == TS_OBJ_PLAIN) {
+          if (!(kind & TS_TRACED)) {
+            const int32_t lid = TS_KIND_TAG(kind);
+            if (lid >= 0 && lid < tsi_layout_to_desc_count && tsi_layout_to_desc[lid] == -2) {
+              const TsClosureRef *cl = (const TsClosureRef *)bare;
+              if (cl->properties == NULL && cl->edrop == ts_closure_drop && cl->identity != NULL) {
+                ops = &ts_elem_closure;
+                val = cl->env;
+                continue;
+              }
+            }
+          }
+          return plain_may_cycle(kind);
+        }
         if (tag == TS_OBJ_DESC) {
           int64_t id;
           void *held;
@@ -2432,7 +2461,18 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
     }
     if (kind & TS_TRACED) return 1;
     if (tag == TS_OBJ_MAP) return 1;
-    if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
+    if (tag == TS_OBJ_PLAIN) {
+      const int32_t lid = TS_KIND_TAG(kind);
+      if (lid >= 0 && lid < tsi_layout_to_desc_count && tsi_layout_to_desc[lid] == -2) {
+        const TsClosureRef *cl = (const TsClosureRef *)(const void *)((const char *)c + TS_HDR);
+        if (cl->properties == NULL && cl->edrop == ts_closure_drop && cl->identity != NULL) {
+          ops = &ts_elem_closure;
+          val = cl->env;
+          continue;
+        }
+      }
+      return plain_may_cycle(kind);
+    }
     return tsi_traceable(c);
   }
   return 1;
@@ -3538,7 +3578,8 @@ static inline __attribute__((always_inline)) void map_retain_and_trace_word(TsMa
         if (rc == TS_RC_PERSISTENT) return;
         if (__builtin_expect(rc > 0, 1)) {
           *rcp = rc + 1;
-          if (slot > TSI_UNK_NULL && !((uint32_t)m->kind & TS_TRACED) && m->rc > 0) {
+          if (slot > TSI_UNK_NULL && slot != TSI_UNK_STR && slot != TSI_UNK_NUM
+              && !((uint32_t)m->kind & TS_TRACED) && m->rc > 0) {
             if (slot == TSI_UNK_ARR) {
               if (((uint32_t)((TsArray *)(void *)bare)->kind & (TS_TRACED | TS_ARRAY_VIEW)) != 0)
                 m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
@@ -4136,6 +4177,19 @@ static inline TsMap *map_proto_as_rec(void *u) {
 #endif
   if (tsi_unknown_slot[(uintptr_t)u & 7] != TSI_UNK_REC) return NULL;
   return (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
+}
+
+int32_t tsi_map_seal_proto_chain(void *p);
+int32_t tsi_map_seal_proto_chain(void *p) {
+  void *cur = p;
+  for (int hop = 0; hop < 16 && cur != NULL; hop++) {
+    TsMap *m = (hop == 0) ? (TsMap *)cur : map_proto_as_rec(cur);
+    if (!m) return 0;
+    if (m->property_get != NULL || (m->view_flags & TS_MAP_VF_VIEW) != 0) return 0;
+    tsi_map_mark_proto_cached(m);
+    cur = m->proto;
+  }
+  return cur == NULL ? 1 : 0;
 }
 
 TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb) {

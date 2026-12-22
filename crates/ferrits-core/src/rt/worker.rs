@@ -119,6 +119,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_worker_parent_port", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_terminate", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_cpu_usage", "ptr", &["ptr", "double", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_heap_stats", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_post_to_thread", "ptr", &["double", "ptr", "double"], Flag::LOOP),
     rt("ts_worker_thread_id", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `isMainThread` and `threadId`, which were constants while a program

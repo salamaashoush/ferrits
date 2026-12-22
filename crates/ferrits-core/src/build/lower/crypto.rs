@@ -357,12 +357,20 @@ pub fn generate_key_pair<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, 
         }
         "ed25519" => "ts_keyobject_gen_ed25519",
         "x25519" => "ts_keyobject_gen_x25519",
+        "ml-kem-768" => {
+            args.push(Operand::Const(Const::Int(768)));
+            "ts_keyobject_gen_mlkem"
+        }
+        "ml-kem-1024" => {
+            args.push(Operand::Const(Const::Int(1024)));
+            "ts_keyobject_gen_mlkem"
+        }
         other => {
             return err(
                 b.file,
                 cx.span,
                 format!(
-                    "`generateKeyPairSync` builds `rsa`, `ec`, `ed25519` and `x25519`, \
+                    "`generateKeyPairSync` builds `rsa`, `ec`, `ed25519`, `x25519`, `ml-kem-768` and `ml-kem-1024`, \
                      not `{other}`: BoringSSL is what is linked here and a key type it \
                      lacks is a gap rather than something to approximate"
                 ),

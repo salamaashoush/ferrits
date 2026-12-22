@@ -68,3 +68,116 @@ pub fn pipe_through<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)
             let rv = b.rt_call("ts_stream_pipe_through", vec![recv, t], ty.clone(), Repr::F64);
             Ok((rv, ty, repr))
 }
+
+/// `ReadableStream.from(iterable)`.
+///
+/// Creates a `ReadableStream<T>` backed lazily by a sync or async iterable
+/// (array, set, string, typed array, iterator, generator, async generator, or
+/// another `ReadableStream`).
+pub fn from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`ReadableStream.from` needs an iterable or async iterable");
+    };
+    let (rv, t, r) = b.expr(e)?;
+    let elem = crate::api::elem_of(&cx.ty);
+    let ops = Operand::Const(Const::ElemOps(elem.clone()));
+    match t.inner().clone() {
+        Ty::Array(_) => {
+            let src = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_stream_from_array", vec![src, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::Set(se) => {
+            let set = b.materialise(rv, t, r);
+            b.runtime_array(&se, "streaming a Set", cx.span)?;
+            let helper = super::collection::set_snapshot(&se);
+            let arr_ty = Ty::Array(se);
+            b.used_rt.insert(helper);
+            let snap = b.into_temp(b.rt_call_args(helper, vec![set]), arr_ty, Repr::F64);
+            let out = b.rt_call("ts_stream_from_array", vec![snap, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            let (rv, t, r) = b.convert(rv, t, r, &Ty::Str, Repr::F64);
+            let s = b.materialise(rv, t, r);
+            let arr_ty = Ty::Array(Arc::new(Ty::Str));
+            let chars_rv = b.rt_call("ts_str_chars", vec![s], arr_ty.clone(), Repr::F64);
+            let chars = b.into_temp(chars_rv, arr_ty, Repr::F64);
+            let out = b.rt_call("ts_stream_from_array", vec![chars, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::TypedArray(_) => {
+            let ta = b.materialise(rv, t.clone(), r);
+            let Some(base) = ta.local() else {
+                return err(b.file, cx.span, "`ReadableStream.from` typed array source must be in a local");
+            };
+            let arr_ty = Ty::Array(Arc::new(elem.clone()));
+            let (size, _) = elem.layout(Repr::F64, b.a.target);
+            let len = b.into_temp(RValue::Len(ta), Ty::Num, Repr::Int);
+            let arr = b.temp(arr_ty.clone(), Repr::F64);
+            let alloc = b.rt_call(
+                "ts_array_new",
+                vec![Operand::Const(Const::Int(size as i64)), len.clone(), ops.clone()],
+                arr_ty,
+                Repr::F64,
+            );
+            b.emit(StmtKind::Assign(Place::Local(arr), alloc));
+            let idx = b.body.new_temp(Ty::Num, Repr::Int);
+            b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+            let head = b.fresh();
+            let body_b = b.fresh();
+            let exit = b.fresh();
+            b.terminate(Term::Goto(head));
+            b.start(head);
+            let more = b.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            b.terminate(Term::If { cond: more, then: body_b, else_: exit });
+            b.start(body_b);
+            let val = b.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(idx))) }),
+                elem,
+                Repr::F64,
+            );
+            b.emit(StmtKind::Assign(
+                Place::Index { base: arr, index: Box::new(Operand::Copy(Place::Local(idx))) },
+                RValue::Use(val),
+            ));
+            b.emit(StmtKind::Assign(
+                Place::Local(idx),
+                RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+            ));
+            b.terminate(Term::Goto(head));
+            b.start(exit);
+            let out = b.rt_call("ts_stream_from_array", vec![Operand::Copy(Place::Local(arr)), ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::Iter(_) => {
+            let src = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_stream_from_iter", vec![src, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::Gen(..) => {
+            let src = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_stream_from_gen", vec![src, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::AsyncGen(_) => {
+            let src = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_stream_from_agen", vec![src, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        Ty::ReadableStream(_) => {
+            let src = b.materialise(rv, t, r);
+            let out = b.rt_call("ts_stream_from_stream", vec![src, ops], cx.ty.clone(), Repr::F64);
+            Ok((out, cx.ty, Repr::F64))
+        }
+        other => err(
+            b.file,
+            cx.span,
+            format!("`ReadableStream.from` does not support `{}` yet", b.a.show(&other)),
+        ),
+    }
+}

@@ -1570,7 +1570,7 @@ void ts_region_free(void *region) {
 // marked takes either: a release that did not reach zero is the only way a
 // cycle running through a captured environment becomes garbage, and a block
 // the collector may be holding goes back through it rather than here.
-#define TS_FN_PROP_IC_SIZE 4
+#define TS_FN_PROP_IC_SIZE 8
 
 typedef struct {
   TsString *key;
@@ -1610,6 +1610,46 @@ static inline void fn_proto_bump_epoch(void) {
 }
 
 void tsi_fn_proto_bump_epoch(void) { fn_proto_bump_epoch(); }
+
+extern int32_t tsi_map_seal_proto_chain(void *p);
+#define TS_TRACE_EPOCH_MUTABLE 2u
+static inline int plain_seal_for_fn_proto(void *obj, const TsElemOps *ops);
+void *ts_map_property_get(void *value, TsString *name, int64_t argc);
+void *ts_function_property_get(void *value, TsString *name, int64_t argc);
+
+// Certify that a closure `p` is safe to cache by pointer + `tsi_dyn_fn_prop_epoch`
+// in a per-site view-unbox or unknown-sum IC:
+// - Single-threaded only (`!tsi_threads_started`).
+// - No ABA: either persistent (`rc == 0`) or carries `properties != NULL`
+//   (whose `function_properties_drop` unconditionally bumps `tsi_dyn_fn_prop_epoch`).
+// - Prototype chain is epoch-guarded: closure links bump epoch on write,
+//   `TsMap` chains are sealed via `tsi_map_seal_proto_chain`, and any plain
+//   leaf must be `TS_TRACE_IMMUTABLE`.
+int32_t tsi_fn_proto_seal_ic(void *p);
+int32_t tsi_fn_proto_seal_ic(void *p) {
+  if (!p || p == tsi_null) return 0;
+  if (__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED)) return 0;
+  TsClosureRef *c = (TsClosureRef *)p;
+  if (c->identity != NULL) return 0;
+  const int32_t rc = tsi_rc_read(&ts_header(c)->rc);
+  if (rc != TS_RC_PERSISTENT && c->properties == NULL) return 0;
+  TsClosureRef *cur = c;
+  for (int hop = 0; hop < 16; hop++) {
+    ObjectProperties *props = cur->properties;
+    if (!props || !props->prototype_set) return 1;
+    if (props->get == ts_function_property_get) {
+      if (!props->value) return 1;
+      cur = (TsClosureRef *)props->value;
+      continue;
+    }
+    if (props->get == ts_map_property_get && props->value != NULL) {
+      return tsi_map_seal_proto_chain(props->value);
+    }
+    if (plain_seal_for_fn_proto(props->value, props->ops)) return 1;
+    return 0;
+  }
+  return 0;
+}
 
 __attribute__((noinline, cold)) static void function_properties_drop(TsClosureRef *closure, int cyclic) {
   ObjectProperties *prototype = closure->properties;
@@ -1711,7 +1751,13 @@ void tsi_closure_maybe_buffer(void *p) {
   TsClosureRef *cur = (TsClosureRef *)p;
   for (int hop = 0; hop < 4; hop++) {
     if (cur->properties != NULL) break;
-    if (cur->env == NULL) return;
+    if (cur->env == NULL) {
+      if (cur == (TsClosureRef *)p) {
+        TsHeader *ph = ts_header(p);
+        ph->kind = (int32_t)((uint32_t)ph->kind & ~TS_TRACED);
+      }
+      return;
+    }
     TsHeader *eh = ts_header(cur->env);
     if ((((uint32_t)eh->kind & TS_TRACED) == 0) && tsi_rc_read(&eh->rc) >= 0) return;
     if (cur->edrop == ts_closure_drop) {
@@ -1724,48 +1770,56 @@ void tsi_closure_maybe_buffer(void *p) {
 }
 
 void ts_closure_drop(void *p) {
-  if (!p) return;
-  TsHeader *h = ts_header(p);
+  while (p) {
+    TsHeader *h = ts_header(p);
 #if !defined(TS_STATS) && !defined(TS_RC_CHECK)
-  const int32_t rc = tsi_rc_read(&h->rc);
-  if (rc == TS_RC_PERSISTENT) return;
-  if (__builtin_expect(rc > 0, 1)) {
-    const uint32_t kind = (uint32_t)h->kind;
-    if (__builtin_expect(rc == 1, 1)) {
-      TsClosureRef *c = p;
-      if (__builtin_expect((kind & TS_BUFFERED) == 0 && c->properties == NULL, 1)) {
-        h->rc = 0;
-        void (*edrop)(void *) = c->edrop;
-        if (edrop) {
-          if (__builtin_expect(edrop == ts_family_env_drop && c->env != NULL, 0))
+    const int32_t rc = tsi_rc_read(&h->rc);
+    if (rc == TS_RC_PERSISTENT) return;
+    if (__builtin_expect(rc > 0, 1)) {
+      const uint32_t kind = (uint32_t)h->kind;
+      if (__builtin_expect(rc == 1, 1)) {
+        TsClosureRef *c = p;
+        if (__builtin_expect((kind & TS_BUFFERED) == 0 && c->properties == NULL, 1)) {
+          h->rc = 0;
+          void (*edrop)(void *) = c->edrop;
+          void *env = c->env;
+          if (__builtin_expect(edrop == ts_family_env_drop && env != NULL, 0))
             family_forget_slow(c);
-          edrop(c->env);
+          ts_free(p, (int64_t)sizeof(TsClosureRef));
+          if (edrop == ts_closure_drop) {
+            p = env;
+            continue;
+          }
+          if (edrop) edrop(env);
+          return;
         }
-        ts_free(p, (int64_t)sizeof(TsClosureRef));
+      } else {
+        h->rc = rc - 1;
+        if (__builtin_expect((kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED, 0))
+          tsi_closure_maybe_buffer(p);
         return;
       }
-    } else {
-      h->rc = rc - 1;
-      if (__builtin_expect((kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED, 0))
+    }
+#endif
+    if (!ts_obj_release(p)) {
+      if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && tsi_rc_read(&h->rc) > 0)
         tsi_closure_maybe_buffer(p);
       return;
     }
-  }
-#endif
-  if (!ts_obj_release(p)) {
-    if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && tsi_rc_read(&h->rc) > 0)
-      tsi_closure_maybe_buffer(p);
+    TsClosureRef *c = p;
+    void (*edrop)(void *) = c->edrop;
+    void *env = c->env;
+    if (edrop && edrop == ts_family_env_drop && env != NULL) family_forget_slow(c);
+    if (__builtin_expect(c->properties != NULL, 0)) function_properties_drop(c, 0);
+    if ((uint32_t)h->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
+    else ts_free(p, (int64_t)sizeof(TsClosureRef));
+    if (edrop == ts_closure_drop) {
+      p = env;
+      continue;
+    }
+    if (edrop) edrop(env);
     return;
   }
-  TsClosureRef *c = p;
-  void (*edrop)(void *) = c->edrop;
-  if (edrop) {
-    if (__builtin_expect(edrop == ts_family_env_drop && c->env != NULL, 0)) family_forget_slow(c);
-    edrop(c->env);
-  }
-  if (__builtin_expect(c->properties != NULL, 0)) function_properties_drop(c, 0);
-  if ((uint32_t)h->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
-  else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
 
 // An array of functions is one the collector can walk: a closure is a block
@@ -1885,7 +1939,17 @@ static inline int val_may_cycle_child(void *val, int32_t child) {
     }
     if (kind & TS_TRACED) return 1;
     if (tag == TS_OBJ_MAP) return 1;
-    if (tag == TS_OBJ_PLAIN) return tsi_plain_may_cycle(kind);
+    if (tag == TS_OBJ_PLAIN) {
+      if (plain_is_closure(kind)) {
+        const TsClosureRef *cl = (const TsClosureRef *)(const void *)((const char *)c + TS_HDR);
+        if (cl->properties == NULL && cl->edrop == ts_closure_drop && cl->identity != NULL) {
+          val = cl->env;
+          child = TS_CHILD_OBJECT;
+          continue;
+        }
+      }
+      return tsi_plain_may_cycle(kind);
+    }
     return tsi_traceable(c);
   }
   return 1;
@@ -2726,10 +2790,17 @@ static void closure_note_mutated(TsClosureRef *closure, void *val, const TsElemO
 
 void *ts_map_property_get(void *value, TsString *name, int64_t argc);
 
-static inline int fn_prop_ic_find(const ObjectProperties *props, TsString *name, uint64_t epoch) {
-  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
-    if (props->ic[i].epoch == epoch && props->ic[i].key == name) return i;
-  }
+static inline int is_builtin_fn_prop(const TsClosureRef *c, TsString *name) {
+  const int64_t len = name->len;
+  if (__builtin_expect(len != 4 && len != 6 && len != 9, 1)) return 0;
+  const char *s = ts_str_flatten(name);
+  if (len == 4) return memcmp(s, "name", 4) == 0;
+  if (len == 6) return memcmp(s, "length", 6) == 0;
+  return c->prototype_desc != -1 && memcmp(s, "prototype", 9) == 0;
+}
+
+__attribute__((noinline, cold)) static int fn_prop_ic_find_eq(
+    const ObjectProperties *props, TsString *name, uint64_t epoch) {
   const int64_t nlen = name->len;
   for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
     if (props->ic[i].epoch == epoch && props->ic[i].key != NULL
@@ -2738,6 +2809,13 @@ static inline int fn_prop_ic_find(const ObjectProperties *props, TsString *name,
     }
   }
   return -1;
+}
+
+static inline int fn_prop_ic_find(const ObjectProperties *props, TsString *name, uint64_t epoch) {
+  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+    if (props->ic[i].key == name && props->ic[i].epoch == epoch) return i;
+  }
+  return fn_prop_ic_find_eq(props, name, epoch);
 }
 
 __attribute__((noinline)) static void fn_prop_ic_store(ObjectProperties *props, TsString *name,
@@ -2845,7 +2923,7 @@ static inline int plain_is_plain(void *obj, const TsElemOps *ops) {
   return ((uint32_t)h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN;
 }
 
-static inline int plain_is_immutable(void *obj, const TsElemOps *ops) {
+static inline int plain_seal_for_fn_proto(void *obj, const TsElemOps *ops) {
   if (!obj || obj == tsi_null || !ops || ops->child != TS_CHILD_OBJECT
       || ops == &ts_elem_closure)
     return 0;
@@ -2854,7 +2932,15 @@ static inline int plain_is_immutable(void *obj, const TsElemOps *ops) {
   if ((k & TS_KIND_MASK) != TS_OBJ_PLAIN) return 0;
   const int32_t id = TS_KIND_TAG(k);
   if (id < 0 || id >= tsi_trace_count) return 0;
-  return (tsi_trace_table[id].flags & TS_TRACE_IMMUTABLE) != 0;
+  const uint32_t fl = tsi_trace_table[id].flags;
+  if (fl & TS_TRACE_IMMUTABLE) return 1;
+  if (!(fl & TS_TRACE_EPOCH_MUTABLE)) return 0;
+  const uint32_t roff = fl >> 8;
+  if (roff != 0) {
+    void *rest = ts_load_ptr((const char *)obj + (roff - 8u));
+    if (rest != NULL && !tsi_map_seal_proto_chain(rest)) return 0;
+  }
+  return 1;
 }
 
 // Whether a non-NULL `unknown` returned by an immutable prototype's getter is
@@ -2946,7 +3032,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
       if (hit >= 0) {
         FnPropIcEntry *e = &root_props->ic[hit];
         const int64_t slot = e->slot;
-        if (slot == -4) return NULL;
+        if (slot == -4 || slot == -7) return NULL;
         if (slot == -1 || slot == -3) {
           void *property = e->target;
           const TsElemOps *ops = e->ops;
@@ -3059,7 +3145,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
             }
           }
         } else if (!ran_getter && props->get != ts_map_property_get
-                   && plain_is_immutable(props->value, props->ops)) {
+                   && plain_seal_for_fn_proto(props->value, props->ops)) {
           if (result == NULL) {
             if (props->has != NULL && props->has(props->value, name, 1) == 0) {
               fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL, -4, epoch);
@@ -3146,7 +3232,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
       if (__builtin_expect(slot >= 0, 1)) {
         return fn_prop_ic_map_get(root, root_props, e, name, epoch);
       }
-      if (slot == -4) return NULL;
+      if (slot == -4 || slot == -7) return NULL;
       if (slot == -2) return fn_prop_call_get(root, e->get, e->target, name, NULL);
     }
     if (__builtin_expect(root_props->leaf_epoch == epoch && root_props->leaf_get != NULL, 0)) {
@@ -3200,77 +3286,148 @@ TsMap *ts_function_props_record(void *value, TsString *names) {
 
 int32_t ts_function_property_has(void *value, TsString *name) {
   TsClosureRef *closure = function_property_receiver(value);
-  if (name->len == 4 || name->len == 6 || (closure->prototype_desc != -1 && name->len == 9)) {
-    const char *key = ts_str_flatten(name);
-    if ((name->len == 4 && memcmp(key, "name", 4) == 0) ||
-        (name->len == 6 && memcmp(key, "length", 6) == 0) ||
-        (closure->prototype_desc != -1 && name->len == 9 && memcmp(key, "prototype", 9) == 0))
-      return 1;
-  }
+  if (is_builtin_fn_prop(closure, name)) return 1;
   ObjectProperties *props = closure->properties;
   if (props && props->static_has && props->static_has(closure, name) != 0) return 1;
   if (!props || !props->own_non_empty) return 0;
-  if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
-    const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
+  const int single_thread = !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED);
+  uint64_t epoch = 0;
+  if (__builtin_expect(single_thread, 1)) {
+    epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
     const int hit = fn_prop_ic_find(props, name, epoch);
-    if (hit >= 0) return props->ic[hit].slot == -1 ? 1 : 0;
+    if (hit >= 0) {
+      const int64_t slot = props->ic[hit].slot;
+      return (slot == -1 || slot == -5) ? 1 : 0;
+    }
   }
-  return props->own && ts_map_slot_str(props->own, name) != NULL;
+  if (!props->own) return 0;
+  uint64_t *slot = ts_map_slot_str(props->own, name);
+  if (slot) {
+    if (single_thread) {
+      void *property;
+      memcpy(&property, slot, sizeof(property));
+      fn_prop_ic_store(props, name, property, tsi_map_vops(props->own), NULL, NULL, -1, epoch);
+    }
+    return 1;
+  }
+  return 0;
+}
+
+__attribute__((noinline, cold)) static int32_t fn_prop_query_slow(
+    TsClosureRef *root, ObjectProperties *root_props, TsString *name,
+    int single_thread, uint64_t epoch) {
+  TsClosureRef *closure = root;
+  for (;;) {
+    if (is_builtin_fn_prop(closure, name)) return 1;
+    ObjectProperties *props = closure->properties;
+    if (props != NULL) {
+      if (props->static_has != NULL && props->static_has(closure, name) != 0) {
+        if (single_thread && root_props) {
+          fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL,
+                           closure == root ? -5 : -6, epoch);
+        }
+        return 1;
+      }
+      if (props->own_non_empty && props->own) {
+        uint64_t *slot = ts_map_slot_str(props->own, name);
+        if (slot) {
+          if (single_thread && root_props) {
+            void *property;
+            memcpy(&property, slot, sizeof(property));
+            fn_prop_ic_store(root_props, name, property, tsi_map_vops(props->own), NULL, NULL,
+                             closure == root ? -1 : -3, epoch);
+          }
+          return 1;
+        }
+      }
+    }
+    if (!props || !props->prototype_set) {
+      if (single_thread && root_props) {
+        fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL, -7, epoch);
+      }
+      return -1;
+    }
+    if (props->get == ts_function_property_get) {
+      closure = props->value;
+      continue;
+    }
+    const int32_t found = (props->has && props->has(props->value, name, 1) != 0) ? 1 : 0;
+    if (single_thread && root_props
+        && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED)) {
+      const uint64_t cur_epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
+      if (cur_epoch == epoch) {
+        if (props->get == ts_map_property_get && props->value != NULL) {
+          TsMap *leaf = (TsMap *)props->value;
+          if (found && ts_map_slot_str(leaf, name) != NULL) {
+            tsi_map_mark_proto_cached(leaf);
+            fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL, -6, epoch);
+          } else if (props->get != NULL) {
+            fn_prop_ic_store(root_props, name, props->value, NULL, props->get, props->has, -2, epoch);
+          }
+        } else if (plain_seal_for_fn_proto(props->value, props->ops)) {
+          fn_prop_ic_store(root_props, name, NULL, NULL, NULL, NULL, found ? -6 : -4, epoch);
+        } else if (props->get != NULL) {
+          fn_prop_ic_store(root_props, name, props->value, NULL, props->get, props->has, -2, epoch);
+        }
+      }
+    }
+    return found;
+  }
 }
 
 int32_t ts_function_property_query(void *value, TsString *name) {
   TsClosureRef *root = function_property_receiver(value);
   ObjectProperties *root_props = root->properties;
-  if (__builtin_expect(root_props != NULL && name != NULL, 1)) {
-    const int not_builtin_fn_prop = name->len != 4 && name->len != 6 && name->len != 9;
-    if (__builtin_expect(not_builtin_fn_prop && !root_props->own_non_empty
-                         && root_props->static_has == NULL
-                         && root_props->get != NULL
-                         && root_props->get != ts_function_property_get
-                         && !plain_is_plain(root_props->value, root_props->ops), 0)) {
-      return root_props->has && root_props->has(root_props->value, name, 1) != 0;
-    }
-    if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
-      const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
-      if (__builtin_expect(not_builtin_fn_prop && root_props->leaf_epoch == epoch
-                           && root_props->leaf_get != NULL, 0)) {
-        return root_props->leaf_has && root_props->leaf_has(root_props->leaf_target, name, 1) != 0;
+  if (__builtin_expect(root_props == NULL || name == NULL, 0)) {
+    return (name != NULL && is_builtin_fn_prop(root, name)) ? 1 : -1;
+  }
+  const int single_thread = !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED);
+  if (__builtin_expect(single_thread, 1)) {
+    const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
+    const FnPropIcEntry *e = NULL;
+    for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+      const FnPropIcEntry *cand = &root_props->ic[i];
+      if (cand->key == name && cand->epoch == epoch) {
+        e = cand;
+        break;
       }
-      const int hit = fn_prop_ic_find(root_props, name, epoch);
-      if (hit >= 0) {
-        const FnPropIcEntry *e = &root_props->ic[hit];
-        const int64_t slot = e->slot;
-        if (slot == -1 || slot == -3) return 1;
-        if (slot == -4 && not_builtin_fn_prop) return 0;
-        if (slot == -2 && not_builtin_fn_prop) {
-          return e->has && e->has(e->target, name, 1) != 0;
-        }
-        if (slot >= 0 && e->ops != NULL) {
-          TsMap *m = (TsMap *)e->target;
-          if (slot < tsi_map_slots(m)) {
-            double kn;
-            void *ks = NULL;
-            void *val = NULL;
-            if (tsi_map_entry(m, slot, &kn, &ks, &val)
-                && (ks == (void *)name || (ks != NULL && ts_str_eq((TsString *)ks, name)))) {
-              return 1;
-            }
+    }
+    if (__builtin_expect(e == NULL, 0)) {
+      const int hit = fn_prop_ic_find_eq(root_props, name, epoch);
+      if (hit >= 0) e = &root_props->ic[hit];
+    }
+    if (__builtin_expect(e != NULL, 1)) {
+      const int64_t slot = e->slot;
+      if (__builtin_expect(slot == -1 || slot == -3 || slot == -5 || slot == -6, 1)) return 1;
+      if (slot == -4) return is_builtin_fn_prop(root, name) ? 1 : 0;
+      if (slot == -7) return is_builtin_fn_prop(root, name) ? 1 : -1;
+      if (slot == -2) {
+        if (is_builtin_fn_prop(root, name)) return 1;
+        return (e->has && e->has(e->target, name, 1) != 0) ? 1 : 0;
+      }
+      if (slot >= 0 && e->ops != NULL) {
+        TsMap *m = (TsMap *)e->target;
+        if (slot < tsi_map_slots(m)) {
+          double kn;
+          void *ks = NULL;
+          void *val = NULL;
+          if (tsi_map_entry(m, slot, &kn, &ks, &val)
+              && (ks == (void *)name || (ks != NULL && ts_str_eq((TsString *)ks, name)))) {
+            return 1;
           }
         }
       }
     }
-  }
-  TsClosureRef *closure = root;
-  for (;;) {
-    if (ts_function_property_has(closure, name)) return 1;
-    ObjectProperties *prototype = closure->properties;
-    if (!prototype || !prototype->prototype_set) return -1;
-    if (prototype->get == ts_function_property_get) {
-      closure = prototype->value;
-      continue;
+    if (__builtin_expect(!root_props->own_non_empty && root_props->static_has == NULL
+                         && root_props->leaf_epoch == epoch && root_props->leaf_get != NULL
+                         && !is_builtin_fn_prop(root, name), 0)) {
+      return (root_props->leaf_has && root_props->leaf_has(root_props->leaf_target, name, 1) != 0)
+                 ? 1
+                 : 0;
     }
-    return prototype->has && prototype->has(prototype->value, name, 1) != 0;
+    return fn_prop_query_slow(root, root_props, name, 1, epoch);
   }
+  return fn_prop_query_slow(root, root_props, name, 0, 0);
 }
 
 int32_t ts_fn_has_properties(void *value) {

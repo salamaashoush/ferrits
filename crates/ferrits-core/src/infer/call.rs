@@ -6741,17 +6741,6 @@ impl<'a> Infer<'a> {
                     }
                     return Ty::TypedArray(p);
                 }
-                // `ReadableStream.from(iterable)` takes an iterable of
-                // anything and answers a stream of it, which is a chunk
-                // type this compiler would have to be given rather than
-                // read off a source.
-                "ReadableStream" if prop == "from" => {
-                    self.err(
-                        m.span,
-                        "`ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence",
-                    );
-                    return Ty::ReadableStream(Arc::new(Ty::TypedArray(crate::ty::Prim::U8)));
-                }
                 // `URL.canParse` and `URL.parse`, which are the two ways
                 // to ask without a `try`. The second answers `null` rather
                 // than throwing, which is what makes it worth having.

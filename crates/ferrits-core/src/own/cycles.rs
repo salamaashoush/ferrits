@@ -107,6 +107,10 @@ pub struct Cyclic {
     /// mutated after construction (and whose `this` never escapes a
     /// constructor before initialization completes).
     immutable_ids: HashSet<u32>,
+    /// Layout identifiers in `table` for shapes whose fields/rest are never
+    /// written outside pre-escape construction or epoch-bumping dynamic shape
+    /// setters (`ts.layout.{rest,set}.*`, `ts.shape.set.*`, `ts.boxed.store.*`).
+    epoch_mutable_ids: HashSet<u32>,
     /// Interface views whose live receivers can reach a traced value.
     traced_ifaces: HashSet<u32>,
     /// Whether any live described type can reach a traced value.
@@ -140,6 +144,10 @@ impl Cyclic {
 
     pub fn is_immutable_id(&self, id: usize) -> bool {
         self.immutable_ids.contains(&(id as u32))
+    }
+
+    pub fn is_epoch_mutable_id(&self, id: usize) -> bool {
+        self.epoch_mutable_ids.contains(&(id as u32))
     }
 
     pub fn is_traced_iface(&self, view: u32) -> bool {
@@ -2076,6 +2084,7 @@ struct MirFacts {
     live_envs: HashSet<u32>,
     live_cell_tys: Vec<Ty>,
     mutated_shapes: HashSet<u32>,
+    directly_mutated_shapes: HashSet<u32>,
     mutated_tuples: HashSet<u32>,
     mutated_envs: HashSet<u32>,
     mutated_classes_outside_ctor: HashSet<String>,
@@ -5459,6 +5468,274 @@ fn collect_dynamic_class_mutations(
     }
 }
 
+/// Locals in `body` that hold a freshly allocated `RValue::Object` (or a
+/// single-definition move/copy alias of one) and whose `Place::Field` writes
+/// are all unreachable from any escaping read of that object. Writes through
+/// these locals are pre-escape construction writes rather than post-escape
+/// mutations.
+fn pre_escape_shape_locals(body: &Body) -> HashSet<LocalId> {
+    let mut has_shape_write = false;
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if matches!(
+                &st.kind,
+                StmtKind::Assign(Place::Field { owner: FieldOwner::Shape(_), .. }, _)
+            ) {
+                has_shape_write = true;
+                break;
+            }
+        }
+        if has_shape_write {
+            break;
+        }
+    }
+    if !has_shape_write {
+        return HashSet::default();
+    }
+
+    let n_locals = body.locals.len();
+    let mut def_count = vec![0u32; n_locals];
+    let mut obj_local = vec![false; n_locals];
+    let mut copy_from: Vec<Option<LocalId>> = vec![None; n_locals];
+    for &p in &body.params {
+        def_count[p as usize] += 2;
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(d), rv) = &st.kind {
+                if matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                    continue;
+                }
+                def_count[*d as usize] += 1;
+                if def_count[*d as usize] == 1 {
+                    match rv {
+                        RValue::Object { .. } => obj_local[*d as usize] = true,
+                        RValue::Use(
+                            Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)),
+                        )
+                        | RValue::Load(Place::Local(s)) => {
+                            copy_from[*d as usize] = Some(*s);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    obj_local[*d as usize] = false;
+                    copy_from[*d as usize] = None;
+                }
+            }
+        }
+        if let Some(d) = crate::mir::terminator_writes(&blk.term) {
+            def_count[d as usize] += 2;
+            obj_local[d as usize] = false;
+            copy_from[d as usize] = None;
+        }
+    }
+
+    // Collect candidates: single-def `RValue::Object` locals and their single
+    // 1-hop move/copy aliases (e.g. `_210 = shape#N {...}; _63 = move _210`).
+    let mut alias_of: HashMap<LocalId, LocalId> = HashMap::default();
+    let mut root_uses_alias: HashMap<LocalId, LocalId> = HashMap::default();
+    for l in 0..n_locals {
+        if def_count[l] != 1 {
+            continue;
+        }
+        if obj_local[l] {
+            alias_of.insert(l as LocalId, l as LocalId);
+        } else if let Some(src) = copy_from[l]
+            && def_count[src as usize] == 1
+            && obj_local[src as usize]
+        {
+            alias_of.insert(l as LocalId, src);
+            root_uses_alias.insert(src, l as LocalId);
+        }
+    }
+    if alias_of.is_empty() {
+        return HashSet::default();
+    }
+
+    // Build CFG successors.
+    let n_blks = body.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blks];
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let mut add = |t: BlockId| {
+            if (t as usize) < n_blks {
+                succs[bi].push(t as usize);
+            }
+        };
+        match &blk.term {
+            Term::Goto(t) => add(*t),
+            Term::If { then, else_, .. } => {
+                add(*then);
+                add(*else_);
+            }
+            Term::Switch { arms, default, .. } => {
+                for &(_, t) in arms {
+                    add(t);
+                }
+                add(*default);
+            }
+            Term::Call { ret, unwind, .. } | Term::Await { ret, unwind, .. } => {
+                add(*ret);
+                if let Some(u) = unwind {
+                    add(*u);
+                }
+            }
+            Term::Yield { ret, .. } => add(*ret),
+            Term::Return(_)
+            | Term::Throw { .. }
+            | Term::Park
+            | Term::Resume
+            | Term::Unreachable => {}
+        }
+    }
+
+    // Group writes and escape points by root `RValue::Object` local.
+    let mut writes_by_root: HashMap<LocalId, Vec<(usize, usize)>> = HashMap::default();
+    let mut escapes_by_root: HashMap<LocalId, Vec<(usize, usize)>> = HashMap::default();
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (si, st) in blk.stmts.iter().enumerate() {
+            match &st.kind {
+                StmtKind::Assign(Place::Field { base, .. }, rv) => {
+                    if let Some(&root) = alias_of.get(base) {
+                        writes_by_root.entry(root).or_default().push((bi, si));
+                    }
+                    rvalue_reads(rv, &mut |op| {
+                        if let Some(l) = op.local()
+                            && let Some(&root) = alias_of.get(&l)
+                        {
+                            escapes_by_root.entry(root).or_default().push((bi, si));
+                        }
+                    });
+                }
+                StmtKind::Assign(Place::Local(d), rv) => {
+                    // Ignore the single copy `alias = move root` itself and
+                    // field loads `x = local.f`.
+                    let is_known_copy = alias_of.get(d).is_some_and(|&r| {
+                        root_uses_alias.get(&r) == Some(d)
+                            && matches!(
+                                rv,
+                                RValue::Use(
+                                    Operand::Copy(Place::Local(s))
+                                        | Operand::Move(Place::Local(s))
+                                ) | RValue::Load(Place::Local(s))
+                                if *s == r
+                            )
+                    });
+                    if !is_known_copy {
+                        if let RValue::Load(Place::Field { .. }) = rv {
+                            // Reading a field of the object does not escape the object.
+                        } else {
+                            rvalue_reads(rv, &mut |op| {
+                                if let Some(l) = op.local()
+                                    && let Some(&root) = alias_of.get(&l)
+                                {
+                                    escapes_by_root.entry(root).or_default().push((bi, si));
+                                }
+                            });
+                        }
+                    }
+                }
+                StmtKind::Assign(p, rv) => {
+                    if let Place::Index { base, index } = p {
+                        if let Some(&root) = alias_of.get(base) {
+                            escapes_by_root.entry(root).or_default().push((bi, si));
+                        }
+                        if let Some(l) = index.local()
+                            && let Some(&root) = alias_of.get(&l)
+                        {
+                            escapes_by_root.entry(root).or_default().push((bi, si));
+                        }
+                    } else if let Place::Cell(l) = p
+                        && let Some(&root) = alias_of.get(l)
+                    {
+                        escapes_by_root.entry(root).or_default().push((bi, si));
+                    }
+                    rvalue_reads(rv, &mut |op| {
+                        if let Some(l) = op.local()
+                            && let Some(&root) = alias_of.get(&l)
+                        {
+                            escapes_by_root.entry(root).or_default().push((bi, si));
+                        }
+                    });
+                }
+                StmtKind::Eval(rv) => {
+                    rvalue_reads(rv, &mut |op| {
+                        if let Some(l) = op.local()
+                            && let Some(&root) = alias_of.get(&l)
+                        {
+                            escapes_by_root.entry(root).or_default().push((bi, si));
+                        }
+                    });
+                }
+                StmtKind::Dup(_)
+                | StmtKind::Drop(_)
+                | StmtKind::StorageLive(_)
+                | StmtKind::StorageDead(_) => {}
+            }
+        }
+        let term_si = blk.stmts.len();
+        for l in crate::mir::terminator_reads(&blk.term) {
+            if let Some(&root) = alias_of.get(&l) {
+                escapes_by_root.entry(root).or_default().push((bi, term_si));
+            }
+        }
+        if let Term::Call { dest: Some(Place::Field { base, .. }), .. }
+        | Term::Await { dest: Some(Place::Field { base, .. }), .. } = &blk.term
+            && let Some(&root) = alias_of.get(base)
+        {
+            writes_by_root.entry(root).or_default().push((bi, term_si));
+        }
+    }
+
+    let mut safe_roots: HashSet<LocalId> = HashSet::default();
+    for (root, writes) in writes_by_root {
+        let Some(escapes) = escapes_by_root.get(&root) else {
+            safe_roots.insert(root);
+            continue;
+        };
+        let mut reachable_after = vec![false; n_blks];
+        let mut stack: Vec<usize> = Vec::new();
+        for &(eb, _) in escapes {
+            for &s in &succs[eb] {
+                if !reachable_after[s] {
+                    reachable_after[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for &s in &succs[cur] {
+                if !reachable_after[s] {
+                    reachable_after[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        let mut ok = true;
+        for &(wb, wsi) in &writes {
+            if reachable_after[wb] {
+                ok = false;
+                break;
+            }
+            if escapes.iter().any(|&(eb, esi)| eb == wb && esi <= wsi) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            safe_roots.insert(root);
+        }
+    }
+
+    let mut out: HashSet<LocalId> = HashSet::default();
+    for (local, root) in alias_of {
+        if safe_roots.contains(&root) {
+            out.insert(local);
+        }
+    }
+    out
+}
+
 fn collect_mir_facts(
     a: &Analysis,
     bodies: &[Body],
@@ -5473,6 +5750,7 @@ fn collect_mir_facts(
     let mut live_envs: HashSet<u32> = HashSet::default();
     let mut live_cell_tys: Vec<Ty> = Vec::new();
     let mut mutated_shapes: HashSet<u32> = HashSet::default();
+    let mut directly_mutated_shapes: HashSet<u32> = HashSet::default();
     let mut mutated_tuples: HashSet<u32> = HashSet::default();
     let mut mutated_envs: HashSet<u32> = HashSet::default();
     let mut mutated_classes_outside_ctor: HashSet<String> = HashSet::default();
@@ -5604,6 +5882,15 @@ fn collect_mir_facts(
     for (bi, body) in bodies.iter().enumerate() {
         let is_eset_body = body.name.starts_with("ts.class.eset.");
         let is_class_rest_body = body.name.starts_with("ts.class.rest.");
+        let is_shape_dyn_setter = body.name.starts_with("ts.layout.rest.")
+            || body.name.starts_with("ts.layout.set.")
+            || body.name.starts_with("ts.shape.set.")
+            || body.name.starts_with("ts.boxed.store.");
+        let fresh_shape_inits = if is_shape_dyn_setter {
+            HashSet::default()
+        } else {
+            pre_escape_shape_locals(body)
+        };
         let ctor_cls = ctor_class_name(a, &body.name).filter(|c| non_escaping_ctors.contains(*c));
         let body_ctor_aliases = ctor_cls.and_then(|_| ctor_aliases.get(&bi));
         if let Some(es) = body.env_shape {
@@ -5628,6 +5915,9 @@ fn collect_mir_facts(
                             match owner {
                                 FieldOwner::Shape(s) => {
                                     mutated_shapes.insert(*s);
+                                    if !is_shape_dyn_setter && !fresh_shape_inits.contains(base) {
+                                        directly_mutated_shapes.insert(*s);
+                                    }
                                 }
                                 FieldOwner::Tuple(t) => {
                                     mutated_tuples.insert(*t);
@@ -5638,6 +5928,9 @@ fn collect_mir_facts(
                                             match m {
                                                 FieldOwner::Shape(s) => {
                                                     mutated_shapes.insert(*s);
+                                                    if !is_shape_dyn_setter {
+                                                        directly_mutated_shapes.insert(*s);
+                                                    }
                                                 }
                                                 FieldOwner::Tuple(t) => {
                                                     mutated_tuples.insert(*t);
@@ -5757,6 +6050,9 @@ fn collect_mir_facts(
                         match owner {
                             FieldOwner::Shape(s) => {
                                 mutated_shapes.insert(*s);
+                                if !is_shape_dyn_setter && !fresh_shape_inits.contains(base) {
+                                    directly_mutated_shapes.insert(*s);
+                                }
                             }
                             FieldOwner::Tuple(t) => {
                                 mutated_tuples.insert(*t);
@@ -5767,6 +6063,9 @@ fn collect_mir_facts(
                                         match m {
                                             FieldOwner::Shape(s) => {
                                                 mutated_shapes.insert(*s);
+                                                if !is_shape_dyn_setter {
+                                                    directly_mutated_shapes.insert(*s);
+                                                }
                                             }
                                             FieldOwner::Tuple(t) => {
                                                 mutated_tuples.insert(*t);
@@ -5970,6 +6269,24 @@ fn collect_mir_facts(
         }
     }
 
+    let mut direct_queue: Vec<u32> = directly_mutated_shapes.iter().copied().collect();
+    while let Some(s) = direct_queue.pop() {
+        if let Some(twins) = a.layout_twins.get(s as usize) {
+            for &t in twins.iter() {
+                if directly_mutated_shapes.insert(t) {
+                    direct_queue.push(t);
+                }
+            }
+        }
+        if let Some(narrowers) = rev_widened.get(&s) {
+            for &n in narrowers {
+                if directly_mutated_shapes.insert(n) {
+                    direct_queue.push(n);
+                }
+            }
+        }
+    }
+
     // Any class with a rest map, runtime-written Error layout, native backing,
     // escaping constructor, or deferred-downcast family cannot be marked
     // immutable; propagate mutability down every inheritance chain.
@@ -6012,6 +6329,7 @@ fn collect_mir_facts(
         live_envs,
         live_cell_tys,
         mutated_shapes,
+        directly_mutated_shapes,
         mutated_tuples,
         mutated_envs,
         mutated_classes_outside_ctor,
@@ -6502,9 +6820,7 @@ pub fn analyse(
     for owner in &full.candidate {
         let fcount = followed_by_owner.get(owner).map_or(0, Vec::len);
         match owner {
-            FieldOwner::Shape(s)
-                if !facts.written_shape_rest.contains(s) && fcount <= 8 =>
-            {
+            FieldOwner::Shape(s) if fcount <= 8 => {
                 lazy_shapes.insert(*s);
                 guarded_shapes.insert(*s);
             }
@@ -6538,6 +6854,26 @@ pub fn analyse(
     // shapes, base-class receivers, and deferred-downcast families).
     let mut guarded_fields: HashSet<(FieldOwner, u32)> = HashSet::default();
     for &s in &guarded_shapes {
+        if let Some(rest) = crate::infer::shape_rest_slot(a, s) {
+            guarded_fields.insert((FieldOwner::Shape(s), rest));
+            if facts.written_shape_rest.contains(&s) {
+                followed.insert((FieldOwner::Shape(s), rest));
+            }
+            if let Some(twins) = a.layout_twins.get(s as usize) {
+                for &t in twins.iter() {
+                    if let Some(t_rest) = crate::infer::shape_rest_slot(a, t) {
+                        guarded_fields.insert((FieldOwner::Shape(t), t_rest));
+                    }
+                }
+            }
+            if let Some(ws) = a.widened.get(&s) {
+                for &w in ws.iter() {
+                    if let Some(w_rest) = crate::infer::shape_rest_slot(a, w) {
+                        guarded_fields.insert((FieldOwner::Shape(w), w_rest));
+                    }
+                }
+            }
+        }
         if let Some(idxs) = followed_by_owner.get(&FieldOwner::Shape(s)) {
             for &idx in idxs {
                 guarded_fields.insert((FieldOwner::Shape(s), idx));
@@ -6676,6 +7012,7 @@ pub fn analyse(
     // identifier is provably never mutated after construction (and either
     // eagerly traced or guarded on every construction/field write).
     let mut immutable_ids: HashSet<u32> = HashSet::default();
+    let mut epoch_mutable_ids: HashSet<u32> = HashSet::default();
     for (lid, list) in owners_by_id {
         let all_immutable = !list.is_empty()
             && list.iter().all(|o| match o {
@@ -6690,6 +7027,27 @@ pub fn analyse(
             });
         if all_immutable {
             immutable_ids.insert(lid);
+        } else if !list.is_empty() {
+            let mut rest_slot_opt: Option<Option<u32>> = None;
+            let all_epoch_mutable = list.iter().all(|o| match o {
+                FieldOwner::Shape(s) => {
+                    if facts.directly_mutated_shapes.contains(s) {
+                        return false;
+                    }
+                    let rs = crate::infer::shape_rest_slot(a, *s);
+                    match rest_slot_opt {
+                        None => {
+                            rest_slot_opt = Some(rs);
+                            true
+                        }
+                        Some(prev) => prev == rs,
+                    }
+                }
+                _ => false,
+            });
+            if all_epoch_mutable {
+                epoch_mutable_ids.insert(lid);
+            }
         }
     }
     let union_members = a
@@ -6714,6 +7072,7 @@ pub fn analyse(
         guarded_envs,
         guarded_fields,
         immutable_ids,
+        epoch_mutable_ids,
         traced_ifaces: HashSet::default(),
         has_traced_described: false,
     };

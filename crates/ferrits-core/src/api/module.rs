@@ -49,14 +49,6 @@ members! {
         fn setSourceMapsSupport(Bool) -> Str = Lower::Refused(SOURCE_MAPS);
     }
 
-    // CommonJS `Module` instances load and resolve code dynamically at run time.
-    "Module.prototype" {
-        prop isPreloading() -> Bool = Lower::Refused(RESOLVES);
-        fn load(Str) -> Void = Lower::Refused(RESOLVES);
-        prop parent() -> Unknown = Lower::Refused(RESOLVES);
-        fn require(Str) -> Unknown = Lower::Refused(RESOLVES);
-    }
-
     // What `enableCompileCache` answers with, by name.
     "module.constants.compileCacheStatus" {
         prop FAILED() -> Num = Lower::Const(I(0));

@@ -107,6 +107,11 @@ int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta) {
   int64_t have = ts_buffer_byte_length(m->buf) / TS_WASM_PAGE;
   int64_t want = have + delta;
   if (want > m->max_pages) return -1;
+  if (m->buf->resizable) {
+    // Resizable WebAssembly memory buffers grow in place without detaching.
+    ts_buffer_resize(m->buf, (double)(want * TS_WASM_PAGE));
+    return have;
+  }
   // `transfer` is what detaches the old buffer, which is the observable half
   // of a grow: every view a program took before it reads `undefined`
   // afterwards, and every store through one is dropped. The bytes are copied
@@ -115,6 +120,53 @@ int64_t ts_wasm_mem_grow(TsWasmMemory *m, int64_t delta) {
   ts_buffer_drop(m->buf);
   m->buf = next;
   return have;
+}
+
+TsBuffer *ts_wasm_mem_to_fixed_length_buffer(TsWasmMemory *m);
+TsBuffer *ts_wasm_mem_to_fixed_length_buffer(TsWasmMemory *m) {
+  if (m->buf->shared) {
+    m->buf->resizable = 0;
+    ts_buffer_dup(m->buf);
+    return m->buf;
+  }
+  if (!m->buf->resizable) {
+    ts_buffer_dup(m->buf);
+    return m->buf;
+  }
+  int64_t have_bytes = ts_buffer_byte_length(m->buf);
+  TsBuffer *next = ts_buffer_transfer(m->buf, (double)have_bytes, 1, 1);
+  ts_buffer_drop(m->buf);
+  m->buf = next;
+  ts_buffer_dup(m->buf);
+  return m->buf;
+}
+
+TsBuffer *ts_wasm_mem_to_resizable_buffer(TsWasmMemory *m);
+TsBuffer *ts_wasm_mem_to_resizable_buffer(TsWasmMemory *m) {
+  if (m->buf->shared) {
+    m->buf->resizable = 1;
+    ts_buffer_dup(m->buf);
+    return m->buf;
+  }
+  if (m->buf->resizable) {
+    ts_buffer_dup(m->buf);
+    return m->buf;
+  }
+  // `new WebAssembly.Memory({ initial })` without a maximum defaults to 65536
+  // pages (4 GiB) in `build/new.rs`; WebAssembly spec requires an explicit
+  // maximum for resizable buffers.
+  if (m->max_pages >= 65536) {
+    tsi_throw_named("TypeError", "WebAssembly.Memory.toResizableBuffer(): Memory must have a maximum");
+  }
+  int64_t have_bytes = ts_buffer_byte_length(m->buf);
+  int64_t max_bytes = m->max_pages * TS_WASM_PAGE;
+  TsBuffer *next = ts_buffer_new((double)have_bytes, (double)max_bytes, 1);
+  if (have_bytes > 0) memcpy(next->data, m->buf->data, (size_t)have_bytes);
+  tsi_buffer_detach(m->buf, NULL);
+  ts_buffer_drop(m->buf);
+  m->buf = next;
+  ts_buffer_dup(m->buf);
+  return m->buf;
 }
 
 int32_t ts_wasm_table_reserve(TsWasmTable *t, int64_t cap) {

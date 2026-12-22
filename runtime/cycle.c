@@ -572,7 +572,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 16
+#define TS_RECLAIM_WINDOW 32
 #define TS_FIFO_WINDOW 8
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
@@ -635,6 +635,20 @@ void tsi_cycle_free(TsCounted *h) {
   TsCounted **const roots = k->roots;
   const size_t n = k->roots_len;
   size_t head = k->roots_head;
+  // 0. Instant LIFO-top fast path: most buffered temporaries die immediately.
+  if (__builtin_expect(n > head && roots[n - 1] == h, 1)) {
+    size_t len = n - 1;
+    if (len == head) {
+      k->roots_head = 0;
+      k->roots_len = 0;
+    } else {
+      k->roots_len = len;
+    }
+    const uint32_t cleared = kind & ~TS_BUFFERED;
+    h->kind = (int32_t)cleared;
+    free_block_kind(h, cleared);
+    return;
+  }
   // 1. LIFO tail window: last TS_RECLAIM_WINDOW entries down to roots_head.
   const size_t low = n - head > TS_RECLAIM_WINDOW ? n - TS_RECLAIM_WINDOW : head;
   for (size_t i = n; i-- > low;) {

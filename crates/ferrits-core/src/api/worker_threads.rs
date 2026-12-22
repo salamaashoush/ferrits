@@ -37,6 +37,38 @@ fn worker_cpu_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Arc::new(record::ty(r, "CpuUsage")?)))
 }
 
+fn worker_heap_stats_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let f64_field = |name: &str| crate::infer::Field {
+        optional: false,
+        name: name.into(),
+        ty: Ty::Num,
+        repr: crate::ty::Repr::F64,
+    };
+    let shape = r.intern_shape(vec![
+        f64_field("total_heap_size"),
+        f64_field("total_heap_size_executable"),
+        f64_field("total_physical_size"),
+        f64_field("total_available_size"),
+        f64_field("used_heap_size"),
+        f64_field("heap_size_limit"),
+        f64_field("malloced_memory"),
+        f64_field("peak_malloced_memory"),
+        crate::infer::Field {
+            optional: false,
+            name: "does_zap_garbage".into(),
+            ty: Ty::Bool,
+            repr: crate::ty::Repr::Int,
+        },
+        f64_field("number_of_native_contexts"),
+        f64_field("number_of_detached_contexts"),
+        f64_field("total_global_handles_size"),
+        f64_field("used_global_handles_size"),
+        f64_field("external_memory"),
+        f64_field("total_allocated_bytes"),
+    ]);
+    Ok(Ty::Promise(Arc::new(Ty::Shape(shape))))
+}
+
 /// What `postMessage` answers, once the message is one that can cross: it is
 /// cloned by the type the sender holds it at and read back at the other end's
 /// annotation, so all this asks is that the copy can be written and the type
@@ -184,7 +216,8 @@ members! {
         fn ref() -> Self = Lower::Rt("ts_worker_ref", &[Recv]);
         fn unref() -> Self = Lower::Rt("ts_worker_unref", &[Recv]);
         fn getHeapSnapshot() -> _ = Lower::Todo;
-        fn getHeapStatistics() -> _ = Lower::Todo;
+        fn getHeapStatistics() -> _ from worker_heap_stats_ty =
+            Lower::Custom(crate::build::lower::worker::heap_statistics);
         // `stdin`, `stdout`, `stderr`, and `resourceLimits` are provided on
         // `Worker.prototype` by `lib/node/worker_threads.ts`.
         prop performance() -> _ = Lower::Todo;

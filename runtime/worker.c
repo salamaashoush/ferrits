@@ -40,9 +40,10 @@
 #include <string.h>
 #include <time.h>
 #if defined(__linux__)
-#if defined(__linux__)
 #include <sys/prctl.h>
 #endif
+#if defined(__GLIBC__) && !defined(__wasi__)
+#include <malloc.h>
 #endif
 
 typedef void (*TsWorkerEntry)(void);
@@ -1894,6 +1895,90 @@ void *ts_worker_cpu_usage(void *p, double prev_user, double prev_system,
   WorkerCpuUsage *r = ts_alloc((int64_t)sizeof *r);
   r->user = user - prev_user;
   r->system = system - prev_system;
+  tsi_promise_settle_ptr(pr, r);
+  return pr;
+}
+
+// Fields in exact alphabetical order to match `intern_shape` (`layout_cmp`).
+typedef struct {
+  bool does_zap_garbage;
+  double external_memory;
+  double heap_size_limit;
+  double malloced_memory;
+  double number_of_detached_contexts;
+  double number_of_native_contexts;
+  double peak_malloced_memory;
+  double total_allocated_bytes;
+  double total_available_size;
+  double total_global_handles_size;
+  double total_heap_size;
+  double total_heap_size_executable;
+  double total_physical_size;
+  double used_global_handles_size;
+  double used_heap_size;
+} WorkerHeapStats;
+
+void *ts_worker_heap_stats(void *p, const TsElemOps *ops);
+void *ts_worker_heap_stats(void *p, const TsElemOps *ops) {
+  TsWorker *w = p;
+  TsPromise *pr = tsi_promise_for(ops);
+  if (w->exited) {
+    tsi_promise_settle_error(pr, "Worker instance not running");
+    return pr;
+  }
+  double rss = 0.0;
+  double heap_total = 0.0;
+  double heap_used = 0.0;
+  double heap_limit = 4294967296.0;
+#if defined(__linux__) && !defined(__wasi__)
+  FILE *f = fopen("/proc/self/statm", "r");
+  if (f) {
+    unsigned long total_pages = 0, resident_pages = 0;
+    if (fscanf(f, "%lu %lu", &total_pages, &resident_pages) == 2) {
+      long ps = sysconf(_SC_PAGESIZE);
+      if (ps > 0) rss = (double)resident_pages * (double)ps;
+    }
+    fclose(f);
+  }
+  long phys_pages = sysconf(_SC_PHYS_PAGES);
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (phys_pages > 0 && page_size > 0) {
+    heap_limit = (double)phys_pages * (double)page_size;
+  }
+#endif
+#if defined(__GLIBC__) && !defined(__wasi__)
+#if __GLIBC__ > 2 || __GLIBC_MINOR__ >= 33
+  struct mallinfo2 mi = mallinfo2();
+  heap_total = (double)(mi.arena + mi.hblkhd);
+  heap_used = (double)mi.uordblks;
+#else
+  extern struct mallinfo tsi_mallinfo(void) __asm__("mallinfo");
+  struct mallinfo mi = tsi_mallinfo();
+  heap_total = (double)(unsigned)mi.arena + (double)(unsigned)mi.hblkhd;
+  heap_used = (double)(unsigned)mi.uordblks;
+#endif
+#endif
+  if (heap_total <= 0.0) heap_total = rss;
+  if (heap_used <= 0.0) heap_used = heap_total;
+  double physical = rss > heap_total ? rss : heap_total;
+  double available = heap_limit > heap_used ? heap_limit - heap_used : 0.0;
+
+  WorkerHeapStats *r = ts_alloc((int64_t)sizeof *r);
+  r->does_zap_garbage = false;
+  r->external_memory = 0.0;
+  r->heap_size_limit = heap_limit;
+  r->malloced_memory = heap_used;
+  r->number_of_detached_contexts = 0.0;
+  r->number_of_native_contexts = 1.0;
+  r->peak_malloced_memory = heap_used;
+  r->total_allocated_bytes = heap_used;
+  r->total_available_size = available;
+  r->total_global_handles_size = 0.0;
+  r->total_heap_size = heap_total;
+  r->total_heap_size_executable = 0.0;
+  r->total_physical_size = physical;
+  r->used_global_handles_size = 0.0;
+  r->used_heap_size = heap_used;
   tsi_promise_settle_ptr(pr, r);
   return pr;
 }

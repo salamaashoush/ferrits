@@ -25,6 +25,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     // fails the stream, and the read rejects with what it threw. The last
     // argument is which of the callbacks answer a promise.
     rt("ts_stream_new_from", "ptr", &["ptr", "ptr", "ptr", "double", "ptr", "i32"], Flag::LOOP),
+    rt("ts_stream_from_array", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stream_from_iter", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stream_from_gen", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stream_from_agen", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_stream_from_stream", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Enqueueing into a stream that is closed and closing one twice are both
     // `TypeError`s the standard names, so neither can claim not to unwind.
     rt("ts_controller_enqueue", "void", &["ptr", "ptr"], Flag::LOOP),

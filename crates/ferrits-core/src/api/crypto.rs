@@ -30,9 +30,6 @@ members! {
         // view rather than a copy.
         fn getRandomValues(_) -> _ from random_values_ty =
             Lower::Args(crate::build::lower::crypto::get_random_values);
-        // Node 26.10's reader for a PKCS #12 bundle, which answers the keys and
-        // certificates in it.
-        opt1 parsePKCS12(Bytes, Str) -> _ = Lower::Todo;
 
         // The streaming half. `createHash(a).update(b).digest()` written as
         // one expression never reaches the object at all: `lower::crypto`
@@ -83,6 +80,14 @@ members! {
         // Internal thin BoringSSL primitives consumed by `lib/node/crypto.ts`.
         fn _scrypt(Bytes, Bytes, Num, Num, Num, Num, Num) -> Buffer =
             Lower::Rt("ts_crypto_scrypt", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn _argon2(Num, Bytes, Bytes, Bytes, Bytes, Num, Num, Num, Num) -> Buffer =
+            Lower::Rt("ts_crypto_argon2", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+        fn _parsePKCS12(Bytes, Str, Bool) -> Str =
+            Lower::Rt("ts_crypto_parse_pkcs12", &[At(0), At(1), At(2)]);
+        fn _encapsulate(KeyObject) -> Buffer =
+            Lower::Rt("ts_crypto_encapsulate", &[At(0)]);
+        fn _decapsulate(KeyObject, Bytes) -> Buffer =
+            Lower::Rt("ts_crypto_decapsulate", &[At(0), At(1)]);
         fn _rsaCrypt(KeyObject, Bytes, Num, Num, Str, Bytes) -> Buffer =
             Lower::Rt("ts_crypto_rsa_crypt", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn _signKey(Str, Bytes, KeyObject) -> Buffer =
@@ -113,14 +118,12 @@ members! {
             Lower::Rt("ts_keyobject_gen_ed25519", &[Ops]);
         fn _genKeyPairX25519() -> _ from key_pair_ty =
             Lower::Rt("ts_keyobject_gen_x25519", &[Ops]);
+        fn _genKeyPairMlKem(Num) -> _ from key_pair_ty =
+            Lower::Rt("ts_keyobject_gen_mlkem", &[At(0), Ops]);
 
-        // Declared and refused/not built yet so callers get a named error.
+        // Declared and refused so callers get a named error.
         opt1 setEngine(Str, Num) -> Void =
             Lower::Refused("BoringSSL has no OpenSSL ENGINE loader");
-        opt2 argon2(Str, _, _) -> Void = Lower::Todo;
-        opt2 argon2Sync(Str, _) -> Buffer = Lower::Todo;
-        opt1 encapsulate(_, _) -> Void = Lower::Todo;
-        opt2 decapsulate(_, Bytes, _) -> Void = Lower::Todo;
     }
 
     // The cipher's two halves. They share every helper, being one object;
@@ -215,11 +218,15 @@ members! {
             Lower::Args(crate::build::lower::subtle::unwrap_key);
 
         // Node 27 WebCrypto Modern Algorithms (KEM encapsulation & public key
-        // derivation), declared so callers get a named error.
-        fn encapsulateBits(Opts, CryptoKey) -> _ = Lower::Todo;
-        fn encapsulateKey(Opts, CryptoKey, Opts, Bool, _) -> _ = Lower::Todo;
-        fn decapsulateBits(Opts, CryptoKey, _) -> _ = Lower::Todo;
-        fn decapsulateKey(Opts, CryptoKey, _, Opts, Bool, _) -> _ = Lower::Todo;
+        // derivation).
+        fn encapsulateBits(Opts, CryptoKey) -> _ from encapsulate_bits_ty =
+            Lower::Args(crate::build::lower::subtle::encapsulate_bits);
+        fn encapsulateKey(Opts, CryptoKey, Opts, Bool, _) -> _ from encapsulate_key_ty =
+            Lower::Args(crate::build::lower::subtle::encapsulate_key);
+        fn decapsulateBits(Opts, CryptoKey, _) -> _ from decapsulate_bits_ty =
+            Lower::Args(crate::build::lower::subtle::decapsulate_bits);
+        fn decapsulateKey(Opts, CryptoKey, _, Opts, Bool, _) -> _ from decapsulate_key_ty =
+            Lower::Args(crate::build::lower::subtle::decapsulate_key);
         fn getPublicKey(CryptoKey, _) -> (Promise<CryptoKey>) =
             Lower::Args(crate::build::lower::subtle::get_public_key);
     }
@@ -353,7 +360,8 @@ fn export_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// The algorithms this implements, which is WebCrypto's own list.
 const ALGORITHMS: &[&str] = &[
     "AES-CBC", "AES-CTR", "AES-GCM", "AES-KW", "ECDH", "ECDSA", "Ed25519", "HKDF",
-    "HMAC", "PBKDF2", "RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5", "X25519",
+    "HMAC", "ML-KEM-768", "ML-KEM-1024", "PBKDF2", "RSA-OAEP", "RSA-PSS",
+    "RSASSA-PKCS1-v1_5", "X25519",
 ];
 
 /// The algorithm written at `at`, when statically known at the call site.
@@ -431,6 +439,66 @@ fn derives(r: &mut dyn Ret) -> Result<(), String> {
         return Err(format!("`{name}` does not derive bits"));
     }
     Ok(())
+}
+
+fn kem_alg(r: &dyn Ret, member: &str) -> Result<(), String> {
+    if let Some(name) = named_opt(r, 0, member)?
+        && !matches!(name.as_str(), "ML-KEM-768" | "ML-KEM-1024")
+    {
+        return Err(format!("`{name}` does not support `{member}`"));
+    }
+    Ok(())
+}
+
+/// `subtle.encapsulateBits(alg, key)` -> `Promise<{ sharedKey: ArrayBuffer, ciphertext: ArrayBuffer }>`.
+fn encapsulate_bits_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    kem_alg(r, "encapsulateBits")?;
+    let shape = r.intern_shape(vec![
+        crate::infer::Field {
+            optional: false,
+            name: "sharedKey".into(),
+            ty: Ty::ArrayBuffer,
+            repr: crate::ty::Repr::F64,
+        },
+        crate::infer::Field {
+            optional: false,
+            name: "ciphertext".into(),
+            ty: Ty::ArrayBuffer,
+            repr: crate::ty::Repr::F64,
+        },
+    ]);
+    Ok(Ty::Promise(Arc::new(Ty::Shape(shape))))
+}
+
+/// `subtle.encapsulateKey(alg, key, derivedKeyAlg, extractable, usages)` ->
+/// `Promise<{ ciphertext: ArrayBuffer, sharedKey: CryptoKey }>`.
+fn encapsulate_key_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    kem_alg(r, "encapsulateKey")?;
+    let shape = r.intern_shape(vec![
+        crate::infer::Field {
+            optional: false,
+            name: "ciphertext".into(),
+            ty: Ty::ArrayBuffer,
+            repr: crate::ty::Repr::F64,
+        },
+        crate::infer::Field {
+            optional: false,
+            name: "sharedKey".into(),
+            ty: Ty::CryptoKey,
+            repr: crate::ty::Repr::F64,
+        },
+    ]);
+    Ok(Ty::Promise(Arc::new(Ty::Shape(shape))))
+}
+
+fn decapsulate_bits_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    kem_alg(r, "decapsulateBits")?;
+    Ok(buffer())
+}
+
+fn decapsulate_key_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    kem_alg(r, "decapsulateKey")?;
+    Ok(Ty::Promise(Arc::new(Ty::CryptoKey)))
 }
 
 /// `deriveKey` and `importKey`, both of which answer one key.

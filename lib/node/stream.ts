@@ -1082,6 +1082,12 @@ export class ReadableState<T = any> extends ReadableStateBase {
   }
 }
 
+class ReadableStateValue extends ReadableState<any> {
+  constructor(options?: StateOptions, isDuplexOrStream?: boolean | Stream, isDuplex?: boolean) {
+    super(options, isDuplexOrStream, isDuplex);
+  }
+}
+
 function onReadableConstructed<T>(stream: Readable<T>, state: ReadableState<T>): void {
   if ((state.bits & kNeedReadable) !== 0) maybeReadMore(stream, state);
 }
@@ -1108,6 +1114,7 @@ type DataListener<T, L> = L extends (chunk: infer C, ...rest: any[]) => void
   : L;
 
 export class Readable<T = any> extends Stream {
+  static ReadableState = ReadableStateValue;
   declare _readableState: ReadableState<T>;
 
   constructor(options?: ReadableOptions<T>) {
@@ -2985,6 +2992,17 @@ export class WritableState<W = any> extends WritableStateBase {
   }
 }
 
+class WritableStateValue extends WritableState<any> {
+  constructor(
+    options?: StateOptions,
+    stream?: Stream,
+    hooks?: WriteHooks<any> | boolean,
+    isDuplex?: boolean,
+  ) {
+    super(options, stream, hooks, isDuplex);
+  }
+}
+
 function resetBuffer<W>(state: WritableState<W>): void {
   state.setBufferedValue(null);
   state.bufferedIndex = 0;
@@ -3006,6 +3024,7 @@ type WritableListener<E> = E extends "error"
       : (...args: any[]) => void;
 
 export class Writable<T = any> extends Stream {
+  static WritableState = WritableStateValue;
   declare _writableState: WritableState<T>;
 
   static toWeb(streamWritable: Stream): WritableStream<Uint8Array> {

@@ -81,6 +81,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // only exports raw links no key marshaller.
     rt("ts_subtle_export", "ptr", &["double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_subtle_get_public_key", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_encapsulate_bits", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_encapsulate_key", "ptr", &["ptr", "ptr", "ptr", "ptr", "i32", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_decapsulate_bits", "ptr", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_decapsulate_key", "ptr", &["ptr", "ptr", "ptr", "ptr", "ptr", "i32", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 
     // The key itself, which holds no work and so carries no flag.
     rt("ts_cryptokey_type", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -124,6 +128,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_keyobject_gen_ec", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_keyobject_gen_ed25519", "ptr", &["ptr"], Flag::NONE),
     rt("ts_keyobject_gen_x25519", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_keyobject_gen_mlkem", "ptr", &["i32", "ptr"], Flag::NONE),
     rt("ts_keyobject_secret", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_keyobject_private", "ptr", &["ptr"], Flag::NONE),
     rt("ts_keyobject_private_str", "ptr", &["ptr"], Flag::NONE),
@@ -145,5 +150,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_x509_info", "ptr", &["ptr"], Flag::NONE),
     rt("ts_x509_verify", "i32", &["ptr", "ptr"], Flag::NONE),
     rt("ts_x509_check_private_key", "i32", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_crypto_parse_pkcs12", "ptr", &["ptr", "ptr", "i32"], Flag::NONE),
+    rt("ts_crypto_encapsulate", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_crypto_decapsulate", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_cryptokey_drop", "void", &["ptr"], Flag::NOUNWIND),
 ];

@@ -422,7 +422,7 @@ fn simple_place(place: &Place) -> bool {
 
 fn simple_dest(body: &Body, env_cells: &[bool], place: &Place) -> bool {
     match place {
-        Place::Local(_) | Place::Field { .. } => true,
+        Place::Local(_) | Place::Field { .. } | Place::Global(_) => true,
         Place::Index { index, .. } => simple(index),
         Place::Cell(l) => {
             env_cells.get(*l as usize).copied().unwrap_or(false)
@@ -431,7 +431,6 @@ fn simple_dest(body: &Body, env_cells: &[bool], place: &Place) -> bool {
                     .get(*l as usize)
                     .is_some_and(|d| !d.cell && d.borrows.is_some())
         }
-        Place::Global(_) => false,
     }
 }
 
