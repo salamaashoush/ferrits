@@ -231,3 +231,79 @@ pub fn receive<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.start(join);
     Ok((RValue::Use(Operand::Copy(Place::Local(out))), cx.ty.clone(), Repr::F64))
 }
+
+/// `worker.cpuUsage(prev?)`, returning a `Promise<{ user, system }>`.
+pub fn cpu_usage<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    let (user, system) = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        None => (zero.clone(), zero),
+        Some(e) => {
+            let (rv, t, r) = b.expr(e)?;
+            let o = b.materialise(rv, t.clone(), r);
+            let Ty::Shape(i) = t.inner() else {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!("`Worker.prototype.cpuUsage` takes a previous reading, and this is a `{t}`"),
+                );
+            };
+            let owner = FieldOwner::Shape(*i);
+            let shape = b.a.shapes[*i as usize].clone();
+            let Some(base) = o.local() else {
+                return err(b.file, cx.span, "`Worker.prototype.cpuUsage` needs its argument in a local");
+            };
+            let mut read = |name: &str| -> R<Operand> {
+                let Some(index) = shape.fields.iter().position(|f| f.name == name) else {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!("a previous `cpuUsage` reading has no `{name}`"),
+                    );
+                };
+                let place = Place::Field { base, index: index as u32, owner: owner.clone() };
+                Ok(b.into_temp(RValue::Load(place), Ty::Num, Repr::F64))
+            };
+            let u = read("user")?;
+            let s = read("system")?;
+            (u, s)
+        }
+    };
+    let inner = match cx.ty.inner() {
+        Ty::Promise(inner) => (**inner).clone(),
+        other => other.clone(),
+    };
+    let ops = Operand::Const(Const::ElemOps(inner));
+    let rv = b.rt_call("ts_worker_cpu_usage", vec![recv, user, system, ops], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}
+
+/// `worker_threads.postMessageToThread(threadId, value, transferList?, timeout?)`.
+pub fn post_to_thread<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e0) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`postMessageToThread` needs a threadId");
+    };
+    let (id_rv, id_t, id_r) = b.expr_as(e0, &Ty::Num, Repr::F64)?;
+    let thread_id = b.materialise(id_rv, id_t, id_r);
+    let val = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(e1) => {
+            let (vrv, vt, vr) = b.expr(e1)?;
+            let _ = b.materialise(vrv, vt, vr);
+            Operand::Const(Const::Undef)
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    if let Some(e2) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) {
+        let (trv, tt, tr) = b.expr(e2)?;
+        let _ = b.materialise(trv, tt, tr);
+    }
+    let timeout = match cx.call.arguments.get(3).and_then(|a| a.as_expression()) {
+        Some(e3) => {
+            let (rv, t, r) = b.expr_as(e3, &Ty::Num, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::F64((-1.0f64).to_bits())),
+    };
+    let rv = b.rt_call("ts_worker_post_to_thread", vec![thread_id, val, timeout], cx.ty.clone(), Repr::F64);
+    Ok((rv, cx.ty, Repr::F64))
+}

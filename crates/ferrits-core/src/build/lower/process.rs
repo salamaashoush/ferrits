@@ -305,3 +305,273 @@ pub fn elu<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let rv = b.rt_call("ts_perf_elu", args, out.clone(), Repr::F64);
     Ok((rv, out, Repr::F64))
 }
+
+/// `process.ref(maybeRefable)` and `process.unref(maybeRefable)` (Node 27).
+///
+/// Calls the handle's `ref`/`unref` helper for known native loop handles,
+/// invokes a `ref`/`unref` method on a user object if present, and silently
+/// ignores `null`, `undefined`, or non-refable values (matching Node).
+pub fn ref_handle<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let is_unref = cx.name() == "unref";
+    let method = if is_unref { "unref" } else { "ref" };
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    };
+    let (rv, ty, r) = b.expr(arg)?;
+    let val = b.materialise(rv, ty.clone(), r);
+    if matches!(ty.inner(), Ty::Null | Ty::Undef | Ty::Void) {
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+
+    let native: Option<(&'static str, Ty)> = match ty.inner() {
+        Ty::Timeout => Some((if is_unref { "ts_timeout_unref" } else { "ts_timeout_ref" }, Ty::Void)),
+        Ty::Immediate => Some((if is_unref { "ts_immediate_unref" } else { "ts_immediate_ref" }, Ty::Void)),
+        Ty::Worker(..) => Some((if is_unref { "ts_worker_unref" } else { "ts_worker_ref" }, ty.inner().clone())),
+        Ty::MessagePort(..) => Some((if is_unref { "ts_port_unref" } else { "ts_port_ref" }, Ty::Void)),
+        Ty::FsWatcher => Some((if is_unref { "ts_fswatcher_unref" } else { "ts_fswatcher_ref" }, Ty::Void)),
+        Ty::StatWatcher => Some((if is_unref { "ts_statwatcher_unref" } else { "ts_statwatcher_ref" }, Ty::Void)),
+        Ty::UdpSocket | Ty::DgramSocket => Some((if is_unref { "ts_udp_unref" } else { "ts_udp_ref" }, ty.inner().clone())),
+        _ => None,
+    };
+
+    if let Some((helper, ret_ty)) = native {
+        let ret_repr = if ret_ty == Ty::Void { Repr::Int } else { Repr::F64 };
+        if ty.is_opt() {
+            let some = b.fresh();
+            let done = b.fresh();
+            let is_nil = b.is_nullish(val.clone(), &ty);
+            b.terminate(Term::If { cond: is_nil, then: done, else_: some });
+            b.start(some);
+            let call = b.rt_call(helper, vec![val], ret_ty, ret_repr);
+            b.emit(StmtKind::Eval(call));
+            b.terminate(Term::Goto(done));
+            b.start(done);
+        } else {
+            let call = b.rt_call(helper, vec![val], ret_ty, ret_repr);
+            b.emit(StmtKind::Eval(call));
+        }
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+
+    // For a user shape/interface with a callable `ref` / `unref` field, call it.
+    if let Ty::Shape(sid) | Ty::Iface(sid) = ty.inner()
+        && let Some(sh) = b.a.shapes.get(*sid as usize).cloned()
+        && let Some((idx, field)) = sh.field(method)
+        && let Ty::Fn(f) = field.ty.inner()
+    {
+        let f_ret = f.ret.clone();
+        let f_ty = field.ty.clone();
+        let f_repr = field.repr;
+        let run_call = |b: &mut Builder<'a>, obj: Operand| -> R<()> {
+            let fn_op = match ty.inner() {
+                Ty::Shape(s) => {
+                    let Some(base) = obj.local() else { return Ok(()); };
+                    let place = Place::Field { base, index: idx as u32, owner: FieldOwner::Shape(*s) };
+                    b.into_temp(RValue::Load(place), f_ty.clone(), f_repr)
+                }
+                Ty::Iface(_) => {
+                    let (mrv, mt, mr) = b.member_value(obj, ty.inner(), method, &f_ty)?;
+                    b.materialise(mrv, mt, mr)
+                }
+                _ => return Ok(()),
+            };
+            let call = b.closure_call(Callee::Closure(fn_op), Vec::new(), 0, f_ret.clone(), Repr::F64);
+            b.emit(StmtKind::Eval(call));
+            Ok(())
+        };
+        if ty.is_opt() {
+            let some = b.fresh();
+            let done = b.fresh();
+            let is_nil = b.is_nullish(val.clone(), &ty);
+            b.terminate(Term::If { cond: is_nil, then: done, else_: some });
+            b.start(some);
+            run_call(b, val)?;
+            b.terminate(Term::Goto(done));
+            b.start(done);
+        } else {
+            run_call(b, val)?;
+        }
+    }
+
+    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+}
+
+/// `performance.markResourceTiming(timingInfo, requestedUrl, ...)`.
+///
+/// Extracts `startTime` and `endTime` from `timingInfo` when present,
+/// evaluates remaining arguments, and records a `"resource"` entry in the
+/// per-thread performance buffer (firing `onresourcetimingbufferfull` when full).
+pub fn mark_resource_timing<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let zero = Operand::Const(Const::F64(0f64.to_bits()));
+    let mut start_time = zero.clone();
+    let mut duration = zero;
+    if let Some(e0) = cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        let (rv, t, r) = b.expr(e0)?;
+        let info = b.materialise(rv, t.clone(), r);
+        if let Ty::Shape(sid) = t.inner()
+            && let Some(base) = info.local()
+            && let Some(sh) = b.a.shapes.get(*sid as usize).cloned()
+        {
+            let read_num = |b: &mut Builder<'a>, name: &str| -> Option<Operand> {
+                let (idx, f) = sh.field(name)?;
+                if !f.ty.inner().is_num() {
+                    return None;
+                }
+                let place = Place::Field { base, index: idx as u32, owner: FieldOwner::Shape(*sid) };
+                let v = b.into_temp(RValue::Load(place), f.ty.clone(), f.repr);
+                let (cv, ct, cr) = b.convert(RValue::Use(v), f.ty.clone(), f.repr, &Ty::Num, Repr::F64);
+                Some(b.materialise(cv, ct, cr))
+            };
+            if let Some(st) = read_num(b, "startTime") {
+                start_time = st;
+            }
+            if let Some(et) = read_num(b, "endTime") {
+                duration = b.into_temp(
+                    RValue::Binary(BinOp::Sub, et, start_time.clone()),
+                    Ty::Num,
+                    Repr::F64,
+                );
+            }
+        }
+    }
+    let name = match cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        Some(e1) => {
+            let (rv, t, r) = b.expr_as(e1, &Ty::Str, Repr::F64)?;
+            b.materialise(rv, t, r)
+        }
+        None => Operand::Const(Const::Str(b.intern(""))),
+    };
+    for arg in cx.call.arguments.iter().skip(2) {
+        if let Some(e) = arg.as_expression() {
+            let (rv, t, r) = b.expr(e)?;
+            let _ = b.materialise(rv, t, r);
+        }
+    }
+    let rv = b.rt_call("ts_perf_mark_resource", vec![name, start_time, duration], Ty::PerfEntry, Repr::F64);
+    Ok((rv, Ty::PerfEntry, Repr::F64))
+}
+
+/// `performance.timerify(fn, options?)`.
+///
+/// Synthesises a wrapper closure of the same signature as `fn` that measures
+/// wall time via `ts_perf_now()` around `fn(...args)` and records a `"function"`
+/// performance entry on both normal return and exception unwind.
+pub fn timerify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(e0) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`performance.timerify` needs a function to wrap");
+    };
+    let (rv, ty, r) = b.expr(e0)?;
+    let Ty::Fn(sig) = ty.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`performance.timerify` takes a function, and this is a `{ty}`"),
+        );
+    };
+    let callee = b.materialise(rv, ty, r);
+    // Evaluate optional options argument for side effects.
+    if let Some(e1) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) {
+        let (orv, ot, or) = b.expr(e1)?;
+        let _ = b.materialise(orv, ot, or);
+    }
+    let fn_name = match e0.without_parentheses() {
+        Expression::Identifier(id) => id.name.to_string(),
+        Expression::FunctionExpression(f) => f
+            .id
+            .as_ref()
+            .map(|i| i.name.to_string())
+            .unwrap_or_else(|| "timerified".to_string()),
+        _ => "timerified".to_string(),
+    };
+    let name_const = Operand::Const(Const::Str(b.intern(&fn_name)));
+    let slots = vec![
+        crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Arc::clone(&sig)), cell: false },
+        crate::mir::EnvSlot { ll: "ptr", ty: Ty::Str, cell: false },
+    ];
+    let env_shape = b.envs.len() as u32;
+    b.envs.push(slots);
+    let func = format!("ts.timerify.{}.{}.{}", b.file, b.scope, cx.call.node_id().index());
+    let wrapped_name = format!("timerified {fn_name}");
+    b.record_fn_meta(&func, &wrapped_name, sig.min_args as u32, crate::build::FnKind::Plain, None);
+    if b.bound_thunks.insert(func.clone()) {
+        let saved = b.swap_out();
+        let saved_unwind = std::mem::take(&mut b.unwind);
+        let saved_unwind_entry = std::mem::take(&mut b.unwind_entry);
+        let (env, taken, count) = b.start_adapter_body(&func, &sig, Ty::Undef, Some(env_shape));
+        let inner_callee = b.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            Ty::Fn(Arc::clone(&sig)),
+            Repr::F64,
+        );
+        let inner_name = b.into_temp(
+            RValue::Load(Place::Field { base: env, index: 1, owner: FieldOwner::Env(env_shape) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let start_rv = b.rt_call("ts_perf_now", vec![], Ty::Num, Repr::F64);
+        let start = b.into_temp(start_rv, Ty::Num, Repr::F64);
+        let args: Vec<Operand> = taken.iter().map(|l| Operand::Copy(Place::Local(*l))).collect();
+
+        let pad = b.fresh();
+        let after = b.fresh();
+        b.body.blocks[pad as usize].catches = false;
+        b.unwind.push(pad);
+        let ret = sig.ret.clone();
+        let call = b.closure_call_n(
+            Callee::Closure(inner_callee),
+            args,
+            Operand::Copy(Place::Local(count)),
+            ret.clone(),
+            Repr::F64,
+        );
+        let out = if matches!(ret, Ty::Void | Ty::Never) {
+            b.emit(StmtKind::Eval(call));
+            Operand::Const(Const::Undef)
+        } else {
+            b.into_temp(call, ret.clone(), Repr::F64)
+        };
+        b.unwind.pop();
+
+        // Normal exit: record duration and entry.
+        let end_rv = b.rt_call("ts_perf_now", vec![], Ty::Num, Repr::F64);
+        let end = b.into_temp(end_rv, Ty::Num, Repr::F64);
+        let dur = b.into_temp(RValue::Binary(BinOp::Sub, end, start.clone()), Ty::Num, Repr::F64);
+        let rec = b.rt_call(
+            "ts_perf_record_function",
+            vec![inner_name.clone(), start.clone(), dur],
+            Ty::PerfEntry,
+            Repr::F64,
+        );
+        b.emit(StmtKind::Eval(rec));
+        b.terminate(Term::Goto(after));
+
+        // Unwind exit: record duration and entry, then resume unwinding.
+        b.start(pad);
+        let end_u_rv = b.rt_call("ts_perf_now", vec![], Ty::Num, Repr::F64);
+        let end_u = b.into_temp(end_u_rv, Ty::Num, Repr::F64);
+        let dur_u = b.into_temp(RValue::Binary(BinOp::Sub, end_u, start.clone()), Ty::Num, Repr::F64);
+        let rec_u = b.rt_call(
+            "ts_perf_record_function",
+            vec![inner_name, start, dur_u],
+            Ty::PerfEntry,
+            Repr::F64,
+        );
+        b.emit(StmtKind::Eval(rec_u));
+        b.terminate(Term::Resume);
+
+        b.start(after);
+        let built = b.finish_adapter_body(RValue::Use(out), ret, Repr::F64, &sig.ret);
+        b.unwind = saved_unwind;
+        b.unwind_entry = saved_unwind_entry;
+        b.swap_in(saved);
+        b.extra.push(built);
+    }
+    let closure = RValue::Closure {
+        func,
+        env: vec![callee, name_const],
+        env_shape,
+        kind: ClosureKind::Fresh,
+        function_kind: crate::ty::FunctionKind::NonConstructor,
+    };
+    Ok((closure, Ty::Fn(sig), Repr::F64))
+}

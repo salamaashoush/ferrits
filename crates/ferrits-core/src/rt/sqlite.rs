@@ -94,6 +94,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_sqlite_bind_text", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_sqlite_bind_blob", "void", &["ptr", "double", "ptr"], Flag::NONE),
     rt("ts_sqlite_bind_bigint", "void", &["ptr", "double", "ptr"], Flag::NONE),
+    rt("ts_sqlite_bind_cell", "void", &["ptr", "double", "ptr"], f(Flag::NONE, Flag::SQLCELL)),
 
     rt("ts_sqlite_begin", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_sqlite_step", "i32", &["ptr"], Flag::NONE),

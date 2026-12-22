@@ -80,6 +80,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // own business. The two DER forms are split from it, so a program that
     // only exports raw links no key marshaller.
     rt("ts_subtle_export", "ptr", &["double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_get_public_key", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 
     // The key itself, which holds no work and so carries no flag.
     rt("ts_cryptokey_type", "ptr", &["ptr"], Flag::NOUNWIND),

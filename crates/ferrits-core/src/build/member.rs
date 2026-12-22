@@ -4480,6 +4480,11 @@ impl<'a> Builder<'a> {
                 return Ok(read);
             }
         }
+        if let Some(&(file, decl_node)) = self.a.instanceof_generic.get(&(self.scope, m.node_id())) {
+            let want = self.node_ty(m.node_id());
+            let want_repr = self.node_repr(m.node_id());
+            return self.generic_class_has_instance(file, decl_node, &want, want_repr);
+        }
         let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)
@@ -5959,7 +5964,285 @@ impl<'a> Builder<'a> {
             let made_ty = Ty::Fn(Arc::new(fn_ty));
             return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
         }
+        if sym == "unscopables"
+            && matches!(ot.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::OpenTuple(_))
+        {
+            let shape = match want.inner() {
+                Ty::Shape(s)
+                    if self.a.shapes.get(*s as usize).is_some_and(|sh| {
+                        sh.null_proto && sh.fields.len() == crate::ty::ARRAY_UNSCOPABLES_KEYS.len()
+                    }) =>
+                {
+                    Some(*s)
+                }
+                _ => self.a.shapes.iter().enumerate().find_map(|(idx, sh)| {
+                    (sh.null_proto
+                        && sh.fields.len() == crate::ty::ARRAY_UNSCOPABLES_KEYS.len()
+                        && sh
+                            .fields
+                            .iter()
+                            .zip(crate::ty::ARRAY_UNSCOPABLES_KEYS.iter())
+                            .all(|(f, k)| f.name == *k && f.ty == Ty::Bool && !f.optional))
+                    .then_some(idx as u32)
+                }),
+            };
+            let Some(shape) = shape else {
+                return Ok(None);
+            };
+            let fields = vec![Operand::Const(Const::Bool(true)); crate::ty::ARRAY_UNSCOPABLES_KEYS.len()];
+            let made = RValue::Object {
+                shape,
+                fields,
+                present: crate::mir::Presence::all(),
+                spread: Vec::new(),
+                on_stack: false,
+            };
+            return Ok(Some(self.convert(made, Ty::Shape(shape), Repr::F64, want, want_repr)));
+        }
+        if sym == "species" {
+            let ok = match ot.inner() {
+                Ty::Module(Dep::Builtin(mod_name)) => crate::ty::builtin_has_species(mod_name),
+                Ty::Fn(ft) => ft.construct && crate::ty::builtin_ty_has_species(ft.ret.inner()),
+                _ => false,
+            };
+            if ok {
+                return Ok(Some(self.convert(RValue::Use(o), ot, or_, want, want_repr)));
+            }
+        }
+        if sym == "hasInstance" {
+            if let Ty::Module(Dep::Builtin(mod_name)) = ot.inner()
+                && (crate::ty::builtin_ctor_instance(mod_name).is_some()
+                    || matches!(*mod_name, "Array" | "String" | "Number" | "Boolean"))
+            {
+                let mod_name = *mod_name;
+                let fn_ty = crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool);
+                let func = format!("ts.builtin.{}.has_instance", sanitise(mod_name));
+                if self.lifted.insert(func.clone()) {
+                    self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                    let (_, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, None);
+                    let v = Operand::Copy(Place::Local(params[0]));
+                    let (res_rv, res_ty, res_repr) = if mod_name == "Array" {
+                        self.is_array_value(v, &Ty::Unknown)?
+                    } else if matches!(mod_name, "Number" | "Boolean" | "String") {
+                        (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int)
+                    } else if let Some(named) = crate::ty::builtin_ctor_instance(mod_name) {
+                        self.instance_value_test(v, &Ty::Unknown, &named)?
+                    } else {
+                        (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int)
+                    };
+                    let body = self.finish_adapter_body(res_rv, res_ty, res_repr, &fn_ty.ret);
+                    self.unwind_entry = saved_unwind_entry;
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                }
+                let closure = self.static_closure(func, crate::ty::FunctionKind::NonConstructor);
+                let made_ty = Ty::Fn(Arc::new(fn_ty));
+                return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+            }
+            if let Ty::Fn(sig) = ot.inner().clone() {
+                let fn_ty = crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool);
+                if let Some(root) = crate::infer::class_constructed(&sig) {
+                    let candidates: Vec<String> = self
+                        .a
+                        .class_order
+                        .iter()
+                        .filter(|c| {
+                            self.a.classes.contains_key(*c)
+                                && !self.a.unbuilt_classes.contains(*c)
+                                && (**c == root
+                                    || (crate::infer::Infer::derives_from(self.a, c, &root)
+                                        && self.a.class_values.contains(*c)))
+                        })
+                        .cloned()
+                        .collect();
+                    if candidates.len() <= 1 {
+                        let func = format!("ts.class.{}.has_instance", sanitise(&root));
+                        if self.lifted.insert(func.clone()) {
+                            self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+                            let saved = self.swap_out();
+                            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                            let (_, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, None);
+                            let v = Operand::Copy(Place::Local(params[0]));
+                            let (res_rv, res_ty, res_repr) = if let Some(cls) = candidates.into_iter().next() {
+                                self.class_instance_test(v, Ty::Unknown, Repr::F64, cls)?
+                            } else {
+                                (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int)
+                            };
+                            let body = self.finish_adapter_body(res_rv, res_ty, res_repr, &fn_ty.ret);
+                            self.unwind_entry = saved_unwind_entry;
+                            self.swap_in(saved);
+                            self.extra.push(body);
+                        }
+                        let closure = self.static_closure(func, crate::ty::FunctionKind::NonConstructor);
+                        let made_ty = Ty::Fn(Arc::new(fn_ty));
+                        return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+                    }
+                    let recv_ty = ot.inner().clone();
+                    let (recv_rv, _, _) = self.convert(RValue::Use(o), ot, or_, &recv_ty, Repr::F64);
+                    let captured = self.materialise(recv_rv, recv_ty.clone(), Repr::F64);
+                    let env_shape = self.envs.len() as u32;
+                    self.envs.push(vec![crate::mir::EnvSlot {
+                        ll: "ptr",
+                        ty: recv_ty.clone(),
+                        cell: false,
+                    }]);
+                    let func = format!("ts.fn.has_instance.{env_shape}");
+                    self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                    let (env, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+                    let v = Operand::Copy(Place::Local(params[0]));
+                    let rhs_fn = self.into_temp(
+                        RValue::Load(Place::Field {
+                            base: env,
+                            index: 0,
+                            owner: FieldOwner::Env(env_shape),
+                        }),
+                        recv_ty,
+                        Repr::F64,
+                    );
+                    let out = self.temp(Ty::Bool, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                    let join = self.fresh();
+                    for cls in candidates {
+                        let entry = self.constructor_entry_of(&cls);
+                        let is = self.rt_call(
+                            "ts_class_is",
+                            vec![rhs_fn.clone(), Operand::Const(Const::FnRef(entry))],
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let is = self.into_temp(is, Ty::Bool, Repr::Int);
+                        let (hit, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is, then: hit, else_: next });
+                        self.start(hit);
+                        let (rv, _, _) = self.class_instance_test(v.clone(), Ty::Unknown, Repr::F64, cls)?;
+                        self.emit(StmtKind::Assign(Place::Local(out), rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    let body = self.finish_adapter_body(
+                        RValue::Use(Operand::Copy(Place::Local(out))),
+                        Ty::Bool,
+                        Repr::Int,
+                        &fn_ty.ret,
+                    );
+                    self.unwind_entry = saved_unwind_entry;
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                    let closure = RValue::Closure {
+                        func,
+                        env: vec![captured],
+                        env_shape,
+                        kind: ClosureKind::Fresh,
+                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                    };
+                    let made_ty = Ty::Fn(Arc::new(fn_ty));
+                    return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+                }
+                if sig.construct && !matches!(sig.ret.inner(), Ty::Any | Ty::Unknown | Ty::Error) {
+                    let ret = sig.ret.inner().clone();
+                    let func = format!("ts.ctor.has_instance.{}", self.extra.len());
+                    self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                    let (_, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, None);
+                    let v = Operand::Copy(Place::Local(params[0]));
+                    let (res_rv, res_ty, res_repr) = if matches!(ret, Ty::Array(_)) {
+                        self.is_array_value(v, &Ty::Unknown)?
+                    } else {
+                        self.instance_value_test(v, &Ty::Unknown, &ret)?
+                    };
+                    let body = self.finish_adapter_body(res_rv, res_ty, res_repr, &fn_ty.ret);
+                    self.unwind_entry = saved_unwind_entry;
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                    let closure = self.static_closure(func, crate::ty::FunctionKind::NonConstructor);
+                    let made_ty = Ty::Fn(Arc::new(fn_ty));
+                    return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+                }
+                let func = "ts.fn.has_instance.false".to_string();
+                if self.lifted.insert(func.clone()) {
+                    self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+                    let saved = self.swap_out();
+                    let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+                    let (_, _, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, None);
+                    let body = self.finish_adapter_body(
+                        RValue::Use(Operand::Const(Const::Bool(false))),
+                        Ty::Bool,
+                        Repr::Int,
+                        &fn_ty.ret,
+                    );
+                    self.unwind_entry = saved_unwind_entry;
+                    self.swap_in(saved);
+                    self.extra.push(body);
+                }
+                let closure = self.static_closure(func, crate::ty::FunctionKind::NonConstructor);
+                let made_ty = Ty::Fn(Arc::new(fn_ty));
+                return Ok(Some(self.convert(closure, made_ty, Repr::F64, want, want_repr)));
+            }
+        }
         Ok(None)
+    }
+
+    fn generic_class_has_instance(
+        &mut self,
+        file: FileId,
+        decl_node: NodeId,
+        want: &Ty,
+        want_repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let fn_ty = crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool);
+        let func = format!("ts.generic_class.{file}.{}.has_instance", decl_node.index());
+        if self.lifted.insert(func.clone()) {
+            let mut targets: Vec<String> = self
+                .a
+                .class_declarations
+                .iter()
+                .filter(|(_, (f, n, _))| *f == file && *n == decl_node)
+                .map(|(k, _)| k.clone())
+                .filter(|k| self.a.classes.contains_key(k) && !self.a.unbuilt_classes.contains(k))
+                .collect();
+            targets.sort();
+            self.record_fn_meta(&func, "[Symbol.hasInstance]", 1, crate::build::FnKind::Plain, None);
+            let saved = self.swap_out();
+            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+            let (_, params, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, None);
+            let v = Operand::Copy(Place::Local(params[0]));
+            let (res_rv, res_ty, res_repr) = if targets.is_empty() {
+                (RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int)
+            } else if targets.len() == 1 {
+                self.class_instance_test(v, Ty::Unknown, Repr::F64, targets.into_iter().next().unwrap())?
+            } else {
+                let out = self.temp(Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                let join = self.fresh();
+                for cls in targets {
+                    let (rv, _, _) = self.class_instance_test(v.clone(), Ty::Unknown, Repr::F64, cls)?;
+                    let hit = self.into_temp(rv, Ty::Bool, Repr::Int);
+                    let (yes, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: hit, then: yes, else_: next });
+                    self.start(yes);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                (RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int)
+            };
+            let body = self.finish_adapter_body(res_rv, res_ty, res_repr, &fn_ty.ret);
+            self.unwind_entry = saved_unwind_entry;
+            self.swap_in(saved);
+            self.extra.push(body);
+        }
+        let closure = self.static_closure(func, crate::ty::FunctionKind::NonConstructor);
+        let made_ty = Ty::Fn(Arc::new(fn_ty));
+        Ok(self.convert(closure, made_ty, Repr::F64, want, want_repr))
     }
 }
 
@@ -5980,6 +6263,9 @@ fn well_known_symbol_prop(e: &Expression<'_>) -> Option<&'static str> {
         "replace" => Some("replace"),
         "search" => Some("search"),
         "split" => Some("split"),
+        "species" => Some("species"),
+        "unscopables" => Some("unscopables"),
+        "hasInstance" => Some("hasInstance"),
         _ => None,
     }
 }

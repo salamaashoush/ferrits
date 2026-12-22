@@ -2885,3 +2885,31 @@ int32_t ts_x509_check_private_key(TsArray *cert_bytes, TsCryptoKey *priv_key) {
   ERR_clear_error();
   return ok ? 1 : 0;
 }
+
+TsPromise *ts_subtle_get_public_key(TsCryptoKey *key, TsString *usages) {
+  TsPromise *pr = tsi_promise_for(&ts_elem_cryptokey);
+  if (!key || key->type != KEY_PRIVATE || !key->pkey) {
+    tsi_promise_settle_error(pr, "The key must be a private key");
+    return pr;
+  }
+  EVP_PKEY *pub = pkey_public_half(key->pkey);
+  if (!pub) {
+    tsi_promise_settle_error(pr, "failed to derive public key");
+    return pr;
+  }
+  TsCryptoKey *out = ts_alloc((int64_t)sizeof(TsCryptoKey));
+  memset(out, 0, sizeof *out);
+  out->rc = 1;
+  out->kind = TS_OBJ_CRYPTOKEY;
+  out->type = KEY_PUBLIC;
+  out->extractable = 1;
+  out->alg = key->alg;
+  out->curve = key->curve;
+  out->md = key->md;
+  out->pkey = pub;
+  if (usages) {
+    snprintf(out->usages, sizeof out->usages, "%s", tsi_cstr(usages));
+  }
+  tsi_promise_settle_ptr(pr, out);
+  return pr;
+}

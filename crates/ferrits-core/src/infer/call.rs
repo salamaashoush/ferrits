@@ -10025,6 +10025,39 @@ impl<'a> Infer<'a> {
             let out = self.tc_fn_sum_call(c, &members);
             return if callee.is_opt() && c.optional { out.opt() } else { out };
         }
+        if let Ty::Module(dep) = callee.inner().clone() {
+            match dep {
+                // `import assert from "node:assert"; assert(val, msg)` and
+                // `import assert from "node:assert/strict"; assert(val, msg)`
+                // invoke `assert.ok` directly in Node.
+                Dep::Builtin(module @ ("assert" | "assert.strict")) => {
+                    return self.tc_module_call(Dep::Builtin(module), "ok", c, c.span, hint);
+                }
+                // `import test from "node:test"; test("name", () => {})`
+                // invokes the exported `test` function directly in Node.
+                Dep::File(f)
+                    if self
+                        .graph
+                        .unit(f)
+                        .path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .ends_with("lib/node/test/index.ts") =>
+                {
+                    return self.tc_module_call(Dep::File(f), "test", c, c.span, hint);
+                }
+                Dep::Builtin("module") => {
+                    self.err(
+                        c.span,
+                        "`module` is declared and not built: this loads or resolves code by a \
+                         name computed at run time, and every import here is resolved while \
+                         compiling",
+                    );
+                    return Ty::Error;
+                }
+                _ => {}
+            }
+        }
         let Ty::Fn(ft) = callee.inner().clone() else {
             if *callee.inner() != Ty::Error {
                 self.err(c.span, format!("`{callee}` is not callable"));

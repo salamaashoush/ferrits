@@ -50,7 +50,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_perf_node_timing", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_perf_to_json", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_set_uncaught_capture", "void", &["ptr"], Flag::NONE),
+    rt("ts_add_uncaught_capture", "void", &["ptr"], Flag::NONE),
     rt("ts_has_uncaught_capture", "i32", &[], Flag::NOUNWIND),
+    rt("ts_execve", "void", &["ptr", "ptr", "ptr"], Flag::NONE),
     // The user timing half: the entries a program marks and measures, and the
     // buffer they go into. `measure` names a mark that was never set the way
     // node does, which is a `SyntaxError` and so the one of these that throws.

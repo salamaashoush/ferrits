@@ -1324,6 +1324,9 @@ TsRecPerfJson *ts_perf_to_json(const TsElemOps *ops, const TsElemOps *nt_ops,
 }
 
 static void *uncaught_capture_cb = NULL;
+static void **uncaught_aux_cbs = NULL;
+static size_t uncaught_aux_len = 0;
+static size_t uncaught_aux_cap = 0;
 
 void ts_set_uncaught_capture(void *cb) {
   if (!cb || cb == tsi_null) {
@@ -1340,8 +1343,145 @@ void ts_set_uncaught_capture(void *cb) {
   uncaught_capture_cb = cb;
 }
 
+void ts_add_uncaught_capture(void *cb) {
+  if (!cb || cb == tsi_null) {
+    tsi_throw_named("TypeError", "The \"fn\" argument must be of type function");
+  }
+  if (uncaught_aux_len == uncaught_aux_cap) {
+    size_t next = uncaught_aux_cap ? uncaught_aux_cap * 2 : 4;
+    void **grown = realloc(uncaught_aux_cbs, next * sizeof(void *));
+    if (!grown) trap("out of memory growing uncaught capture callbacks");
+    uncaught_aux_cbs = grown;
+    uncaught_aux_cap = next;
+  }
+  ts_obj_dup(cb);
+  uncaught_aux_cbs[uncaught_aux_len++] = cb;
+}
+
 int32_t ts_has_uncaught_capture(void) {
   return uncaught_capture_cb != NULL ? 1 : 0;
+}
+
+#if !defined(__wasi__) && !defined(_WIN32)
+static void execve_free_vec(char **vec) {
+  if (!vec) return;
+  for (size_t i = 0; vec[i]; i++) free(vec[i]);
+  free(vec);
+}
+
+static char **execve_env_from_map(TsMap *env) {
+  size_t cap = 16, len = 0;
+  char **vec = malloc(cap * sizeof(char *));
+  if (!vec) trap("out of memory building execve env");
+  ts_map_walk_open(env);
+  for (int64_t pos = ts_map_walk_next(env, 0); pos >= 0; pos = ts_map_walk_next(env, pos + 1)) {
+    TsString **kp = ts_map_walk_ks(env, pos);
+    uint64_t *vp = ts_map_walk_val(env, pos);
+    if (!kp || !*kp || !vp) continue;
+    TsString *k = *kp;
+    TsString *v = tsi_word_ptr(*vp);
+    if (!v || (void *)v == tsi_null) continue;
+    const char *kb = tsi_cstr(k);
+    const char *vb = tsi_cstr(v);
+    if (memchr(kb, 0, (size_t)k->len) || memchr(vb, 0, (size_t)v->len)) {
+      ts_map_walk_close(env);
+      vec[len] = NULL;
+      execve_free_vec(vec);
+      tsi_throw_named("TypeError",
+                      "The argument 'env' must be an object with string keys and values without null bytes");
+    }
+    if (len + 2 > cap) {
+      cap *= 2;
+      char **grown = realloc(vec, cap * sizeof(char *));
+      if (!grown) {
+        ts_map_walk_close(env);
+        vec[len] = NULL;
+        execve_free_vec(vec);
+        trap("out of memory growing execve env");
+      }
+      vec = grown;
+    }
+    size_t kl = (size_t)k->len;
+    size_t vl = (size_t)v->len;
+    char *entry = malloc(kl + 1 + vl + 1);
+    if (!entry) {
+      ts_map_walk_close(env);
+      vec[len] = NULL;
+      execve_free_vec(vec);
+      trap("out of memory building execve env entry");
+    }
+    memcpy(entry, kb, kl);
+    entry[kl] = '=';
+    memcpy(entry + kl + 1, vb, vl);
+    entry[kl + 1 + vl] = '\0';
+    vec[len++] = entry;
+  }
+  ts_map_walk_close(env);
+  vec[len] = NULL;
+  return vec;
+}
+#endif
+
+[[noreturn]] void ts_execve(TsString *file, TsArray *args, TsMap *env) {
+#if defined(__wasi__) || defined(_WIN32)
+  (void)file;
+  (void)args;
+  (void)env;
+  tsi_throw_named("Error", "process.execve is not available on this platform");
+#else
+  const char *path = tsi_cstr(file);
+  if (memchr(path, 0, (size_t)file->len)) {
+    tsi_throw_named("TypeError", "The argument 'file' must be a string without null bytes");
+  }
+  char **argv = NULL;
+  if (args && (void *)args != tsi_null && args->len > 0) {
+    argv = calloc((size_t)args->len + 1, sizeof(char *));
+    if (!argv) trap("out of memory building execve argv");
+    for (int64_t i = 0; i < args->len; i++) {
+      TsString *s = ts_load_ptr(args->data + i * TS_PTR);
+      const char *sb = s ? tsi_cstr(s) : "";
+      if (s && memchr(sb, 0, (size_t)s->len)) {
+        execve_free_vec(argv);
+        tsi_throw_named("TypeError", "The argument 'args' must contain strings without null bytes");
+      }
+      argv[i] = strdup(sb);
+      if (!argv[i]) {
+        execve_free_vec(argv);
+        trap("out of memory copying execve arg");
+      }
+    }
+  } else {
+    argv = calloc(2, sizeof(char *));
+    if (!argv) trap("out of memory building execve argv");
+    argv[0] = strdup(path);
+    if (!argv[0]) {
+      execve_free_vec(argv);
+      trap("out of memory copying execve path");
+    }
+  }
+  char **envp_owned = NULL;
+  char *const *envp = environ;
+  if (env && (void *)env != tsi_null) {
+    envp_owned = execve_env_from_map(env);
+    envp = envp_owned;
+  } else if (env_cache) {
+    envp_owned = execve_env_from_map(env_cache);
+    envp = envp_owned;
+  }
+  (void)execve(path, argv, envp);
+  int err = errno;
+  char path_copy[4096];
+  snprintf(path_copy, sizeof path_copy, "%s", path);
+  execve_free_vec(argv);
+  execve_free_vec(envp_owned);
+  const char *code;
+  const char *text;
+  tsi_uv_error(err, &code, &text);
+  char msg[4352];
+  snprintf(msg, sizeof msg, "%s: %s, execve '%s'", code, text, path_copy);
+  const TsSysCall call = {.syscall = "execve", .path = path_copy};
+  tsi_throw_system(msg, err, &call);
+#endif
 }
 
 // --------------------------------------------------------- the user timing
@@ -1358,7 +1498,7 @@ int32_t ts_has_uncaught_capture(void) {
 // `getEntries` sorts a copy of it by `startTime`, which is what node answers:
 // a measure takes its start mark's instant, so it comes out ahead of a mark
 // made after that one.
-enum { TS_PERF_MARK = 0, TS_PERF_MEASURE = 1, TS_PERF_RESOURCE = 2 };
+enum { TS_PERF_MARK = 0, TS_PERF_MEASURE = 1, TS_PERF_RESOURCE = 2, TS_PERF_FUNCTION = 3 };
 
 typedef struct TsPerfEntry {
   int32_t rc;
@@ -1377,6 +1517,7 @@ static _Thread_local TsPerfEntry *perf_head;
 static _Thread_local TsPerfEntry *perf_tail;
 // W3C Resource Timing default buffer size (250), per-thread like the timeline.
 static _Thread_local uint32_t perf_resource_buffer_size = 250;
+static _Thread_local void *perf_buffer_full_cb = NULL;
 
 void ts_perf_entry_drop(void *p);
 
@@ -1388,6 +1529,10 @@ static void perf_finish(void) {
     ts_perf_entry_drop(e);
   }
   perf_tail = NULL;
+  if (perf_buffer_full_cb) {
+    ts_closure_drop(perf_buffer_full_cb);
+    perf_buffer_full_cb = NULL;
+  }
 }
 
 void ts_perf_entry_dup(void *p) {
@@ -1432,7 +1577,16 @@ static TsPerfEntry *perf_new(TsString *name, int what, double start,
     for (TsPerfEntry *cur = perf_head; cur; cur = cur->next) {
       if (cur->what == TS_PERF_RESOURCE) count++;
     }
-    if (count >= perf_resource_buffer_size) return e;
+    if (count >= perf_resource_buffer_size) {
+      if (perf_buffer_full_cb) {
+        TsClosureRef *c = perf_buffer_full_cb;
+        ts_obj_dup(c);
+        void (*fn)(void *, int64_t) = (void (*)(void *, int64_t))c->code;
+        fn(c->env, 0);
+        ts_closure_drop(c);
+      }
+      return e;
+    }
   }
   // The buffer's own reference, given back by `clearMarks`, `clearMeasures`,
   // and `clearResourceTimings`.
@@ -1454,6 +1608,7 @@ TsString *ts_perf_entry_name(TsPerfEntry *e) {
 TsString *ts_perf_entry_type(TsPerfEntry *e) {
   const char *s = e->what == TS_PERF_MEASURE    ? "measure"
                   : e->what == TS_PERF_RESOURCE ? "resource"
+                  : e->what == TS_PERF_FUNCTION ? "function"
                                                 : "mark";
   return ts_str_new_lit(s);
 }
@@ -1545,6 +1700,7 @@ static int perf_type_of(const char *s) {
   if (strcmp(s, "mark") == 0) return TS_PERF_MARK;
   if (strcmp(s, "measure") == 0) return TS_PERF_MEASURE;
   if (strcmp(s, "resource") == 0) return TS_PERF_RESOURCE;
+  if (strcmp(s, "function") == 0) return TS_PERF_FUNCTION;
   // A type node has and this does not is nothing rather than every mark.
   return -2;
 }
@@ -1598,6 +1754,43 @@ void ts_perf_set_resource_timing_buffer_size(double max_size) {
   double m = fmod(t, 4294967296.0);
   if (m < 0.0) m += 4294967296.0;
   perf_resource_buffer_size = (uint32_t)m;
+}
+
+void *ts_perf_get_onbufferfull(void) {
+  if (!perf_buffer_full_cb) return tsi_null;
+  ts_obj_dup(perf_buffer_full_cb);
+  return perf_buffer_full_cb;
+}
+
+void ts_perf_set_onbufferfull(void *cb) {
+  if (perf_buffer_full_cb) {
+    ts_closure_drop(perf_buffer_full_cb);
+    perf_buffer_full_cb = NULL;
+  }
+  if (cb && cb != tsi_null) {
+    ts_obj_dup(cb);
+    perf_buffer_full_cb = cb;
+    tsi_thread_finisher(perf_finish);
+  }
+}
+
+TsPerfEntry *ts_perf_mark_resource(TsString *name, double start_time, double duration) {
+  return perf_new(name, TS_PERF_RESOURCE, start_time, duration);
+}
+
+TsPerfEntry *ts_perf_record_function(TsString *name, double start_time, double duration) {
+  // Per Node.js spec, `performance.timerify` emits a `function` entry to
+  // observers without adding it to the global `getEntries()` buffer.
+  TsPerfEntry *e = ts_alloc((int64_t)sizeof(TsPerfEntry));
+  memset(e, 0, sizeof *e);
+  e->rc = 1;
+  e->kind = TS_OBJ_PERF_ENTRY;
+  if (name) ts_str_dup(name);
+  e->name = name;
+  e->what = TS_PERF_FUNCTION;
+  e->start = start_time;
+  e->duration = duration;
+  return e;
 }
 
 // `process.constrainedMemory()`: what the control group this process is in

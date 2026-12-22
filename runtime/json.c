@@ -4257,7 +4257,9 @@ static void ts_json_unknown_compact(Json *j, void *v, bool (*described)(void *w,
       n++;
     }
 
+#if TSI_NUM_INLINE
   after_value:
+#endif
     if (__builtin_expect(held != NULL, 0)) {
       if (held_drop) held_drop(held);
       held = NULL;

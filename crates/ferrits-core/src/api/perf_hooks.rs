@@ -29,7 +29,23 @@
 //!
 //! What is left is `Todo` and says why on its line.
 
+use std::sync::Arc;
 use super::*;
+
+/// What `performance.timerify(fn, options?)` answers: a wrapped function of the
+/// same signature as `fn`.
+fn timerify_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(arg) = r.args().first() else {
+        return Err("`performance.timerify` needs a function to wrap".into());
+    };
+    if let Ty::Fn(f) = arg.inner() {
+        return Ok(Ty::Fn(Arc::clone(f)));
+    }
+    Err(format!(
+        "`performance.timerify` takes a function, and this is a `{}`",
+        r.show(arg)
+    ))
+}
 
 /// What all three shapes of `eventLoopUtilization` answer, which is also what
 /// the two optional arguments are: a reading is compared with a reading.
@@ -95,10 +111,14 @@ members! {
             Lower::Rt("ts_perf_clear_resource_timings", &[AtOr(0, U)]);
         fn setResourceTimingBufferSize(Num) -> Void =
             Lower::Rt("ts_perf_set_resource_timing_buffer_size", &[At(0)]);
-        opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
-        prop onresourcetimingbufferfull() -> _ = Lower::Todo;
-        set onresourcetimingbufferfull(_) -> Void = Lower::Todo;
-        opt1 timerify(_, Opts) -> _ = Lower::Todo;
+        opt1 markResourceTiming(_, _, _, _, _, _, _, _) -> PerfEntry =
+            Lower::Custom(crate::build::lower::process::mark_resource_timing);
+        prop onresourcetimingbufferfull() -> (Null<(Fn() -> Void)>) =
+            Lower::Rt("ts_perf_get_onbufferfull", &[]);
+        set onresourcetimingbufferfull((Null<(Fn() -> Void)>)) -> Void =
+            Lower::Rt("ts_perf_set_onbufferfull", &[At(0)]);
+        opt1 timerify(_, _) -> _ from timerify_ty =
+            Lower::Custom(crate::build::lower::process::timerify);
     }
 
     "perf_hooks.performance" {
@@ -129,10 +149,14 @@ members! {
             Lower::Rt("ts_perf_clear_resource_timings", &[AtOr(0, U)]);
         fn setResourceTimingBufferSize(Num) -> Void =
             Lower::Rt("ts_perf_set_resource_timing_buffer_size", &[At(0)]);
-        opt1 markResourceTiming(_, Str, Str, _, Str, Str, Num, Str) -> _ = Lower::Todo;
-        prop onresourcetimingbufferfull() -> _ = Lower::Todo;
-        set onresourcetimingbufferfull(_) -> Void = Lower::Todo;
-        opt1 timerify(_, Opts) -> _ = Lower::Todo;
+        opt1 markResourceTiming(_, _, _, _, _, _, _, _) -> PerfEntry =
+            Lower::Custom(crate::build::lower::process::mark_resource_timing);
+        prop onresourcetimingbufferfull() -> (Null<(Fn() -> Void)>) =
+            Lower::Rt("ts_perf_get_onbufferfull", &[]);
+        set onresourcetimingbufferfull((Null<(Fn() -> Void)>)) -> Void =
+            Lower::Rt("ts_perf_set_onbufferfull", &[At(0)]);
+        opt1 timerify(_, _) -> _ from timerify_ty =
+            Lower::Custom(crate::build::lower::process::timerify);
     }
 
     // What the two answer, and what the three `getEntries` members hand back.
@@ -153,8 +177,9 @@ members! {
     "perf_hooks" {
         // A timer every `resolution` milliseconds, ten where none is written,
         // and a histogram of the gaps between its ticks.
+        // `importHistogram`, `createHistogram`, `createSlidingWindowHistogram`,
+        // `timerify`, `constants`, etc. live in `lib/node/perf_hooks.ts`.
         opt0 monitorEventLoopDelay(Opts) -> IntervalHistogram =
             Lower::Custom(crate::build::lower::histogram::monitor);
-        fn importHistogram(_) -> _ = Lower::Todo;
     }
 }

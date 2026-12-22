@@ -12,17 +12,40 @@ export interface ResourceLimits {
   stackSizeMb?: number;
 }
 
+export const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
+
 export const resourceLimits: ResourceLimits = {};
 
 declare global {
   interface Worker {
     readonly resourceLimits: ResourceLimits;
+    readonly stdin: null;
+    readonly stdout: null;
+    readonly stderr: null;
   }
 }
 
 Object.defineProperty(Worker.prototype, "resourceLimits", {
   get() {
     return {};
+  },
+});
+
+Object.defineProperty(Worker.prototype, "stdin", {
+  get() {
+    return null;
+  },
+});
+
+Object.defineProperty(Worker.prototype, "stdout", {
+  get() {
+    return null;
+  },
+});
+
+Object.defineProperty(Worker.prototype, "stderr", {
+  get() {
+    return null;
   },
 });
 

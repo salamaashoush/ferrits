@@ -8348,7 +8348,14 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_object_prototype", vec![], Ty::Unknown, Repr::F64);
             return (rv, Ty::Unknown, Repr::F64);
         }
-        let word = Operand::Const(Const::Str(self.intern("module")));
+        let tag = match dep {
+            Dep::Builtin(name) => format!("\0module:{name}"),
+            Dep::File(id) => format!("\0module:file:{id}"),
+            Dep::Wasm(id) => format!("\0module:wasm:{id}"),
+            Dep::Napi(id, _) => format!("\0module:napi:{id}"),
+            Dep::AnyBuiltin => "\0module:any".to_string(),
+        };
+        let word = Operand::Const(Const::Str(self.intern(&tag)));
         (RValue::Use(word), Ty::Module(dep), Repr::F64)
     }
 
@@ -8964,8 +8971,10 @@ impl<'a> Builder<'a> {
             if let Some(module) = crate::infer::global_module(id.name.as_str()) {
                 return Ok(self.module_word(Dep::Builtin(module)));
             }
-            // A builtin's static side read as a value.
-            if let Some(surface) = crate::api::surface_name(id.name.as_str()) {
+            // A builtin's static side or constructor read as a value.
+            if let Some(surface) = crate::api::surface_name(id.name.as_str())
+                .or_else(|| crate::ty::builtin_ctor_name(id.name.as_str()))
+            {
                 return Ok(self.module_word(Dep::Builtin(surface)));
             }
             return err(self.file, 
@@ -9027,6 +9036,17 @@ impl<'a> Builder<'a> {
             {
                 let m = crate::api::resolved(&module).unwrap_or("");
                 return self.module_property(Dep::Builtin(m), &member, id.span, id.node_id());
+            }
+            // A builtin class or namespace imported by name (`import { Buffer } from "node:buffer"`,
+            // `import { Console } from "node:console"`) read as a value (e.g. for
+            // `Buffer[Symbol.species]` or `Console[Symbol.hasInstance]`).
+            if let Some(name) = self.a.ns_imports.get(&sym).cloned()
+                && let Some(surface) = crate::api::surface_name(&name)
+                    .or_else(|| crate::ty::builtin_ctor_name(&name))
+            {
+                let want = self.node_ty(id.node_id());
+                let (rv, got, r) = self.module_word(Dep::Builtin(surface));
+                return Ok(self.convert(rv, got, r, &want, Repr::F64));
             }
             // A named function expression referring to itself. The checker
             // binds the name so the call type-checks; lowering it is a closure
@@ -9689,7 +9709,17 @@ impl<'a> Builder<'a> {
                 let _ = self.materialise(lrv, lt, lr);
                 return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
             }
-            if let Some(named) = self.builtin_value(&b.right) {
+            if let Some(named) = self.builtin_value(&b.right).or_else(|| {
+                let Expression::StaticMemberExpression(m) = b.right.without_parentheses() else {
+                    return None;
+                };
+                let Some(Dep::Builtin(module)) = self.module_of(&m.object) else {
+                    return None;
+                };
+                crate::api::module_class(module, m.property.name.as_str())
+                    .then(|| crate::ty::builtin_named(m.property.name.as_str()))
+                    .flatten()
+            }) {
                 return self.instance_tag_test(&b.left, &named);
             }
             // A generic class is one class per set of type arguments here and
@@ -11299,7 +11329,7 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int))
     }
 
-    fn class_instance_test(&mut self, v: Operand, lt: Ty, lr: Repr, target: String) -> R<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn class_instance_test(&mut self, v: Operand, lt: Ty, lr: Repr, target: String) -> R<(RValue, Ty, Repr)> {
         // An `unknown` answers from the id its described box carries.
         // Every other member answers false, which the emitted test says by
         // checking the tag before it reads anything.

@@ -2446,6 +2446,7 @@ fn other_reads(k: &StmtKind, kept: &[LocalId]) -> Vec<LocalId> {
     out
 }
 
+#[derive(Clone)]
 enum FreshAllocKind {
     /// `RValue::New { ctor: false, .. }`: every class field starts zeroed.
     New,
@@ -2459,6 +2460,7 @@ enum FreshAllocKind {
     },
 }
 
+#[derive(Clone)]
 struct FreshAlloc {
     kind: FreshAllocKind,
     written: HashSet<u32>,
@@ -2499,117 +2501,178 @@ fn invalidate_operand_locals(o: &Operand, fresh: &mut HashMap<LocalId, FreshAllo
     }
 }
 
-/// Identifies same-block first writes to guaranteed zero/null fields of freshly
-/// allocated `RValue::New { ctor: false, .. }` / `RValue::Object { .. }`
-/// locals, where emitting `old = base.f; drop old` is provably a no-op.
-fn find_fresh_zero_field_inits(body: &Body, stmts: &[Stmt]) -> Vec<bool> {
-    let mut result = vec![false; stmts.len()];
-    let has_fresh_alloc = stmts.iter().any(|st| {
-        matches!(
-            &st.kind,
-            StmtKind::Assign(
-                Place::Local(_),
-                RValue::New { ctor: false, .. } | RValue::Object { .. }
+/// Identifies first writes to guaranteed zero/null fields of freshly allocated
+/// `RValue::New { ctor: false, .. }` / `RValue::Object { .. }` locals within a
+/// block and across straight-line single-predecessor `Term::Goto` chains, where
+/// emitting `old = base.f; drop old` is provably a no-op.
+fn find_fresh_zero_field_inits_body(body: &Body) -> Vec<Vec<bool>> {
+    let nblocks = body.blocks.len();
+    let has_fresh_alloc = body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::New { ctor: false, .. } | RValue::Object { .. }
+                )
             )
-        )
+        })
     });
+    let mut results: Vec<Vec<bool>> = body
+        .blocks
+        .iter()
+        .map(|blk| vec![false; blk.stmts.len()])
+        .collect();
     if !has_fresh_alloc {
-        return result;
+        return results;
     }
 
-    let mut fresh: HashMap<LocalId, FreshAlloc> = HashMap::default();
-    for (si, st) in stmts.iter().enumerate() {
-        match &st.kind {
-            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
-                fresh.remove(l);
+    // Track blocks reachable via a single predecessor whose terminator is an
+    // unconditional `Term::Goto(succ)`.
+    let mut pred_count = vec![0u32; nblocks];
+    let mut goto_pred: Vec<Option<BlockId>> = vec![None; nblocks];
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for s in blk.term.successors() {
+            if let Some(c) = pred_count.get_mut(s as usize) {
+                *c += 1;
             }
-            StmtKind::Dup(o) | StmtKind::Drop(o) => {
-                invalidate_operand_locals(o, &mut fresh);
-            }
-            StmtKind::Eval(rv) => {
-                if matches!(rv, RValue::Call { .. } | RValue::NapiCall(_) | RValue::NapiNew(_)) {
-                    fresh.clear();
-                } else if !fresh.is_empty() {
-                    rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+        }
+        if let Term::Goto(succ) = blk.term
+            && succ != ENTRY
+            && succ as usize != bi
+            && (succ as usize) < nblocks
+        {
+            goto_pred[succ as usize] = Some(bi as BlockId);
+        }
+    }
+    for (bi, pred) in goto_pred.iter_mut().enumerate() {
+        if pred_count[bi] != 1 {
+            *pred = None;
+        }
+    }
+
+    let mut out_states: Vec<Option<HashMap<LocalId, FreshAlloc>>> = vec![None; nblocks];
+    let mut visited = vec![false; nblocks];
+    let mut order = body.rpo();
+    for b in 0..nblocks as BlockId {
+        if !order.contains(&b) {
+            order.push(b);
+        }
+    }
+
+    for b in order {
+        let bi = b as usize;
+        if visited[bi] {
+            continue;
+        }
+        visited[bi] = true;
+        let mut fresh: HashMap<LocalId, FreshAlloc> = goto_pred[bi]
+            .and_then(|p| out_states[p as usize].clone())
+            .unwrap_or_default();
+        let stmts = &body.blocks[bi].stmts;
+        let result = &mut results[bi];
+        for (si, st) in stmts.iter().enumerate() {
+            match &st.kind {
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                    fresh.remove(l);
                 }
-            }
-            StmtKind::Assign(place, rv) => {
-                // Evaluate the RHS first: any call invalidates all tracked fresh
-                // allocations, and any read/copy/move/escape of a tracked base
-                // invalidates it immediately (including self-referential stores
-                // like `x.f = x`).
-                if matches!(rv, RValue::Call { .. } | RValue::NapiCall(_) | RValue::NapiNew(_)) {
-                    fresh.clear();
-                } else if !fresh.is_empty() {
-                    rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+                StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                    invalidate_operand_locals(o, &mut fresh);
                 }
-                match place {
-                    Place::Local(w) => {
-                        fresh.remove(w);
-                        let decl = &body.locals[*w as usize];
-                        if !decl.cell && !decl.boxed {
-                            match rv {
-                                RValue::New { ctor: false, .. } => {
-                                    fresh.insert(
-                                        *w,
-                                        FreshAlloc {
-                                            kind: FreshAllocKind::New,
-                                            written: HashSet::default(),
-                                        },
-                                    );
-                                }
-                                RValue::Object { fields, on_stack, .. } => {
-                                    let zero_preinit: HashSet<u32> = fields
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, f)| {
-                                            matches!(
-                                                f,
-                                                Operand::Const(Const::Null | Const::Undef)
-                                            )
-                                            .then_some(i as u32)
-                                        })
-                                        .collect();
-                                    fresh.insert(
-                                        *w,
-                                        FreshAlloc {
-                                            kind: FreshAllocKind::Object {
-                                                preinit_len: fields.len() as u32,
-                                                zero_preinit,
-                                                on_stack: *on_stack,
+                StmtKind::Eval(rv) => {
+                    // Tracked locals are non-cell, non-boxed, and have never
+                    // been read/copied/escaped, so a call cannot alias or
+                    // mutate them unless it mentions them as an operand.
+                    if !fresh.is_empty() {
+                        rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+                    }
+                }
+                StmtKind::Assign(place, rv) => {
+                    // Evaluate the RHS first: any read/copy/move/escape of a
+                    // tracked base (including passing it to a call or a
+                    // self-referential store like `x.f = x`) invalidates it
+                    // immediately.
+                    if !fresh.is_empty() {
+                        rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+                    }
+                    match place {
+                        Place::Local(w) => {
+                            fresh.remove(w);
+                            let decl = &body.locals[*w as usize];
+                            if !decl.cell && !decl.boxed {
+                                match rv {
+                                    RValue::New { ctor: false, .. } => {
+                                        fresh.insert(
+                                            *w,
+                                            FreshAlloc {
+                                                kind: FreshAllocKind::New,
+                                                written: HashSet::default(),
                                             },
-                                            written: HashSet::default(),
-                                        },
-                                    );
+                                        );
+                                    }
+                                    RValue::Object { fields, on_stack, .. } => {
+                                        let zero_preinit: HashSet<u32> = fields
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(i, f)| {
+                                                matches!(
+                                                    f,
+                                                    Operand::Const(Const::Null | Const::Undef)
+                                                )
+                                                .then_some(i as u32)
+                                            })
+                                            .collect();
+                                        fresh.insert(
+                                            *w,
+                                            FreshAlloc {
+                                                kind: FreshAllocKind::Object {
+                                                    preinit_len: fields.len() as u32,
+                                                    zero_preinit,
+                                                    on_stack: *on_stack,
+                                                },
+                                                written: HashSet::default(),
+                                            },
+                                        );
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                         }
-                    }
-                    Place::Field { base, index, owner } => {
-                        if let Some(entry) = fresh.get_mut(base) {
-                            if entry.is_zero(*index, owner) {
-                                result[si] = true;
+                        Place::Field { base, index, owner } => {
+                            if let Some(entry) = fresh.get_mut(base) {
+                                if entry.is_zero(*index, owner) {
+                                    result[si] = true;
+                                }
+                                entry.written.insert(*index);
                             }
-                            entry.written.insert(*index);
                         }
+                        Place::Index { base, index } => {
+                            fresh.remove(base);
+                            invalidate_operand_locals(index, &mut fresh);
+                        }
+                        Place::Cell(c) => {
+                            fresh.remove(c);
+                        }
+                        Place::Global(_) => {}
                     }
-                    Place::Index { base, index } => {
-                        fresh.remove(base);
-                        invalidate_operand_locals(index, &mut fresh);
-                    }
-                    Place::Cell(c) => {
-                        fresh.remove(c);
-                    }
-                    Place::Global(_) => {}
                 }
             }
         }
+        if matches!(body.blocks[bi].term, Term::Goto(_)) && !fresh.is_empty() {
+            out_states[bi] = Some(fresh);
+        }
     }
-    result
+    results
 }
 
-fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, report: &mut Report) -> Option<Post> {
+fn rewrite_block(
+    body: &mut Body,
+    b: BlockId,
+    plan: &Plan,
+    program: &Program,
+    fresh_zero_field_init: &[bool],
+    report: &mut Report,
+) -> Option<Post> {
     let n = body.locals.len();
     let mut live = plan.live_out[b as usize].clone();
     live.resize_for(n);
@@ -2741,7 +2804,6 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
     }
 
     let stmts = std::mem::take(&mut body.blocks[b as usize].stmts);
-    let fresh_zero_field_init = find_fresh_zero_field_inits(body, &stmts);
     let mut out: Vec<Stmt> = Vec::new();
     for (si, st) in stmts.into_iter().enumerate().rev() {
         let span = st.span;
@@ -3943,9 +4005,10 @@ pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
         let cx = Ctx::new(body, program, program.answers.contains_key(&body.name));
         settle(&cx)
     };
+    let fresh_zero_inits = find_fresh_zero_field_inits_body(body);
     let mut pending: Vec<(BlockId, Post)> = Vec::new();
     for b in 0..body.blocks.len() as BlockId {
-        if let Some(post) = rewrite_block(body, b, &plan, program, &mut report) {
+        if let Some(post) = rewrite_block(body, b, &plan, program, &fresh_zero_inits[b as usize], &mut report) {
             pending.push((b, post));
         }
     }
@@ -5058,7 +5121,7 @@ mod tests {
             &witnesses,
             HashSet::default(),
         );
-        program2.class.insert("Node".into(), vec![opt_node.clone(), opt_node]);
+        program2.class.insert("Node".into(), vec![opt_node.clone(), opt_node.clone()]);
 
         let _report2 = count(&mut after_call, &program2);
         let field_loads2 = after_call.blocks[0]
@@ -5135,6 +5198,64 @@ mod tests {
             field_loads3,
             vec![0],
             "fresh Object must elide field 1 (zeroed) and keep old-value load/drop for field 0 (pre-initialized)"
+        );
+
+        // Case 4: fresh `RValue::New { ctor: false }` propagated across a
+        // single-predecessor `Term::Goto` chain and across an unrelated call
+        // (`ts_map_new`) still elides the initial zero-field overwrite, while
+        // passing the fresh local to a call before writing keeps the drop.
+        let mut goto_body = Body::new("fresh_new_across_goto".into(), (Ty::Class("Node".into()), Repr::F64));
+        let g_obj = goto_body.new_temp(Ty::Class("Node".into()), Repr::F64);
+        let g_val = goto_body.new_temp(opt_node.clone(), Repr::F64);
+        let g_b0 = goto_body.new_block();
+        let g_b1 = goto_body.new_block();
+        goto_body.blocks[g_b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(g_obj),
+                RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+            ),
+            Span::default(),
+        ));
+        goto_body.blocks[g_b0 as usize].term = Term::Goto(g_b1);
+        goto_body.blocks[g_b1 as usize].stmts.extend([
+            // Unrelated call that does NOT read `g_obj`: must NOT invalidate `g_obj`.
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(g_val),
+                    RValue::Call { func: Callee::Static("make_node".into()), args: Vec::new() },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: g_obj, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(g_val))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        goto_body.blocks[g_b1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(g_obj))));
+
+        let mut program4 = Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&goto_body),
+            &witnesses,
+            HashSet::default(),
+        );
+        program4.class.insert("Node".into(), vec![opt_node.clone(), opt_node]);
+
+        let _report4 = count(&mut goto_body, &program4);
+        let field_loads4 = goto_body.blocks[g_b1 as usize]
+            .stmts
+            .iter()
+            .filter(|s| matches!(&s.kind, StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { .. }))))
+            .count();
+        assert_eq!(
+            field_loads4, 0,
+            "fresh New across single-predecessor Goto and unrelated call must elide initial field load/drop"
         );
     }
 }

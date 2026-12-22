@@ -2622,3 +2622,12 @@ pub fn unwrap_key<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)
         Ok(RValue::Use(Operand::Copy(Place::Local(res))))
     })
 }
+
+/// `crypto.subtle.getPublicKey(key, keyUsages)` (Node 27 WebCrypto Modern Algorithms).
+pub fn get_public_key<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let k = key(b, &cx, 0)?;
+    let u = usages(b, &cx, 1)?;
+    let out = promise(Ty::CryptoKey);
+    let rv = b.rt_call("ts_subtle_get_public_key", vec![k, u], out.clone(), Repr::F64);
+    Ok((rv, out, Repr::F64))
+}

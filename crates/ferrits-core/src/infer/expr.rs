@@ -1980,6 +1980,12 @@ impl<'a> Infer<'a> {
                     if let Some(dep @ (Dep::File(_) | Dep::Builtin(_))) = self.a.namespaces.get(&s).copied() {
                         return Ty::Module(dep);
                     }
+                    if let Some(name) = self.a.ns_imports.get(&s).cloned()
+                        && let Some(surface) = crate::api::surface_name(&name)
+                            .or_else(|| crate::ty::builtin_ctor_name(&name))
+                    {
+                        return Ty::Module(Dep::Builtin(surface));
+                    }
                     // A `const` not typed yet, read while signatures are
                     // collected (`function f(win = WIN)`), says the signature
                     // is read again once every initializer is typed.
@@ -7321,6 +7327,11 @@ impl<'a> Infer<'a> {
     pub(super) fn builtin_value(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let name = if let Some(prop) = self.unbound_global_prop(e) {
             prop
+        } else if let Expression::StaticMemberExpression(m) = e.without_parentheses()
+            && let Some(Dep::Builtin(module)) = self.module_of(&m.object)
+            && crate::api::module_class(module, m.property.name.as_str())
+        {
+            m.property.name.as_str()
         } else if let Expression::Identifier(id) = e.without_parentheses() {
             if self.sym_of(id).is_some_and(|s| self.var_ty_of(s).is_some())
                 || self.class_value(e).is_some()
@@ -8138,6 +8149,33 @@ impl<'a> Infer<'a> {
                 return self.tc_member_of(t.inner().clone(), &name, m.span);
             }
         }
+        // Builtin constructors without a static API table (`Set`, `SharedArrayBuffer`, etc.)
+        // still expose `[Symbol.species]` and `[Symbol.hasInstance]`.
+        if let Expression::Identifier(id) = m.object.without_parentheses()
+            && self.sym_of(id).is_none()
+            && crate::api::surface_name(id.name.as_str()).is_none()
+            && let Some(sym) = well_known_symbol_prop(&m.expression)
+            && let Some(ctor) = crate::ty::builtin_ctor_name(id.name.as_str())
+        {
+            if sym == "species" && crate::ty::builtin_has_species(ctor) {
+                self.tc_expr(&m.expression, None);
+                return Ty::Module(Dep::Builtin(ctor));
+            }
+            if sym == "hasInstance" {
+                self.tc_expr(&m.expression, None);
+                return Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool)));
+            }
+        }
+        // Generic class constructor `[Symbol.hasInstance]` (e.g. `Channel[Symbol.hasInstance]`
+        // where `Channel<T>` has no static home yet): record the generic class declaration
+        // so the builder checks all instantiations, matching `x instanceof Channel`.
+        if well_known_symbol_prop(&m.expression) == Some("hasInstance")
+            && let Some(g) = self.generic_class_value(&m.object)
+        {
+            self.tc_expr(&m.expression, None);
+            self.a.instanceof_generic.insert((self.scope, node), (g.file, g.decl.node_id()));
+            return Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool)));
+        }
         let obj = self.tc_expr(&m.object, None);
         // `(handler as any)[COMPOSED_HANDLER]` over a value holding one of
         // several functions: a property of whichever closure it is, which
@@ -8362,6 +8400,21 @@ impl<'a> Infer<'a> {
         // `process[to]` with `to: "stdout" | "stderr"`: each member the key
         // may name, which the builder reads by comparing the key.
         if let Ty::Module(dep) = obj.inner().clone() {
+            if let Dep::Builtin(mod_name) = dep
+                && let Some(sym) = well_known_symbol_prop(&m.expression)
+            {
+                if sym == "species" && crate::ty::builtin_has_species(mod_name) {
+                    self.tc_expr(&m.expression, None);
+                    return Ty::Module(dep);
+                }
+                if sym == "hasInstance"
+                    && (crate::ty::builtin_ctor_instance(mod_name).is_some()
+                        || matches!(mod_name, "Array" | "String" | "Number" | "Boolean"))
+                {
+                    self.tc_expr(&m.expression, None);
+                    return Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool)));
+                }
+            }
             let (k, named) = self.keyed_name(&m.expression);
             if let Some(name) = named {
                 if let Dep::Builtin(mod_name) = dep
@@ -8856,6 +8909,29 @@ impl<'a> Infer<'a> {
                     1,
                     false,
                 )))
+            }
+            "unscopables" if matches!(obj.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::OpenTuple(_)) => {
+                let fields: Vec<Field> = crate::ty::ARRAY_UNSCOPABLES_KEYS
+                    .iter()
+                    .map(|name| Field {
+                        name: (*name).to_string(),
+                        ty: Ty::Bool,
+                        repr: Repr::F64,
+                        optional: false,
+                    })
+                    .collect();
+                Ty::Shape(self.intern_row(fields))
+            }
+            "species"
+                if matches!(
+                    obj.inner(),
+                    Ty::Fn(ft) if ft.construct && crate::ty::builtin_ty_has_species(ft.ret.inner())
+                ) =>
+            {
+                obj.inner().clone()
+            }
+            "hasInstance" if matches!(obj.inner(), Ty::Fn(_)) => {
+                Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Bool)))
             }
             _ => return None,
         };
@@ -10304,6 +10380,9 @@ fn well_known_symbol_prop(e: &Expression<'_>) -> Option<&'static str> {
         "replace" => Some("replace"),
         "search" => Some("search"),
         "split" => Some("split"),
+        "species" => Some("species"),
+        "unscopables" => Some("unscopables"),
+        "hasInstance" => Some("hasInstance"),
         _ => None,
     }
 }

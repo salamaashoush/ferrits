@@ -235,7 +235,8 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:worker_threads.Worker.prototype", "new Worker(\"./w.ts\")");
     m.insert("node:child_process.ChildProcess.prototype", "child_process.spawn(\"true\")");
     m.insert("node:sqlite.DatabaseSync.prototype", "new DatabaseSync(\":memory:\")");
-    m.insert("node:sqlite.StatementSync.prototype", "new DatabaseSync(\":memory:\").prepare(\"SELECT 1\")");
+    m.insert("node:worker_threads.MessagePort.prototype", "new MessageChannel().port1");
+    m.insert("node:sqlite.StatementSync.prototype", "new sqlite.DatabaseSync(\":memory:\").prepare(\"SELECT 1\")");
     m.insert("node:sqlite.Database.prototype", "new sqlite.Database(\":memory:\")");
     m.insert("node:sqlite.Statement.prototype", "new sqlite.Database(\":memory:\").prepare(\"SELECT 1\")");
     m.insert("node:sqlite.Session.prototype", "new DatabaseSync(\":memory:\").createSession()");
@@ -285,13 +286,16 @@ pub fn wrapper(surface: &str) -> Option<(&'static str, &'static str)> {
         "node:http.ServerResponse.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "res")),
         "node:http2.Http2ServerRequest.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "req")),
         "node:http2.Http2ServerResponse.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "res")),
-        "ReadableStreamDefaultController.prototype" => {
+        "ReadableStreamDefaultController.prototype"
+        | "node:stream/web.ReadableStreamDefaultController.prototype" => {
             Some(("new ReadableStream<Uint8Array>({ start(c) { {stmt} } });", "c"))
         }
-        "WritableStreamDefaultController.prototype" => {
+        "WritableStreamDefaultController.prototype"
+        | "node:stream/web.WritableStreamDefaultController.prototype" => {
             Some(("new WritableStream<Uint8Array>({ start(c) { {stmt} } });", "c"))
         }
-        "TransformStreamDefaultController.prototype" => {
+        "TransformStreamDefaultController.prototype"
+        | "node:stream/web.TransformStreamDefaultController.prototype" => {
             Some(("new TransformStream<Uint8Array, Uint8Array>({ start(c) { {stmt} } });", "c"))
         }
         _ => None,
@@ -636,7 +640,8 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:http.Agent.prototype", "reuseSocket") => return Some(vec!["new net.Socket()", "http.request(\"http://127.0.0.1:1/\")"]),
         ("node:http.Agent.prototype", "removeSocket") => return Some(vec!["new net.Socket()", "({ host: \"127.0.0.1\", port: 80 })"]),
         ("node:http.OutgoingMessage.prototype", "addTrailers") => return Some(vec!["({ \"x-a\": \"1\" })"]),
-        ("node:http.OutgoingMessage.prototype", "setHeaders") => return Some(vec!["new Headers()"]),
+        ("node:http.OutgoingMessage.prototype", "setHeaders")
+        | ("node:http2.Http2ServerResponse.prototype", "setHeaders") => return Some(vec!["new Headers()"]),
         ("node:http.OutgoingMessage.prototype", "pipe") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
         ("node:http.ServerResponse.prototype", "assignSocket") | ("node:http.ServerResponse.prototype", "detachSocket")
         | ("node:http.ClientRequest.prototype", "onSocket") => return Some(vec!["new net.Socket()"]),

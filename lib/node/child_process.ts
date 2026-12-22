@@ -306,6 +306,12 @@ export class ChildProcess extends EventEmitter<ChildProcessEventMap> {
   unref(): void {
     if (this.#handle) this.#handle.unref();
   }
+
+  [Symbol.dispose](): void {
+    if (!this.killed) {
+      this.kill();
+    }
+  }
 }
 
 function maybeClose(subprocess: ChildProcess): void {

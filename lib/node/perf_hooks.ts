@@ -46,6 +46,7 @@ const MAX_I64 = 9223372036854775807n;
 export class RecordableHistogram {
   #lowest: number;
   #highest: number;
+  #figures: number;
   #samples: number[] = [];
   #exceeds = 0;
   #lastDeltaNs: bigint = 0n;
@@ -65,6 +66,7 @@ export class RecordableHistogram {
     }
     this.#lowest = low;
     this.#highest = high;
+    this.#figures = figures;
   }
 
   record(val: number | bigint): void {
@@ -218,6 +220,28 @@ export class RecordableHistogram {
       percentiles: perc,
     };
   }
+
+  export(): Uint8Array {
+    // Header: 4-byte magic "FHST" + u32 version (1) + f64 lowest + f64 highest
+    //       + u32 figures + u32 exceeds + u32 sampleCount + sampleCount * f64.
+    const n = this.#samples.length;
+    const buf = new ArrayBuffer(36 + n * 8);
+    const view = new DataView(buf);
+    view.setUint8(0, 0x46); // F
+    view.setUint8(1, 0x48); // H
+    view.setUint8(2, 0x53); // S
+    view.setUint8(3, 0x54); // T
+    view.setUint32(4, 1, true);
+    view.setFloat64(8, this.#lowest, true);
+    view.setFloat64(16, this.#highest, true);
+    view.setUint32(24, this.#figures, true);
+    view.setUint32(28, this.#exceeds, true);
+    view.setUint32(32, n, true);
+    for (let i = 0; i < n; i++) {
+      view.setFloat64(36 + i * 8, this.#samples[i]!, true);
+    }
+    return new Uint8Array(buf);
+  }
 }
 
 export interface SlidingWindowHistogramOptions extends CreateHistogramOptions {
@@ -277,6 +301,42 @@ export class SlidingWindowHistogram {
 
 export function createHistogram(options?: CreateHistogramOptions): RecordableHistogram {
   return new RecordableHistogram(options);
+}
+
+export function importHistogram(data: Uint8Array): RecordableHistogram {
+  if (!(data instanceof Uint8Array)) {
+    throw new TypeError("The \"data\" argument must be an instance of Uint8Array");
+  }
+  if (
+    data.byteLength < 36 ||
+    data[0] !== 0x46 ||
+    data[1] !== 0x48 ||
+    data[2] !== 0x53 ||
+    data[3] !== 0x54
+  ) {
+    throw new RangeError("Failed to import histogram: invalid encoded histogram data");
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const version = view.getUint32(4, true);
+  if (version !== 1) {
+    throw new RangeError("Failed to import histogram: unsupported version");
+  }
+  const lowest = view.getFloat64(8, true);
+  const highest = view.getFloat64(16, true);
+  const figures = view.getUint32(24, true);
+  const exceeds = view.getUint32(28, true);
+  const count = view.getUint32(32, true);
+  if (data.byteLength < 36 + count * 8) {
+    throw new RangeError("Failed to import histogram: truncated sample data");
+  }
+  const hist = new RecordableHistogram({ lowest, highest, figures });
+  for (let i = 0; i < count; i++) {
+    hist.record(view.getFloat64(36 + i * 8, true));
+  }
+  for (let i = 0; i < exceeds; i++) {
+    hist.record(highest + 1);
+  }
+  return hist;
 }
 
 export function createSlidingWindowHistogram(

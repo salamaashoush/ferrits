@@ -47,6 +47,22 @@ fn body_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Err("this takes a function to run and was given none".into())
 }
 
+/// What `AsyncResource.bind(fn, ...)` and `resource.bind(fn, ...)` answer:
+/// a wrapped function of the same signature as `fn`, bound to the resource's
+/// async context.
+fn bind_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(arg) = r.args().first() else {
+        return Err("`AsyncResource.bind` needs a function to bind".into());
+    };
+    if let Ty::Fn(f) = arg.inner() {
+        return Ok(Ty::Fn(Arc::clone(f)));
+    }
+    Err(format!(
+        "`AsyncResource.bind` takes a function, and this is a `{}`",
+        r.show(arg)
+    ))
+}
+
 members! {
     "AsyncLocalStorage.prototype" {
         // The store, or `undefined` where nothing has entered this storage on
@@ -71,21 +87,16 @@ members! {
     }
 
     "AsyncResource" {
-        fn bind((Fn() -> _)) -> _ = Lower::Todo;
+        opt1 bind(_, Str, _) -> _ from bind_ty =
+            Lower::Custom(crate::build::lower::async_hooks::bind);
     }
 
     "AsyncResource.prototype" {
         rest runInAsyncScope((Fn() -> _)) -> _ from body_ty =
             Lower::Args(crate::build::lower::async_hooks::run_in_async_scope);
 
-        // Declared and not built. `bind` answers a *function* carrying this
-        // resource's context, and a function here is a code pointer and an
-        // environment the compiler laid out: making one at run time would mean
-        // a thunk per signature, which is a body this compiler would have to
-        // synthesise rather than a helper the runtime could hold.
-        // `runInAsyncScope` is the same context with the call written where
-        // the signature is known, which is why that one is built.
-        fn bind((Fn() -> _)) -> _ = Lower::Todo;
+        opt1 bind(_, _) -> _ from bind_ty =
+            Lower::Custom(crate::build::lower::async_hooks::bind);
 
         fn emitDestroy() -> Self = Lower::Rt("ts_async_resource_emit_destroy", &[Recv]);
         fn asyncId() -> Num = Lower::Rt("ts_async_resource_id", &[Recv]);

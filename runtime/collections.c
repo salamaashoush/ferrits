@@ -1903,6 +1903,9 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 #define TS_MAP_VF_VIEW 1u
 #define TS_MAP_VF_NO_INLINE 2u
 #define TS_MAP_VF_GLOBAL 8u
+// Sealed region table: every key is a persistent constant string and every
+// value is a region/frame/constant member needing neither retain nor release.
+#define TS_MAP_VF_CLOSED 16u
 static uint32_t map_no_index[1];
 
 
@@ -2599,14 +2602,14 @@ static void map_region_release(void *p) {
 TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops, int32_t closed) {
   const int compact = key_kind != TS_MAP_KEY_STR;
   const size_t sz = compact ? offsetof(TsMap, inline_sym_k) : sizeof(TsMap);
-  TsMap *m = (TsMap *)(void *)((char *)ts_region_alloc(region, (int64_t)sz - TS_HDR) - TS_HDR);
+  TsMap *m = (TsMap *)tsi_region_raw(region, sz);
   m->len = 0;
   m->used = 0;
   m->rc = TS_RC_PERSISTENT;
   m->kind = (int32_t)(TS_OBJ_MAP | TS_IN_REGION);
   m->key_kind = (uint8_t)key_kind;
   m->inline_sym_len = 0;
-  m->view_flags = compact ? TS_MAP_VF_NO_INLINE : 0;
+  m->view_flags = (uint16_t)((compact ? TS_MAP_VF_NO_INLINE : 0u) | (closed ? TS_MAP_VF_CLOSED : 0u));
   m->flags = 0;
   m->kops = kops;
   m->vops = vops;
@@ -2973,6 +2976,32 @@ __attribute__((noinline, cold)) static uint64_t *map_slot_str_slow(TsMap *m, TsS
   return NULL;
 }
 
+#ifndef TS_RC_CHECK
+__attribute__((noinline)) static uint64_t *map_slot_str_inline(TsMap *m, TsString *key) {
+  const int32_t used = m->used;
+  if (used == 0) {
+    if (__builtin_expect((m->view_flags & TS_MAP_VF_VIEW) != 0 || m->property_get != NULL, 0))
+      return map_slot_str_slow(m, key);
+    return NULL;
+  }
+  if (__builtin_expect(m->len == used && m->poisoned == 0, 1)) {
+    MapEntry *const entries = m->entries;
+    const int64_t klen = key->len;
+    for (int32_t i = 0; i < used; i++) {
+      MapEntry *const e = &entries[i];
+      if (__builtin_expect(e->ks == key, 1)) return &e->val;
+      if (__builtin_expect(e->ks->len == klen, 0)) {
+        const uint32_t khash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+        if (!khash || !e->hash || e->hash == khash) return map_slot_str_slow(m, key);
+      }
+    }
+    if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_slow(m, key);
+    return NULL;
+  }
+  return map_slot_str_slow(m, key);
+}
+#endif
+
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   map_want_kind(m, TS_MAP_KEY_STR);
 #ifdef TS_RC_CHECK
@@ -2983,7 +3012,8 @@ uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   const uint64_t mask = (uint64_t)(m->index_cap - 1);
   MapEntry *const entries = m->entries;
   const int32_t cached = __atomic_load_n(&key->hash, __ATOMIC_RELAXED);
-  if (__builtin_expect(index == map_no_index || cached == 0, 0)) goto slow;
+  if (__builtin_expect(index == map_no_index, 0)) return map_slot_str_inline(m, key);
+  if (__builtin_expect(cached == 0, 0)) goto slow;
   const uint32_t h = (uint32_t)cached;
   uint64_t slot = h & mask;
   uint32_t idx;
@@ -3585,6 +3615,12 @@ __attribute__((noinline)) static MapEntry *map_find_str_linear_cold(TsMap *m, Ts
 }
 
 __attribute__((noinline)) static void map_set_str_replace(TsMap *m, MapEntry *found, uint64_t bits) {
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+  if ((m->view_flags & (TS_MAP_VF_CLOSED | TS_MAP_VF_PROTO_CACHED)) == TS_MAP_VF_CLOSED) {
+    found->val = bits;
+    return;
+  }
+#endif
   map_retain_and_trace_word(m, bits);
   *map_replace(m, found) = bits;
 }
@@ -3592,15 +3628,24 @@ __attribute__((noinline)) static void map_set_str_replace(TsMap *m, MapEntry *fo
 __attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, uint64_t bits) {
   map_note_proto_mutated(m);
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) map_materialize_view(m);
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+  const int closed = (m->view_flags & TS_MAP_VF_CLOSED) != 0;
+#else
+  const int closed = 0;
+#endif
   if (m->index == map_no_index) {
     MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
     if (found) {
       if (found->val == bits) return;
+      if (closed) {
+        found->val = bits;
+        return;
+      }
       map_retain_and_trace_word(m, bits);
       *map_replace(m, found) = bits;
       return;
     }
-    map_retain_and_trace_word(m, bits);
+    if (!closed) map_retain_and_trace_word(m, bits);
     uint32_t h = str_hash(key);
     *map_add(m, h, 0, key) = bits;
     return;
@@ -3608,7 +3653,11 @@ __attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, 
   uint32_t h = str_hash(key);
   MapEntry *found = map_find_str(m, h, key);
   if (found && found->val == bits) return;
-  map_retain_and_trace_word(m, bits);
+  if (found && closed) {
+    found->val = bits;
+    return;
+  }
+  if (!closed) map_retain_and_trace_word(m, bits);
   uint64_t *slot = found ? map_replace(m, found) : map_add(m, h, 0, key);
   *slot = bits;
 }
@@ -3622,10 +3671,17 @@ int32_t ts_map_is_empty(const TsMap *m) {
 
 void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) {
   if (__builtin_expect(fresh && m->index == map_no_index && m->poisoned == 0
-                       && m->view_flags == 0 && m->used < TS_MAP_INLINE, 1)) {
+                       && (m->view_flags & ~TS_MAP_VF_CLOSED) == 0 && m->used < TS_MAP_INLINE, 1)) {
     map_want_kind(m, TS_MAP_KEY_STR);
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+    if (!(m->view_flags & TS_MAP_VF_CLOSED)) {
+      map_retain_and_trace_word(m, bits);
+      map_str_dup_nonnull(key);
+    }
+#else
     map_retain_and_trace_word(m, bits);
     map_str_dup_nonnull(key);
+#endif
     MapEntry *e = &m->entries[m->used++];
     e->kn = 0;
     e->ks = key;
@@ -3642,7 +3698,7 @@ void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) 
 
 void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
   map_want_kind(m, TS_MAP_KEY_STR);
-  if (__builtin_expect(m->view_flags != 0 || m->index != map_no_index || m->poisoned != 0, 0)) {
+  if (__builtin_expect((m->view_flags & ~TS_MAP_VF_CLOSED) != 0 || m->index != map_no_index || m->poisoned != 0, 0)) {
     map_set_str_slow(m, key, bits);
     return;
   }
@@ -3650,15 +3706,17 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
   const uint32_t khash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
   if (used != 0) {
     MapEntry *found = NULL;
-    if (__builtin_expect(m->len != used || khash == 0, 0)) {
+    if (__builtin_expect(m->len != used, 0)) {
       found = map_find_str_linear_cold(m, key);
     } else {
       MapEntry *entries = m->inline_entries;
+      const int64_t klen = key->len;
       for (int32_t i = 0; i < used; i++) {
         MapEntry *e = &entries[i];
         if (e->ks == key) { found = e; break; }
-        if (e->hash != khash && e->hash != 0) continue;
-        if (e->ks->len == key->len && str_key_eq(e->ks, key)) { found = e; break; }
+        if (e->ks->len != klen) continue;
+        if (khash && e->hash && e->hash != khash) continue;
+        if (str_key_eq(e->ks, key)) { found = e; break; }
       }
     }
     if (__builtin_expect(found != NULL, 0)) {
@@ -3671,8 +3729,15 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
     map_set_str_slow(m, key, bits);
     return;
   }
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+  if (!(m->view_flags & TS_MAP_VF_CLOSED)) {
+    map_retain_and_trace_word(m, bits);
+    map_str_dup_nonnull(key);
+  }
+#else
   map_retain_and_trace_word(m, bits);
   map_str_dup_nonnull(key);
+#endif
   MapEntry *e = &m->inline_entries[used];
   e->kn = 0;
   e->ks = key;

@@ -1493,8 +1493,13 @@ void ts_region_dup(void *region) {
 void ts_region_reset(void *region) {
   if (!region) return;
   TsRegion *r = region;
-  for (TsRegionFin *p = r->fin_cur; p-- > r->fins;) p->fin(p->obj);
-  r->fin_cur = r->fins;
+  if (r->fin_cur != r->fins) {
+    for (TsRegionFin *p = r->fin_cur; p > r->fins;) {
+      --p;
+      p->fin(p->obj);
+    }
+    r->fin_cur = r->fins;
+  }
   char *base = (char *)r - TS_REGION_HEAD;
   char *b = r->blocks;
   if (b != base) {
@@ -1522,7 +1527,12 @@ void ts_region_reset(void *region) {
 void ts_region_free(void *region) {
   if (!region) return;
   TsRegion *r = region;
-  for (TsRegionFin *p = r->fin_cur; p-- > r->fins;) p->fin(p->obj);
+  if (r->fin_cur != r->fins) {
+    for (TsRegionFin *p = r->fin_cur; p > r->fins;) {
+      --p;
+      p->fin(p->obj);
+    }
+  }
   TsArena *a = the_arena();
   if (r->fins) {
 #if !defined(TSI_ASAN)

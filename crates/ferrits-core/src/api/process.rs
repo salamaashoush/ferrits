@@ -203,10 +203,12 @@ mod tabled {
             Lower::Refused("`FinalizationRegistry` and `process.finalization` are \
                             refused rather than approximated under reference counting");
         fn dlopen(_, _) -> Void = Lower::Todo;
-        opt1 execve(Str, [Str], (Record<Str>)) -> Never = Lower::Todo;
-        fn addUncaughtExceptionCaptureCallback(_) -> Void = Lower::Todo;
-        fn ref(_) -> Void = Lower::Todo;
-        fn unref(_) -> Void = Lower::Todo;
+        opt1 execve(Str, [Str], (Record<Str>)) -> Never =
+            Lower::Rt("ts_execve", &[At(0), AtOr(1, Lit::Undef), AtOr(2, Lit::Undef)]);
+        fn addUncaughtExceptionCaptureCallback((Fn(Error) -> Void)) -> Void =
+            Lower::Rt("ts_add_uncaught_capture", &[At(0)]);
+        fn ref(_) -> Void = Lower::Custom(crate::build::lower::process::ref_handle);
+        fn unref(_) -> Void = Lower::Custom(crate::build::lower::process::ref_handle);
 
         // Declared and not built. The channel to whoever spawned this with an
         // IPC pipe, which is not `child_process` and never was: node finds it

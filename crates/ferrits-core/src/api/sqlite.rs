@@ -560,11 +560,7 @@ members! {
             Lower::Rt("ts_sqlite_serialize", &[Recv, AtOr(0, S("main"))]);
         opt1 deserialize(Bytes, Str) -> Void =
             Lower::Rt("ts_sqlite_deserialize", &[Recv, AtOr(1, S("main")), At(0)]);
-        // node 26's tagged-template store, which is a `prepare` behind a tag
-        // function: `db.sql\`SELECT ${id}\`` prepares once and caches. Declared
-        // and not built, and what it needs first is the tagged template
-        // itself rather than anything here.
-        opt0 createTagStore(Num) -> Void = Lower::Todo;
+        // `createTagStore` is provided by `lib/node/sqlite.ts`.
         // SQLite virtual tables (`sqlite3_create_module`), which require dynamic
         // C-to-JS callbacks for virtual table lifecycle and query planning.
         fn createModule(Str, Opts) -> Void = Lower::Todo;

@@ -111,10 +111,15 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_worker_on_online", "void", &["ptr", "ptr", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_port_on_message", "void", &["ptr", "ptr", "double", "ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
     rt("ts_port_add_message", "void", &["ptr", "ptr", "double", "ptr"], f(f(Flag::NOUNWIND, Flag::LOOP), Flag::UNKNOWN)),
+    rt("ts_port_get_onmessage", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_set_onmessageerror", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_port_get_onmessageerror", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `parentPort`, which is null on the main thread and is how a program asks
     // which end of the conversation it is on without a flag of its own.
     rt("ts_worker_parent_port", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_worker_terminate", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_cpu_usage", "ptr", &["ptr", "double", "double", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_worker_post_to_thread", "ptr", &["double", "ptr", "double"], Flag::LOOP),
     rt("ts_worker_thread_id", "double", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // `isMainThread` and `threadId`, which were constants while a program
     // could not make a worker and are a thread-local read now that it can.

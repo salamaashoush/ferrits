@@ -1709,6 +1709,27 @@ impl<'a> Builder<'a> {
         if *callee.inner() == Ty::Never {
             return self.never_callee_call(c);
         }
+        if let Ty::Module(dep) = callee.inner().clone() {
+            let ty = self.node_ty(c.node_id());
+            let repr = self.node_repr(c.node_id());
+            match dep {
+                Dep::Builtin(m @ ("assert" | "assert.strict")) => {
+                    return self.module_call(Dep::Builtin(m), "ok", c, ty, repr);
+                }
+                Dep::File(f)
+                    if self
+                        .graph
+                        .unit(f)
+                        .path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .ends_with("lib/node/test/index.ts") =>
+                {
+                    return self.module_call(Dep::File(f), "test", c, ty, repr);
+                }
+                _ => {}
+            }
+        }
         if matches!(callee.inner(), Ty::Sum(_)) && self.fn_sum(&callee).is_some() {
             let (rv, t, r) = self.expr(&c.callee)?;
             let held = self.materialise(rv, t.clone(), r);
@@ -5387,6 +5408,7 @@ impl<'a> Builder<'a> {
                 crate::api::libs::global_name(id.name.as_str())
                     .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&id.name)))
                     .or_else(|| crate::api::normalise(id.name.as_str()).map(Dep::Builtin))
+                    .or_else(|| crate::infer::global_module(id.name.as_str()).map(Dep::Builtin))
             },
         }
     }

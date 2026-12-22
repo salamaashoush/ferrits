@@ -30,7 +30,12 @@
 //! literal argument and an unannotated listener are typed against. Two handles
 //! of one kind are one type whatever their pairs say.
 
+use std::sync::Arc;
 use super::*;
+
+fn worker_cpu_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Arc::new(record::ty(r, "CpuUsage")?)))
+}
 
 /// What `postMessage` answers, once the message is one that can cross: it is
 /// cloned by the type the sender holds it at and read back at the other end's
@@ -110,7 +115,8 @@ members! {
         // outside the value rather than the value.
         fn receiveMessageOnPort(_) -> _ from receive_ty =
             Lower::Custom(crate::build::lower::worker::receive);
-        fn postMessageToThread(Num, _) -> _ = Lower::Todo;
+        opt2 postMessageToThread(Num, _, _, Num) -> (Promise<Void>) =
+            Lower::Custom(crate::build::lower::worker::post_to_thread);
         fn markAsUntransferable(_) -> Void = Lower::Todo;
         fn markAsUncloneable(_) -> Void = Lower::Todo;
         fn isMarkedAsUntransferable(_) -> Bool = Lower::Todo;
@@ -130,9 +136,8 @@ members! {
         fn getEnvironmentData(Str) -> (Opt<Str>) =
             Lower::Rt("ts_env_data_get", &[At(0)]);
 
-        // A symbol used as a sentinel in `new Worker(..., { env: SHARE_ENV })`.
-        prop SHARE_ENV() -> _ = Lower::Todo;
-        // `locks` is re-exported from `lib/node/worker_threads.ts` -> `lib/global/locks.ts`.
+        // `SHARE_ENV`, `locks`, `BroadcastChannel`, `resourceLimits` are
+        // provided by the TypeScript overlay `lib/node/worker_threads.ts`.
     }
 
     // The parent's handle on a worker.
@@ -172,16 +177,16 @@ members! {
         // a worker's own accounting; `cpuUsage` is this thread's share of the
         // process's, which is `pthread_getcpuclockid` and a record to put it
         // in.
-        fn cpuUsage() -> _ = Lower::Todo;
+        opt0 cpuUsage(Opts) -> _ from worker_cpu_ty =
+            Lower::Custom(crate::build::lower::worker::cpu_usage);
         // Whether this worker keeps its parent's loop up. Node answers the
         // worker itself from both, which is what makes them chain.
         fn ref() -> Self = Lower::Rt("ts_worker_ref", &[Recv]);
         fn unref() -> Self = Lower::Rt("ts_worker_unref", &[Recv]);
         fn getHeapSnapshot() -> _ = Lower::Todo;
         fn getHeapStatistics() -> _ = Lower::Todo;
-        prop stdin() -> _ = Lower::Todo;
-        prop stdout() -> _ = Lower::Todo;
-        prop stderr() -> _ = Lower::Todo;
+        // `stdin`, `stdout`, `stderr`, and `resourceLimits` are provided on
+        // `Worker.prototype` by `lib/node/worker_threads.ts`.
         prop performance() -> _ = Lower::Todo;
     }
 
@@ -217,13 +222,14 @@ members! {
         // Assigning replaces the last assignment in place, keeping the
         // position the first one took, which is the standard's
         // `TS_LISTEN_SET` and node's.
-        set onmessage((Fn(PortEvent) -> Void)) -> Void =
+        set onmessage((Null<(Fn(PortEvent) -> Void)>)) -> Void =
             Lower::Rt("ts_port_add_message", &[Recv, At(0), Const(F(3.0)), Ops]);
-        // Reading one back is what `WebSocket`'s getters are: a listener
-        // list holds closures at the type the listener was compiled at.
-        prop onmessage() -> Void = Lower::Todo;
-        prop onmessageerror() -> Void = Lower::Todo;
-        set onmessageerror((Fn(PortEvent) -> Void)) -> Void = Lower::Todo;
+        prop onmessage() -> (Null<(Fn(PortEvent) -> Void)>) =
+            Lower::Rt("ts_port_get_onmessage", &[Recv]);
+        prop onmessageerror() -> (Null<(Fn(PortEvent) -> Void)>) =
+            Lower::Rt("ts_port_get_onmessageerror", &[Recv]);
+        set onmessageerror((Null<(Fn(PortEvent) -> Void)>)) -> Void =
+            Lower::Rt("ts_port_set_onmessageerror", &[Recv, At(0)]);
 
         fn on(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);
         fn once(Str, Str) -> Self = Lower::Custom(crate::build::lower::event::on);

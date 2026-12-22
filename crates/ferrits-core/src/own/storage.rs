@@ -500,6 +500,14 @@ impl<'x, 'a> Walk<'x, 'a> {
         };
         if params {
             for (i, &p) in body.params.iter().enumerate() {
+                let d = &body.locals[p as usize];
+                // Primitive number/boolean parameters hold no heap objects and
+                // need no release; seeding them with `Param(i)` would add bogus
+                // external-object edges whenever they are stored into a class
+                // field (e.g. `this.id = id`), blocking `seal()`.
+                if !d.boxed && !d.cell && matches!(d.ty.inner(), crate::ty::Ty::Num | crate::ty::Ty::Bool) {
+                    continue;
+                }
                 w.params.insert(p, i as u32);
                 w.pts[p as usize].push(Node::Param(i as u32));
                 w.pts_ver[p as usize] = 1;
@@ -2288,6 +2296,29 @@ fn objectish_field(a: &LayoutView<'_>, owner: &FieldOwner, index: u32) -> bool {
         _ => None,
     };
     ty.is_none_or(|t| objectish(&t))
+}
+
+fn rc_managed_field(a: &LayoutView<'_>, owner: &FieldOwner, index: u32) -> bool {
+    let pick = |fs: &[crate::infer::Field]| fs.get(index as usize).map(|f| f.ty.clone());
+    let ty = match owner {
+        FieldOwner::Class(c) => a.classes.get(c).and_then(|i| pick(&i.fields)),
+        FieldOwner::Shape(i) | FieldOwner::Tuple(i) => a.shapes.get(*i as usize).and_then(|s| pick(&s.fields)),
+        _ => None,
+    };
+    ty.is_none_or(|t| crate::mir::rc_managed(&t))
+}
+
+fn site_field_types(a: &LayoutView<'_>, ty: &crate::ty::Ty) -> Option<Vec<crate::ty::Ty>> {
+    use crate::ty::Ty;
+    Some(match ty.inner() {
+        Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+        Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
+        Ty::Array(e) | Ty::Set(e) | Ty::Dict(e) => vec![(**e).clone()],
+        // A table's string keys are checked where they are kept.
+        Ty::Map(k, v) if k.is_str() => vec![(**v).clone()],
+        Ty::Map(k, v) => vec![(**k).clone(), (**v).clone()],
+        _ => return None,
+    })
 }
 
 fn dirtied(body: &Body, w: &Walk<'_, '_>, sums: &Summaries, a: &LayoutView<'_>) -> HashSet<Node> {
@@ -16631,6 +16662,7 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
         struct ResetPlan {
             members: Vec<(BlockId, usize, Option<LocalId>)>,
             tainted: Vec<LocalId>,
+            holders: Vec<LocalId>,
             resets: Vec<(BlockId, usize)>,
         }
         let plans: Vec<ResetPlan> = {
@@ -16788,14 +16820,234 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                 }) {
                     continue;
                 }
+                // Check whether the component is internally closed: every RC-managed
+                // value ever stored inside any member of `comp` is itself a member of
+                // `comp` (or `null`/`undefined`). When true, loads out of fields or
+                // elements of `holder_seed` locals can only yield members of the
+                // resettable region (or `null`/`undefined`), so multi-def locals like
+                // bounds-checked `arr[i]` + `undefined` are region-member holders too.
+                let comp_closed = {
+                    let only_comp_nodes = graph.iter().all(|n| match n {
+                        Node::Site(b, i) | Node::SiteInside(b, i) => comp_nodes.contains(&Node::Site(*b, *i)),
+                        _ => false,
+                    });
+                    let no_external_edge = !w
+                        .edges
+                        .iter()
+                        .any(|&(held, holder)| graph.contains(&holder) && !graph.contains(&held));
+                    if only_comp_nodes && no_external_edge {
+                        let bits: HashSet<LocalId> = body
+                            .blocks
+                            .iter()
+                            .flat_map(|blk| blk.stmts.iter())
+                            .filter_map(|st| match &st.kind {
+                                StmtKind::Assign(Place::Local(l), RValue::ToBits(_)) => Some(*l),
+                                _ => None,
+                            })
+                            .collect();
+                        let null_only = null_only_locals(body);
+                        let known_in_graph = |o: &Operand| match o {
+                            Operand::Const(c) => !matches!(c, Const::Str(_)),
+                            _ => match o.local() {
+                                Some(l) => {
+                                    let d = &body.locals[l as usize];
+                                    (!crate::mir::rc_managed(&d.ty) && !d.boxed && !d.cell && !bits.contains(&l))
+                                        || null_only[l as usize]
+                                        || (objectish(&d.ty)
+                                            && !d.boxed
+                                            && !d.cell
+                                            && !bits.contains(&l)
+                                            && !w.pts_of(l).is_empty()
+                                            && w.pts_of(l).iter().all(|n| graph.contains(n)))
+                                }
+                                None => false,
+                            },
+                        };
+                        let sites_ok = comp.iter().all(|&(b, i, _)| {
+                            let StmtKind::Assign(place, rv) = &body.blocks[b as usize].stmts[i].kind else {
+                                return false;
+                            };
+                            let Some(ty) = stored_ty(a, body, place, rv) else { return false };
+                            if matches!(ty.inner(), crate::ty::Ty::Map(k, _) if k.is_str()) {
+                                return false;
+                            }
+                            let fields = match rv {
+                                RValue::Closure { env, .. } => env
+                                    .iter()
+                                    .map(|o| match o.local() {
+                                        Some(x) if body.locals[x as usize].boxed => None,
+                                        Some(x) => Some(body.locals[x as usize].ty.clone()),
+                                        None => Some(crate::ty::Ty::Void),
+                                    })
+                                    .collect(),
+                                _ => site_field_types(a, &ty),
+                            };
+                            let Some(fields) = fields else { return false };
+                            if !fields.iter().all(|t| !crate::mir::rc_managed(t) || objectish(t)) {
+                                return false;
+                            }
+                            if matches!(rv, RValue::Object { spread, .. } if !spread.is_empty()) {
+                                return false;
+                            }
+                            let parts: Vec<&Operand> = match rv {
+                                RValue::New { args, .. } => args.iter().collect(),
+                                RValue::Object { fields, .. } => fields.iter().collect(),
+                                RValue::Array { items, .. } => items.iter().collect(),
+                                RValue::Closure { env, .. } => env.iter().collect(),
+                                _ => Vec::new(),
+                            };
+                            parts.iter().all(|o| known_in_graph(o))
+                        });
+                        let touches_graph = |o: &Operand| w.of(o).iter().any(|n| graph.contains(n));
+                        let call_clean = |func: &Callee, args: &[Operand]| -> bool {
+                            match func {
+                                Callee::Runtime(name) => {
+                                    let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
+                                    match own.keeps {
+                                        Keeps::Nothing => true,
+                                        Keeps::Into(which) => {
+                                            !args.first().is_some_and(touches_graph)
+                                                || which.iter().all(|&j| {
+                                                    args.get(j as usize).is_none_or(&known_in_graph)
+                                                })
+                                        }
+                                        Keeps::Any => {
+                                            matches!(own.contents, crate::rt::Contents::Untouched)
+                                                || !args.iter().any(touches_graph)
+                                        }
+                                    }
+                                }
+                                Callee::Intrinsic(..) => true,
+                                Callee::Static(name) => match sums.get(name.trim_start_matches('@')) {
+                                    Some(s) => args.iter().enumerate().all(|(j, arg)| {
+                                        !touches_graph(arg)
+                                            || (!Summary::flag(&s.dirties, j)
+                                                && !Summary::flag(&s.fills, j)
+                                                && (0..args.len()).all(|i| {
+                                                    !s.held_by
+                                                        .get(i)
+                                                        .is_some_and(|row| Summary::flag(row, j))
+                                                        || known_in_graph(&args[i])
+                                                }))
+                                    }),
+                                    None => !args.iter().any(touches_graph),
+                                },
+                                Callee::Native(sig) => {
+                                    if !sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
+                                        !args.iter().any(touches_graph)
+                                    } else {
+                                        args.iter().enumerate().all(|(j, arg)| {
+                                            !touches_graph(arg)
+                                                || sig.params.get(j).is_some_and(|p| p.nocapture || p.readonly)
+                                        })
+                                    }
+                                }
+                                _ => !args.iter().any(touches_graph),
+                            }
+                        };
+                        let mut stores_clean = sites_ok;
+                        if stores_clean {
+                            'check_body: for (bi, blk) in body.blocks.iter().enumerate() {
+                                for (si, st) in blk.stmts.iter().enumerate() {
+                                    if comp_nodes.contains(&Node::Site(bi as BlockId, si)) {
+                                        continue;
+                                    }
+                                    match &st.kind {
+                                        StmtKind::Assign(Place::Field { owner, index, .. }, rv)
+                                            if !rc_managed_field(a, owner, *index) =>
+                                        {
+                                            if let RValue::Call { func, args } = rv
+                                                && !call_clean(func, args)
+                                            {
+                                                stores_clean = false;
+                                                break 'check_body;
+                                            }
+                                        }
+                                        StmtKind::Assign(
+                                            Place::Field { base, .. }
+                                            | Place::Index { base, .. }
+                                            | Place::Cell(base),
+                                            rv,
+                                        ) => {
+                                            if w.pts_of(*base).iter().any(|n| graph.contains(n)) {
+                                                let ok_store = match rv {
+                                                    RValue::Use(o) => known_in_graph(o),
+                                                    _ => false,
+                                                };
+                                                if !ok_store {
+                                                    stores_clean = false;
+                                                    break 'check_body;
+                                                }
+                                            }
+                                            if let RValue::Call { func, args } = rv
+                                                && !call_clean(func, args)
+                                            {
+                                                stores_clean = false;
+                                                break 'check_body;
+                                            }
+                                        }
+                                        StmtKind::Assign(_, RValue::Call { func, args })
+                                        | StmtKind::Eval(RValue::Call { func, args })
+                                            if !call_clean(func, args) =>
+                                        {
+                                            stores_clean = false;
+                                            break 'check_body;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                match &blk.term {
+                                    Term::Call { func, args, dest, .. } => {
+                                        if let Some(
+                                            Place::Field { base, .. }
+                                            | Place::Index { base, .. }
+                                            | Place::Cell(base),
+                                        ) = dest
+                                            && w.pts_of(*base).iter().any(|n| graph.contains(n))
+                                        {
+                                            stores_clean = false;
+                                            break 'check_body;
+                                        }
+                                        if !call_clean(func, args) {
+                                            stores_clean = false;
+                                            break 'check_body;
+                                        }
+                                    }
+                                    Term::Await {
+                                        dest:
+                                            Some(
+                                                Place::Field { base, .. }
+                                                | Place::Index { base, .. }
+                                                | Place::Cell(base),
+                                            ),
+                                        ..
+                                    } if w.pts_of(*base).iter().any(|n| graph.contains(n)) => {
+                                        stores_clean = false;
+                                        break 'check_body;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        stores_clean
+                    } else {
+                        false
+                    }
+                };
                 // Check which tainted locals will be region holders vs pure borrowed reads so
                 // `own::count` never emits a `drop` on a stale pointer after `ts_region_reset`.
+                #[derive(Clone, Copy)]
+                enum HolderDef {
+                    Local(LocalId),
+                    LoadBase(LocalId),
+                    Other,
+                }
                 let defs = def_counts(body);
                 let mut holder_seed: HashSet<LocalId> = comp
                     .iter()
                     .filter_map(|&(_, _, l)| l.filter(|&l| defs[l as usize] == 1))
                     .collect();
-                let mut local_defs: HashMap<LocalId, Vec<Option<LocalId>>> = HashMap::default();
+                let mut local_defs: HashMap<LocalId, Vec<HolderDef>> = HashMap::default();
                 let mut term_written: HashSet<LocalId> = HashSet::default();
                 let mut moved_set: HashSet<LocalId> = HashSet::default();
                 for (bi, blk) in body.blocks.iter().enumerate() {
@@ -16803,14 +17055,19 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                         if let StmtKind::Assign(Place::Local(l), rv) = &st.kind {
                             if comp_nodes.contains(&Node::Site(bi as BlockId, si)) {
                                 // Site in `comp` becomes a region-allocated temp copied into `l`.
-                                local_defs.entry(*l).or_default().push(Some(*l));
+                                local_defs.entry(*l).or_default().push(HolderDef::Local(*l));
                             } else {
                                 match rv {
                                     RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))) => {
-                                        local_defs.entry(*l).or_default().push(Some(*m));
+                                        local_defs.entry(*l).or_default().push(HolderDef::Local(*m));
                                     }
-                                    RValue::Use(Operand::Const(Const::Undef)) => {}
-                                    _ => local_defs.entry(*l).or_default().push(None),
+                                    RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
+                                    RValue::Load(Place::Field { base, .. } | Place::Index { base, .. })
+                                        if comp_closed =>
+                                    {
+                                        local_defs.entry(*l).or_default().push(HolderDef::LoadBase(*base));
+                                    }
+                                    _ => local_defs.entry(*l).or_default().push(HolderDef::Other),
                                 }
                             }
                         }
@@ -16833,9 +17090,21 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                         if holder_seed.contains(&l) || term_written.contains(&l) {
                             continue;
                         }
+                        let d = &body.locals[l as usize];
+                        if d.boxed || d.cell || !objectish(&d.ty) {
+                            continue;
+                        }
+                        let pts = w.pts_of(l);
+                        if pts.is_empty() || !pts.iter().all(|n| graph.contains(n)) {
+                            continue;
+                        }
                         if let Some(ds) = local_defs.get(&l)
                             && !ds.is_empty()
-                            && ds.iter().all(|d| d.is_some_and(|m| m == l || holder_seed.contains(&m)))
+                            && ds.iter().all(|d| match *d {
+                                HolderDef::Local(m) => m == l || holder_seed.contains(&m),
+                                HolderDef::LoadBase(base) => holder_seed.contains(&base),
+                                HolderDef::Other => false,
+                            })
                         {
                             holder_seed.insert(l);
                             changed = true;
@@ -16869,8 +17138,19 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                 if resets.is_empty() {
                     continue;
                 }
+                let holders: Vec<LocalId> = tainted
+                    .iter()
+                    .copied()
+                    .filter(|&l| {
+                        let d = &body.locals[l as usize];
+                        holder_seed.contains(&l)
+                            && !d.boxed
+                            && !d.cell
+                            && crate::mir::rc_managed(&d.ty)
+                    })
+                    .collect();
                 claimed_locals.extend(&tainted);
-                out.push(ResetPlan { members: comp, tainted, resets });
+                out.push(ResetPlan { members: comp, tainted, holders, resets });
             }
             out
         };
@@ -16879,7 +17159,7 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
         }
         // Apply plans in reverse statement order per block so insertion indices stay valid.
         let mut r_locals: Vec<(LocalId, Vec<(BlockId, usize)>)> = Vec::new();
-        for ResetPlan { members, tainted, resets } in plans {
+        for ResetPlan { members, tainted, holders, resets } in plans {
             let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
             let defs = def_counts(body);
             let mut members = members;
@@ -16915,6 +17195,9 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                 }
             }
             mark_holders(body, r);
+            for &l in &holders {
+                body.locals[l as usize].region = Some(r);
+            }
             r_locals.push((r, adj_resets));
         }
         // Insert `ts_region_reset(r)` before each reset point (sorted descending per block).
@@ -17042,6 +17325,11 @@ struct Sealing {
     /// it holds and whether it is a table keyed by strings.
     sites: Vec<(Node, LocalId, Vec<crate::ty::Ty>, bool)>,
     params: Vec<Node>,
+    /// The sole region local held by this body (if exactly one), along with
+    /// each local's points-to set, used after sealing to mark pure reads out
+    /// of sealed region containers as region members too.
+    single_region: Option<LocalId>,
+    pts: Vec<Vec<Node>>,
 }
 
 /// A call to a variant: its name, what it was handed, and which of its
@@ -17128,6 +17416,78 @@ fn null_only_locals(body: &Body) -> Vec<bool> {
     null_only
 }
 
+/// Locals whose every non-`undefined` definition in `body` is `Const::Str(_)`
+/// (directly or through local copies). Using such a local as a map key stores
+/// only a persistent string literal that needs no release.
+fn const_str_locals(body: &Body) -> Vec<bool> {
+    let n = body.locals.len();
+    let mut bad = vec![false; n];
+    let mut has_str_const = vec![false; n];
+    let mut copy_srcs: Vec<Vec<LocalId>> = vec![Vec::new(); n];
+    for &p in &body.params {
+        bad[p as usize] = true;
+    }
+    for (i, d) in body.locals.iter().enumerate() {
+        if d.boxed || d.cell {
+            bad[i] = true;
+        }
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    let idx = *l as usize;
+                    match rv {
+                        RValue::Use(Operand::Const(Const::Str(_))) => {
+                            has_str_const[idx] = true;
+                        }
+                        RValue::Use(Operand::Const(Const::Undef)) => {}
+                        RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)))
+                        | RValue::Load(Place::Local(m)) => {
+                            if *m != *l {
+                                copy_srcs[idx].push(*m);
+                            }
+                        }
+                        _ => bad[idx] = true,
+                    }
+                }
+                StmtKind::Assign(Place::Cell(l), _) => {
+                    bad[*l as usize] = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+            bad[l as usize] = true;
+        }
+        match &blk.term {
+            Term::Call { dest: Some(Place::Cell(l)), .. }
+            | Term::Await { dest: Some(Place::Cell(l)), .. } => {
+                bad[*l as usize] = true;
+            }
+            _ => {}
+        }
+    }
+    let mut const_str = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n {
+            if const_str[l] || bad[l] {
+                continue;
+            }
+            if !has_str_const[l] && copy_srcs[l].is_empty() {
+                continue;
+            }
+            if copy_srcs[l].iter().all(|&m| const_str[m as usize]) {
+                const_str[l] = true;
+                changed = true;
+            }
+        }
+    }
+    const_str
+}
+
 fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
     let mut w = Walk::new(body, sums, a, true);
     w.settle();
@@ -17149,6 +17509,8 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
             unknown,
             sites: Vec::new(),
             params,
+            single_region: None,
+            pts: Vec::new(),
         };
     }
     // The regions this body holds: the one a variant is handed last, and any
@@ -17180,6 +17542,7 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
     let objectish_local =
         |l: LocalId| objectish(&body.locals[l as usize].ty) || body.locals[l as usize].boxed || bits.contains(&l);
     let null_only = null_only_locals(body);
+    let const_str = const_str_locals(body);
     let known = |o: &Operand| match o {
         Operand::Const(_) => true,
         _ => match o.local() {
@@ -17187,6 +17550,7 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
             None => false,
         },
     };
+    let single_region = if regions.len() == 1 { regions.iter().next().copied() } else { None };
     let mut s = Sealing {
         name: body.name.clone(),
         placed: HashSet::default(),
@@ -17200,24 +17564,19 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
         unknown: HashSet::default(),
         sites: Vec::new(),
         params: (0..body.params.len() as u32).flat_map(|j| [Node::Param(j), Node::ParamInside(j)]).collect(),
+        single_region,
+        pts: if single_region.is_some() { w.pts.clone() } else { Vec::new() },
     };
-    let field_types = |ty: &crate::ty::Ty| -> Option<Vec<crate::ty::Ty>> {
-        use crate::ty::Ty;
-        Some(match ty.inner() {
-            Ty::Class(c) => a.classes.get(c).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-            Ty::Shape(s) => a.shapes.get(*s as usize).map(|i| i.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
-            Ty::Array(e) | Ty::Set(e) | Ty::Dict(e) => vec![(**e).clone()],
-            // A table's string keys are checked where they are kept.
-            Ty::Map(k, v) if k.is_str() => vec![(**v).clone()],
-            Ty::Map(k, v) => vec![(**k).clone(), (**v).clone()],
-            _ => return None,
-        })
-    };
+    let field_types = |ty: &crate::ty::Ty| site_field_types(a, ty);
     let string_keyed = |ty: &crate::ty::Ty| matches!(ty.inner(), crate::ty::Ty::Map(k, _) if k.is_str());
     let constant = |o: &Operand| match o {
         Operand::Const(_) => Constant::Yes,
-        _ => match o.local().and_then(|l| body.params.iter().position(|p| *p == l)) {
-            Some(j) => Constant::Param(j as u32),
+        _ => match o.local() {
+            Some(l) if const_str[l as usize] => Constant::Yes,
+            Some(l) => match body.params.iter().position(|p| *p == l) {
+                Some(j) => Constant::Param(j as u32),
+                None => Constant::No,
+            },
             None => Constant::No,
         },
     };
@@ -17377,10 +17736,10 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
             s.calls.push((site.at, site.callee.trim_start_matches('@').to_string()));
         }
     }
-    // A frame object something may fill with what this body cannot name
-    // keeps its release; a variant's own stores are read through its purity.
+    // A frame or region object something may fill with what this body cannot
+    // name keeps its release; a variant's own stores are read through its purity.
     let dirty = dirtied(body, &w, sums, a);
-    for f in &s.frames {
+    for f in s.frames.iter().chain(s.placed.iter()) {
         if dirty.contains(f) || dirty.contains(&f.inside()) {
             s.unknown.insert(*f);
         }
@@ -17516,12 +17875,13 @@ fn seal(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
         for &l in &f.frame_locals {
             bodies[bi].locals[l as usize].trusted = true;
         }
-        let mut sealed: Vec<LocalId> = Vec::new();
         let constant_key = |c: &Constant| match c {
             Constant::Yes => true,
             Constant::Param(p) => constant.get(&f.name).and_then(|m| m.get(*p as usize)).copied().unwrap_or(false),
             Constant::No => false,
         };
+        let mut candidate: HashSet<Node> = HashSet::default();
+        let mut candidate_sites: Vec<(Node, LocalId)> = Vec::new();
         for (n, l, fields, string_keyed) in &f.sites {
             // A frame or region object handed to a variant that is not pure may
             // come back holding what that variant made outside the region (for
@@ -17535,6 +17895,9 @@ fn seal(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                 continue;
             }
             let tracked = fields.iter().all(|t| !crate::mir::rc_managed(t) || objectish(t));
+            if !tracked {
+                continue;
+            }
             // Every string kept in it is a constant, which a table's key has
             // to be for its release to have nothing to let go of.
             let strings = f
@@ -17545,15 +17908,143 @@ fn seal(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
                 continue;
             }
             let inner = n.inside();
-            let holds_members = f.edges.iter().all(|&(held, holder)| {
-                (holder != *n && holder != inner) || held == *n || held == inner || ok(f, &pure, &member, held)
-            });
-            if tracked && holds_members && !f.unknown.contains(n) && !f.unknown.contains(&inner) {
-                sealed.push(*l);
+            if f.unknown.contains(n) || f.unknown.contains(&inner) {
+                continue;
+            }
+            candidate.insert(*n);
+            candidate_sites.push((*n, *l));
+        }
+        // Greatest fixed point: a value read out of a sealed site (`SiteInside`)
+        // and stored into another candidate site can only be a value that needs
+        // no release, so cyclic mutual references between sealed region sites
+        // seal together.
+        loop {
+            let mut to_remove: Vec<Node> = Vec::new();
+            for &n in &candidate {
+                let inner = n.inside();
+                let holds_members = f.edges.iter().all(|&(held, holder)| {
+                    (holder != n && holder != inner)
+                        || held == n
+                        || held == inner
+                        || ok(f, &pure, &member, held)
+                        || matches!(held, Node::SiteInside(b, i) if candidate.contains(&Node::Site(b, i)))
+                });
+                if !holds_members {
+                    to_remove.push(n);
+                }
+            }
+            if to_remove.is_empty() {
+                break;
+            }
+            for n in to_remove {
+                candidate.remove(&n);
             }
         }
-        for l in sealed {
-            bodies[bi].locals[l as usize].closed = true;
+        for &(n, l) in &candidate_sites {
+            if candidate.contains(&n) {
+                bodies[bi].locals[l as usize].closed = true;
+            }
+        }
+        // When every sealed site in a single-region body holds only members of
+        // that region (no frame objects, no `.region` calls, no member params),
+        // locals loaded exclusively from those sealed sites (plus region copies
+        // and null/undefined) can only ever hold region members or null/undef,
+        // so marking them `region = Some(r)` lets `own::count` skip inert
+        // dup/drop traffic on them.
+        if let Some(r) = f.single_region
+            && f.frames.is_empty()
+            && f.calls.is_empty()
+            && !candidate.is_empty()
+            && member.get(&f.name).is_none_or(|m| m.iter().all(|&b| !b))
+            && !f.pts.is_empty()
+        {
+            let sealed_placed: HashSet<Node> =
+                candidate.iter().copied().filter(|n| f.placed.contains(n)).collect();
+            if !sealed_placed.is_empty() {
+                let body = &mut bodies[bi];
+                let nlocals = body.locals.len();
+                let mut reg_locals: Vec<bool> = (0..nlocals)
+                    .map(|l| body.locals[l].region == Some(r))
+                    .collect();
+                let mut term_written = vec![false; nlocals];
+                #[derive(Clone, Copy)]
+                enum SealDef {
+                    Local(LocalId),
+                    SealedLoad,
+                    Other,
+                }
+                let base_all_sealed = |base: LocalId| -> bool {
+                    let pts = f.pts.get(base as usize).map(Vec::as_slice).unwrap_or_default();
+                    !pts.is_empty()
+                        && pts.iter().all(|n| match *n {
+                            Node::Site(b, i) | Node::SiteInside(b, i) => {
+                                sealed_placed.contains(&Node::Site(b, i))
+                            }
+                            _ => false,
+                        })
+                };
+                let mut defs: Vec<Vec<SealDef>> = vec![Vec::new(); nlocals];
+                for blk in &body.blocks {
+                    for st in &blk.stmts {
+                        if let StmtKind::Assign(Place::Local(l), rv) = &st.kind {
+                            let idx = *l as usize;
+                            match rv {
+                                RValue::Use(
+                                    Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)),
+                                ) => defs[idx].push(SealDef::Local(*m)),
+                                RValue::Use(Operand::Const(Const::Undef | Const::Null)) => {}
+                                RValue::Load(
+                                    Place::Field { base, .. }
+                                    | Place::Index { base, .. }
+                                    | Place::Cell(base),
+                                ) if base_all_sealed(*base) => defs[idx].push(SealDef::SealedLoad),
+                                _ => defs[idx].push(SealDef::Other),
+                            }
+                        }
+                    }
+                    if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+                        term_written[l as usize] = true;
+                    }
+                }
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for l in 0..nlocals {
+                        if reg_locals[l]
+                            || term_written[l]
+                            || defs[l].is_empty()
+                            || body.params.contains(&(l as LocalId))
+                        {
+                            continue;
+                        }
+                        let d = &body.locals[l];
+                        if d.boxed
+                            || d.cell
+                            || d.region.is_some()
+                            || !objectish(&d.ty)
+                            || !crate::mir::rc_managed(&d.ty)
+                        {
+                            continue;
+                        }
+                        if defs[l].iter().all(|def| match *def {
+                            SealDef::Local(m) => m as usize == l || reg_locals[m as usize],
+                            SealDef::SealedLoad => true,
+                            SealDef::Other => false,
+                        }) {
+                            reg_locals[l] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                for (l, &is_reg) in reg_locals.iter().enumerate() {
+                    if is_reg && body.locals[l].region.is_none() {
+                        body.locals[l].region = Some(r);
+                        if body.locals[l].borrows.is_none() {
+                            body.locals[l].borrows = Some(r);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -22907,5 +23398,637 @@ mod tests {
             })
         });
         assert!(drops_region, "own::count must emit Drop (ts_region_free) for entry resettable region");
+    }
+
+    #[test]
+    fn reset_regions_handles_bounds_checked_reads_and_seals_parents_tree() {
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Nullish;
+        use std::sync::Arc;
+
+        let el_ty = Ty::Class("El".into());
+        let opt_el_null = Ty::Opt(Arc::new(el_ty.clone()), Nullish::NULL);
+        let opt_el_undef = Ty::Opt(Arc::new(el_ty.clone()), Nullish::UNDEF);
+        let el_arr = Ty::Array(Arc::new(el_ty.clone()));
+
+        let mut analysis = Analysis::default();
+        analysis.classes.insert(
+            "El".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: false,
+                index_value: None,
+                name: "El".into(),
+                base: None,
+                fields: vec![
+                    Field { optional: false, name: "parent".into(), ty: opt_el_null.clone(), repr: Repr::F64 },
+                    Field { optional: false, name: "children".into(), ty: el_arr.clone(), repr: Repr::F64 },
+                    Field { optional: false, name: "tag".into(), ty: Ty::Num, repr: Repr::Int },
+                ],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 24,
+                native: None,
+            },
+        );
+        analysis.class_order.push("El".into());
+
+        // Mirrors `benchmarks/heap/parents.ts`: a cyclic `El`/`El[]` tree allocated
+        // inside a loop with bounds-checked `arr[0]` + `undefined` merge locals.
+        let mut main = Body::new("parents_main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let i = main.new_local(Ty::Num, Repr::Int, None);
+        let sum = main.new_local(Ty::Num, Repr::Int, None);
+        let cond = main.new_local(Ty::Bool, Repr::Int, None);
+        let root = main.new_local(el_ty.clone(), Repr::F64, None);
+        let child = main.new_local(el_ty.clone(), Repr::F64, None);
+        let arr_read = main.new_local(el_arr, Repr::F64, None);
+        let slot = main.new_local(el_ty.clone(), Repr::F64, None);
+        main.locals[slot as usize].cell = true;
+        let elem = main.new_local(opt_el_undef, Repr::F64, None);
+        let parent_read = main.new_local(opt_el_null, Repr::F64, None);
+        let in_bounds = main.new_local(Ty::Bool, Repr::Int, None);
+        let len = main.new_local(Ty::Num, Repr::Int, None);
+        let tag = main.new_local(Ty::Num, Repr::Int, None);
+
+        let b_entry = main.new_block();
+        let b_hdr = main.new_block();
+        let b_build = main.new_block();
+        let b_in = main.new_block();
+        let b_oob = main.new_block();
+        let b_join = main.new_block();
+        let b_exit = main.new_block();
+
+        main.blocks[b_entry as usize].stmts.extend([
+            Stmt::new(StmtKind::Assign(Place::Local(root), RValue::Use(Operand::Const(Const::Undef))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(child), RValue::Use(Operand::Const(Const::Undef))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(sum), RValue::Use(Operand::Const(Const::Int(0)))), Span::default()),
+        ]);
+        main.blocks[b_entry as usize].term = Term::Goto(b_hdr);
+
+        main.blocks[b_hdr as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(cond),
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(100))),
+            ),
+            Span::default(),
+        ));
+        main.blocks[b_hdr as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cond)),
+            then: b_build,
+            else_: b_exit,
+        };
+
+        main.blocks[b_build as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(root),
+                    RValue::New { class: "El".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: root, index: 0, owner: FieldOwner::Class("El".into()) },
+                    RValue::Use(Operand::Const(Const::Null)),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: root, index: 1, owner: FieldOwner::Class("El".into()) },
+                    RValue::Array { elem: el_ty.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: root, index: 2, owner: FieldOwner::Class("El".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(i))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(child),
+                    RValue::New { class: "El".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: child, index: 0, owner: FieldOwner::Class("El".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(root))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: child, index: 1, owner: FieldOwner::Class("El".into()) },
+                    RValue::Array { elem: el_ty, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(arr_read),
+                    RValue::Load(Place::Field { base: root, index: 1, owner: FieldOwner::Class("El".into()) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(slot),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_push_slot"),
+                        args: vec![Operand::Copy(Place::Local(arr_read))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Cell(slot), RValue::Use(Operand::Copy(Place::Local(child)))),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Assign(Place::Local(len), RValue::Len(Operand::Copy(Place::Local(arr_read)))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(in_bounds),
+                    RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(0)), Operand::Copy(Place::Local(len))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b_build as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(in_bounds)),
+            then: b_in,
+            else_: b_oob,
+        };
+
+        main.blocks[b_in as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(elem),
+                RValue::Load(Place::Index { base: arr_read, index: Box::new(Operand::Const(Const::Int(0))) }),
+            ),
+            Span::default(),
+        ));
+        main.blocks[b_in as usize].term = Term::Goto(b_join);
+
+        main.blocks[b_oob as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(elem), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        main.blocks[b_oob as usize].term = Term::Goto(b_join);
+
+        main.blocks[b_join as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(parent_read),
+                    RValue::Load(Place::Field { base: elem, index: 0, owner: FieldOwner::Class("El".into()) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(tag),
+                    RValue::Load(Place::Field { base: parent_read, index: 2, owner: FieldOwner::Class("El".into()) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sum),
+                    RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(sum)), Operand::Copy(Place::Local(tag))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b_join as usize].term = Term::Goto(b_hdr);
+        main.blocks[b_exit as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main];
+        let mut witnesses = BTreeMap::new();
+        let mut recasts = crate::mir::Recasts::default();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
+
+        let b = &bodies[0];
+        assert!(crate::verify::verify(b).is_ok(), "verify failed after storage::run");
+        let has_rt = |body: &Body, name: &str| {
+            body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|s| {
+                    matches!(
+                        &s.kind,
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(n), .. })
+                            | StmtKind::Eval(RValue::Call { func: Callee::Runtime(n), .. })
+                            if *n == name
+                    )
+                })
+            })
+        };
+        assert!(has_rt(b, "ts_region_new"), "must allocate resettable region");
+        assert!(has_rt(b, "ts_region_reset"), "must emit ts_region_reset");
+        assert!(b.locals[elem as usize].region.is_some(), "bounds-checked load local must be region member");
+        assert!(b.locals[parent_read as usize].region.is_some(), "parent load local must be region member");
+        // Every allocation site in the resettable region must be sealed (`closed = true`).
+        for blk in &b.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(Place::Local(l), rv) = &st.kind
+                    && matches!(rv, RValue::New { on_stack: false, .. } | RValue::Array { on_stack: false, .. })
+                {
+                    assert!(b.locals[*l as usize].region.is_some(), "site _{l} must be in region");
+                    assert!(b.locals[*l as usize].closed, "site _{l} must be sealed (closed = true)");
+                }
+            }
+        }
+
+        let program = crate::own::count::Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            &bodies,
+            &witnesses,
+            HashSet::default(),
+        );
+        let mut counted = b.clone();
+        crate::own::count::count(&mut counted, &program);
+        assert!(crate::verify::verify(&counted).is_ok(), "verify failed after own::count");
+        let any_dup = counted
+            .blocks
+            .iter()
+            .any(|blk| blk.stmts.iter().any(|s| matches!(s.kind, StmtKind::Dup(_))));
+        assert!(!any_dup, "closed resettable tree must emit zero Dups");
+    }
+
+    #[test]
+    fn seal_handles_const_str_locals_prim_params_and_cyclic_maps() {
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Nullish;
+        use std::sync::Arc;
+
+        let req_ty = Ty::Class("Req".into());
+        let arr_ty = Ty::Array(Arc::new(req_ty.clone()));
+        let opt_arr_ty = Ty::Opt(Arc::new(arr_ty.clone()), Nullish::UNDEF);
+        let map_ty = Ty::Map(Arc::new(Ty::Str), Arc::new(arr_ty.clone()));
+
+        let mut analysis = Analysis::default();
+        analysis.classes.insert(
+            "Req".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: false,
+                index_value: None,
+                name: "Req".into(),
+                base: None,
+                fields: vec![
+                    Field { optional: false, name: "listeners".into(), ty: map_ty.clone(), repr: Repr::F64 },
+                    Field { optional: false, name: "id".into(), ty: Ty::Num, repr: Repr::Int },
+                ],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 16,
+                native: None,
+            },
+        );
+        analysis.class_order.push("Req".into());
+
+        let build_handle = |name: &str, dynamic_key: bool| -> (Body, LocalId, LocalId, LocalId, LocalId) {
+            let mut body = Body::new(name.into(), (Ty::Void, Repr::Int));
+            let id_param = body.new_local(Ty::Num, Repr::Int, None);
+            let dyn_key_param = body.new_local(Ty::Str, Repr::F64, None);
+            body.params.push(id_param);
+            if dynamic_key {
+                body.params.push(dyn_key_param);
+            }
+            let req = body.new_local(req_ty.clone(), Repr::F64, None);
+            let map = body.new_local(map_ty.clone(), Repr::F64, None);
+            let key_local = body.new_local(Ty::Str, Repr::F64, None);
+            let map_read = body.new_local(map_ty.clone(), Repr::F64, None);
+            let slot = body.new_local(arr_ty.clone(), Repr::F64, None);
+            body.locals[slot as usize].cell = true;
+            let loaded = body.new_local(arr_ty.clone(), Repr::F64, None);
+            let arr_l = body.new_local(opt_arr_ty.clone(), Repr::F64, None);
+            let new_arr = body.new_local(arr_ty.clone(), Repr::F64, None);
+            let arr_bits = body.new_local(Ty::Num, Repr::Int, None);
+            let push_slot = body.new_local(req_ty.clone(), Repr::F64, None);
+            body.locals[push_slot as usize].cell = true;
+            let has_slot = body.new_local(Ty::Bool, Repr::Int, None);
+
+            let bb0 = body.new_block();
+            let bb1 = body.new_block();
+            let bb2 = body.new_block();
+            let bb3 = body.new_block();
+
+            body.blocks[bb0 as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(req), RValue::Use(Operand::Const(Const::Undef))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(req),
+                        RValue::New { class: "Req".into(), args: Vec::new(), on_stack: false, ctor: false },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(map),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_map_new"),
+                            args: vec![
+                                Operand::Const(Const::Int(1)),
+                                Operand::Const(Const::Undef),
+                                Operand::Const(Const::Undef),
+                            ],
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field { base: req, index: 0, owner: FieldOwner::Class("Req".into()) },
+                        RValue::Use(Operand::Copy(Place::Local(map))),
+                    ),
+                    Span::default(),
+                ),
+                // Primitive number parameter stored into field must NOT block sealing.
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field { base: req, index: 1, owner: FieldOwner::Class("Req".into()) },
+                        RValue::Use(Operand::Copy(Place::Local(id_param))),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(key_local),
+                        if dynamic_key {
+                            RValue::Use(Operand::Copy(Place::Local(dyn_key_param)))
+                        } else {
+                            RValue::Use(Operand::Const(Const::Str(0)))
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(map_read),
+                        RValue::Load(Place::Field { base: req, index: 0, owner: FieldOwner::Class("Req".into()) }),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(slot),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_map_slot_str"),
+                            args: vec![
+                                Operand::Copy(Place::Local(map_read)),
+                                Operand::Copy(Place::Local(key_local)),
+                            ],
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(has_slot),
+                        RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(slot)), Operand::Const(Const::Undef)),
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[bb0 as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(has_slot)),
+                then: bb1,
+                else_: bb2,
+            };
+
+            body.blocks[bb1 as usize].stmts.extend([
+                Stmt::new(StmtKind::Assign(Place::Local(loaded), RValue::Load(Place::Cell(slot))), Span::default()),
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(arr_l), RValue::Use(Operand::Copy(Place::Local(loaded)))),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[bb1 as usize].term = Term::Goto(bb3);
+
+            body.blocks[bb2 as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(new_arr),
+                        RValue::Array { elem: req_ty.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(arr_l), RValue::Use(Operand::Copy(Place::Local(new_arr)))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(arr_bits), RValue::ToBits(Operand::Copy(Place::Local(arr_l)))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Eval(RValue::Call {
+                        func: Callee::Runtime("ts_map_set_str"),
+                        args: vec![
+                            Operand::Copy(Place::Local(map_read)),
+                            Operand::Copy(Place::Local(key_local)),
+                            Operand::Copy(Place::Local(arr_bits)),
+                        ],
+                    }),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[bb2 as usize].term = Term::Goto(bb3);
+
+            body.blocks[bb3 as usize].stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(push_slot),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_array_push_slot"),
+                            args: vec![Operand::Copy(Place::Local(arr_l))],
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Cell(push_slot), RValue::Use(Operand::Copy(Place::Local(req)))),
+                    Span::default(),
+                ),
+            ]);
+            body.blocks[bb3 as usize].term = Term::Return(None);
+
+            (body, req, map, new_arr, arr_l)
+        };
+
+        let (const_body, _c_req, c_map, c_arr, _c_arr_l) = build_handle("handle_const", false);
+        let (dyn_body, _d_req, d_map, _d_arr, _d_arr_l) = build_handle("handle_dyn", true);
+        let mut bodies = vec![const_body, dyn_body];
+        let mut witnesses = BTreeMap::new();
+        let mut recasts = crate::mir::Recasts::default();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
+
+        let cb = &bodies[0];
+        assert!(crate::verify::verify(cb).is_ok(), "verify failed on handle_const");
+        let req_alloc_local = cb.blocks[0]
+            .stmts
+            .iter()
+            .find_map(|s| match &s.kind {
+                StmtKind::Assign(Place::Local(l), RValue::New { .. }) => Some(*l),
+                _ => None,
+            })
+            .expect("expected Req allocation site");
+        assert!(cb.locals[req_alloc_local as usize].closed, "Req with primitive number param field must seal");
+        assert!(cb.locals[c_map as usize].closed, "Map with const-str local key must seal");
+        assert!(cb.locals[c_arr as usize].closed, "Array inside sealed cyclic Map must seal");
+
+        let db = &bodies[1];
+        assert!(crate::verify::verify(db).is_ok(), "verify failed on handle_dyn");
+        assert!(!db.locals[d_map as usize].closed, "Map with dynamic string param key MUST NOT seal");
+
+        // Subcase with no frame objects (Map + Array only): read local loaded from
+        // the sealed region Map must also be marked `region = Some(r)` so `own::count`
+        // emits zero `dup`/`drop` on it.
+        let mut map_only = Body::new("handle_map_only".into(), (Ty::Void, Repr::Int));
+        let m_map = map_only.new_local(map_ty.clone(), Repr::F64, None);
+        let m_key = map_only.new_local(Ty::Str, Repr::F64, None);
+        let m_slot = map_only.new_local(arr_ty.clone(), Repr::F64, None);
+        map_only.locals[m_slot as usize].cell = true;
+        let m_loaded = map_only.new_local(arr_ty.clone(), Repr::F64, None);
+        let m_arr_l = map_only.new_local(opt_arr_ty, Repr::F64, None);
+        let m_new_arr = map_only.new_local(arr_ty, Repr::F64, None);
+        let m_bits = map_only.new_local(Ty::Num, Repr::Int, None);
+        let m_has = map_only.new_local(Ty::Bool, Repr::Int, None);
+        let mb0 = map_only.new_block();
+        let mb1 = map_only.new_block();
+        let mb2 = map_only.new_block();
+        let mb3 = map_only.new_block();
+        map_only.blocks[mb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(m_map),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_map_new"),
+                        args: vec![
+                            Operand::Const(Const::Int(1)),
+                            Operand::Const(Const::Undef),
+                            Operand::Const(Const::Undef),
+                        ],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Assign(Place::Local(m_key), RValue::Use(Operand::Const(Const::Str(0)))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(m_slot),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_map_slot_str"),
+                        args: vec![Operand::Copy(Place::Local(m_map)), Operand::Copy(Place::Local(m_key))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(m_has),
+                    RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(m_slot)), Operand::Const(Const::Undef)),
+                ),
+                Span::default(),
+            ),
+        ]);
+        map_only.blocks[mb0 as usize].term = Term::If { cond: Operand::Copy(Place::Local(m_has)), then: mb1, else_: mb2 };
+        map_only.blocks[mb1 as usize].stmts.extend([
+            Stmt::new(StmtKind::Assign(Place::Local(m_loaded), RValue::Load(Place::Cell(m_slot))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(m_arr_l), RValue::Use(Operand::Copy(Place::Local(m_loaded)))), Span::default()),
+        ]);
+        map_only.blocks[mb1 as usize].term = Term::Goto(mb3);
+        map_only.blocks[mb2 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(m_new_arr),
+                    RValue::Array { elem: req_ty, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Assign(Place::Local(m_arr_l), RValue::Use(Operand::Copy(Place::Local(m_new_arr)))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(m_bits), RValue::ToBits(Operand::Copy(Place::Local(m_arr_l)))), Span::default()),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime("ts_map_set_str"),
+                    args: vec![
+                        Operand::Copy(Place::Local(m_map)),
+                        Operand::Copy(Place::Local(m_key)),
+                        Operand::Copy(Place::Local(m_bits)),
+                    ],
+                }),
+                Span::default(),
+            ),
+        ]);
+        map_only.blocks[mb2 as usize].term = Term::Goto(mb3);
+        map_only.blocks[mb3 as usize].term = Term::Return(None);
+
+        let mut map_bodies = vec![map_only];
+        run(&mut map_bodies, &analysis, &mut witnesses, &mut recasts);
+        let mb = &map_bodies[0];
+        assert!(crate::verify::verify(mb).is_ok(), "verify failed on handle_map_only");
+        assert!(mb.locals[m_map as usize].closed, "Map with const-str local key must seal");
+        assert!(mb.locals[m_new_arr as usize].closed, "Array in sealed Map must seal");
+        assert!(
+            mb.locals[m_arr_l as usize].region.is_some(),
+            "Local loaded only from sealed region Map must become a region member"
+        );
     }
 }

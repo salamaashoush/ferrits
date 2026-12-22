@@ -23,7 +23,8 @@ export interface KeypressOptions {
 
 const ESC = "\x1b";
 const DEFAULT_ESCAPE_CODE_TIMEOUT = 500;
-const attachedStreams = new WeakSet<object>();
+const attachedStreams = new WeakSet<EventEmitter>();
+let stdinAttached = false;
 
 function isEscapeCodeName(code: string): string | undefined {
   switch (code) {
@@ -294,9 +295,21 @@ function buildCharKey(ch: string): Key {
  * Calling `emitKeypressEvents` multiple times on the same stream is safe
  * and idempotent.
  */
-export function emitKeypressEvents(stream: EventEmitter, iface?: KeypressOptions): void {
-  if (attachedStreams.has(stream)) return;
-  attachedStreams.add(stream);
+export function emitKeypressEvents(stream: unknown, iface?: KeypressOptions): void {
+  if (stream === null || stream === undefined || typeof stream !== "object") {
+    throw new TypeError("stream.listenerCount is not a function");
+  }
+  if (!(stream instanceof EventEmitter)) {
+    if (stream === process.stdin) {
+      if (stdinAttached) return;
+      stdinAttached = true;
+      return;
+    }
+    throw new TypeError("stream.listenerCount is not a function");
+  }
+  const emitter = stream;
+  if (attachedStreams.has(emitter)) return;
+  attachedStreams.add(emitter);
 
   const timeoutMs =
     iface !== undefined && iface.escapeCodeTimeout !== undefined
@@ -325,7 +338,7 @@ export function emitKeypressEvents(stream: EventEmitter, iface?: KeypressOptions
   }
 
   function emitKey(ch: string | undefined, key: Key): void {
-    stream.emit("keypress", ch, key);
+    emitter.emit("keypress", ch, key);
   }
 
   function flushPendingEscape(): void {
@@ -475,7 +488,7 @@ export function emitKeypressEvents(stream: EventEmitter, iface?: KeypressOptions
     }
   }
 
-  stream.on("data", (chunk: unknown) => {
+  emitter.on("data", (chunk: unknown) => {
     if (typeof chunk === "string") {
       if (chunk.length === 0) {
         flushPendingEscape();
@@ -490,7 +503,7 @@ export function emitKeypressEvents(stream: EventEmitter, iface?: KeypressOptions
     }
   });
 
-  stream.on("end", () => {
+  emitter.on("end", () => {
     const tail = decoder.decode();
     if (tail.length > 0) {
       feedString(tail);
@@ -503,7 +516,7 @@ export function emitKeypressEvents(stream: EventEmitter, iface?: KeypressOptions
     flushPendingEscape();
   });
 
-  stream.on("close", () => {
+  emitter.on("close", () => {
     clearEscapeTimer();
   });
 }

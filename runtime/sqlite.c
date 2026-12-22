@@ -1233,6 +1233,30 @@ void ts_sqlite_bind_bigint(void *p, double i, void *v) {
   sqlite3_bind_int64(live_stmt(s), (int)i, ts_bigint_to_i64_wrap(v));
 }
 
+void ts_sqlite_bind_cell(void *p, double i, void *cell) {
+  TsStatement *s = p;
+  sqlite3_stmt *st = live_stmt(s);
+  uintptr_t w = (uintptr_t)cell;
+  int32_t t = (int32_t)(w & 7);
+  void *bare = (void *)(w & ~(uintptr_t)7);
+  if (!cell || t == cell_tag[CELL_NULL]) {
+    sqlite3_bind_null(st, (int)i);
+  } else if (t == cell_tag[CELL_NUM]) {
+    sqlite3_bind_double(st, (int)i, tsi_num_get(cell));
+  } else if (t == cell_tag[CELL_BIGINT]) {
+    sqlite3_bind_int64(st, (int)i, ts_bigint_to_i64_wrap(bare));
+  } else if (t == cell_tag[CELL_STR]) {
+    TsString *str = bare;
+    sqlite3_bind_text64(st, (int)i, ts_str_flatten(str),
+                        (sqlite3_uint64)str->len, SQLITE_TRANSIENT, SQLITE_UTF8);
+  } else if (t == cell_tag[CELL_BYTES]) {
+    TsArray *a = bare;
+    sqlite3_bind_blob64(st, (int)i, a->data, (sqlite3_uint64)a->len, SQLITE_TRANSIENT);
+  } else {
+    tsi_throw_named("TypeError", "provided value cannot be bound to SQLite parameter");
+  }
+}
+
 
 
 // One step. 1 where a row is ready, 0 where the statement is done.

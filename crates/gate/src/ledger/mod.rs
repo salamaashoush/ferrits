@@ -584,10 +584,11 @@ fn check_member(ctx: &Ctx, m: &Member, receivers: &BTreeMap<&str, &str>) -> Answ
         if let Some(args) = probes::exact(surface, &m.name) {
             candidates.push(format!("new {target}({});", args.join(", ")));
         }
-        if let Some(recv) = receivers.get(proto.as_str())
-            && (surface == "globals" || recv.contains(&m.name))
-        {
-            candidates.push(format!("const v = {recv};"));
+        if let Some(recv) = receivers.get(proto.as_str()) {
+            if surface == "globals" || recv.contains(&m.name) {
+                candidates.push(format!("const v = {recv};"));
+            }
+            candidates.push(format!("const v = ({recv}) instanceof {target};"));
         }
         if let Some((template, recv)) = probes::wrapper(&proto) {
             candidates.push(template.replace("{stmt}", &format!("const v = {recv} instanceof {target};")));

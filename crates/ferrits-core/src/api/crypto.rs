@@ -220,7 +220,8 @@ members! {
         fn encapsulateKey(Opts, CryptoKey, Opts, Bool, _) -> _ = Lower::Todo;
         fn decapsulateBits(Opts, CryptoKey, _) -> _ = Lower::Todo;
         fn decapsulateKey(Opts, CryptoKey, _, Opts, Bool, _) -> _ = Lower::Todo;
-        fn getPublicKey(CryptoKey, _) -> (Promise<CryptoKey>) = Lower::Todo;
+        fn getPublicKey(CryptoKey, _) -> (Promise<CryptoKey>) =
+            Lower::Args(crate::build::lower::subtle::get_public_key);
     }
 
     // Node 27 WebCrypto Modern Algorithms static feature-detection surface.

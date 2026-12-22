@@ -88,14 +88,15 @@ fn written_columns(b: &Builder<'_>, shape: u32) -> Vec<String> {
 /// This is the whole argument in four lines: an argument's type is known here,
 /// so which `sqlite3_bind_*` it is, is settled while compiling and the call is
 /// the one instruction the C would have written.
-fn bind<'a>(
+fn bind_operand<'a>(
     b: &mut Builder<'a>,
     cx: &Cx<'a>,
     stmt: &Operand,
     index: Operand,
-    e: &'a Expression<'a>,
+    o: Operand,
+    ty: Ty,
+    repr: Repr,
 ) -> R<()> {
-    let (rv, ty, repr) = b.expr(e)?;
     let inner = ty.inner().clone();
     if matches!(inner, Ty::Null | Ty::Undef) {
         let rv =
@@ -103,7 +104,6 @@ fn bind<'a>(
         b.emit(StmtKind::Eval(rv));
         return Ok(());
     }
-    let o = b.materialise(rv, ty, repr);
     let (helper, value) = match &inner {
         // An integer representation binds as one. `sqlite3_bind_int64` of a
         // value the compiler is already holding in an `i64` is exact where
@@ -116,6 +116,32 @@ fn bind<'a>(
         Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => ("ts_sqlite_bind_text", o),
         Ty::BigInt => ("ts_sqlite_bind_bigint", o),
         Ty::TypedArray(_) => ("ts_sqlite_bind_blob", o),
+        Ty::Sum(_) => {
+            // Convert any subset/variant of SQLInputValue to the canonical 5-way
+            // SQLite cell sum (`null | number | bigint | string | Uint8Array`)
+            // and dispatch in `ts_sqlite_bind_cell`.
+            let want_members = crate::api::sqlite::output_members();
+            let cell_sum = b.a.sums.iter().position(|s| {
+                s.members.len() == want_members.len()
+                    && want_members.iter().all(|m| s.members.contains(m))
+            });
+            if let Some(id) = cell_sum {
+                let cell_ty = Ty::Sum(id as u32);
+                let (cv, ct, cr) = b.convert(RValue::Use(o), ty, repr, &cell_ty, Repr::F64);
+                let cell = b.materialise(cv, ct, cr);
+                ("ts_sqlite_bind_cell", cell)
+            } else {
+                return err(
+                    b.file,
+                    cx.span,
+                    format!(
+                        "`{}` binds a null, a number, a bigint, a string or bytes, and \
+                         this argument is a {inner}",
+                        cx.name()
+                    ),
+                );
+            }
+        }
         other => {
             return err(
                 b.file,
@@ -133,6 +159,25 @@ fn bind<'a>(
     Ok(())
 }
 
+fn bind<'a>(
+    b: &mut Builder<'a>,
+    cx: &Cx<'a>,
+    stmt: &Operand,
+    index: Operand,
+    e: &'a Expression<'a>,
+) -> R<()> {
+    let (rv, ty, repr) = b.expr(e)?;
+    let inner = ty.inner().clone();
+    if matches!(inner, Ty::Null | Ty::Undef) {
+        let rv =
+            b.rt_call("ts_sqlite_bind_null", vec![stmt.clone(), index], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        return Ok(());
+    }
+    let o = b.materialise(rv, ty.clone(), repr);
+    bind_operand(b, cx, stmt, index, o, ty, repr)
+}
+
 /// Every argument written at the call, bound in order.
 ///
 /// Node also takes an object of named parameters in the first position. That
@@ -144,7 +189,8 @@ fn bind<'a>(
 /// has. How many it writes is known here, which is what lets the runtime skip
 /// both in the ordinary case.
 fn begin<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) {
-    let n = cx.visible.unwrap_or(cx.call.arguments.len());
+    let has_spread = cx.call.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
+    let n = if has_spread { 0 } else { cx.visible.unwrap_or(cx.call.arguments.len()) };
     let rv = b.rt_call(
         "ts_sqlite_begin",
         vec![stmt.clone(), Operand::Const(Const::F64((n as f64).to_bits()))],
@@ -195,24 +241,104 @@ fn bind_all<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, stmt: &Operand) -> R<()> {
             bind(b, cx, stmt, at, &p.value)?;
         }
     }
-    for (k, at) in (first..n).enumerate() {
+    let mut fixed_count = 0usize;
+    for at in first..n {
+        if let Some(Argument::SpreadElement(sp)) = cx.call.arguments.get(at) {
+            let (arv, aty, ar) = b.expr(&sp.argument)?;
+            let Ty::Array(elem_ty) = aty.inner().clone() else {
+                return err(b.file, cx.span, format!("`{}` spread argument must be an array", cx.name()));
+            };
+            let arr = b.materialise(arv, aty, ar);
+            let Some(arr_base) = arr.local() else {
+                return err(b.file, cx.span, format!("`{}` spread array must live in a local", cx.name()));
+            };
+            let len = b.into_temp(RValue::Len(arr), Ty::Num, Repr::Int);
+            let idx = b.temp(Ty::Num, Repr::Int);
+            b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+            let head = b.fresh();
+            let body = b.fresh();
+            let done = b.fresh();
+            b.terminate(Term::Goto(head));
+            b.start(head);
+            let cond = b.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            b.terminate(Term::If { cond, then: body, else_: done });
+            b.start(body);
+            let elem_repr = b.a.elem_repr(&elem_ty);
+            let elem = b.into_temp(
+                RValue::Load(Place::Index {
+                    base: arr_base,
+                    index: Box::new(Operand::Copy(Place::Local(idx))),
+                }),
+                (*elem_ty).clone(),
+                elem_repr,
+            );
+            let one_based_i = b.into_temp(
+                RValue::Binary(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(idx)),
+                    Operand::Const(Const::Int((fixed_count + 1) as i64)),
+                ),
+                Ty::Num,
+                Repr::Int,
+            );
+            let one_based = b.into_temp(
+                RValue::Cast { op: CastOp::IntToF64, val: one_based_i },
+                Ty::Num,
+                Repr::F64,
+            );
+            let param_idx = if first == 0 {
+                one_based
+            } else {
+                let zero_based_i = b.into_temp(
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Const(Const::Int(fixed_count as i64)),
+                    ),
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let zero_based = b.into_temp(
+                    RValue::Cast { op: CastOp::IntToF64, val: zero_based_i },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let rv = b.rt_call("ts_sqlite_anon_index", vec![stmt.clone(), zero_based], Ty::Num, Repr::F64);
+                b.into_temp(rv, Ty::Num, Repr::F64)
+            };
+            bind_operand(b, cx, stmt, param_idx, elem, (*elem_ty).clone(), elem_repr)?;
+            let next_i = b.into_temp(
+                RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+                Ty::Num,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(next_i)));
+            b.terminate(Term::Goto(head));
+            b.start(done);
+            continue;
+        }
         let Some(e) = cx.call.arguments.get(at).and_then(|a| a.as_expression()) else {
             return err(b.file, cx.span, format!("`{}` takes values, not a spread", cx.name()));
         };
         // The k-th parameter with no name, which is k+1 only where the
         // statement has no named ones.
         let index = if first == 0 {
-            Operand::Const(Const::F64(((k + 1) as f64).to_bits()))
+            Operand::Const(Const::F64(((fixed_count + 1) as f64).to_bits()))
         } else {
             let rv = b.rt_call(
                 "ts_sqlite_anon_index",
-                vec![stmt.clone(), Operand::Const(Const::F64((k as f64).to_bits()))],
+                vec![stmt.clone(), Operand::Const(Const::F64((fixed_count as f64).to_bits()))],
                 Ty::Num,
                 Repr::F64,
             );
             b.into_temp(rv, Ty::Num, Repr::F64)
         };
         bind(b, cx, stmt, index, e)?;
+        fixed_count += 1;
     }
     Ok(())
 }

@@ -38,6 +38,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #if defined(__linux__)
 #if defined(__linux__)
 #include <sys/prctl.h>
@@ -295,6 +296,7 @@ struct TsWorker {
   // symmetric between the two, and a delivery that had to ask which thread it
   // was on is a delivery that can get it wrong.
   TsListener *on_message[2];
+  TsListener *on_messageerror[2];
   TsListener *on_close[2];
   // Whether each end is closing. A closing end sends nothing, which is node's
   // answer: `postMessage` after `close` is a silent no-op there and is one
@@ -455,10 +457,12 @@ static void worker_free(TsWorker *w) {
   if (w->missing) ts_str_drop(w->missing);
   if (w->name) ts_str_drop(w->name);
   tsi_listeners_free(&w->on_message[TS_END_HOST]);
+  tsi_listeners_free(&w->on_messageerror[TS_END_HOST]);
   tsi_listeners_free(&w->on_exit);
   tsi_listeners_free(&w->on_error);
   tsi_listeners_free(&w->on_online);
   tsi_listeners_free(&w->on_message[TS_END_GUEST]);
+  tsi_listeners_free(&w->on_messageerror[TS_END_GUEST]);
   if (w->failure) {
     if (w->failure_is_error) tsi_error_ops->drop(w->failure);
     else ts_str_drop(w->failure);
@@ -1502,6 +1506,21 @@ void ts_port_add_message(void *p, void *cb, double mode, const TsElemOps *ops) {
   port_listen(p, cb, (int32_t)mode, TS_SHAPE_EVENT);
 }
 
+void *ts_port_get_onmessage(void *p) {
+  TsPort *port = p;
+  return tsi_get_handler(*listeners_at(port->w, port->side), TS_SHAPE_EVENT);
+}
+
+void ts_port_set_onmessageerror(void *p, void *cb) {
+  TsPort *port = p;
+  tsi_listen_as(&port->w->on_messageerror[port->side], cb, TS_LISTEN_SET, TS_SHAPE_EVENT);
+}
+
+void *ts_port_get_onmessageerror(void *p) {
+  TsPort *port = p;
+  return tsi_get_handler(port->w->on_messageerror[port->side], TS_SHAPE_EVENT);
+}
+
 // `close`, whose listener fires on *both* ends. That was measured rather than
 // assumed: `port1.close()` in node fires `close` on `port1` and on `port2`.
 void ts_port_on_close(void *p, void *cb, double mode, const TsElemOps *ops) {
@@ -1846,4 +1865,46 @@ TsString *ts_worker_thread_name(void *p) {
   if (!w->name) return ts_str_new_lit("");
   ts_str_dup(w->name);
   return w->name;
+}
+
+typedef struct {
+  double system;
+  double user;
+} WorkerCpuUsage;
+
+void *ts_worker_cpu_usage(void *p, double prev_user, double prev_system,
+                          const TsElemOps *ops) {
+  TsWorker *w = p;
+  TsPromise *pr = tsi_promise_for(ops);
+  if (w->exited) {
+    tsi_promise_settle_error(pr, "Worker instance not running");
+    return pr;
+  }
+  double user = 0.0;
+  double system = 0.0;
+#if defined(__linux__)
+  clockid_t cid;
+  if (pthread_getcpuclockid(w->thread, &cid) == 0) {
+    struct timespec ts;
+    if (clock_gettime(cid, &ts) == 0) {
+      user = (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec / 1e3;
+    }
+  }
+#endif
+  WorkerCpuUsage *r = ts_alloc((int64_t)sizeof *r);
+  r->user = user - prev_user;
+  r->system = system - prev_system;
+  tsi_promise_settle_ptr(pr, r);
+  return pr;
+}
+
+void *ts_worker_post_to_thread(double target_id, void *value, double timeout) {
+  (void)value;
+  (void)timeout;
+  if (target_id == this_thread_id) {
+    tsi_throw_named("Error", "Cannot send a message to the same thread");
+  }
+  TsPromise *pr = tsi_promise_for_void();
+  tsi_promise_settle_error(pr, "The target thread is not available");
+  return pr;
 }

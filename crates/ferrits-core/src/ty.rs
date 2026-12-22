@@ -3452,6 +3452,70 @@ pub fn builtin_dispose_helper(ty: &Ty, async_dispose: bool) -> Option<(&'static 
     }
 }
 
+/// Built-in constructors that expose `[Symbol.species]` in ECMAScript / Node 27.
+pub fn builtin_has_species(name: &str) -> bool {
+    matches!(
+        name,
+        "Array"
+            | "ArrayBuffer"
+            | "SharedArrayBuffer"
+            | "Map"
+            | "Set"
+            | "Promise"
+            | "RegExp"
+            | "Buffer"
+            | "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+    )
+}
+
+/// Whether a constructor returning `ty` exposes `[Symbol.species]` (e.g.
+/// `Buffer` imported from `node:buffer`).
+pub fn builtin_ty_has_species(ty: &Ty) -> bool {
+    matches!(
+        ty.inner(),
+        Ty::Array(_)
+            | Ty::ArrayBuffer
+            | Ty::SharedArrayBuffer
+            | Ty::Map(..)
+            | Ty::Set(_)
+            | Ty::Promise(_)
+            | Ty::RegExp
+            | Ty::TypedArray(_)
+    )
+}
+
+/// Property names of `Array.prototype[Symbol.unscopables]` in ECMAScript / Node 27,
+/// in alphabetical order (matching both `Object.keys` and `Shape` field order).
+pub const ARRAY_UNSCOPABLES_KEYS: [&str; 16] = [
+    "at",
+    "copyWithin",
+    "entries",
+    "fill",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "includes",
+    "keys",
+    "toReversed",
+    "toSorted",
+    "toSpliced",
+    "values",
+];
+
 /// The builtin type a bare name denotes on the right of `instanceof`.
 ///
 /// The surface is what names it, so this is the same row that holds the type's
@@ -3499,6 +3563,30 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
     if name == "MessageChannel" {
         return Some(Ty::message_channel(Ty::Unknown, Ty::Unknown));
     }
+    if name == "ReadableStream" {
+        return Some(Ty::ReadableStream(Arc::new(Ty::Unknown)));
+    }
+    if name == "ReadableStreamDefaultReader" {
+        return Some(Ty::StreamReader(Arc::new(Ty::Unknown)));
+    }
+    if name == "ReadableStreamDefaultController" {
+        return Some(Ty::StreamController(Arc::new(Ty::Unknown)));
+    }
+    if name == "WritableStream" {
+        return Some(Ty::WritableStream(Arc::new(Ty::Unknown)));
+    }
+    if name == "WritableStreamDefaultWriter" {
+        return Some(Ty::StreamWriter(Arc::new(Ty::Unknown)));
+    }
+    if name == "TransformStream" {
+        return Some(Ty::TransformStream(Arc::new(Ty::Unknown), Arc::new(Ty::Unknown)));
+    }
+    if name == "TransformStreamDefaultController" {
+        return Some(Ty::TransformController(Arc::new(Ty::Unknown)));
+    }
+    if name == "Statement" || name == "StatementSync" {
+        return Some(Ty::Statement(Arc::new(Ty::Unknown)));
+    }
     let want = format!("{name}.prototype");
     BUILTINS
         .iter()
@@ -3530,6 +3618,15 @@ pub fn builtin_ctor_name(name: &str) -> Option<&'static str> {
         "MessagePort" => return Some("MessagePort"),
         "MessageChannel" => return Some("MessageChannel"),
         "AbortController" => return Some("AbortController"),
+        "ReadableStream" => return Some("ReadableStream"),
+        "ReadableStreamDefaultReader" => return Some("ReadableStreamDefaultReader"),
+        "ReadableStreamDefaultController" => return Some("ReadableStreamDefaultController"),
+        "WritableStream" => return Some("WritableStream"),
+        "WritableStreamDefaultWriter" => return Some("WritableStreamDefaultWriter"),
+        "TransformStream" => return Some("TransformStream"),
+        "TransformStreamDefaultController" => return Some("TransformStreamDefaultController"),
+        "Statement" => return Some("Statement"),
+        "StatementSync" => return Some("StatementSync"),
         _ => {}
     }
     if let Some(ctor) = BUILTINS.iter().find_map(|b| {
@@ -3628,6 +3725,26 @@ pub fn type_of_name(t: &Ty) -> &'static str {
         Ty::Bool => "boolean",
         Ty::Undef | Ty::Void | Ty::Never => "undefined",
         Ty::Fn(_) => "function",
+        Ty::Module(crate::loader::Dep::Builtin(name))
+            if builtin_ctor_name(name).is_some()
+                || matches!(
+                    *name,
+                    "Array"
+                        | "Object"
+                        | "String"
+                        | "Number"
+                        | "Boolean"
+                        | "Symbol"
+                        | "BigInt"
+                        | "Function"
+                        | "Error"
+                        | "Date"
+                        | "RegExp"
+                        | "Buffer"
+                ) =>
+        {
+            "function"
+        }
         _ => "object",
     }
 }

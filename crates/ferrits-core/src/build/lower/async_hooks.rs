@@ -8,6 +8,7 @@
 //! restore emitted once, after the call, is skipped by an exception and leaves
 //! the store visible to whoever catches it.
 
+use std::sync::Arc;
 use super::super::*;
 use super::{Args, Cx, Passed};
 
@@ -237,4 +238,110 @@ pub fn enter_with<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> 
         None => b.rt_call("ts_als_enter_with_num", vec![recv, store], Ty::Void, Repr::Int),
     };
     Ok((rv, Ty::Void, Repr::Int))
+}
+
+/// `AsyncResource.bind(fn, type?, thisArg?)` and `resource.bind(fn, thisArg?)`.
+///
+/// Synthesises a wrapper closure of `fn`'s exact signature that captures the
+/// target `AsyncResource` (newly created capturing the current ALS context for
+/// the static form, or `this` for the instance form), enters its async scope
+/// before invoking `fn`, and restores the previous scope on both return and
+/// exception unwind.
+pub fn bind<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let resource = if cx.member.surface == "AsyncResource" {
+        let rv = b.rt_call("ts_async_resource_new", vec![], Ty::AsyncResource, Repr::F64);
+        b.into_temp(rv, Ty::AsyncResource, Repr::F64)
+    } else {
+        cx.receiver(b)?
+    };
+    let Some(e0) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`AsyncResource.bind` needs a function to bind");
+    };
+    let (rv, ty, r) = b.expr(e0)?;
+    let Ty::Fn(sig) = ty.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`AsyncResource.bind` takes a function, and this is a `{ty}`"),
+        );
+    };
+    let callee = b.materialise(rv, ty, r);
+    // Evaluate optional `type` / `thisArg` arguments for side effects.
+    for arg in cx.call.arguments.iter().skip(1) {
+        if let Some(e) = arg.as_expression() {
+            let (arv, at, ar) = b.expr(e)?;
+            let _ = b.materialise(arv, at, ar);
+        }
+    }
+    let slots = vec![
+        crate::mir::EnvSlot { ll: "ptr", ty: Ty::Fn(Arc::clone(&sig)), cell: false },
+        crate::mir::EnvSlot { ll: "ptr", ty: Ty::AsyncResource, cell: false },
+    ];
+    let env_shape = b.envs.len() as u32;
+    b.envs.push(slots);
+    let func = format!("ts.async_bind.{}.{}.{}", b.file, b.scope, cx.call.node_id().index());
+    b.record_fn_meta(&func, "bound", sig.min_args as u32, crate::build::FnKind::Bound, None);
+    if b.bound_thunks.insert(func.clone()) {
+        let saved = b.swap_out();
+        let saved_unwind = std::mem::take(&mut b.unwind);
+        let saved_unwind_entry = std::mem::take(&mut b.unwind_entry);
+        let (env, taken, count) = b.start_adapter_body(&func, &sig, Ty::Undef, Some(env_shape));
+        let inner_callee = b.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            Ty::Fn(Arc::clone(&sig)),
+            Repr::F64,
+        );
+        let inner_res = b.into_temp(
+            RValue::Load(Place::Field { base: env, index: 1, owner: FieldOwner::Env(env_shape) }),
+            Ty::AsyncResource,
+            Repr::F64,
+        );
+        let enter = b.rt_call("ts_async_resource_enter", vec![inner_res], Ty::Undef, Repr::F64);
+        let was = b.into_temp(enter, Ty::Undef, Repr::F64);
+        let args: Vec<Operand> = taken.iter().map(|l| Operand::Copy(Place::Local(*l))).collect();
+
+        let pad = b.fresh();
+        let after = b.fresh();
+        b.body.blocks[pad as usize].catches = false;
+        b.unwind.push(pad);
+        let ret = sig.ret.clone();
+        let call = b.closure_call_n(
+            Callee::Closure(inner_callee),
+            args,
+            Operand::Copy(Place::Local(count)),
+            ret.clone(),
+            Repr::F64,
+        );
+        let out = if matches!(ret, Ty::Void | Ty::Never) {
+            b.emit(StmtKind::Eval(call));
+            Operand::Const(Const::Undef)
+        } else {
+            b.into_temp(call, ret.clone(), Repr::F64)
+        };
+        b.unwind.pop();
+
+        let leave_ok = b.rt_call("ts_async_resource_leave", vec![was.clone()], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(leave_ok));
+        b.terminate(Term::Goto(after));
+
+        b.start(pad);
+        let leave_err = b.rt_call("ts_async_resource_leave", vec![was], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(leave_err));
+        b.terminate(Term::Resume);
+
+        b.start(after);
+        let built = b.finish_adapter_body(RValue::Use(out), ret, Repr::F64, &sig.ret);
+        b.unwind = saved_unwind;
+        b.unwind_entry = saved_unwind_entry;
+        b.swap_in(saved);
+        b.extra.push(built);
+    }
+    let closure = RValue::Closure {
+        func,
+        env: vec![callee, resource],
+        env_shape,
+        kind: ClosureKind::Fresh,
+        function_kind: crate::ty::FunctionKind::NonConstructor,
+    };
+    Ok((closure, Ty::Fn(sig), Repr::F64))
 }
