@@ -68,10 +68,38 @@ static const char *last_sep(const char *p, size_t n) {
 // The answer, allocated once. A path is bytes and almost always ASCII, so the
 // UTF-16 length is the byte length unless something outside it says otherwise;
 // `tsi_str_alloc` is what answers that, and it is one pass over a short string.
+static TsString *out_str_bytes(const char *p, size_t n, int ascii) {
+  if (n < TS_NUM_BUF) {
+    char *b;
+    TsString *s = tsi_str_inline(&b);
+    memcpy(b, p, n);
+    b[n] = 0;
+    s->len = (int64_t)n;
+    if (ascii) {
+      s->u16len = (int64_t)n;
+    } else {
+      int64_t u16 = 0;
+      for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)b[i];
+        if (c < 0x80) { i++; u16++; }
+        else if (c < 0xE0) { i += 2; u16++; }
+        else if (c < 0xF0) { i += 3; u16++; }
+        else { i += 4; u16 += 2; }
+      }
+      s->u16len = u16;
+    }
+    s->hash = 0;
+    return s;
+  }
+  char *b = bump(n + 1);
+  memcpy(b, p, n);
+  b[n] = 0;
+  if (ascii) return tsi_str_known(b, (int64_t)n, (int64_t)n);
+  return tsi_str_alloc(b, (int64_t)n);
+}
+
 static TsString *out_str(const Out *o) {
-  char *b = bump(o->n + 1);
-  memcpy(b, o->p, o->n + 1);
-  return tsi_str_alloc(b, (int64_t)o->n);
+  return out_str_bytes(o->p, o->n, 0);
 }
 
 // The short answers, made once. `dirname` of a bare name is `.` on every call,
@@ -224,8 +252,29 @@ static size_t normalize_to(char *out, const char *s, size_t len) {
   return o.n;
 }
 
+static int path_is_clean(const char *s, size_t len) {
+  if (len == 0) return 0;
+  size_t i = (s[0] == '/') ? 1 : 0;
+  if (i == len) return 1;
+  while (i < len) {
+    if (s[i] == '/') return 0; // empty segment (`//`)
+    size_t start = i;
+    while (i < len && s[i] != '/') i++;
+    size_t seg_len = i - start;
+    if (seg_len == 1 && s[start] == '.') return 0;
+    if (seg_len == 2 && s[start] == '.' && s[start + 1] == '.') return 0;
+    if (i < len) i++; // consume single '/'
+  }
+  return 1;
+}
+
 TsString *ts_path_normalize(TsString *p) {
-  return normalize_bytes(ts_str_flatten(p), (size_t)p->len);
+  const char *s = ts_str_flatten(p);
+  if (path_is_clean(s, (size_t)p->len)) {
+    ts_str_dup(p);
+    return p;
+  }
+  return normalize_bytes(s, (size_t)p->len);
 }
 
 // The segments of a `join` or a `resolve`, as bytes. Two shapes reach here: a
@@ -587,32 +636,40 @@ int32_t ts_path_is_absolute(TsString *p) {
 //
 // Both sides are resolved first, which used to mean building a one-element
 // array twice per call; the segment form takes the bytes straight.
-static TsString *relative_resolved(TsString *from, TsString *to);
+static TsString *relative_bytes(const char *f, int64_t flen, const char *t, int64_t tlen, int ascii);
 
 TsString *ts_path_relative(TsString *from_s, TsString *to_s) {
-  if (from_s->len == to_s->len &&
-      !memcmp(ts_str_flatten(from_s), ts_str_flatten(to_s), (size_t)from_s->len))
+  const char *fs = ts_str_flatten(from_s);
+  const char *ts = ts_str_flatten(to_s);
+  if (from_s->len == to_s->len && !memcmp(fs, ts, (size_t)from_s->len))
     return str_empty();
+  const int ascii = (from_s->len == from_s->u16len && to_s->len == to_s->u16len);
+  if (fs[0] == '/' && ts[0] == '/' && path_is_clean(fs, (size_t)from_s->len) && path_is_clean(ts, (size_t)to_s->len)) {
+    int64_t fl = from_s->len;
+    int64_t tl = to_s->len;
+    if (fl > 1 && fs[fl - 1] == '/') fl--;
+    if (tl > 1 && ts[tl - 1] == '/') tl--;
+    return relative_bytes(fs, fl, ts, tl, ascii);
+  }
+  char from_buf[TS_PATH_MAX];
+  size_t from_off = 0;
   Segs one = segs_of(from_s, NULL, NULL);
-  TsString *from = resolve_segs(&one);
+  size_t fn = resolve_raw(from_buf, &one, &from_off);
+  char to_buf[TS_PATH_MAX];
+  size_t to_off = 0;
   Segs two = segs_of(to_s, NULL, NULL);
-  TsString *to = resolve_segs(&two);
-  TsString *out = relative_resolved(from, to);
-  ts_str_drop(from);
-  ts_str_drop(to);
-  return out;
+  size_t tn = resolve_raw(to_buf, &two, &to_off);
+  const char *fp = fn ? from_buf + from_off : ".";
+  const char *tp = tn ? to_buf + to_off : ".";
+  return relative_bytes(fp, fn ? (int64_t)fn : 1, tp, tn ? (int64_t)tn : 1, 0);
 }
 
-// Both sides already resolved and borrowed; a slice of `to` takes its own
-// reference.
-static TsString *relative_resolved(TsString *from, TsString *to) {
-  const char *f = ts_str_flatten(from);
-  const char *t = ts_str_flatten(to);
-  if (from->len == to->len && !memcmp(f, t, (size_t)from->len)) return str_empty();
+static TsString *relative_bytes(const char *f, int64_t flen, const char *t, int64_t tlen, int ascii) {
+  if (flen == tlen && !memcmp(f, t, (size_t)flen)) return str_empty();
 
-  int64_t from_end = from->len;
+  int64_t from_end = flen;
   int64_t from_len = from_end - 1;
-  int64_t to_len = to->len - 1;
+  int64_t to_len = tlen - 1;
   int64_t length = from_len < to_len ? from_len : to_len;
   int64_t last_common = -1;
   int64_t i = 0;
@@ -623,8 +680,8 @@ static TsString *relative_resolved(TsString *from, TsString *to) {
   }
   if (i == length) {
     if (to_len > length) {
-      if (t[1 + i] == '/') return tsi_str_sub(to, 1 + i + 1, to->len);
-      if (i == 0) return tsi_str_sub(to, 1 + i, to->len);
+      if (t[1 + i] == '/') return out_str_bytes(t + 1 + i + 1, (size_t)(tlen - (1 + i + 1)), ascii);
+      if (i == 0) return out_str_bytes(t + 1 + i, (size_t)(tlen - (1 + i)), ascii);
     } else if (from_len > length) {
       if (f[1 + i] == '/') last_common = i;
       else if (i == 0) last_common = 0;
@@ -640,8 +697,8 @@ static TsString *relative_resolved(TsString *from, TsString *to) {
       else out_add(&o, "/..", 3);
     }
   }
-  out_add(&o, t + 1 + last_common, (size_t)(to->len - (1 + last_common)));
-  return out_str(&o);
+  out_add(&o, t + 1 + last_common, (size_t)(tlen - (1 + last_common)));
+  return out_str_bytes(o.p, o.n, ascii);
 }
 
 // ------------------------------------------------------------------- records

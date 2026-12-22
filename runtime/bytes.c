@@ -503,20 +503,111 @@ int64_t ts_bytes_last_index_of(TsArray *a, double v, double from, int64_t width)
   return -1;
 }
 
+static inline char *put_u8(char *o, uint8_t v) {
+  if (v >= 100) {
+    uint8_t h = (uint8_t)(v / 100);
+    uint8_t r = (uint8_t)(v - h * 100);
+    uint8_t t = (uint8_t)(r / 10);
+    o[0] = (char)('0' + h);
+    o[1] = (char)('0' + t);
+    o[2] = (char)('0' + (r - t * 10));
+    return o + 3;
+  }
+  if (v >= 10) {
+    uint8_t t = (uint8_t)(v / 10);
+    o[0] = (char)('0' + t);
+    o[1] = (char)('0' + (v - t * 10));
+    return o + 2;
+  }
+  o[0] = (char)('0' + v);
+  return o + 1;
+}
+
+static inline char *put_i64(char *o, int64_t v) {
+  uint64_t u;
+  if (v < 0) {
+    *o++ = '-';
+    u = (uint64_t)(-(v + 1)) + 1u;
+  } else {
+    u = (uint64_t)v;
+  }
+  char tmp[24];
+  size_t n = 0;
+  do {
+    tmp[n++] = (char)('0' + (u % 10u));
+    u /= 10u;
+  } while (u != 0);
+  while (n > 0) *o++ = tmp[--n];
+  return o;
+}
+
 TsString *ts_bytes_join(TsArray *a, TsString *sep, int64_t width) {
   if (a->len == 0) return ts_str_new_lit("");
   TsPrim p = (TsPrim)width;
   const char *sd = ts_str_flatten(sep);
-  int64_t gaps = a->len - 1;
-  if (a->len > (INT64_MAX - 1) / (TS_NUM_BUF + sep->len + 1)) {
+  const int64_t slen = sep->len;
+  const int64_t gaps = a->len - 1;
+  if (p == TS_P_U8 || p == TS_P_U8C || p == TS_P_U8B) {
+    if (a->len > (INT64_MAX - 1) / (3 + slen + 1)) trap("joined string is too long");
+    char *data;
+    TsString *s = tsi_str_grow(a->len * (3 + slen) + 1, &data);
+    char *o = data;
+    const uint8_t *src = (const uint8_t *)a->data;
+    if (slen == 1) {
+      const char sc = sd[0];
+      o = put_u8(o, src[0]);
+      for (int64_t i = 1; i < a->len; i++) {
+        *o++ = sc;
+        o = put_u8(o, src[i]);
+      }
+    } else {
+      for (int64_t i = 0; i < a->len; i++) {
+        if (i) o = tsi_copy_small(o, sd, (size_t)slen);
+        o = put_u8(o, src[i]);
+      }
+    }
+    *o = 0;
+    s->len = o - data;
+    s->u16len = s->len - gaps * (slen - sep->u16len);
+    return s;
+  }
+  if (p == TS_P_I8 || p == TS_P_I16 || p == TS_P_U16 || p == TS_P_I32 || p == TS_P_U32) {
+    const int64_t max_digits = (p == TS_P_I8) ? 4 : (p == TS_P_I16 || p == TS_P_U16) ? 6 : 11;
+    if (a->len > (INT64_MAX - 1) / (max_digits + slen + 1)) trap("joined string is too long");
+    char *data;
+    TsString *s = tsi_str_grow(a->len * (max_digits + slen) + 1, &data);
+    char *o = data;
+    const char *src = a->data;
+    const int64_t sz = a->elem_size;
+    for (int64_t i = 0; i < a->len; i++) {
+      if (i) {
+        if (slen == 1) *o++ = sd[0];
+        else o = tsi_copy_small(o, sd, (size_t)slen);
+      }
+      int64_t v;
+      switch (p) {
+        case TS_P_I8:  v = ((const int8_t *)src)[i]; break;
+        case TS_P_I16: { int16_t x; memcpy(&x, src + i * sz, sizeof x); v = x; break; }
+        case TS_P_U16: { uint16_t x; memcpy(&x, src + i * sz, sizeof x); v = x; break; }
+        case TS_P_I32: { int32_t x; memcpy(&x, src + i * sz, sizeof x); v = x; break; }
+        default:       { uint32_t x; memcpy(&x, src + i * sz, sizeof x); v = (int64_t)x; break; }
+      }
+      o = put_i64(o, v);
+    }
+    *o = 0;
+    s->len = o - data;
+    s->u16len = s->len - gaps * (slen - sep->u16len);
+    return s;
+  }
+  if (a->len > (INT64_MAX - 1) / (TS_NUM_BUF + slen + 1)) {
     trap("joined string is too long");
   }
   char *data;
-  TsString *s = tsi_str_grow(a->len * (TS_NUM_BUF + sep->len) + 1, &data);
+  TsString *s = tsi_str_grow(a->len * (TS_NUM_BUF + slen) + 1, &data);
   char *o = data;
   int64_t sz = a->elem_size;
   for (int64_t i = 0; i < a->len; i++) {
-    if (i) o = tsi_copy_small(o, sd, (size_t)sep->len);
+    if (i) o = tsi_copy_small(o, sd, (size_t)slen);
     // No holes and no `undefined`, which is the whole difference from an
     // ordinary array's join: every element spells as a number.
     o += tsi_num_to_buf(tsi_prim_load(a->data + i * sz, p), o);
@@ -525,7 +616,7 @@ TsString *ts_bytes_join(TsArray *a, TsString *sep, int64_t width) {
   s->len = o - data;
   // Every number is ASCII, so the two lengths can only differ by a separator
   // that is not.
-  s->u16len = s->len - gaps * (sep->len - sep->u16len);
+  s->u16len = s->len - gaps * (slen - sep->u16len);
   return s;
 }
 
