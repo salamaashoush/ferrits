@@ -1085,21 +1085,23 @@ inner loop, lower is better.
 
 | case | ferrits | bun 1.5.0 | node 27 | serde_json |
 |---|---:|---:|---:|---:|
-| a page of records, parsed (`parse_api`) | 169 | **143** | 334 | 496 |
-| a page of records, typed (`parse_typed`) | **128** | 143 | 332 | 263 |
-| a feed of text, parsed (`parse_text`) | **146** | 184 | 185 | 416 |
-| a table of readings, parsed (`parse_num`) | **489** | 512 | 729 | 959 |
-| a document written back out (`write_unknown`) | **58** | 63 | 153 | 126 |
-| both halves together (`roundtrip`) | 237 | **213** | 488 | 623 |
+| a page of records, parsed (`parse_api`) | **110** | 144 | 335 | 492 |
+| a page of records, typed (`parse_typed`) | **131** | 143 | 335 | 263 |
+| a feed of text, parsed (`parse_text`) | **106** | 190 | 187 | 417 |
+| a table of readings, parsed (`parse_num`) | **483** | 512 | 729 | 964 |
+| a document written back out (`write_unknown`) | **60** | 63 | 152 | 127 |
+| both halves together (`roundtrip`) | **181** | 213 | 487 | 623 |
 
 The reader is one pass with the containers on an explicit stack rather than the
-C one, so nesting costs no frame. A string with no escape in it is a view over
-the document rather than a copy, and pre-quoted 16-byte-padded interned keys
-turn property writes into branchless SIMD/SWAR copies. Numbers go through an
-inline Eisel-Lemire fast path (`runtime/tests/dec2flt_test.c` holds that
-against `strtod` over two million values), and compact `write_unknown` runs
-over a register cursor at **58 ms** — faster than Bun `1.5.0` (`63 ms`) and
-**2.17× faster than `serde_json` (`126 ms`)**.
+C one, so nesting costs no frame. Per-depth object shape templates with SIMD
+predicted-key matching (`"<key>":`) skip hash probing on repeated record shapes,
+pre-reserved source refcount budgets eliminate per-string-view atomic bumps,
+and pre-quoted 16-byte-padded interned keys turn property writes into branchless
+SIMD/SWAR copies. Numbers go through an inline Eisel-Lemire fast path
+(`runtime/tests/dec2flt_test.c` holds that against `strtod` over two million
+values), sweeping **6/6 JSON benchmarks** against Bun `1.5.0`, Node `27`, and
+`serde_json` (**3.44× faster** than `serde_json` on roundtrip and **4.47×** on
+`parse_api`).
 
 ### The node surface a command-line program is written against
 

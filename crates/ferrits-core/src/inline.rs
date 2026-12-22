@@ -211,6 +211,7 @@ fn is_helper(name: &str) -> bool {
         || name.starts_with("ts.publish.")
         || name.starts_with("ts.unbox.")
         || name.starts_with("ts.stringify.")
+        || (name.starts_with("ts.dynamic.call.") && name.ends_with(".fallback"))
         || (name.starts_with("vt.") && !name.starts_with("vt.m."))
 }
 
@@ -6246,7 +6247,902 @@ fn unbox_dynamic_arg(
     }
 }
 
-fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
+#[derive(Clone)]
+struct ConstGlobalFnArray {
+    sig: std::sync::Arc<crate::ty::FnTy>,
+    slot: SumSlot,
+    unique_lambda: Option<String>,
+    len: usize,
+    may_be_undef: bool,
+}
+
+#[derive(Default)]
+struct GlobalConstFnArrays {
+    arrays: HashMap<String, ConstGlobalFnArray>,
+    fallbacks: HashSet<String>,
+}
+
+fn place_mentions_global(p: &Place, target: &str) -> bool {
+    match p {
+        Place::Global(g) => g == target,
+        Place::Index { index, .. } => operand_mentions_global(index, target),
+        Place::Local(_) | Place::Field { .. } | Place::Cell(_) => false,
+    }
+}
+
+fn operand_mentions_global(o: &Operand, target: &str) -> bool {
+    o.place().is_some_and(|p| place_mentions_global(p, target))
+}
+
+fn callee_mentions_global(func: &Callee, target: &str) -> bool {
+    match func {
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => false,
+        Callee::Virtual { recv, .. }
+        | Callee::Closure(recv)
+        | Callee::Bound { witness: recv, .. }
+        | Callee::Lambda { closure: recv, .. }
+        | Callee::Foreign { ptr: recv, .. } => operand_mentions_global(recv, target),
+    }
+}
+
+fn stmt_mentions_global(st: &Stmt, target: &str) -> bool {
+    match &st.kind {
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => false,
+        StmtKind::Dup(o) | StmtKind::Drop(o) => operand_mentions_global(o, target),
+        StmtKind::Assign(p, rv) => {
+            if place_mentions_global(p, target) {
+                return true;
+            }
+            let mut hit = false;
+            crate::mir::rvalue_reads(rv, &mut |o| {
+                hit |= operand_mentions_global(o, target);
+            });
+            if let RValue::Load(lp) = rv {
+                hit |= place_mentions_global(lp, target);
+            }
+            hit
+        }
+        StmtKind::Eval(rv) => {
+            let mut hit = false;
+            crate::mir::rvalue_reads(rv, &mut |o| {
+                hit |= operand_mentions_global(o, target);
+            });
+            if let RValue::Load(lp) = rv {
+                hit |= place_mentions_global(lp, target);
+            }
+            hit
+        }
+    }
+}
+
+fn term_mentions_global(term: &Term, target: &str) -> bool {
+    match term {
+        Term::Goto(_) | Term::Return(None) | Term::Park | Term::Resume | Term::Unreachable => false,
+        Term::If { cond, .. } => operand_mentions_global(cond, target),
+        Term::Switch { scrutinee, .. } => operand_mentions_global(scrutinee, target),
+        Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+            operand_mentions_global(o, target)
+        }
+        Term::Await { promise, dest, .. } => {
+            operand_mentions_global(promise, target)
+                || dest.as_ref().is_some_and(|p| place_mentions_global(p, target))
+        }
+        Term::Call { func, args, dest, .. } => {
+            callee_mentions_global(func, target)
+                || args.iter().any(|a| operand_mentions_global(a, target))
+                || dest.as_ref().is_some_and(|p| place_mentions_global(p, target))
+        }
+    }
+}
+
+fn lambda_matches_fn_sig(body: &Body, sig: &crate::ty::FnTy) -> bool {
+    if body.env_shape.is_none()
+        || body.is_async
+        || body.is_generator
+        || body.coroutine.is_some()
+        || body.returns_bits
+    {
+        return false;
+    }
+    let has_argc = body.argc.is_some();
+    if body.params.len() != 1 + sig.params.len() + usize::from(has_argc) {
+        return false;
+    }
+    if has_argc && body.params.last().copied() != body.argc {
+        return false;
+    }
+    if !inline_ty_compatible(&body.ret.0, body.ret.1, &sig.ret, Repr::F64) {
+        return false;
+    }
+    for (idx, pty) in sig.params.iter().enumerate() {
+        let p = body.params[1 + idx];
+        let Some(pd) = body.locals.get(p as usize) else { return false };
+        if pd.boxed || pd.cell || !inline_ty_compatible(&pd.ty, pd.repr, pty, Repr::F64) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves a single-def (ignoring optional entry `Const::Undef`) local in
+/// `body` through copy chains to either its defining statement `(bb, si)` or
+/// defining terminator `bb`.
+struct SimpleDefIndex {
+    stmt_def: Vec<Option<(BlockId, usize)>>,
+    term_def: Vec<Option<BlockId>>,
+}
+
+impl SimpleDefIndex {
+    fn compute(body: &Body) -> Self {
+        let n = body.locals.len();
+        let mut real_stmt_count = vec![0u32; n];
+        let mut stmt_loc = vec![None; n];
+        let mut term_count = vec![0u32; n];
+        let mut term_loc = vec![None; n];
+        let mut non_entry_undef = vec![false; n];
+        for &p in &body.params {
+            if (p as usize) < n {
+                real_stmt_count[p as usize] = 2;
+            }
+        }
+        for (bi, blk) in body.blocks.iter().enumerate() {
+            let bb = bi as BlockId;
+            for (si, st) in blk.stmts.iter().enumerate() {
+                if let Some(w) = crate::mir::statement_effects(&st.kind).1 {
+                    let wi = w as usize;
+                    if wi >= n {
+                        continue;
+                    }
+                    let is_undef = matches!(
+                        &st.kind,
+                        StmtKind::Assign(
+                            Place::Local(_),
+                            RValue::Use(Operand::Const(Const::Undef))
+                        )
+                    );
+                    if is_undef && bb == ENTRY {
+                        continue;
+                    }
+                    if is_undef {
+                        non_entry_undef[wi] = true;
+                    }
+                    real_stmt_count[wi] = real_stmt_count[wi].saturating_add(1);
+                    stmt_loc[wi] = if real_stmt_count[wi] == 1 { Some((bb, si)) } else { None };
+                }
+            }
+            if let Some(w) = crate::mir::terminator_writes(&blk.term) {
+                let wi = w as usize;
+                if wi < n {
+                    term_count[wi] = term_count[wi].saturating_add(1);
+                    term_loc[wi] = if term_count[wi] == 1 { Some(bb) } else { None };
+                }
+            }
+        }
+        let mut stmt_def = vec![None; n];
+        let mut term_def = vec![None; n];
+        for i in 0..n {
+            if non_entry_undef[i] {
+                continue;
+            }
+            if real_stmt_count[i] == 1 && term_count[i] == 0 {
+                stmt_def[i] = stmt_loc[i];
+            } else if real_stmt_count[i] == 0 && term_count[i] == 1 {
+                term_def[i] = term_loc[i];
+            }
+        }
+        Self { stmt_def, term_def }
+    }
+
+    fn resolve_copy_local(&self, body: &Body, mut l: LocalId) -> LocalId {
+        let mut steps = 0usize;
+        while steps < 16 {
+            steps += 1;
+            let Some((bb, si)) = self.stmt_def.get(l as usize).copied().flatten() else { break };
+            match &body.blocks[bb as usize].stmts[si].kind {
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))),
+                )
+                | StmtKind::Assign(Place::Local(_), RValue::Load(Place::Local(src)))
+                    if *src != l
+                        && !body.locals[l as usize].boxed
+                        && !body.locals[l as usize].cell
+                        && !body.locals[*src as usize].boxed
+                        && !body.locals[*src as usize].cell =>
+                {
+                    l = *src;
+                }
+                _ => break,
+            }
+        }
+        l
+    }
+}
+
+fn unique_returned_lambda_rec(
+    bodies: &[Body],
+    by_name: &HashMap<&str, usize>,
+    bid: usize,
+    depth: usize,
+    visiting: &mut HashSet<usize>,
+) -> Option<String> {
+    if depth > 4 || !visiting.insert(bid) {
+        return None;
+    }
+    let body = &bodies[bid];
+    if body.is_async || body.is_generator || body.coroutine.is_some() {
+        visiting.remove(&bid);
+        return None;
+    }
+    let defs = SimpleDefIndex::compute(body);
+    let mut found: Option<String> = None;
+    for blk in &body.blocks {
+        let Term::Return(ret_op) = &blk.term else { continue };
+        let Some(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = ret_op else {
+            visiting.remove(&bid);
+            return None;
+        };
+        let rl = defs.resolve_copy_local(body, *l);
+        let cand = if let Some((dbb, dsi)) = defs.stmt_def.get(rl as usize).copied().flatten() {
+            match &body.blocks[dbb as usize].stmts[dsi].kind {
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Closure {
+                        func,
+                        kind: ClosureKind::Static | ClosureKind::Fresh | ClosureKind::Adapter,
+                        ..
+                    },
+                ) => Some(func.trim_start_matches('@').to_string()),
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Call { func: Callee::Static(c) | Callee::Lambda { func: c, .. }, .. },
+                ) => {
+                    let cb = *by_name.get(c.trim_start_matches('@'))?;
+                    unique_returned_lambda_rec(bodies, by_name, cb, depth + 1, visiting)
+                }
+                _ => None,
+            }
+        } else if let Some(tbb) = defs.term_def.get(rl as usize).copied().flatten() {
+            match &body.blocks[tbb as usize].term {
+                Term::Call { func: Callee::Static(c) | Callee::Lambda { func: c, .. }, .. } => {
+                    let cb = *by_name.get(c.trim_start_matches('@'))?;
+                    unique_returned_lambda_rec(bodies, by_name, cb, depth + 1, visiting)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(cand) = cand else {
+            visiting.remove(&bid);
+            return None;
+        };
+        match &found {
+            None => found = Some(cand),
+            Some(prev) if *prev == cand => {}
+            Some(_) => {
+                visiting.remove(&bid);
+                return None;
+            }
+        }
+    }
+    visiting.remove(&bid);
+    found
+}
+
+fn resolve_local_to_unique_lambda(
+    bodies: &[Body],
+    by_name: &HashMap<&str, usize>,
+    body: &Body,
+    defs: &SimpleDefIndex,
+    fl: LocalId,
+    sig: &crate::ty::FnTy,
+) -> Option<String> {
+    let rl = defs.resolve_copy_local(body, fl);
+    let raw = if let Some((dbb, dsi)) = defs.stmt_def.get(rl as usize).copied().flatten() {
+        match &body.blocks[dbb as usize].stmts[dsi].kind {
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Closure {
+                    func,
+                    kind: ClosureKind::Static | ClosureKind::Fresh | ClosureKind::Adapter,
+                    ..
+                },
+            ) => Some(func.trim_start_matches('@').to_string()),
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Call { func: Callee::Static(c) | Callee::Lambda { func: c, .. }, .. },
+            ) => {
+                let &cb = by_name.get(c.trim_start_matches('@'))?;
+                let mut visiting = HashSet::default();
+                unique_returned_lambda_rec(bodies, by_name, cb, 0, &mut visiting)
+            }
+            _ => None,
+        }
+    } else if let Some(tbb) = defs.term_def.get(rl as usize).copied().flatten() {
+        match &body.blocks[tbb as usize].term {
+            Term::Call { func: Callee::Static(c) | Callee::Lambda { func: c, .. }, .. } => {
+                let &cb = by_name.get(c.trim_start_matches('@'))?;
+                let mut visiting = HashSet::default();
+                unique_returned_lambda_rec(bodies, by_name, cb, 0, &mut visiting)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    }?;
+    let &lam_idx = by_name.get(raw.as_str())?;
+    lambda_matches_fn_sig(&bodies[lam_idx], sig).then_some(raw)
+}
+
+impl GlobalConstFnArrays {
+    fn build(bodies: &[Body]) -> Self {
+        let mut fallbacks: HashSet<String> = HashSet::default();
+        let mut by_name: HashMap<&str, usize> = HashMap::default();
+        let mut write_count: HashMap<&str, u32> = HashMap::default();
+
+        for (bi, body) in bodies.iter().enumerate() {
+            let bare = body.name.trim_start_matches('@');
+            by_name.insert(bare, bi);
+            if bare.starts_with("ts.dynamic.call.") && bare.ends_with(".fallback") {
+                fallbacks.insert(bare.to_string());
+            }
+            if body.is_teardown {
+                continue;
+            }
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(Place::Global(g), _) = &st.kind {
+                        *write_count.entry(g.as_str()).or_insert(0) += 1;
+                    }
+                }
+                if let Term::Call { dest: Some(Place::Global(g)), .. }
+                | Term::Await { dest: Some(Place::Global(g)), .. } = &blk.term
+                {
+                    *write_count.entry(g.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        struct Candidate {
+            global: String,
+            init_body: usize,
+            init_loc: (BlockId, usize),
+            arr_local: Option<LocalId>,
+            arr_def_loc: Option<(BlockId, usize)>,
+            info: ConstGlobalFnArray,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (bi, body) in bodies.iter().enumerate() {
+            if body.is_teardown || !(body.is_entry || body.is_module_init || body.lazy_init) {
+                continue;
+            }
+            let has_single_global_write = body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| {
+                    matches!(
+                        &st.kind,
+                        StmtKind::Assign(Place::Global(g), _)
+                            if write_count.get(g.as_str()).copied() == Some(1)
+                    )
+                })
+            });
+            if !has_single_global_write {
+                continue;
+            }
+            let defs = SimpleDefIndex::compute(body);
+            let in_loop = crate::mir::blocks_on_a_cycle(body);
+            for (blk_idx, blk) in body.blocks.iter().enumerate() {
+                let bb = blk_idx as BlockId;
+                if in_loop.contains(&bb) {
+                    continue;
+                }
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                    if write_count.get(g.as_str()).copied() != Some(1) {
+                        continue;
+                    }
+                    let (arr_local, arr_def_loc, elem_ty, items) = match rv {
+                        RValue::Array { elem, items, .. } => (None, None, elem, items.as_slice()),
+                        RValue::Use(
+                            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                        )
+                        | RValue::Load(Place::Local(l)) => {
+                            let al = defs.resolve_copy_local(body, *l);
+                            let Some((abb, asi)) = defs.stmt_def.get(al as usize).copied().flatten()
+                            else {
+                                continue;
+                            };
+                            if in_loop.contains(&abb) {
+                                continue;
+                            }
+                            let StmtKind::Assign(
+                                Place::Local(_),
+                                RValue::Array { elem, items, .. },
+                            ) = &body.blocks[abb as usize].stmts[asi].kind
+                            else {
+                                continue;
+                            };
+                            (Some(al), Some((abb, asi)), elem, items.as_slice())
+                        }
+                        _ => continue,
+                    };
+                    if items.is_empty() || !matches!(elem_ty, Ty::Unknown | Ty::Any) {
+                        continue;
+                    }
+
+                    let mut common_sig: Option<std::sync::Arc<crate::ty::FnTy>> = None;
+                    let mut common_slot: Option<SumSlot> = None;
+                    let mut common_lambda: Option<Option<String>> = None;
+                    let mut may_be_undef = false;
+                    let mut all_ok = true;
+                    for item in items {
+                        let (Operand::Copy(Place::Local(il)) | Operand::Move(Place::Local(il))) =
+                            item
+                        else {
+                            all_ok = false;
+                            break;
+                        };
+                        let el = defs.resolve_copy_local(body, *il);
+                        let def_loc = if let Some(loc) = defs.stmt_def.get(el as usize).copied().flatten() {
+                            Some(loc)
+                        } else if !body.params.contains(&el) {
+                            // `convert(fn -> any)` commonly wraps the `SumNew` in a null-check
+                            // diamond whose absent arm writes `Const::Undef` and present arm
+                            // writes `RValue::SumNew`. Accept that pattern with `may_be_undef = true`.
+                            let mut found_loc: Option<(BlockId, usize)> = None;
+                            let mut ok = true;
+                            'scan: for (sbb_i, sblk) in body.blocks.iter().enumerate() {
+                                if crate::mir::terminator_writes(&sblk.term) == Some(el) {
+                                    ok = false;
+                                    break;
+                                }
+                                for (ssi, sst) in sblk.stmts.iter().enumerate() {
+                                    if crate::mir::statement_effects(&sst.kind).1 != Some(el) {
+                                        continue;
+                                    }
+                                    match &sst.kind {
+                                        StmtKind::Assign(
+                                            Place::Local(_),
+                                            RValue::Use(Operand::Const(Const::Undef)),
+                                        ) => {
+                                            if sbb_i as BlockId != ENTRY {
+                                                may_be_undef = true;
+                                            }
+                                        }
+                                        StmtKind::Assign(Place::Local(_), RValue::SumNew { .. }) => {
+                                            if found_loc.is_some() {
+                                                ok = false;
+                                                break 'scan;
+                                            }
+                                            found_loc = Some((sbb_i as BlockId, ssi));
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            }
+                            if ok { found_loc } else { None }
+                        } else {
+                            None
+                        };
+                        let Some((ebb, esi)) = def_loc else {
+                            all_ok = false;
+                            break;
+                        };
+                        let StmtKind::Assign(
+                            Place::Local(_),
+                            RValue::SumNew {
+                                slot,
+                                desc: Some(Ty::Fn(sig)),
+                                value: Operand::Copy(Place::Local(fl))
+                                    | Operand::Move(Place::Local(fl)),
+                                ..
+                            },
+                        ) = &body.blocks[ebb as usize].stmts[esi].kind
+                        else {
+                            all_ok = false;
+                            break;
+                        };
+                        if sig.rest
+                            || sig.construct
+                            || sig.this_param.is_some()
+                            || !matches!(slot, SumSlot::Desc | SumSlot::Ptr)
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        let fd = &body.locals[*fl as usize];
+                        if fd.boxed || fd.cell || !matches!(&fd.ty, Ty::Fn(s) if *s == *sig) {
+                            all_ok = false;
+                            break;
+                        }
+                        match &common_sig {
+                            None => {
+                                common_sig = Some(std::sync::Arc::clone(sig));
+                                common_slot = Some(*slot);
+                            }
+                            Some(prev) if *prev == *sig && common_slot == Some(*slot) => {}
+                            Some(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        let lam =
+                            resolve_local_to_unique_lambda(bodies, &by_name, body, &defs, *fl, sig);
+                        common_lambda = match common_lambda {
+                            None => Some(lam),
+                            Some(Some(prev)) if lam.as_deref() == Some(prev.as_str()) => {
+                                Some(Some(prev))
+                            }
+                            Some(_) => Some(None),
+                        };
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                    let (Some(sig), Some(slot)) = (common_sig, common_slot) else { continue };
+                    candidates.push(Candidate {
+                        global: g.clone(),
+                        init_body: bi,
+                        init_loc: (bb, si),
+                        arr_local,
+                        arr_def_loc,
+                        info: ConstGlobalFnArray {
+                            sig,
+                            slot,
+                            unique_lambda: common_lambda.flatten(),
+                            len: items.len(),
+                            may_be_undef,
+                        },
+                    });
+                }
+            }
+        }
+
+        let mut arrays: HashMap<String, ConstGlobalFnArray> = HashMap::default();
+        'cand: for cand in candidates {
+            for (bi, body) in bodies.iter().enumerate() {
+                if body.is_teardown {
+                    continue;
+                }
+                let mut tracked: HashSet<LocalId> = HashSet::default();
+                if bi == cand.init_body
+                    && let Some(al) = cand.arr_local
+                {
+                    tracked.insert(al);
+                }
+                for blk in &body.blocks {
+                    for st in &blk.stmts {
+                        match &st.kind {
+                            StmtKind::Assign(
+                                Place::Local(dst),
+                                RValue::Load(Place::Global(g)),
+                            )
+                            | StmtKind::Assign(
+                                Place::Local(dst),
+                                RValue::Use(
+                                    Operand::Copy(Place::Global(g))
+                                        | Operand::Move(Place::Global(g)),
+                                ),
+                            ) if *g == cand.global => {
+                                tracked.insert(*dst);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Propagate local aliases of the array within `body`.
+                loop {
+                    let mut grew = false;
+                    for blk in &body.blocks {
+                        for st in &blk.stmts {
+                            match &st.kind {
+                                StmtKind::Assign(
+                                    Place::Local(dst),
+                                    RValue::Use(
+                                        Operand::Copy(Place::Local(src))
+                                            | Operand::Move(Place::Local(src)),
+                                    ),
+                                )
+                                | StmtKind::Assign(Place::Local(dst), RValue::Load(Place::Local(src)))
+                                    if tracked.contains(src) =>
+                                {
+                                    grew |= tracked.insert(*dst);
+                                }
+                                StmtKind::Assign(
+                                    Place::Local(dst),
+                                    RValue::Call {
+                                        func: Callee::Runtime("ts_array_own_rest" | "ts_array_lend"),
+                                        args,
+                                    },
+                                ) if args.len() == 1
+                                    && matches!(
+                                        &args[0],
+                                        Operand::Copy(Place::Local(src))
+                                            | Operand::Move(Place::Local(src))
+                                            if tracked.contains(src)
+                                    ) =>
+                                {
+                                    grew |= tracked.insert(*dst);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                if tracked.iter().any(|&l| {
+                    body.params.contains(&l)
+                        || body.locals.get(l as usize).is_none_or(|d| d.boxed || d.cell)
+                }) {
+                    continue 'cand;
+                }
+                for (blk_idx, blk) in body.blocks.iter().enumerate() {
+                    let bb = blk_idx as BlockId;
+                    for (si, st) in blk.stmts.iter().enumerate() {
+                        if bi == cand.init_body && (bb, si) == cand.init_loc {
+                            continue;
+                        }
+                        if bi == cand.init_body && cand.arr_def_loc == Some((bb, si)) {
+                            continue;
+                        }
+                        let is_allowed_global_read = match &st.kind {
+                            StmtKind::Assign(
+                                Place::Local(dst),
+                                RValue::Load(Place::Global(g)),
+                            )
+                            | StmtKind::Assign(
+                                Place::Local(dst),
+                                RValue::Use(
+                                    Operand::Copy(Place::Global(g))
+                                        | Operand::Move(Place::Global(g)),
+                                ),
+                            ) if *g == cand.global && tracked.contains(dst) => true,
+                            StmtKind::Assign(
+                                Place::Local(dst),
+                                RValue::Len(
+                                    Operand::Copy(Place::Global(g))
+                                        | Operand::Move(Place::Global(g)),
+                                ),
+                            ) if *g == cand.global && !tracked.contains(dst) => true,
+                            _ => false,
+                        };
+                        if is_allowed_global_read {
+                            continue;
+                        }
+                        if stmt_mentions_global(st, &cand.global) {
+                            continue 'cand;
+                        }
+                        if !tracked.is_empty() && !stmt_safe_for_tracked(st, &tracked) {
+                            continue 'cand;
+                        }
+                    }
+                    if term_mentions_global(&blk.term, &cand.global) {
+                        continue 'cand;
+                    }
+                    if !tracked.is_empty() && !term_safe_for_tracked(&blk.term, &tracked) {
+                        continue 'cand;
+                    }
+                }
+            }
+            arrays.insert(cand.global, cand.info);
+        }
+
+        Self { arrays, fallbacks }
+    }
+}
+
+fn resolve_op_to_global(body: &Body, defs: &LocalDefs, op: &Operand) -> Option<String> {
+    match defs.resolve_copy(body, op.clone()) {
+        Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => Some(g),
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            if defs.def_count[l as usize] != 1 {
+                return None;
+            }
+            let (bb, si) = defs.def_stmt[l as usize]?;
+            match &body.blocks[bb as usize].stmts[si].kind {
+                StmtKind::Assign(Place::Local(_), RValue::Load(Place::Global(g)))
+                | StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Use(
+                        Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                    ),
+                ) => Some(g.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_global_fn_array_from_base<'a>(
+    body: &Body,
+    defs: &LocalDefs,
+    global_fn_arrays: &'a GlobalConstFnArrays,
+    base: LocalId,
+) -> Option<&'a ConstGlobalFnArray> {
+    let op = Operand::Copy(Place::Local(base));
+    let g = resolve_op_to_global(body, defs, &op)?;
+    global_fn_arrays.arrays.get(&g)
+}
+
+fn resolve_global_fn_array_from_rv<'a>(
+    body: &Body,
+    defs: &LocalDefs,
+    global_fn_arrays: &'a GlobalConstFnArrays,
+    rv: &RValue,
+) -> Option<(&'a ConstGlobalFnArray, bool)> {
+    match rv {
+        RValue::Load(Place::Index { base, .. }) => {
+            resolve_global_fn_array_from_base(body, defs, global_fn_arrays, *base)
+                .map(|info| (info, info.may_be_undef))
+        }
+        RValue::Call { func: Callee::Runtime("ts_array_unknown_at"), args } if args.len() == 2 => {
+            let g = resolve_op_to_global(body, defs, &args[0])?;
+            global_fn_arrays.arrays.get(&g).map(|info| (info, true))
+        }
+        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+        | RValue::Load(Place::Local(src)) => {
+            let resolved = defs.resolve_copy(body, Operand::Copy(Place::Local(*src)));
+            let (Operand::Copy(Place::Local(rl)) | Operand::Move(Place::Local(rl))) = resolved
+            else {
+                return None;
+            };
+            if defs.def_count[rl as usize] != 1 {
+                return None;
+            }
+            let (sbb, ssi) = defs.def_stmt[rl as usize]?;
+            let StmtKind::Assign(Place::Local(_), inner_rv) =
+                &body.blocks[sbb as usize].stmts[ssi].kind
+            else {
+                return None;
+            };
+            match inner_rv {
+                RValue::Load(Place::Index { base, .. }) => {
+                    resolve_global_fn_array_from_base(body, defs, global_fn_arrays, *base)
+                        .map(|info| (info, info.may_be_undef))
+                }
+                RValue::Call { func: Callee::Runtime("ts_array_unknown_at"), args }
+                    if args.len() == 2 =>
+                {
+                    let g = resolve_op_to_global(body, defs, &args[0])?;
+                    global_fn_arrays.arrays.get(&g).map(|info| (info, true))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_global_fn_array_callee(
+    body: &Body,
+    defs: &LocalDefs,
+    global_fn_arrays: &GlobalConstFnArrays,
+    rl: LocalId,
+) -> Option<(ConstGlobalFnArray, bool)> {
+    if global_fn_arrays.arrays.is_empty() || body.params.contains(&rl) {
+        return None;
+    }
+    let decl = body.locals.get(rl as usize)?;
+    if decl.boxed || decl.cell {
+        return None;
+    }
+    if defs.def_count[rl as usize] == 1
+        && let Some((rbb, ridx)) = defs.def_stmt[rl as usize]
+    {
+        let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[rbb as usize].stmts[ridx].kind
+        else {
+            return None;
+        };
+        return resolve_global_fn_array_from_rv(body, defs, global_fn_arrays, rv)
+            .map(|(info, guard)| (info.clone(), guard));
+    }
+    if defs.total_writes[rl as usize] == 1
+        && let Some(tbb) = defs.single_write_bb[rl as usize]
+        && let Term::Call {
+            func: Callee::Runtime("ts_array_unknown_at"),
+            args,
+            dest: Some(Place::Local(d)),
+            ..
+        } = &body.blocks[tbb as usize].term
+        && *d == rl
+        && args.len() == 2
+    {
+        let g = resolve_op_to_global(body, defs, &args[0])?;
+        return global_fn_arrays.arrays.get(&g).map(|info| (info.clone(), true));
+    }
+    if defs.total_writes[rl as usize] < 2 {
+        return None;
+    }
+    // Multi-def case (e.g. bounds-checked `any[]` indexing diamond: `have: out = arr[i]` / `missing: out = undef`).
+    let mut merged: Option<ConstGlobalFnArray> = None;
+    let mut needs_guard = false;
+    for blk in &body.blocks {
+        if crate::mir::terminator_writes(&blk.term) == Some(rl) {
+            return None;
+        }
+        for st in &blk.stmts {
+            if crate::mir::statement_effects(&st.kind).1 != Some(rl) {
+                continue;
+            }
+            let StmtKind::Assign(Place::Local(_), rv) = &st.kind else {
+                return None;
+            };
+            if matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                needs_guard = true;
+                continue;
+            }
+            let (info, g) = resolve_global_fn_array_from_rv(body, defs, global_fn_arrays, rv)?;
+            needs_guard |= g;
+            match &mut merged {
+                None => merged = Some(info.clone()),
+                Some(prev) if prev.sig == info.sig && prev.slot == info.slot => {
+                    if prev.unique_lambda != info.unique_lambda {
+                        prev.unique_lambda = None;
+                    }
+                }
+                Some(_) => return None,
+            }
+        }
+    }
+    merged.map(|info| (info, needs_guard))
+}
+
+fn fold_const_global_array_lens(body: &mut Body, global_fn_arrays: &GlobalConstFnArrays) -> bool {
+    if global_fn_arrays.arrays.is_empty()
+        || body.blocks.is_empty()
+        || body.is_async
+        || body.is_generator
+        || body.coroutine.is_some()
+    {
+        return false;
+    }
+    let has_len = body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| {
+            matches!(&st.kind, StmtKind::Assign(Place::Local(_), RValue::Len(_)))
+        })
+    });
+    if !has_len {
+        return false;
+    }
+    let defs = LocalDefs::compute(body);
+    let mut rewrites: Vec<(BlockId, usize, i64)> = Vec::new();
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (si, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(Place::Local(dst), RValue::Len(op)) = &st.kind else { continue };
+            let dd = &body.locals[*dst as usize];
+            if dd.boxed || dd.cell || !dd.ty.is_num() || dd.repr != Repr::Int {
+                continue;
+            }
+            if let Some(g) = resolve_op_to_global(body, &defs, op)
+                && let Some(info) = global_fn_arrays.arrays.get(&g)
+            {
+                rewrites.push((bi as BlockId, si, info.len as i64));
+            }
+        }
+    }
+    if rewrites.is_empty() {
+        return false;
+    }
+    for (bb, si, len) in rewrites {
+        if let StmtKind::Assign(_, rv) = &mut body.blocks[bb as usize].stmts[si].kind {
+            *rv = RValue::Use(Operand::Const(Const::Int(len)));
+        }
+    }
+    true
+}
+
+fn resolve_dynamic_calls_step(
+    body: &mut Body,
+    analysis: &Analysis,
+    global_fn_arrays: &GlobalConstFnArrays,
+) -> bool {
     let n = body.locals.len();
     let defs = LocalDefs::compute(body);
     let mut use_count = vec![0u32; n];
@@ -6258,6 +7154,79 @@ fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
         }
         for r in crate::mir::terminator_reads(&blk.term) {
             use_count[r as usize] = use_count[r as usize].saturating_add(1);
+        }
+    }
+
+    enum ResolvedCallee {
+        DirectLocal {
+            fl: LocalId,
+            sig: std::sync::Arc<crate::ty::FnTy>,
+        },
+        GlobalArray {
+            info: ConstGlobalFnArray,
+            needs_undef_guard: bool,
+        },
+    }
+
+    // Lift resolvable statement-form `ts.dynamic.call.*` calls (the normal form
+    // outside `try/catch`) into `Term::Call` so the single resolution path below
+    // handles both statement calls and `Term::Call` identically.
+    for bi in 0..body.blocks.len() {
+        let found = body.blocks[bi].stmts.iter().enumerate().find_map(|(si, st)| {
+            let (dest, name, args) = match &st.kind {
+                StmtKind::Assign(dest, RValue::Call { func: Callee::Static(name), args }) => {
+                    (Some(dest.clone()), name.as_str(), args.as_slice())
+                }
+                StmtKind::Eval(RValue::Call { func: Callee::Static(name), args }) => {
+                    (None, name.as_str(), args.as_slice())
+                }
+                _ => return None,
+            };
+            let bare = name.trim_start_matches('@');
+            if !bare.starts_with("ts.dynamic.call.") || bare.ends_with(".fallback") || args.len() < 2 {
+                return None;
+            }
+            let callee_resolved = defs.resolve_copy(body, args[0].clone());
+            let (Operand::Copy(Place::Local(rl)) | Operand::Move(Place::Local(rl))) = callee_resolved
+            else {
+                return None;
+            };
+            let is_direct = defs.def_count[rl as usize] == 1
+                && defs.def_stmt[rl as usize].is_some_and(|(rbb, ridx)| {
+                    matches!(
+                        &body.blocks[rbb as usize].stmts[ridx].kind,
+                        StmtKind::Assign(
+                            Place::Local(_),
+                            RValue::SumNew { desc: Some(Ty::Fn(_)), .. }
+                        )
+                    )
+                });
+            let is_global_arr =
+                resolve_global_fn_array_callee(body, &defs, global_fn_arrays, rl).is_some();
+            if is_direct || is_global_arr {
+                Some((si, dest, name.to_string(), args.to_vec(), st.span))
+            } else {
+                None
+            }
+        });
+        if let Some((si, dest, name, args, st_span)) = found {
+            let tail_bb = body.new_block();
+            let tail_stmts = body.blocks[bi].stmts.split_off(si + 1);
+            body.blocks[bi].stmts.pop();
+            let old_term = std::mem::replace(
+                &mut body.blocks[bi].term,
+                Term::Call {
+                    func: Callee::Static(name),
+                    args,
+                    dest,
+                    ret: tail_bb,
+                    unwind: None,
+                },
+            );
+            body.blocks[tail_bb as usize].stmts = tail_stmts;
+            body.blocks[tail_bb as usize].term = old_term;
+            body.blocks[tail_bb as usize].span = st_span;
+            return true;
         }
     }
 
@@ -6289,36 +7258,55 @@ fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
         else {
             continue;
         };
-        if defs.def_count[rl as usize] != 1 {
-            continue;
-        }
-        let Some((rbb, ridx)) = defs.def_stmt[rl as usize] else { continue };
-        let StmtKind::Assign(
-            Place::Local(_),
-            RValue::SumNew { desc: Some(Ty::Fn(sig)), value: fn_val, .. },
-        ) = &body.blocks[rbb as usize].stmts[ridx].kind
-        else {
-            continue;
-        };
-        let sig = std::sync::Arc::clone(sig);
-        if sig.rest || sig.construct || sig.this_param.is_some() {
-            continue;
-        }
-        let (Operand::Copy(Place::Local(fl)) | Operand::Move(Place::Local(fl))) = fn_val else {
-            continue;
-        };
-        let fl = *fl;
-        let fd = &body.locals[fl as usize];
-        if fd.boxed || fd.cell || !matches!(&fd.ty, Ty::Fn(s) if *s == sig) {
-            continue;
-        }
+
         let call_si = body.blocks[bi].stmts.len();
         let chain = linear_chain_to(body, &defs.preds, bb);
-        if !defs.unmodified_between(body, fl, rbb, ridx, bb, call_si)
-            && !local_unmodified_after(body, &defs.def_count, fl, rbb, ridx, &chain)
+
+        let direct_local = if defs.def_count[rl as usize] == 1
+            && let Some((rbb, ridx)) = defs.def_stmt[rl as usize]
+            && let StmtKind::Assign(
+                Place::Local(_),
+                RValue::SumNew {
+                    desc: Some(Ty::Fn(sig)),
+                    value: Operand::Copy(Place::Local(fl)) | Operand::Move(Place::Local(fl)),
+                    ..
+                },
+            ) = &body.blocks[rbb as usize].stmts[ridx].kind
+            && !sig.rest
+            && !sig.construct
+            && sig.this_param.is_none()
+            && {
+                let fd = &body.locals[*fl as usize];
+                !fd.boxed && !fd.cell && matches!(&fd.ty, Ty::Fn(s) if *s == *sig)
+            }
+            && (defs.unmodified_between(body, *fl, rbb, ridx, bb, call_si)
+                || local_unmodified_after(body, &defs.def_count, *fl, rbb, ridx, &chain))
         {
-            continue;
-        }
+            Some(ResolvedCallee::DirectLocal { fl: *fl, sig: std::sync::Arc::clone(sig) })
+        } else {
+            None
+        };
+
+        let resolved = match direct_local {
+            Some(r) => r,
+            None => {
+                let Some((info, needs_undef_guard)) =
+                    resolve_global_fn_array_callee(body, &defs, global_fn_arrays, rl)
+                else {
+                    continue;
+                };
+                ResolvedCallee::GlobalArray { info, needs_undef_guard }
+            }
+        };
+
+        let sig = match &resolved {
+            ResolvedCallee::DirectLocal { sig, .. } => std::sync::Arc::clone(sig),
+            ResolvedCallee::GlobalArray { info, .. } => std::sync::Arc::clone(&info.sig),
+        };
+        let needs_undef_guard = matches!(
+            resolved,
+            ResolvedCallee::GlobalArray { needs_undef_guard: true, .. }
+        );
 
         let provided = args.len() - 2;
         if sig.params.len() > provided {
@@ -6346,6 +7334,17 @@ fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
         let ret_blk = *ret;
         let unwind_blk = *unwind;
         let orig_dest = dest.clone();
+        let orig_name = name.clone();
+        let orig_args: Vec<Operand> = args
+            .iter()
+            .map(|a| match a {
+                Operand::Move(p) => Operand::Copy(p.clone()),
+                other => other.clone(),
+            })
+            .collect();
+        let callee_op = orig_args[0].clone();
+        let span = body.blocks[bi].span;
+
         let mut dead_eval_idx: Option<usize> = None;
         let dest_unused = match &orig_dest {
             None => true,
@@ -6386,9 +7385,9 @@ fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
             {
                 (Some(Place::Local(d)), None)
             } else if matches!(dd.ty, Ty::Unknown | Ty::Any)
-                && defs.preds.get(&ret_blk).is_some_and(|ps| ps.as_slice() == [bb])
+                && (needs_undef_guard
+                    || defs.preds.get(&ret_blk).is_some_and(|ps| ps.as_slice() == [bb]))
             {
-                let span = body.blocks[bi].span;
                 if matches!(sig.ret, Ty::Void | Ty::Never) {
                     (
                         None,
@@ -6420,22 +7419,140 @@ fn resolve_dynamic_calls_step(body: &mut Body, analysis: &Analysis) -> bool {
         if let Some(ev_idx) = dead_eval_idx {
             body.blocks[ret_blk as usize].stmts.remove(ev_idx);
         }
-        if let Some(st) = box_stmt {
-            body.blocks[ret_blk as usize].stmts.insert(0, st);
+
+        match resolved {
+            ResolvedCallee::DirectLocal { fl, .. } => {
+                if let Some(st) = box_stmt {
+                    body.blocks[ret_blk as usize].stmts.insert(0, st);
+                }
+                body.blocks[bi].term = Term::Call {
+                    func: Callee::Closure(Operand::Copy(Place::Local(fl))),
+                    args: call_args,
+                    dest: new_dest,
+                    ret: ret_blk,
+                    unwind: unwind_blk,
+                };
+            }
+            ResolvedCallee::GlobalArray { info, needs_undef_guard: false } => {
+                if let Some(st) = box_stmt {
+                    body.blocks[ret_blk as usize].stmts.insert(0, st);
+                }
+                let fn_ty = Ty::Fn(std::sync::Arc::clone(&info.sig));
+                let unboxed = body.new_temp(fn_ty.clone(), Repr::F64);
+                body.blocks[bi].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(unboxed),
+                        RValue::SumGet { value: callee_op, ty: fn_ty, slot: info.slot },
+                    ),
+                    span,
+                ));
+                let func = match info.unique_lambda {
+                    Some(lam) => Callee::Lambda {
+                        func: lam,
+                        closure: Operand::Copy(Place::Local(unboxed)),
+                    },
+                    None => Callee::Closure(Operand::Copy(Place::Local(unboxed))),
+                };
+                body.blocks[bi].term = Term::Call {
+                    func,
+                    args: call_args,
+                    dest: new_dest,
+                    ret: ret_blk,
+                    unwind: unwind_blk,
+                };
+            }
+            ResolvedCallee::GlobalArray { info, needs_undef_guard: true } => {
+                let is_present = body.new_temp(Ty::Bool, Repr::Int);
+                body.blocks[bi].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(is_present),
+                        RValue::Binary(
+                            BinOp::Ne,
+                            callee_op.clone(),
+                            Operand::Const(Const::Undef),
+                        ),
+                    ),
+                    span,
+                ));
+                let fast_bb = body.new_block();
+                let miss_bb = body.new_block();
+                let fast_ret = if let Some(st) = box_stmt {
+                    let b = body.new_block();
+                    body.blocks[b as usize].span = span;
+                    body.blocks[b as usize].stmts.push(st);
+                    body.blocks[b as usize].term = Term::Goto(ret_blk);
+                    b
+                } else {
+                    ret_blk
+                };
+                let fn_ty = Ty::Fn(std::sync::Arc::clone(&info.sig));
+                let unboxed = body.new_temp(fn_ty.clone(), Repr::F64);
+                body.blocks[fast_bb as usize].span = span;
+                body.blocks[fast_bb as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(unboxed),
+                        RValue::SumGet { value: callee_op, ty: fn_ty, slot: info.slot },
+                    ),
+                    span,
+                ));
+                let fast_func = match info.unique_lambda {
+                    Some(lam) => Callee::Lambda {
+                        func: lam,
+                        closure: Operand::Copy(Place::Local(unboxed)),
+                    },
+                    None => Callee::Closure(Operand::Copy(Place::Local(unboxed))),
+                };
+                body.blocks[fast_bb as usize].term = Term::Call {
+                    func: fast_func,
+                    args: call_args,
+                    dest: new_dest,
+                    ret: fast_ret,
+                    unwind: unwind_blk,
+                };
+
+                let fb_bare = format!("{}.fallback", orig_name.trim_start_matches('@'));
+                let miss_func = if global_fn_arrays.fallbacks.contains(&fb_bare) {
+                    Callee::Static(fb_bare)
+                } else {
+                    Callee::Static(orig_name)
+                };
+                // `miss_bb` is only reached when `callee_op == undefined`, so
+                // passing `Const::Undef` avoids promoting `callee_op` to Owned
+                // in `own::count`, and calling `undefined(...)` always throws
+                // (never returning to `ret_blk`), letting LLVM keep loop-carried
+                // XMM accumulators in registers with zero stack spills.
+                let dead_bb = body.new_block();
+                body.blocks[dead_bb as usize].span = span;
+                body.blocks[dead_bb as usize].term = Term::Unreachable;
+                let mut miss_args = orig_args;
+                miss_args[0] = Operand::Const(Const::Undef);
+                body.blocks[miss_bb as usize].span = span;
+                body.blocks[miss_bb as usize].unlikely = true;
+                body.blocks[miss_bb as usize].term = Term::Call {
+                    func: miss_func,
+                    args: miss_args,
+                    dest: None,
+                    ret: dead_bb,
+                    unwind: unwind_blk,
+                };
+
+                body.blocks[bi].term = Term::If {
+                    cond: Operand::Copy(Place::Local(is_present)),
+                    then: fast_bb,
+                    else_: miss_bb,
+                };
+            }
         }
-        body.blocks[bi].term = Term::Call {
-            func: Callee::Closure(Operand::Copy(Place::Local(fl))),
-            args: call_args,
-            dest: new_dest,
-            ret: ret_blk,
-            unwind: unwind_blk,
-        };
         return true;
     }
     false
 }
 
-fn resolve_dynamic_calls(body: &mut Body, analysis: &Analysis) -> bool {
+fn resolve_dynamic_calls(
+    body: &mut Body,
+    analysis: &Analysis,
+    global_fn_arrays: &GlobalConstFnArrays,
+) -> bool {
     if body.is_async || body.is_generator || body.coroutine.is_some() {
         return false;
     }
@@ -6453,7 +7570,7 @@ fn resolve_dynamic_calls(body: &mut Body, analysis: &Analysis) -> bool {
     let mut changed = false;
     let limit = body.blocks.len().max(1);
     for _ in 0..limit {
-        if !resolve_dynamic_calls_step(body, analysis) {
+        if !resolve_dynamic_calls_step(body, analysis, global_fn_arrays) {
             break;
         }
         changed = true;
@@ -6663,6 +7780,7 @@ fn expand_bodies(bodies: &mut [Body]) {
 
 fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
     let class_calls = analysis.map(|a| ClassCallTable::build(bodies, a));
+    let global_fn_arrays = GlobalConstFnArrays::build(bodies);
     let names: HashMap<&str, usize> = bodies.iter().enumerate()
         .map(|(index, body)| (body.name.as_str(), index)).collect();
     // `body.small` and `is_helper` bodies are never inserted into `templates`
@@ -6713,6 +7831,14 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
             // `ts.fnadapt.*` rest-packing wrappers become plain `RValue::Array`
             // bodies eligible for inlining and constant-array forwarding.
             fold_const_array_pushes(body);
+            // Resolve known `ts.dynamic.call.*` sites (including elements of
+            // immutable module-global closure arrays) BEFORE the first sweep so
+            // `sweep` inlines the resolved lambda rather than the multi-arm
+            // dynamic dispatcher.
+            fold_const_global_array_lens(body, &global_fn_arrays);
+            if let Some(a) = analysis {
+                resolve_dynamic_calls(body, a, &global_fn_arrays);
+            }
             // At most double the original MIR (capped at MAX_CALLER_GROWTH) plus
             // two existing small-body envelopes; giant callers are skipped.
             // Only completed acyclic callees are copied, including zero-growth wrappers.
@@ -6731,9 +7857,10 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
                     progress |= simplify_lazy_arguments_init(body);
                     progress |= forward_closure_envs_and_const_arrays(body);
                     progress |= unroll_const_array_loops(body);
+                    progress |= fold_const_global_array_lens(body, &global_fn_arrays);
                     if let (Some(table), Some(a)) = (&class_calls, analysis) {
                         progress |= devirt_const_key_calls(body, table, a);
-                        progress |= resolve_dynamic_calls(body, a);
+                        progress |= resolve_dynamic_calls(body, a, &global_fn_arrays);
                     }
                     progress |= crate::devirt::run_local(body) > 0;
                     if !progress {
@@ -7288,5 +8415,447 @@ mod env_cell_tests {
                 matches!(&st.kind, StmtKind::Assign(_, RValue::Load(Place::Index { .. })))
             })
         }));
+    }
+
+    #[test]
+    fn never_inlines_dynamic_call_fallback() {
+        let mut fb = Body::new("ts.dynamic.call.0.fallback".into(), (Ty::Num, Repr::F64));
+        let recv = fb.new_local(Ty::Unknown, Repr::F64, None);
+        let arg = fb.new_local(Ty::Num, Repr::F64, None);
+        let argc = fb.new_local(Ty::Num, Repr::Int, None);
+        fb.params.extend([recv, arg, argc]);
+        let fbb = fb.new_block();
+        fb.blocks[fbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(arg))));
+
+        assert!(template(&fb).is_none(), "ts.dynamic.call.*.fallback must not build an inline template");
+        assert!(flow(&fb).is_none(), "ts.dynamic.call.*.fallback must not build an inline flow");
+
+        let mut dyn_call = Body::new("ts.dynamic.call.0".into(), (Ty::Num, Repr::F64));
+        let dr = dyn_call.new_local(Ty::Unknown, Repr::F64, None);
+        let da = dyn_call.new_local(Ty::Num, Repr::F64, None);
+        let dc = dyn_call.new_local(Ty::Num, Repr::Int, None);
+        let out = dyn_call.new_local(Ty::Num, Repr::F64, None);
+        dyn_call.params.extend([dr, da, dc]);
+        let b0 = dyn_call.new_block();
+        let b1 = dyn_call.new_block();
+        dyn_call.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Static("ts.dynamic.call.0.fallback".into()),
+            args: vec![
+                Operand::Copy(Place::Local(dr)),
+                Operand::Copy(Place::Local(da)),
+                Operand::Copy(Place::Local(dc)),
+            ],
+            dest: Some(Place::Local(out)),
+            ret: b1,
+            unwind: None,
+        };
+        dyn_call.blocks[b1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(out))));
+
+        let mut bodies = vec![dyn_call, fb];
+        expand_bodies(&mut bodies);
+
+        assert!(
+            static_calls(&bodies[0]).any(|s| s == "ts.dynamic.call.0.fallback"),
+            "ts.dynamic.call.0 must keep its outlined call to ts.dynamic.call.0.fallback"
+        );
+        assert!(crate::verify::verify(&bodies[0]).is_ok());
+    }
+
+    fn make_num_to_num_sig() -> Arc<FnTy> {
+        Arc::new(FnTy {
+            params: vec![Ty::Num],
+            ret: Ty::Num,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            properties: None,
+            this_param: None,
+        })
+    }
+
+    fn make_offset_lambda(name: &str) -> Body {
+        let mut lam = Body::new(name.into(), (Ty::Num, Repr::F64));
+        lam.env_shape = Some(0);
+        let env = lam.new_local(Ty::Undef, Repr::F64, None);
+        let n = lam.new_local(Ty::Num, Repr::F64, None);
+        let val = lam.new_temp(Ty::Num, Repr::F64);
+        let res = lam.new_temp(Ty::Num, Repr::F64);
+        lam.params.extend([env, n]);
+        let bb = lam.new_block();
+        lam.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(val),
+                    RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(0) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(res),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(n)),
+                        Operand::Copy(Place::Local(val)),
+                    ),
+                ),
+                Span::default(),
+            ),
+        ]);
+        lam.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+        lam
+    }
+
+    #[test]
+    fn resolves_dynamic_call_from_immutable_global_any_array_and_inlines_lambda() {
+        let sig = make_num_to_num_sig();
+        let fn_ty = Ty::Fn(Arc::clone(&sig));
+        let arr_ty = Ty::Array(Arc::new(Ty::Any));
+
+        // 1. Lifted lambda `lambda.offset`: `(env, n) => n + env[0]`
+        let lam = make_offset_lambda("lambda.offset");
+
+        // 2. Factory `offset(value) => Closure(lambda.offset, [value])`
+        let mut offset = Body::new("offset".into(), (fn_ty.clone(), Repr::F64));
+        let v = offset.new_local(Ty::Num, Repr::F64, None);
+        let clo = offset.new_temp(fn_ty.clone(), Repr::F64);
+        offset.params.push(v);
+        let ob = offset.new_block();
+        offset.blocks[ob as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(clo),
+                RValue::Closure {
+                    func: "lambda.offset".into(),
+                    env: vec![Operand::Copy(Place::Local(v))],
+                    env_shape: 0,
+                    kind: ClosureKind::Fresh,
+                    function_kind: crate::ty::FunctionKind::Arrow,
+                },
+            ),
+            Span::default(),
+        ));
+        offset.blocks[ob as usize].term = Term::Return(Some(Operand::Copy(Place::Local(clo))));
+
+        // 3. Entry `main`: `g.functions = [SumNew(offset(0.25)), SumNew(offset(0.5))]`
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let f0 = main.new_temp(fn_ty.clone(), Repr::F64);
+        let b0 = main.new_temp(Ty::Any, Repr::F64);
+        let f1 = main.new_temp(fn_ty.clone(), Repr::F64);
+        let b1 = main.new_temp(Ty::Any, Repr::F64);
+        let arr = main.new_temp(arr_ty.clone(), Repr::F64);
+        let m0 = main.new_block();
+        let m1 = main.new_block();
+        let m2 = main.new_block();
+        main.blocks[m0 as usize].term = Term::Call {
+            func: Callee::Static("offset".into()),
+            args: vec![Operand::Const(Const::F64(0.25f64.to_bits()))],
+            dest: Some(Place::Local(f0)),
+            ret: m1,
+            unwind: None,
+        };
+        main.blocks[m1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(b0),
+                RValue::SumNew {
+                    tag: 5,
+                    slot: SumSlot::Desc,
+                    value: Operand::Copy(Place::Local(f0)),
+                    desc: Some(fn_ty.clone()),
+                    on_stack: false,
+                },
+            ),
+            Span::default(),
+        ));
+        main.blocks[m1 as usize].term = Term::Call {
+            func: Callee::Static("offset".into()),
+            args: vec![Operand::Const(Const::F64(0.5f64.to_bits()))],
+            dest: Some(Place::Local(f1)),
+            ret: m2,
+            unwind: None,
+        };
+        main.blocks[m2 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(b1),
+                    RValue::SumNew {
+                        tag: 5,
+                        slot: SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(f1)),
+                        desc: Some(fn_ty),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(arr),
+                    RValue::Array {
+                        elem: Ty::Any,
+                        elem_repr: Repr::F64,
+                        items: vec![
+                            Operand::Copy(Place::Local(b0)),
+                            Operand::Copy(Place::Local(b1)),
+                        ],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("g.functions".into()),
+                    RValue::Use(Operand::Copy(Place::Local(arr))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[m2 as usize].term = Term::Return(None);
+
+        // 4. Fallback `ts.dynamic.call.0.fallback`
+        let mut fb = Body::new("ts.dynamic.call.0.fallback".into(), (Ty::Num, Repr::F64));
+        fb.cold = true;
+        fb.noinline = true;
+        let fr = fb.new_local(Ty::Unknown, Repr::F64, None);
+        let fa = fb.new_local(Ty::Num, Repr::F64, None);
+        let fc = fb.new_local(Ty::Num, Repr::Int, None);
+        fb.params.extend([fr, fa, fc]);
+        let fbb = fb.new_block();
+        fb.blocks[fbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(fa))));
+
+        // 5. `kernel(idx, x)`: bounds-checked diamond load from `g.functions` -> `ts.dynamic.call.0`
+        let mut kernel = Body::new("kernel".into(), (Ty::Num, Repr::F64));
+        let idx = kernel.new_local(Ty::Num, Repr::Int, None);
+        let x = kernel.new_local(Ty::Num, Repr::F64, None);
+        kernel.params.extend([idx, x]);
+        let k_arr = kernel.new_temp(arr_ty, Repr::F64);
+        let k_len = kernel.new_temp(Ty::Num, Repr::Int);
+        let k_ok = kernel.new_temp(Ty::Bool, Repr::Int);
+        let k_elem = kernel.new_temp(Ty::Any, Repr::F64);
+        let k_res = kernel.new_temp(Ty::Num, Repr::F64);
+        let kb0 = kernel.new_block();
+        let kb_have = kernel.new_block();
+        let kb_miss = kernel.new_block();
+        let kb_join = kernel.new_block();
+        let kb_ret = kernel.new_block();
+        kernel.blocks[kb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(k_arr), RValue::Load(Place::Global("g.functions".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(k_len), RValue::Len(Operand::Copy(Place::Local(k_arr)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(k_ok),
+                    RValue::Binary(
+                        BinOp::Lt,
+                        Operand::Copy(Place::Local(idx)),
+                        Operand::Copy(Place::Local(k_len)),
+                    ),
+                ),
+                Span::default(),
+            ),
+        ]);
+        kernel.blocks[kb0 as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(k_ok)),
+            then: kb_have,
+            else_: kb_miss,
+        };
+        kernel.blocks[kb_have as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(k_elem),
+                RValue::Load(Place::Index {
+                    base: k_arr,
+                    index: Box::new(Operand::Copy(Place::Local(idx))),
+                }),
+            ),
+            Span::default(),
+        ));
+        kernel.blocks[kb_have as usize].term = Term::Goto(kb_join);
+        kernel.blocks[kb_miss as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(k_elem), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        kernel.blocks[kb_miss as usize].term = Term::Goto(kb_join);
+        kernel.blocks[kb_join as usize].term = Term::Call {
+            func: Callee::Static("ts.dynamic.call.0".into()),
+            args: vec![
+                Operand::Copy(Place::Local(k_elem)),
+                Operand::Copy(Place::Local(x)),
+                Operand::Const(Const::Int(1)),
+            ],
+            dest: Some(Place::Local(k_res)),
+            ret: kb_ret,
+            unwind: None,
+        };
+        kernel.blocks[kb_ret as usize].term = Term::Return(Some(Operand::Copy(Place::Local(k_res))));
+
+        let analysis = Analysis::default();
+        let mut bodies = vec![kernel, main, offset, lam, fb];
+        expand_bodies_with(&mut bodies, Some(&analysis));
+
+        let out = &bodies[0];
+        assert!(crate::verify::verify(out).is_ok());
+        // `ts.dynamic.call.0` was resolved away; only the cold fallback remains on the undef branch.
+        assert!(
+            !static_calls(out).any(|s| s == "ts.dynamic.call.0"),
+            "ts.dynamic.call.0 must be eliminated on immutable global closure array"
+        );
+        assert!(
+            static_calls(out).any(|s| s == "ts.dynamic.call.0.fallback"),
+            "undef branch must still call ts.dynamic.call.0.fallback"
+        );
+        // `lambda.offset` was devirtualized and inlined directly into `kernel` (loading env field 0).
+        let inlined_env_load = out.blocks.iter().any(|b| {
+            b.stmts.iter().any(|st| {
+                matches!(
+                    &st.kind,
+                    StmtKind::Assign(
+                        Place::Local(_),
+                        RValue::Load(Place::Field { owner: FieldOwner::Env(0), index: 0, .. })
+                    )
+                )
+            })
+        });
+        assert!(inlined_env_load, "lambda.offset body must be inlined into kernel's fast path");
+        // `Len(g.functions)` was folded to `2`.
+        let folded_len = out.blocks[0].stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Const(Const::Int(2))))
+                    if *l == k_len
+            )
+        });
+        assert!(folded_len, "Len(g.functions) must fold to constant 2");
+    }
+
+    #[test]
+    fn refuses_dynamic_call_resolution_when_global_any_array_is_mutated() {
+        let sig = make_num_to_num_sig();
+        let fn_ty = Ty::Fn(Arc::clone(&sig));
+        let arr_ty = Ty::Array(Arc::new(Ty::Any));
+        let lam = make_offset_lambda("lambda.offset");
+
+        // `main` initializes `g.mut_fns` and then mutates it via `ts_array_push`.
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let f0 = main.new_temp(fn_ty.clone(), Repr::F64);
+        let b0 = main.new_temp(Ty::Any, Repr::F64);
+        let arr = main.new_temp(arr_ty.clone(), Repr::F64);
+        let m0 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(f0),
+                    RValue::Closure {
+                        func: "lambda.offset".into(),
+                        env: vec![Operand::Const(Const::F64(1.0f64.to_bits()))],
+                        env_shape: 0,
+                        kind: ClosureKind::Fresh,
+                        function_kind: crate::ty::FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(b0),
+                    RValue::SumNew {
+                        tag: 5,
+                        slot: SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(f0)),
+                        desc: Some(fn_ty),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(arr),
+                    RValue::Array {
+                        elem: Ty::Any,
+                        elem_repr: Repr::F64,
+                        items: vec![Operand::Copy(Place::Local(b0))],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("g.mut_fns".into()),
+                    RValue::Use(Operand::Copy(Place::Local(arr))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime("ts_array_push"),
+                    args: vec![
+                        Operand::Copy(Place::Local(arr)),
+                        Operand::Const(Const::Undef),
+                    ],
+                }),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Return(None);
+
+        let mut caller = Body::new("caller".into(), (Ty::Num, Repr::F64));
+        let idx = caller.new_local(Ty::Num, Repr::Int, None);
+        let x = caller.new_local(Ty::Num, Repr::F64, None);
+        caller.params.extend([idx, x]);
+        let c_arr = caller.new_temp(arr_ty, Repr::F64);
+        let c_elem = caller.new_temp(Ty::Any, Repr::F64);
+        let c_res = caller.new_temp(Ty::Num, Repr::F64);
+        let cb0 = caller.new_block();
+        let cb1 = caller.new_block();
+        caller.blocks[cb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(c_arr), RValue::Load(Place::Global("g.mut_fns".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(c_elem),
+                    RValue::Load(Place::Index {
+                        base: c_arr,
+                        index: Box::new(Operand::Copy(Place::Local(idx))),
+                    }),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb0 as usize].term = Term::Call {
+            func: Callee::Static("ts.dynamic.call.0".into()),
+            args: vec![
+                Operand::Copy(Place::Local(c_elem)),
+                Operand::Copy(Place::Local(x)),
+                Operand::Const(Const::Int(1)),
+            ],
+            dest: Some(Place::Local(c_res)),
+            ret: cb1,
+            unwind: None,
+        };
+        caller.blocks[cb1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(c_res))));
+
+        let analysis = Analysis::default();
+        let mut bodies = vec![caller, main, lam];
+        expand_bodies_with(&mut bodies, Some(&analysis));
+
+        assert!(
+            static_calls(&bodies[0]).any(|s| s == "ts.dynamic.call.0"),
+            "mutated global array must NOT resolve ts.dynamic.call.0"
+        );
+        assert!(crate::verify::verify(&bodies[0]).is_ok());
     }
 }

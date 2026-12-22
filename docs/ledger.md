@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `ferrits:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@ferrits/`.
 
-- **6987** built
-- **1024** declared and refused by name
-- **27** refused, and not in the API table at all
+- **7072** built
+- **1021** declared and refused by name
+- **15** refused, and not in the API table at all
 - **66** on a type that does not exist here
 - **114** on a module this compiler does not implement
-- **101** known to the checker, no probe could call them
+- **31** known to the checker, no probe could call them
 - 8319 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,14 +31,14 @@ surface's name. The `ferrits:` realm is the table's word and is not on this
 axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 `ferrits:parallel` except the threaded one, and `ferrits:sql` on preview 1.
 
-### `wasm32-wasip1`: 3930 of 4336 built members compile, 406 refused by name
+### `wasm32-wasip1`: 4007 of 4420 built members compile, 413 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dgram`, 30: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 61: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
@@ -49,48 +49,51 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
-- `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `node:worker_threads`, 18: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 7: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 17: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 4266 of 4336 built members compile, 70 refused by name
+### `wasm32-wasip2`: 4345 of 4420 built members compile, 75 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `node:worker_threads`, 18: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 7: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 4266 of 4336 built members compile, 70 refused by name
+### `wasm32-wasip3`: 4345 of 4420 built members compile, 75 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 17: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 6: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `node:worker_threads`, 18: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessageChannel`, 1: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 7: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3955 of 4336 built members compile, 381 refused by name
+### `wasm32-wasip1-threads`: 4035 of 4420 built members compile, 385 refused by name
 
 - `node:child_process`, 10: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
 - `node:cluster`, 7: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dgram`, 30: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
 - `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 18: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 19: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:http`, 61: `node:net`: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both
@@ -101,8 +104,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:vfs`, 2: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
-- `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `WebAssembly`, 4: a WebAssembly module inside a WebAssembly build: not built yet
+- `WebSocket`, 17: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 2: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
 ## ECMAScript
@@ -314,7 +317,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 266 of 269 built
+### ES2027: 267 of 269 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
@@ -327,25 +330,19 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `zip` built
 - `zipKeyed` built
 
-**Temporal**, 242 of 244.
-1 no-type, 1 undeclared, 242 built.
+**Temporal**, 243 of 244.
+1 no-type, 243 built.
 - `Symbol(Symbol.toStringTag)` no-type: `Temporal` is not defined
-- `Symbol(Symbol.toStringTag)` undeclared: `Now` has no static `@@toStringTag`
 
 
-### standard library through ES2025: 516 of 610 built
+### standard library through ES2025: 550 of 610 built
 
-****, 516 of 610.
-38 unclear, 42 declared, 5 undeclared, 516 built, 9 no-type.
+****, 550 of 610.
+42 declared, 550 built, 9 no-type, 9 unclear.
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:Array")` needs a key known here, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:ArrayBuffer")` needs a key known here, found `symbol`
-- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ArrayBuffer`
-- `Symbol(Symbol.toStringTag)` undeclared: `Atomics.@@toStringTag` is not supported
-- `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `bigint`
 - `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
-- `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `DataView`
-- `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: cannot index into `Date`
 - `appendStackTrace` declared: `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `stackTraceLimit` declared: `Error.stackTraceLimit` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
@@ -354,23 +351,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `Function.prototype.Symbol(Symbol.hasInstance)` unclear: cannot index into `(number) => number`
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
-- `Symbol(Symbol.toStringTag)` undeclared: `Intl.@@toStringTag` is not supported
-- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Collator`
-- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DateTimeFormat`
-- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DisplayNames`
-- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DurationFormat`
-- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.ListFormat`
-- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Locale`
-- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.NumberFormat`
-- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.PluralRules`
-- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.RelativeTimeFormat`
-- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Segmenter`
-- `Iterator.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `IterableIterator<number>`
-- `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `IterableIterator<number>`
-- `Symbol(Symbol.toStringTag)` undeclared: `JSON.@@toStringTag` is not supported
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:Map")` needs a key known here, found `symbol`
-- `Map.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Map<string, number>`
-- `Symbol(Symbol.toStringTag)` undeclared: `Math.@@toStringTag` is not supported
 - `defineProperty` declared: `Object.defineProperty` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
 - `isFrozen` declared: `Object.isFrozen` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
 - `isSealed` declared: `Object.isSealed` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
@@ -384,9 +365,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `Object.prototype.__proto__` declared: `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.isPrototypeOf` declared: `Object.prototype.isPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `Symbol(Symbol.species)` unclear: indexing `typeof import("node:Promise")` needs a key known here, found `symbol`
-- `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Promise<number>`
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
-- `Symbol(Symbol.toStringTag)` undeclared: `Reflect.@@toStringTag` is not supported
 - `defineProperty` declared: `Object.defineProperty` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
 - `getPrototypeOf` declared: `Reflect.getPrototypeOf` is declared and not built: an object here has no prototype to read
 - `isExtensible` declared: `Reflect.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
@@ -414,120 +393,89 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `leftContext` declared: `RegExp.leftContext` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
 - `multiline` declared: `RegExp.multiline` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
 - `rightContext` declared: `RegExp.rightContext` is declared and not built: it is a deprecated non-standard legacy RegExp static property requiring hidden global mutable state on every match; read captures off the `exec`/`match` result instead
-- `RegExp.prototype.Symbol(Symbol.match)` unclear: cannot index into `RegExp`
-- `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: cannot index into `RegExp`
-- `RegExp.prototype.Symbol(Symbol.replace)` unclear: cannot index into `RegExp`
-- `RegExp.prototype.Symbol(Symbol.search)` unclear: cannot index into `RegExp`
-- `RegExp.prototype.Symbol(Symbol.split)` unclear: cannot index into `RegExp`
 - `RegExp.prototype.compile` declared: `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
 - `Symbol(Symbol.species)` no-type: `Set` is a type here rather than a value: there is no `Set` to call or read, only values that are one
-- `Set.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Set<number>`
 - `Symbol(Symbol.species)` no-type: `SharedArrayBuffer` is a type here rather than a value: there is no `SharedArrayBuffer` to call or read, only values that are one
-- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `SharedArrayBuffer`
-- `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: cannot index into `symbol`
-- `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `symbol`
-- `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Map<object, number>`
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet
-- `WeakSet.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Set<object>`
 - `eval` no-type: `eval` is not defined. Did you mean `equal`?
 
 
 ## Web APIs
 
-### `AbortController`: 2 of 3 built
+### `AbortController`: 3 of 3 built
 
-- `AbortController.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `AbortController`
 
-### `AbortSignal`: 7 of 8 built
+### `AbortSignal`: 8 of 8 built
 
-- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `AbortSignal`
 
-### `Blob`: 8 of 9 built
+### `Blob`: 9 of 9 built
 
-- `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Blob`
 
-### `BroadcastChannel`: 6 of 7 built
+### `BroadcastChannel`: 7 of 7 built
 
-- `BroadcastChannel.prototype.Symbol(Symbol.toStringTag)` undeclared: `BroadcastChannel` has no property `@@toStringTag`
 
 ### `ByteLengthQueuingStrategy`: 3 of 3 built
 
 
-### `CloseEvent`: 3 of 4 built
+### `CloseEvent`: 4 of 4 built
 
-- `CloseEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `CloseEvent`
 
-### `CompressionStream`: 2 of 3 built
+### `CompressionStream`: 3 of 3 built
 
-- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
 ### `CountQueuingStrategy`: 3 of 3 built
 
 
-### `Crypto`: 3 of 4 built
+### `Crypto`: 4 of 4 built
 
-- `Crypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.@@toStringTag` is not supported
 
-### `CryptoKey`: 4 of 5 built
+### `CryptoKey`: 5 of 5 built
 
-- `CryptoKey.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `CryptoKey`
 
-### `CustomEvent`: 1 of 2 built
+### `CustomEvent`: 2 of 2 built
 
-- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `CustomEvent`
 
 ### `DOMException`: 53 of 53 built
 
 
-### `DecompressionStream`: 2 of 3 built
+### `DecompressionStream`: 3 of 3 built
 
-- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
-### `ErrorEvent`: 5 of 6 built
+### `ErrorEvent`: 6 of 6 built
 
-- `ErrorEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ErrorEvent`
 
-### `Event`: 22 of 23 built
+### `Event`: 23 of 23 built
 
-- `Event.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Event`
 
-### `EventTarget`: 3 of 4 built
+### `EventTarget`: 4 of 4 built
 
-- `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `EventTarget`
 
-### `File`: 1 of 2 built
+### `File`: 2 of 2 built
 
-- `File.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `File`
 
-### `FormData`: 11 of 12 built
+### `FormData`: 12 of 12 built
 
-- `FormData.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `FormData`
 
-### `Headers`: 11 of 12 built
+### `Headers`: 12 of 12 built
 
-- `Headers.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Headers`
 
-### `MessageChannel`: 0 of 1 built
+### `MessageChannel`: 1 of 1 built
 
-1 members, one reason: cannot index into `MessageChannel`
 
-### `MessageEvent`: 6 of 7 built
+### `MessageEvent`: 7 of 7 built
 
-- `MessageEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `MessageEvent<unknown>`
 
-### `MessagePort`: 6 of 9 built
+### `MessagePort`: 7 of 9 built
 
-- `MessagePort.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `MessagePort`
 - `MessagePort.prototype.onmessage` declared: `MessagePort.prototype.onmessage` is declared and not built yet
 - `MessagePort.prototype.onmessageerror` declared: `MessagePort.prototype.onmessageerror` is declared and not built yet
 
 ### `Navigator`: 6 of 6 built
 
 
-### `Performance`: 14 of 18 built
+### `Performance`: 15 of 18 built
 
-- `Performance.prototype.Symbol(Symbol.toStringTag)` undeclared: `performance.@@toStringTag` is not supported
 - `Performance.prototype.markResourceTiming` declared: `performance.markResourceTiming` is declared and not built yet
 - `Performance.prototype.onresourcetimingbufferfull` declared: `performance.onresourcetimingbufferfull` is declared and not built yet
 - `Performance.prototype.timerify` declared: `performance.timerify` is declared and not built yet
@@ -557,10 +505,9 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 6 members, one reason: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 
-### `ReadableStream`: 8 of 10 built
+### `ReadableStream`: 9 of 10 built
 
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
-- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStream<Uint8Array>`
 
 ### `ReadableStreamBYOBReader`: 0 of 5 built
 
@@ -570,68 +517,57 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 4 members, one reason: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 
-### `ReadableStreamDefaultController`: 4 of 5 built
+### `ReadableStreamDefaultController`: 5 of 5 built
 
-- `ReadableStreamDefaultController.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStreamDefaultController<Uint8Array>`
 
-### `ReadableStreamDefaultReader`: 4 of 5 built
+### `ReadableStreamDefaultReader`: 5 of 5 built
 
-- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStreamDefaultReader<Uint8Array>`
 
-### `Request`: 27 of 28 built
+### `Request`: 28 of 28 built
 
-- `Request.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Request`
 
-### `Response`: 20 of 21 built
+### `Response`: 21 of 21 built
 
-- `Response.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Response`
 
 ### `Storage`: 5 of 5 built
 
 
-### `SubtleCrypto`: 13 of 19 built
+### `SubtleCrypto`: 14 of 19 built
 
-- `SubtleCrypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.subtle.@@toStringTag` is not supported
 - `SubtleCrypto.prototype.decapsulateBits` declared: `crypto.subtle.decapsulateBits` is declared and not built yet
 - `SubtleCrypto.prototype.decapsulateKey` declared: `crypto.subtle.decapsulateKey` is declared and not built yet
 - `SubtleCrypto.prototype.encapsulateBits` declared: `crypto.subtle.encapsulateBits` is declared and not built yet
 - `SubtleCrypto.prototype.encapsulateKey` declared: `crypto.subtle.encapsulateKey` is declared and not built yet
 - `SubtleCrypto.prototype.getPublicKey` declared: `crypto.subtle.getPublicKey` is declared and not built yet
 
-### `TextDecoder`: 4 of 5 built
+### `TextDecoder`: 5 of 5 built
 
-- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TextDecoder`
 
 ### `TextDecoderStream`: 5 of 5 built
 
 
-### `TextEncoder`: 3 of 4 built
+### `TextEncoder`: 4 of 4 built
 
-- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TextEncoder`
 
 ### `TextEncoderStream`: 3 of 3 built
 
 
-### `TransformStream`: 2 of 3 built
+### `TransformStream`: 3 of 3 built
 
-- `TransformStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
-### `TransformStreamDefaultController`: 4 of 5 built
+### `TransformStreamDefaultController`: 5 of 5 built
 
-- `TransformStreamDefaultController.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStreamDefaultController<Uint8Array>`
 
-### `URL`: 18 of 19 built
+### `URL`: 19 of 19 built
 
-- `URL.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `URL`
 
 ### `URLPattern`: 12 of 12 built
 
 
-### `URLSearchParams`: 14 of 15 built
+### `URLSearchParams`: 15 of 15 built
 
-- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `URLSearchParams`
 
-### `WebAssembly`: 3 of 48 built
+### `WebAssembly`: 4 of 48 built
 
 - `CompileError` no-type: unknown class `WebAssembly.CompileError`
 - `Exception` no-type: unknown class `WebAssembly.Exception`
@@ -663,7 +599,6 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebAssembly.Instance.prototype.Symbol(Symbol.toStringTag)` no-type: unknown class `WebAssembly.Instance`
 - `WebAssembly.Instance.prototype.exports` no-type: unknown class `WebAssembly.Instance`
 - `WebAssembly.LinkError.prototype.message` no-type: unknown class `WebAssembly.LinkError`
-- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WebAssembly.Memory`
 - `WebAssembly.Memory.prototype.toFixedLengthBuffer` undeclared: `WebAssembly.Memory` has no method `toFixedLengthBuffer`
 - `WebAssembly.Memory.prototype.toResizableBuffer` undeclared: `WebAssembly.Memory` has no method `toResizableBuffer`
 - `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
@@ -679,21 +614,17 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `WebAssembly.Table.prototype.set` no-type: unknown class `WebAssembly.Table`
 - `WebAssembly.Tag.prototype.Symbol(Symbol.toStringTag)` no-type: unknown class `WebAssembly.Tag`
 
-### `WebSocket`: 20 of 21 built
+### `WebSocket`: 21 of 21 built
 
-- `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WebSocket`
 
-### `WritableStream`: 4 of 5 built
+### `WritableStream`: 5 of 5 built
 
-- `WritableStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStream<Uint8Array>`
 
-### `WritableStreamDefaultController`: 2 of 3 built
+### `WritableStreamDefaultController`: 3 of 3 built
 
-- `WritableStreamDefaultController.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStreamDefaultController`
 
-### `WritableStreamDefaultWriter`: 7 of 8 built
+### `WritableStreamDefaultWriter`: 8 of 8 built
 
-- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStreamDefaultWriter<Uint8Array>`
 
 ### `globals`: 60 of 66 built
 
@@ -737,12 +668,11 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:cluster`: 19 of 19 built
 
 
-### `node:console`: 44 of 46 built
+### `node:console`: 45 of 46 built
 
-- `Symbol(Symbol.toStringTag)` undeclared: `console.@@toStringTag` is not supported
 - `node:console.Console.Symbol(Symbol.hasInstance)` undeclared: `Console` is not supported yet in the MIR builder
 
-### `node:crypto`: 200 of 207 built
+### `node:crypto`: 201 of 207 built
 
 - `KeyObject` declared: `KeyObject` is declared but not implemented yet
 - `argon2` declared: `crypto.argon2` is declared and not built yet
@@ -750,11 +680,9 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
 - `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
-- `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `KeyObject`
 
-### `node:dgram`: 29 of 30 built
+### `node:dgram`: 30 of 30 built
 
-- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `dgram.Socket`
 
 ### `node:diagnostics_channel`: 21 of 22 built
 
@@ -772,24 +700,21 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:events`: 33 of 33 built
 
 
-### `node:ffi`: 58 of 66 built
+### `node:ffi`: 59 of 66 built
 
 - `getCurrentEventLoop` declared: `ffi.getCurrentEventLoop` is declared and not built: the loop a C callback would be posted to, which a callback here does not need: a thunk runs the closure on the thread that called it, which is node's own rule too
 - `getRawPointer` declared: `ffi.getRawPointer` is declared and not built: a foreign function is an address here rather than an object with a property, so `getSymbol` is what answers one
-- `node:ffi.DynamicLibrary.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `DynamicLibrary`
 - `node:ffi.DynamicLibrary.prototype.functions` declared: `DynamicLibrary.prototype.functions` is declared and not built: every symbol here is resolved where the program names it, so there is no table of them to answer with
 - `node:ffi.DynamicLibrary.prototype.getSymbols` declared: `DynamicLibrary.prototype.getSymbols` is declared and not built: every symbol here is resolved where the program names it, so there is no table of them to answer with
 - `node:ffi.DynamicLibrary.prototype.refCallback` declared: `DynamicLibrary.prototype.refCallback` is declared and not built: a registration holds its closure until `unregisterCallback`, there being no collector here to keep it from
 - `node:ffi.DynamicLibrary.prototype.toFunction` undeclared: `DynamicLibrary` has no method `toFunction`
 - `node:ffi.DynamicLibrary.prototype.unrefCallback` declared: `DynamicLibrary.prototype.unrefCallback` is declared and not built: a registration holds its closure until `unregisterCallback`, there being no collector here to keep it from
 
-### `node:fs`: 184 of 189 built
+### `node:fs`: 186 of 189 built
 
 - `Dir` declared: `Dir` is declared but not implemented yet
 - `Dirent` declared: `Dirent` is declared but not implemented yet
 - `Stats` declared: `Stats` is declared but not implemented yet
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Dir`
-- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Dir`
 
 ### `node:fs/promises`: 33 of 33 built
 
@@ -844,14 +769,12 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 - `importHistogram` declared: `perf_hooks.importHistogram` is declared and not built yet
 
-### `node:process`: 98 of 112 built
+### `node:process`: 100 of 112 built
 
-- `Symbol(Symbol.toStringTag)` undeclared: `process.@@toStringTag` is not supported
 - `addUncaughtExceptionCaptureCallback` declared: `process.addUncaughtExceptionCaptureCallback` is declared and not built yet
 - `allowedNodeEnvironmentFlags` declared: `process.allowedNodeEnvironmentFlags` is declared and not built: a compiled program has no Node CLI flags or `NODE_OPTIONS`
 - `binding` declared: `process.binding` is declared and not built: `process.binding` exposes Node's internal C++ bindings, which do not exist in a compiled program
 - `config` declared: `process.config` is declared and not built: this says how the node binary was configured when it was compiled, and there is no such binary here
-- `debugPort` declared: `process.debugPort` is declared and not built: there is no inspector here to have a port
 - `dlopen` declared: `process.dlopen` is declared and not built yet
 - `domain` declared: `process.domain` is declared and not built: the deprecated `domain` module is not built here
 - `execve` declared: `process.execve` is declared and not built yet
@@ -869,7 +792,7 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 
 ### `node:readline`: 17 of 18 built
 
-- `emitKeypressEvents` declared: `readline.emitKeypressEvents` is declared and not built yet
+- `emitKeypressEvents` unclear: expected `EventEmitter$Record_string__any___`, found `{ input: WriteStream }`
 
 ### `node:repl`: 0 of 17 built
 
@@ -878,15 +801,12 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `node:sea`: 5 of 5 built
 
 
-### `node:sqlite`: 78 of 86 built
+### `node:sqlite`: 81 of 86 built
 
 - `Statement` declared: `StatementSync` is declared but not implemented yet
 - `StatementSync` declared: `StatementSync` is declared but not implemented yet
-- `node:sqlite.Database.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `DatabaseSync`
 - `node:sqlite.Database.prototype.createModule` declared: `DatabaseSync.prototype.createModule` is declared and not built yet
 - `node:sqlite.Database.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
-- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Session`
-- `node:sqlite.Statement.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `StatementSync`
 - `node:sqlite.Statement.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 
 ### `node:stream`: 168 of 171 built
@@ -957,13 +877,12 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 - `node:wasi.WASI.prototype.finalizeBindings` unclear: `prog` is not supported yet in the MIR builder
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 24 of 37 built
+### `node:worker_threads`: 25 of 37 built
 
 - `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` declared: `worker_threads.SHARE_ENV` is declared and not built yet
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
-- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Worker`
 - `node:worker_threads.Worker.prototype.cpuUsage` declared: `Worker.prototype.cpuUsage` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet
@@ -1997,9 +1916,8 @@ axis; `ferrits:raylib` and `ferrits:tui` are refused under every target,
 ### `ferrits:pty`: 7 of 7 built
 
 
-### `ferrits:sql`: 20 of 21 built
+### `ferrits:sql`: 21 of 21 built
 
-- `SQLConnection.prototype.begin` declared: `SQLConnection.prototype.begin` is declared and not built yet
 
 ### `ferrits:threads`: 2 of 2 built
 

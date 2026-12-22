@@ -2446,6 +2446,169 @@ fn other_reads(k: &StmtKind, kept: &[LocalId]) -> Vec<LocalId> {
     out
 }
 
+enum FreshAllocKind {
+    /// `RValue::New { ctor: false, .. }`: every class field starts zeroed.
+    New,
+    /// `RValue::Object { fields, on_stack, .. }`: heap/region allocations zero
+    /// all fields past `preinit_len`, and any pre-initialized field holding
+    /// `Const::Null | Const::Undef` is a persistent zero/null slot.
+    Object {
+        preinit_len: u32,
+        zero_preinit: HashSet<u32>,
+        on_stack: bool,
+    },
+}
+
+struct FreshAlloc {
+    kind: FreshAllocKind,
+    written: HashSet<u32>,
+}
+
+impl FreshAlloc {
+    fn is_zero(&self, index: u32, owner: &FieldOwner) -> bool {
+        if self.written.contains(&index) {
+            return false;
+        }
+        match (&self.kind, owner) {
+            (FreshAllocKind::New, FieldOwner::Class(_)) => true,
+            (
+                FreshAllocKind::Object { preinit_len, zero_preinit, on_stack },
+                FieldOwner::Shape(_),
+            ) => zero_preinit.contains(&index) || (!*on_stack && index >= *preinit_len),
+            _ => false,
+        }
+    }
+}
+
+fn invalidate_place_locals(p: &Place, fresh: &mut HashMap<LocalId, FreshAlloc>) {
+    match p {
+        Place::Local(l) | Place::Field { base: l, .. } | Place::Cell(l) => {
+            fresh.remove(l);
+        }
+        Place::Index { base, index } => {
+            fresh.remove(base);
+            invalidate_operand_locals(index, fresh);
+        }
+        Place::Global(_) => {}
+    }
+}
+
+fn invalidate_operand_locals(o: &Operand, fresh: &mut HashMap<LocalId, FreshAlloc>) {
+    if let Some(p) = o.place() {
+        invalidate_place_locals(p, fresh);
+    }
+}
+
+/// Identifies same-block first writes to guaranteed zero/null fields of freshly
+/// allocated `RValue::New { ctor: false, .. }` / `RValue::Object { .. }`
+/// locals, where emitting `old = base.f; drop old` is provably a no-op.
+fn find_fresh_zero_field_inits(body: &Body, stmts: &[Stmt]) -> Vec<bool> {
+    let mut result = vec![false; stmts.len()];
+    let has_fresh_alloc = stmts.iter().any(|st| {
+        matches!(
+            &st.kind,
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::New { ctor: false, .. } | RValue::Object { .. }
+            )
+        )
+    });
+    if !has_fresh_alloc {
+        return result;
+    }
+
+    let mut fresh: HashMap<LocalId, FreshAlloc> = HashMap::default();
+    for (si, st) in stmts.iter().enumerate() {
+        match &st.kind {
+            StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                fresh.remove(l);
+            }
+            StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                invalidate_operand_locals(o, &mut fresh);
+            }
+            StmtKind::Eval(rv) => {
+                if matches!(rv, RValue::Call { .. } | RValue::NapiCall(_) | RValue::NapiNew(_)) {
+                    fresh.clear();
+                } else if !fresh.is_empty() {
+                    rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+                }
+            }
+            StmtKind::Assign(place, rv) => {
+                // Evaluate the RHS first: any call invalidates all tracked fresh
+                // allocations, and any read/copy/move/escape of a tracked base
+                // invalidates it immediately (including self-referential stores
+                // like `x.f = x`).
+                if matches!(rv, RValue::Call { .. } | RValue::NapiCall(_) | RValue::NapiNew(_)) {
+                    fresh.clear();
+                } else if !fresh.is_empty() {
+                    rvalue_reads(rv, &mut |o| invalidate_operand_locals(o, &mut fresh));
+                }
+                match place {
+                    Place::Local(w) => {
+                        fresh.remove(w);
+                        let decl = &body.locals[*w as usize];
+                        if !decl.cell && !decl.boxed {
+                            match rv {
+                                RValue::New { ctor: false, .. } => {
+                                    fresh.insert(
+                                        *w,
+                                        FreshAlloc {
+                                            kind: FreshAllocKind::New,
+                                            written: HashSet::default(),
+                                        },
+                                    );
+                                }
+                                RValue::Object { fields, on_stack, .. } => {
+                                    let zero_preinit: HashSet<u32> = fields
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(i, f)| {
+                                            matches!(
+                                                f,
+                                                Operand::Const(Const::Null | Const::Undef)
+                                            )
+                                            .then_some(i as u32)
+                                        })
+                                        .collect();
+                                    fresh.insert(
+                                        *w,
+                                        FreshAlloc {
+                                            kind: FreshAllocKind::Object {
+                                                preinit_len: fields.len() as u32,
+                                                zero_preinit,
+                                                on_stack: *on_stack,
+                                            },
+                                            written: HashSet::default(),
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Place::Field { base, index, owner } => {
+                        if let Some(entry) = fresh.get_mut(base) {
+                            if entry.is_zero(*index, owner) {
+                                result[si] = true;
+                            }
+                            entry.written.insert(*index);
+                        }
+                    }
+                    Place::Index { base, index } => {
+                        fresh.remove(base);
+                        invalidate_operand_locals(index, &mut fresh);
+                    }
+                    Place::Cell(c) => {
+                        fresh.remove(c);
+                    }
+                    Place::Global(_) => {}
+                }
+            }
+        }
+    }
+    result
+}
+
 fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, report: &mut Report) -> Option<Post> {
     let n = body.locals.len();
     let mut live = plan.live_out[b as usize].clone();
@@ -2578,8 +2741,9 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
     }
 
     let stmts = std::mem::take(&mut body.blocks[b as usize].stmts);
+    let fresh_zero_field_init = find_fresh_zero_field_inits(body, &stmts);
     let mut out: Vec<Stmt> = Vec::new();
-    for st in stmts.into_iter().rev() {
+    for (si, st) in stmts.into_iter().enumerate().rev() {
         let span = st.span;
         let mut st = st;
         let live_after = live.clone();
@@ -2673,6 +2837,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
         // held by anything once this lands. Read before, released after, so
         // `a[i] = a[i]` cannot free what it is about to write.
         if is_container_store
+            && !fresh_zero_field_init[si]
             && let StmtKind::Assign(place, _) = &st.kind
             && let Some((ty, cell)) = program.overwritten(body, place)
         {
@@ -4745,5 +4910,231 @@ mod tests {
 
         let _neg_report = count(&mut neg, &program);
         assert!(!neg.locals[nshared as usize].borrowed, "join of frozen global copy and parameter must be Owned");
+    }
+
+    #[test]
+    fn fresh_new_first_field_writes_elide_old_load_and_drop() {
+        let node_ty = Ty::Class("Node".into());
+        let opt_node = node_ty.clone().opt();
+        let mut body = Body::new("make_node".into(), (node_ty.clone(), Repr::F64));
+        let left = body.new_local(opt_node.clone(), Repr::F64, None);
+        let right = body.new_local(opt_node.clone(), Repr::F64, None);
+        let obj = body.new_temp(node_ty, Repr::F64);
+        body.params.extend([left, right]);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(obj),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: obj, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(left))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: obj, index: 1, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(right))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(obj))));
+
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let mut program =
+            Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), &witnesses, HashSet::default());
+        program.class.insert("Node".into(), vec![opt_node.clone(), opt_node]);
+
+        let report = count(&mut body, &program);
+        let field_loads = body.blocks[0]
+            .stmts
+            .iter()
+            .filter(|s| matches!(&s.kind, StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { .. }))))
+            .count();
+        let drops = body.blocks[0].stmts.iter().filter(|s| matches!(s.kind, StmtKind::Drop(_))).count();
+        assert_eq!(field_loads, 0, "fresh New first field writes must not load old zeroed fields");
+        assert_eq!(drops, 0, "fresh New first field writes must not drop old zeroed fields");
+        assert_eq!(report.drops, 0);
+    }
+
+    #[test]
+    fn fresh_new_second_write_and_post_call_write_keep_old_drop() {
+        let node_ty = Ty::Class("Node".into());
+        let opt_node = node_ty.clone().opt();
+
+        // Case 1: second write to the same field `(obj, 0)` must load & drop the first write.
+        let mut body = Body::new("overwrite_same_field".into(), (node_ty.clone(), Repr::F64));
+        let a = body.new_local(opt_node.clone(), Repr::F64, None);
+        let b = body.new_local(opt_node.clone(), Repr::F64, None);
+        let obj = body.new_temp(node_ty.clone(), Repr::F64);
+        body.params.extend([a, b]);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(obj),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: obj, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(a))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: obj, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(b))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(obj))));
+
+        let analysis = Analysis::default();
+        let witnesses = std::collections::BTreeMap::new();
+        let mut program =
+            Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), &witnesses, HashSet::default());
+        program.class.insert("Node".into(), vec![opt_node.clone(), opt_node.clone()]);
+
+        let _report = count(&mut body, &program);
+        let field_loads = body.blocks[0]
+            .stmts
+            .iter()
+            .filter(|s| matches!(&s.kind, StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { .. }))))
+            .count();
+        let drops = body.blocks[0].stmts.iter().filter(|s| matches!(s.kind, StmtKind::Drop(_))).count();
+        assert_eq!(field_loads, 1, "only the second write to field 0 should load the overwritten value");
+        assert_eq!(drops, 1, "second write to field 0 must drop the overwritten value");
+
+        // Case 2: a call between `RValue::New` and the field write invalidates fresh tracking.
+        let mut after_call = Body::new("write_after_call".into(), (node_ty.clone(), Repr::F64));
+        let v = after_call.new_local(opt_node.clone(), Repr::F64, None);
+        let obj2 = after_call.new_temp(node_ty, Repr::F64);
+        after_call.params.push(v);
+        let cb = after_call.new_block();
+        after_call.blocks[cb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(obj2),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("touch_node".into()),
+                    args: vec![Operand::Copy(Place::Local(obj2))],
+                }),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: obj2, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(v))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        after_call.blocks[cb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(obj2))));
+
+        let mut program2 = Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&after_call),
+            &witnesses,
+            HashSet::default(),
+        );
+        program2.class.insert("Node".into(), vec![opt_node.clone(), opt_node]);
+
+        let _report2 = count(&mut after_call, &program2);
+        let field_loads2 = after_call.blocks[0]
+            .stmts
+            .iter()
+            .filter(|s| matches!(&s.kind, StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { .. }))))
+            .count();
+        let drops2 = after_call.blocks[0].stmts.iter().filter(|s| matches!(s.kind, StmtKind::Drop(_))).count();
+        assert_eq!(field_loads2, 1, "field write after call must load the old value");
+        assert_eq!(drops2, 1, "field write after call must drop the old value");
+
+        // Case 3: fresh `RValue::Object` with empty fields elides first write, while
+        // `RValue::Object` pre-populated with a non-null field keeps the drop on overwrite.
+        let mut obj_body = Body::new("fresh_object_init".into(), (Ty::Shape(0), Repr::F64));
+        let s1 = obj_body.new_local(Ty::Str, Repr::F64, None);
+        let s2 = obj_body.new_local(Ty::Str, Repr::F64, None);
+        let sh = obj_body.new_temp(Ty::Shape(0), Repr::F64);
+        obj_body.params.extend([s1, s2]);
+        let ob = obj_body.new_block();
+        obj_body.blocks[ob as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sh),
+                    RValue::Object {
+                        shape: 0,
+                        fields: vec![Operand::Copy(Place::Local(s1))],
+                        present: Presence::default(),
+                        spread: Vec::new(),
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            // Field 1 was zero-initialized by `ts_alloc` (past `fields.len()`), so elided.
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: sh, index: 1, owner: FieldOwner::Shape(0) },
+                    RValue::Use(Operand::Copy(Place::Local(s2))),
+                ),
+                Span::default(),
+            ),
+            // Field 0 was pre-initialized with `s1`, so overwriting it must load & drop old value.
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: sh, index: 0, owner: FieldOwner::Shape(0) },
+                    RValue::Use(Operand::Copy(Place::Local(s2))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        obj_body.blocks[ob as usize].term = Term::Return(Some(Operand::Copy(Place::Local(sh))));
+
+        let mut program3 = Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            std::slice::from_ref(&obj_body),
+            &witnesses,
+            HashSet::default(),
+        );
+        program3.shape.push(vec![Ty::Str, Ty::Str]);
+
+        let _report3 = count(&mut obj_body, &program3);
+        let field_loads3: Vec<u32> = obj_body.blocks[0]
+            .stmts
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Assign(Place::Local(_), RValue::Load(Place::Field { index, .. })) => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_loads3,
+            vec![0],
+            "fresh Object must elide field 1 (zeroed) and keep old-value load/drop for field 0 (pre-initialized)"
+        );
     }
 }

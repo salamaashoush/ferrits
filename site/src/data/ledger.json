@@ -35,45 +35,45 @@
   ],
   "counts": {
     "all": {
-      "built": 6987,
-      "declared": 1024,
-      "undeclared": 27,
+      "built": 7072,
+      "declared": 1021,
+      "undeclared": 15,
       "no-type": 66,
       "no-module": 114,
-      "unclear": 101,
+      "unclear": 31,
       "total": 8319
     },
     "realms": {
       "ecmascript": {
-        "built": 856,
+        "built": 891,
         "declared": 43,
-        "undeclared": 6,
+        "undeclared": 0,
         "no-type": 10,
         "no-module": 0,
-        "unclear": 39,
+        "unclear": 10,
         "total": 954
       },
       "web": {
-        "built": 474,
+        "built": 511,
         "declared": 12,
-        "undeclared": 12,
+        "undeclared": 8,
         "no-type": 52,
         "no-module": 0,
-        "unclear": 37,
+        "unclear": 4,
         "total": 587
       },
       "node": {
-        "built": 3066,
-        "declared": 77,
-        "undeclared": 9,
+        "built": 3078,
+        "declared": 75,
+        "undeclared": 7,
         "no-type": 4,
         "no-module": 114,
-        "unclear": 25,
+        "unclear": 17,
         "total": 3295
       },
       "ferrits": {
-        "built": 2591,
-        "declared": 892,
+        "built": 2592,
+        "declared": 891,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
@@ -131,38 +131,38 @@
         "total": 17
       },
       "ES2027": {
-        "built": 266,
+        "built": 267,
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 516,
+        "built": 550,
         "total": 610
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3930,
-        "refused": 406,
+        "built": 4007,
+        "refused": 413,
         "failed": 0,
-        "probed": 4336
+        "probed": 4420
       },
       "wasm32-wasip2": {
-        "built": 4266,
-        "refused": 70,
+        "built": 4345,
+        "refused": 75,
         "failed": 0,
-        "probed": 4336
+        "probed": 4420
       },
       "wasm32-wasip3": {
-        "built": 4266,
-        "refused": 70,
+        "built": 4345,
+        "refused": 75,
         "failed": 0,
-        "probed": 4336
+        "probed": 4420
       },
       "wasm32-wasip1-threads": {
-        "built": 3955,
-        "refused": 381,
+        "built": 4035,
+        "refused": 385,
         "failed": 0,
-        "probed": 4336
+        "probed": 4420
       }
     }
   },
@@ -1756,13 +1756,18 @@
       "surface": "ArrayBuffer.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `ArrayBuffer`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -2090,13 +2095,18 @@
       "surface": "Atomics",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Atomics.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -2410,13 +2420,18 @@
       "surface": "BigInt.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `bigint`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -2608,13 +2623,18 @@
       "surface": "DataView.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `DataView`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -3154,13 +3174,18 @@
       "surface": "Date.prototype",
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `Date`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -4914,13 +4939,18 @@
       "surface": "Intl",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Intl.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -4985,13 +5015,18 @@
       "surface": "Intl.Collator.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.Collator`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5056,13 +5091,18 @@
       "surface": "Intl.DateTimeFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.DateTimeFormat`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5184,13 +5224,18 @@
       "surface": "Intl.DisplayNames.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.DisplayNames`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5255,13 +5300,18 @@
       "surface": "Intl.DurationFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.DurationFormat`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5345,13 +5395,18 @@
       "surface": "Intl.ListFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.ListFormat`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5416,13 +5471,18 @@
       "surface": "Intl.Locale.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.Locale`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5867,13 +5927,18 @@
       "surface": "Intl.NumberFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.NumberFormat`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -5995,13 +6060,18 @@
       "surface": "Intl.PluralRules.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.PluralRules`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6085,13 +6155,18 @@
       "surface": "Intl.RelativeTimeFormat.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.RelativeTimeFormat`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6175,13 +6250,18 @@
       "surface": "Intl.Segmenter.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Intl.Segmenter`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6309,13 +6389,18 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `IterableIterator<number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6342,13 +6427,18 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "cannot index into `IterableIterator<number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6639,13 +6729,18 @@
       "surface": "JSON",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`JSON.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6785,13 +6880,18 @@
       "surface": "Map.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Map<string, number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -7183,13 +7283,18 @@
       "surface": "Math",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Math.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9070,13 +9175,18 @@
       "surface": "Promise.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Promise<number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9193,13 +9303,18 @@
       "surface": "Reflect",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Reflect.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9754,13 +9869,18 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.match)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `RegExp`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9768,13 +9888,18 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.matchAll)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `RegExp`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9782,13 +9907,18 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.replace)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `RegExp`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9796,13 +9926,18 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.search)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `RegExp`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -9810,13 +9945,18 @@
       "surface": "RegExp.prototype",
       "name": "Symbol(Symbol.split)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `RegExp`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -10118,13 +10258,18 @@
       "surface": "Set.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Set<number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -10450,13 +10595,18 @@
       "surface": "SharedArrayBuffer.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `SharedArrayBuffer`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -11933,13 +12083,18 @@
       "surface": "Symbol.prototype",
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `symbol`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -11947,13 +12102,18 @@
       "surface": "Symbol.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `symbol`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -13166,15 +13326,20 @@
       "surface": "Temporal.Now",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`Now` has no static `@@toStringTag`",
+      "verdict": "built",
       "edition": 2027,
       "proposal": "Temporal",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -17446,13 +17611,18 @@
       "surface": "WeakMap.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Map<object, number>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -17606,13 +17776,18 @@
       "surface": "WeakSet.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Set<object>`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -47086,8 +47261,7 @@
       "surface": "SQLConnection.prototype",
       "name": "begin",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`SQLConnection.prototype.begin` is declared and not built yet",
+      "verdict": "built",
       "source": "table"
     },
     {
@@ -55583,12 +55757,17 @@
       "surface": "node:console",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`console.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -58495,12 +58674,17 @@
       "surface": "node:crypto.KeyObject.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `KeyObject`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -60110,12 +60294,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `dgram.Socket`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -64680,12 +64869,17 @@
       "surface": "node:ffi.DynamicLibrary.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "cannot index into `DynamicLibrary`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip1-threads": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip2": "refused: `node:ffi`: a WebAssembly module opens no shared library",
+        "wasm32-wasip3": "refused: `node:ffi`: a WebAssembly module opens no shared library"
+      }
     },
     {
       "realm": "node",
@@ -67101,12 +67295,17 @@
       "surface": "node:fs.Dir.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `Dir`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -67132,12 +67331,17 @@
       "surface": "node:fs.Dir.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `Dir`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -84010,12 +84214,17 @@
       "surface": "node:process",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`process.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -84237,12 +84446,17 @@
       "surface": "node:process",
       "name": "debugPort",
       "kind": "value",
-      "verdict": "declared",
-      "reason": "`process.debugPort` is declared and not built: there is no inspector here to have a port",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -86298,8 +86512,8 @@
       "surface": "node:readline",
       "name": "emitKeypressEvents",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`readline.emitKeypressEvents` is declared and not built yet",
+      "verdict": "unclear",
+      "reason": "expected `EventEmitter$Record_string__any___`, found `{ input: WriteStream }`",
       "engines": [
         "node"
       ],
@@ -86936,12 +87150,17 @@
       "surface": "node:sqlite.Database.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `DatabaseSync`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -87245,12 +87464,17 @@
       "surface": "node:sqlite.Session.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `Session`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -87312,12 +87536,17 @@
       "surface": "node:sqlite.Statement.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `StatementSync`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -101639,12 +101868,17 @@
       "surface": "node:worker_threads.Worker.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "cannot index into `Worker`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "node",
@@ -108285,12 +108519,17 @@
       "surface": "AbortController.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `AbortController`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108388,12 +108627,17 @@
       "surface": "AbortSignal.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `AbortSignal`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108473,12 +108717,17 @@
       "surface": "Blob.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Blob`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108630,12 +108879,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`BroadcastChannel` has no property `@@toStringTag`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108805,12 +109059,17 @@
       "surface": "CloseEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `CloseEvent`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108872,12 +109131,17 @@
       "surface": "CompressionStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108975,12 +109239,17 @@
       "surface": "Crypto.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`crypto.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109042,12 +109311,17 @@
       "surface": "CryptoKey.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `CryptoKey`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109127,12 +109401,17 @@
       "surface": "CustomEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `CustomEvent`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110112,12 +110391,17 @@
       "surface": "DecompressionStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110161,12 +110445,17 @@
       "surface": "ErrorEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `ErrorEvent`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110336,12 +110625,17 @@
       "surface": "Event.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Event`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110673,12 +110967,17 @@
       "surface": "EventTarget.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `EventTarget`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110740,12 +111039,17 @@
       "surface": "File.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `File`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110789,12 +111093,17 @@
       "surface": "FormData.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `FormData`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -111000,12 +111309,17 @@
       "surface": "Headers.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Headers`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -111193,12 +111507,17 @@
       "surface": "MessageChannel.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `MessageChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "web",
@@ -111206,12 +111525,17 @@
       "surface": "MessageEvent.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `MessageEvent<unknown>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -111327,12 +111651,17 @@
       "surface": "MessagePort.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `MessagePort`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "web",
@@ -111582,12 +111911,17 @@
       "surface": "Performance.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`performance.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112895,12 +113229,17 @@
       "surface": "ReadableStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `ReadableStream<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113151,12 +113490,17 @@
       "surface": "ReadableStreamDefaultController.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `ReadableStreamDefaultController<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113236,12 +113580,17 @@
       "surface": "ReadableStreamDefaultReader.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `ReadableStreamDefaultReader<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113321,12 +113670,17 @@
       "surface": "Request.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Request`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113874,12 +114228,17 @@
       "surface": "Response.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `Response`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114301,12 +114660,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`crypto.subtle.@@toStringTag` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114595,12 +114959,17 @@
       "surface": "TextDecoder.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TextDecoder`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114770,12 +115139,17 @@
       "surface": "TextEncoder.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TextEncoder`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114891,12 +115265,17 @@
       "surface": "TransformStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114940,12 +115319,17 @@
       "surface": "TransformStreamDefaultController.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `TransformStreamDefaultController<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -115097,12 +115481,17 @@
       "surface": "URL.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `URL`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -115596,12 +115985,17 @@
       "surface": "URLSearchParams.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `URLSearchParams`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -116251,12 +116645,17 @@
       "surface": "WebAssembly.Memory.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `WebAssembly.Memory`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip1-threads": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip2": "refused: a WebAssembly module inside a WebAssembly build: not built yet",
+        "wasm32-wasip3": "refused: a WebAssembly module inside a WebAssembly build: not built yet"
+      }
     },
     {
       "realm": "web",
@@ -116626,12 +117025,17 @@
       "surface": "WebSocket.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `WebSocket`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -116855,12 +117259,17 @@
       "surface": "WritableStream.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `WritableStream<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -116940,12 +117349,17 @@
       "surface": "WritableStreamDefaultController.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `WritableStreamDefaultController`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -116989,12 +117403,17 @@
       "surface": "WritableStreamDefaultWriter.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot index into `WritableStreamDefaultWriter<Uint8Array>`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

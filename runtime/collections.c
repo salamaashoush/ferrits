@@ -370,7 +370,8 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
     a->elem_size = elem_size;
     a->data = (char *)ha->inline_data;
     a->owner = NULL;
-    if (len > 0) memset(ha->inline_data, 0, (size_t)(len * elem_size));
+    if (eops == &ts_elem_nothing) memset(ha->inline_data, 0, sizeof ha->inline_data);
+    else if (len > 0) memset(ha->inline_data, 0, (size_t)(len * elem_size));
     array_set_eops(a, eops);
     return a;
   }

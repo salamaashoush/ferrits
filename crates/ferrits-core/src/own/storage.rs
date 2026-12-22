@@ -2302,10 +2302,11 @@ fn dirtied(body: &Body, w: &Walk<'_, '_>, sums: &Summaries, a: &LayoutView<'_>) 
         .collect();
     let objectish_local =
         |l: LocalId| objectish(&body.locals[l as usize].ty) || body.locals[l as usize].boxed || bits.contains(&l);
+    let null_only = null_only_locals(body);
     let known = |o: &Operand| match o {
         Operand::Const(_) => true,
         _ => match o.local() {
-            Some(l) => !objectish_local(l) || !w.pts_of(l).is_empty(),
+            Some(l) => !objectish_local(l) || null_only[l as usize] || !w.pts_of(l).is_empty(),
             None => false,
         },
     };
@@ -3056,6 +3057,204 @@ fn read_rests(bodies: &mut [Body]) -> Vec<(usize, BlockId, usize, RValue, u32)> 
         }
     }
     out
+}
+
+/// Rewrite `dst = ts_array_own_rest(src)` to a plain copy `dst = src` when
+/// `src` is a non-parameter local (such as after inlining a rest-parameter
+/// callee into a caller that packs a fresh `RValue::Array`).
+///
+/// Rewrites only when every points-to target of `src` is a local allocation
+/// site (`Node::Site`) that never escapes (`!gone`), is never mutated or
+/// resized (`!grows`), is never stored into any container (`by_held`), never
+/// has pointer identity observed against another value, and is not live across
+/// a loop back-edge at its own allocation site.
+fn elide_local_rests(bodies: &mut [Body], sums: &Summaries, view: &LayoutView<'_>) {
+    for body in bodies.iter_mut() {
+        if opaque(body) {
+            continue;
+        }
+        let mut candidates: Vec<(BlockId, usize, LocalId, LocalId, RValue)> = Vec::new();
+        for (b, blk) in body.blocks.iter_mut().enumerate() {
+            for (i, st) in blk.stmts.iter_mut().enumerate() {
+                let StmtKind::Assign(
+                    Place::Local(dst),
+                    rv @ RValue::Call { func: Callee::Runtime("ts_array_own_rest"), .. },
+                ) = &mut st.kind
+                else {
+                    continue;
+                };
+                let dst = *dst;
+                let RValue::Call { args, .. } = &*rv else { continue };
+                if args.len() != 1 {
+                    continue;
+                }
+                let Some(src) = args[0].local() else { continue };
+                if body.params.contains(&src)
+                    || body.params.contains(&dst)
+                    || body.locals[src as usize].boxed
+                    || body.locals[src as usize].cell
+                    || body.locals[dst as usize].boxed
+                    || body.locals[dst as usize].cell
+                {
+                    continue;
+                }
+                let copy = RValue::Use(args[0].clone());
+                let orig = std::mem::replace(rv, copy);
+                candidates.push((b as BlockId, i, dst, src, orig));
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let loops = looping(body);
+        let live_out = if loops.is_empty() {
+            HashMap::default()
+        } else {
+            crate::mir::live_out_sets(body)
+        };
+        let mut active = vec![true; candidates.len()];
+        loop {
+            let to_restore: Option<Vec<usize>> = {
+                let mut w = Walk::new(body, sums, view, false);
+                w.settle();
+                if w.overflowed {
+                    None
+                } else {
+                    let answered = w.answers.clone();
+                    w.leave(&answered);
+                    if w.overflowed {
+                        None
+                    } else {
+                        let gone = w.gone();
+                        let grows = grown(body, &w, sums, view);
+
+                        let mut identity_observed: HashSet<u64> = HashSet::default();
+                        let is_nullish = |o: &Operand| matches!(o, Operand::Const(Const::Null | Const::Undef));
+                        let mark_call_aliasing = |func: &Callee, args: &[Operand], w: &Walk<'_, '_>, obs: &mut HashSet<u64>| {
+                            let mut seen: HashSet<u64> = HashSet::default();
+                            let mut visit_op = |op: &Operand| {
+                                let mut op_nodes: HashSet<u64> = HashSet::default();
+                                for n in w.of(op) {
+                                    op_nodes.insert(n.pack());
+                                }
+                                for pack in op_nodes {
+                                    if !seen.insert(pack) {
+                                        obs.insert(pack);
+                                    }
+                                }
+                            };
+                            match func {
+                                Callee::Virtual { recv, .. } => {
+                                    if args.is_empty() {
+                                        visit_op(recv);
+                                    }
+                                }
+                                Callee::Bound { witness: recv, .. }
+                                | Callee::Foreign { ptr: recv, .. }
+                                | Callee::Closure(recv)
+                                | Callee::Lambda { closure: recv, .. } => visit_op(recv),
+                                Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => {}
+                            }
+                            for arg in args {
+                                visit_op(arg);
+                            }
+                        };
+                        for blk in &body.blocks {
+                            for st in &blk.stmts {
+                                let rv = match &st.kind {
+                                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                                    _ => continue,
+                                };
+                                match rv {
+                                    RValue::Binary(BinOp::Eq | BinOp::Ne, lhs, rhs)
+                                        if !is_nullish(lhs) && !is_nullish(rhs) =>
+                                    {
+                                        for n in w.of(lhs).into_iter().chain(w.of(rhs)) {
+                                            identity_observed.insert(n.pack());
+                                        }
+                                    }
+                                    RValue::ToBits(o) => {
+                                        for n in w.of(o) {
+                                            identity_observed.insert(n.pack());
+                                        }
+                                    }
+                                    RValue::Call { func, args } => {
+                                        mark_call_aliasing(func, args, &w, &mut identity_observed);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Term::Call { func, args, .. } = &blk.term {
+                                mark_call_aliasing(func, args, &w, &mut identity_observed);
+                            }
+                        }
+
+                        let mut bad = Vec::new();
+                        for (idx, (_, _, _, src, _)) in candidates.iter().enumerate() {
+                            if !active[idx] {
+                                continue;
+                            }
+                            let nodes = w.pts_of(*src);
+                            let safe = !nodes.is_empty()
+                                && nodes.iter().all(|&n| {
+                                    let Node::Site(sb, si) = n else {
+                                        return false;
+                                    };
+                                    let pack = n.pack();
+                                    if gone.contains(&n)
+                                        || grows.contains(&n)
+                                        || identity_observed.contains(&pack)
+                                        || w.by_held.get(&pack).is_some_and(|hs| hs.iter().any(|&h| h != n.inside()))
+                                    {
+                                        return false;
+                                    }
+                                    if loops.contains(&sb) {
+                                        let site = CallSite {
+                                            block: sb,
+                                            stmt: (si != usize::MAX).then_some(si),
+                                            callee: String::new(),
+                                            at: n,
+                                        };
+                                        let live = live_at(body, &live_out, &site);
+                                        if live.iter().any(|&l| w.pts_of(l).contains(&n)) {
+                                            return false;
+                                        }
+                                    }
+                                    true
+                                });
+                            if !safe {
+                                bad.push(idx);
+                            }
+                        }
+                        Some(bad)
+                    }
+                }
+            };
+            match to_restore {
+                None => {
+                    for (idx, (b, i, _, _, orig)) in candidates.iter_mut().enumerate() {
+                        if active[idx]
+                            && let StmtKind::Assign(_, rv) = &mut body.blocks[*b as usize].stmts[*i].kind
+                        {
+                            *rv = std::mem::replace(orig, RValue::Use(Operand::Const(Const::Undef)));
+                            active[idx] = false;
+                        }
+                    }
+                    break;
+                }
+                Some(bad) if bad.is_empty() => break,
+                Some(bad) => {
+                    for idx in bad {
+                        let (b, i, _, _, orig) = &mut candidates[idx];
+                        if let StmtKind::Assign(_, rv) = &mut body.blocks[*b as usize].stmts[*i].kind {
+                            *rv = std::mem::replace(orig, RValue::Use(Operand::Const(Const::Undef)));
+                        }
+                        active[idx] = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Places what the program's bodies can keep in their frames, before
@@ -15512,6 +15711,7 @@ pub fn run(
             *rv = call;
         }
     }
+    elide_local_rests(bodies, &sums, &view);
     if phase {
         let total_visits: u32 = visits.iter().sum();
         let max_visits: u32 = visits.iter().copied().max().unwrap_or(0);
@@ -16417,7 +16617,6 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
     for body in bodies.iter_mut() {
         if opaque(body)
             || body.small
-            || body.is_entry
             || body.is_worker
             || body.is_teardown
             || body.coroutine.is_some()
@@ -16426,7 +16625,7 @@ fn reset_regions(bodies: &mut [Body], sums: &Summaries, a: &LayoutView<'_>) {
             continue;
         }
         let loops = looping(body);
-        if loops.is_empty() {
+        if loops.is_empty() || loops.contains(&ENTRY) {
             continue;
         }
         struct ResetPlan {
@@ -16858,6 +17057,77 @@ enum Constant {
     No,
 }
 
+/// Locals whose every definition in `body` is `Const::Null` or `Const::Undef`
+/// (directly or through local copies). Storing such a local into a field or
+/// passing it to a region variant never stores an untracked heap object.
+fn null_only_locals(body: &Body) -> Vec<bool> {
+    let n = body.locals.len();
+    let mut bad = vec![false; n];
+    let mut has_null_const = vec![false; n];
+    let mut copy_srcs: Vec<Vec<LocalId>> = vec![Vec::new(); n];
+    for &p in &body.params {
+        bad[p as usize] = true;
+    }
+    for (i, d) in body.locals.iter().enumerate() {
+        if d.boxed || d.cell {
+            bad[i] = true;
+        }
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    let idx = *l as usize;
+                    match rv {
+                        RValue::Use(Operand::Const(Const::Null | Const::Undef)) => {
+                            has_null_const[idx] = true;
+                        }
+                        RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m)))
+                        | RValue::Load(Place::Local(m)) => {
+                            if *m != *l {
+                                copy_srcs[idx].push(*m);
+                            }
+                        }
+                        _ => bad[idx] = true,
+                    }
+                }
+                StmtKind::Assign(Place::Cell(l), _) => {
+                    bad[*l as usize] = true;
+                }
+                _ => {}
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&blk.term) {
+            bad[l as usize] = true;
+        }
+        match &blk.term {
+            Term::Call { dest: Some(Place::Cell(l)), .. }
+            | Term::Await { dest: Some(Place::Cell(l)), .. } => {
+                bad[*l as usize] = true;
+            }
+            _ => {}
+        }
+    }
+    let mut null_only = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for l in 0..n {
+            if null_only[l] || bad[l] {
+                continue;
+            }
+            if !has_null_const[l] && copy_srcs[l].is_empty() {
+                continue;
+            }
+            if copy_srcs[l].iter().all(|&m| null_only[m as usize]) {
+                null_only[l] = true;
+                changed = true;
+            }
+        }
+    }
+    null_only
+}
+
 fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
     let mut w = Walk::new(body, sums, a, true);
     w.settle();
@@ -16909,10 +17179,11 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
         .collect();
     let objectish_local =
         |l: LocalId| objectish(&body.locals[l as usize].ty) || body.locals[l as usize].boxed || bits.contains(&l);
+    let null_only = null_only_locals(body);
     let known = |o: &Operand| match o {
         Operand::Const(_) => true,
         _ => match o.local() {
-            Some(l) => !objectish_local(l) || !w.pts_of(l).is_empty(),
+            Some(l) => !objectish_local(l) || null_only[l as usize] || !w.pts_of(l).is_empty(),
             None => false,
         },
     };
@@ -17053,7 +17324,7 @@ fn sealing(body: &Body, sums: &Summaries, a: &LayoutView<'_>) -> Sealing {
                 Operand::Const(_) => Some(Vec::new()),
                 _ => {
                     let v = w.of(o);
-                    let opaque = o.local().is_some_and(objectish_local) && v.is_empty();
+                    let opaque = o.local().is_some_and(|l| objectish_local(l) && !null_only[l as usize]) && v.is_empty();
                     (!opaque).then_some(v)
                 }
             })
@@ -21891,5 +22162,750 @@ mod tests {
             }
         }
         assert_eq!(guarded_shapes, vec![20]);
+    }
+
+    #[test]
+    fn inlined_local_rest_elided_and_stack_placed_unless_mutated_or_escaped() {
+        use std::sync::Arc;
+        let num_arr = Ty::Array(Arc::new(Ty::Num));
+
+        let has_own_rest = |b: &Body| {
+            b.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|s| {
+                    matches!(
+                        &s.kind,
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_array_own_rest"), .. })
+                    )
+                })
+            })
+        };
+        let array_on_stack = |b: &Body| {
+            b.blocks
+                .iter()
+                .flat_map(|blk| blk.stmts.iter())
+                .find_map(|s| match &s.kind {
+                    StmtKind::Assign(_, RValue::Array { on_stack, .. }) => Some(*on_stack),
+                    _ => None,
+                })
+                .expect("expected RValue::Array")
+        };
+
+        // 1. Positive case: inlined read-only rest inside a loop (`core/rest_arguments`).
+        let mut safe_body = Body::new("safe_inlined_rest".into(), (Ty::Num, Repr::F64));
+        let i = safe_body.new_local(Ty::Num, Repr::Int, None);
+        let sum = safe_body.new_local(Ty::Num, Repr::F64, None);
+        let cond = safe_body.new_local(Ty::Bool, Repr::Int, None);
+        let arr = safe_body.new_local(num_arr.clone(), Repr::F64, None);
+        let param_copy = safe_body.new_local(num_arr.clone(), Repr::F64, None);
+        let rest = safe_body.new_local(num_arr.clone(), Repr::F64, None);
+        let elem = safe_body.new_local(Ty::Num, Repr::F64, None);
+        let b_entry = safe_body.new_block();
+        let b_hdr = safe_body.new_block();
+        let b_loop = safe_body.new_block();
+        let b_exit = safe_body.new_block();
+        safe_body.blocks[b_entry as usize].stmts.extend([
+            Stmt::new(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(sum), RValue::Use(Operand::Const(Const::F64(0)))), Span::default()),
+        ]);
+        safe_body.blocks[b_entry as usize].term = Term::Goto(b_hdr);
+        safe_body.blocks[b_hdr as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(cond),
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(10))),
+            ),
+            Span::default(),
+        ));
+        safe_body.blocks[b_hdr as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cond)),
+            then: b_loop,
+            else_: b_exit,
+        };
+        safe_body.blocks[b_loop as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(arr),
+                    RValue::Array {
+                        elem: Ty::Num,
+                        elem_repr: Repr::F64,
+                        items: vec![
+                            Operand::Const(Const::F64(1.25f64.to_bits())),
+                            Operand::Const(Const::F64(2.5f64.to_bits())),
+                        ],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(param_copy), RValue::Use(Operand::Copy(Place::Local(arr)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(rest),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_own_rest"),
+                        args: vec![Operand::Copy(Place::Local(param_copy))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(elem),
+                    RValue::Load(Place::Index { base: rest, index: Box::new(Operand::Const(Const::Int(0))) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sum),
+                    RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(sum)), Operand::Copy(Place::Local(elem))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        safe_body.blocks[b_loop as usize].term = Term::Goto(b_hdr);
+        safe_body.blocks[b_exit as usize].term = Term::Return(Some(Operand::Copy(Place::Local(sum))));
+
+        // 2. Negative case A: rest is mutated (`xs.push(1)`).
+        let mut mutated_rest = Body::new("mutated_rest".into(), (Ty::Num, Repr::Int));
+        let ma = mutated_rest.new_local(num_arr.clone(), Repr::F64, None);
+        let mr = mutated_rest.new_local(num_arr.clone(), Repr::F64, None);
+        let ml = mutated_rest.new_local(Ty::Num, Repr::Int, None);
+        let mb0 = mutated_rest.new_block();
+        mutated_rest.blocks[mb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ma),
+                    RValue::Array {
+                        elem: Ty::Num,
+                        elem_repr: Repr::F64,
+                        items: vec![Operand::Const(Const::F64(1.0f64.to_bits()))],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(mr),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_own_rest"),
+                        args: vec![Operand::Copy(Place::Local(ma))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Index { base: mr, index: Box::new(Operand::Const(Const::Int(0))) },
+                    RValue::Use(Operand::Const(Const::F64(2.0f64.to_bits()))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Assign(Place::Local(ml), RValue::Len(Operand::Copy(Place::Local(mr)))), Span::default()),
+        ]);
+        mutated_rest.blocks[mb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(ml))));
+
+        // 3. Negative case B: source array `a` mutated after `rest = ts_array_own_rest(a)`.
+        let mut src_mutated = Body::new("src_mutated_after_rest".into(), (Ty::Num, Repr::Int));
+        let sa = src_mutated.new_local(num_arr.clone(), Repr::F64, None);
+        let sr = src_mutated.new_local(num_arr.clone(), Repr::F64, None);
+        let sl = src_mutated.new_local(Ty::Num, Repr::Int, None);
+        let sb0 = src_mutated.new_block();
+        src_mutated.blocks[sb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sa),
+                    RValue::Array {
+                        elem: Ty::Num,
+                        elem_repr: Repr::F64,
+                        items: vec![Operand::Const(Const::F64(1.0f64.to_bits()))],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sr),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_own_rest"),
+                        args: vec![Operand::Copy(Place::Local(sa))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Index { base: sa, index: Box::new(Operand::Const(Const::Int(0))) },
+                    RValue::Use(Operand::Const(Const::F64(9.0f64.to_bits()))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Assign(Place::Local(sl), RValue::Len(Operand::Copy(Place::Local(sr)))), Span::default()),
+        ]);
+        src_mutated.blocks[sb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(sl))));
+
+        // 4. Negative case C: `rest` escapes via return.
+        let mut escaped_rest = Body::new("escaped_rest".into(), (num_arr.clone(), Repr::F64));
+        let ea = escaped_rest.new_local(num_arr.clone(), Repr::F64, None);
+        let er = escaped_rest.new_local(num_arr.clone(), Repr::F64, None);
+        let eb0 = escaped_rest.new_block();
+        escaped_rest.blocks[eb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ea),
+                    RValue::Array {
+                        elem: Ty::Num,
+                        elem_repr: Repr::F64,
+                        items: vec![Operand::Const(Const::F64(1.0f64.to_bits()))],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(er),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_own_rest"),
+                        args: vec![Operand::Copy(Place::Local(ea))],
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        escaped_rest.blocks[eb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(er))));
+
+        // 5. Negative case D: pointer identity observed (`rest === a`).
+        let mut identity_rest = Body::new("identity_rest".into(), (Ty::Bool, Repr::Int));
+        let ia = identity_rest.new_local(num_arr.clone(), Repr::F64, None);
+        let ir = identity_rest.new_local(num_arr, Repr::F64, None);
+        let ieq = identity_rest.new_local(Ty::Bool, Repr::Int, None);
+        let ib0 = identity_rest.new_block();
+        identity_rest.blocks[ib0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ia),
+                    RValue::Array {
+                        elem: Ty::Num,
+                        elem_repr: Repr::F64,
+                        items: vec![Operand::Const(Const::F64(1.0f64.to_bits()))],
+                        on_stack: false,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ir),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_array_own_rest"),
+                        args: vec![Operand::Copy(Place::Local(ia))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ieq),
+                    RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(ir)), Operand::Copy(Place::Local(ia))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        identity_rest.blocks[ib0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(ieq))));
+
+        let mut bodies = vec![safe_body, mutated_rest, src_mutated, escaped_rest, identity_rest];
+        let analysis = Analysis::default();
+        let mut witnesses = BTreeMap::new();
+        let mut recasts = crate::mir::Recasts::default();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
+
+        for b in &bodies {
+            assert!(crate::verify::verify(b).is_ok(), "verify failed on {}", b.name);
+        }
+
+        let b_safe = bodies.iter().find(|b| b.name == "safe_inlined_rest").unwrap();
+        assert!(!has_own_rest(b_safe), "read-only inlined rest must elide ts_array_own_rest");
+        assert!(array_on_stack(b_safe), "read-only inlined rest array must be stack-placed");
+
+        for neg in ["mutated_rest", "src_mutated_after_rest", "escaped_rest", "identity_rest"] {
+            let b = bodies.iter().find(|b| b.name == neg).unwrap();
+            assert!(has_own_rest(b), "{neg} must keep ts_array_own_rest");
+            assert!(!array_on_stack(b), "{neg} must keep array off stack");
+        }
+    }
+
+    #[test]
+    fn sealing_marks_null_only_leaf_closed_but_keeps_param_unsealed() {
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Nullish;
+        use std::sync::Arc;
+
+        let node_ty = Ty::Class("Node".into());
+        let opt_node = Ty::Opt(Arc::new(node_ty.clone()), Nullish::NULL);
+
+        let mut analysis = Analysis::default();
+        analysis.classes.insert(
+            "Node".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: false,
+                index_value: None,
+                name: "Node".into(),
+                base: None,
+                fields: vec![
+                    Field { optional: false, name: "left".into(), ty: opt_node.clone(), repr: Repr::F64 },
+                    Field { optional: false, name: "right".into(), ty: opt_node.clone(), repr: Repr::F64 },
+                ],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 16,
+                native: None,
+            },
+        );
+        analysis.class_order.push("Node".into());
+
+        // `make(d: number) -> Node`: leaf stores `null` through locals `_n1` and copy `_n2`.
+        let mut make = Body::new("make".into(), (node_ty.clone(), Repr::F64));
+        let p_d = make.new_local(Ty::Num, Repr::Int, None);
+        let cond = make.new_local(Ty::Bool, Repr::Int, None);
+        let n1 = make.new_local(opt_node.clone(), Repr::F64, None);
+        let n2 = make.new_local(opt_node.clone(), Repr::F64, None);
+        let leaf = make.new_local(node_ty.clone(), Repr::F64, None);
+        let d_sub = make.new_local(Ty::Num, Repr::Int, None);
+        let left_ch = make.new_local(node_ty.clone(), Repr::F64, None);
+        let right_ch = make.new_local(node_ty.clone(), Repr::F64, None);
+        let internal = make.new_local(node_ty.clone(), Repr::F64, None);
+        make.params.push(p_d);
+        let mb0 = make.new_block();
+        let mb_leaf = make.new_block();
+        let mb_rec = make.new_block();
+        make.blocks[mb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(cond),
+                RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(p_d)), Operand::Const(Const::Int(0))),
+            ),
+            Span::default(),
+        ));
+        make.blocks[mb0 as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cond)),
+            then: mb_leaf,
+            else_: mb_rec,
+        };
+        make.blocks[mb_leaf as usize].stmts.extend([
+            Stmt::new(StmtKind::Assign(Place::Local(n1), RValue::Use(Operand::Const(Const::Null))), Span::default()),
+            Stmt::new(StmtKind::Assign(Place::Local(n2), RValue::Use(Operand::Copy(Place::Local(n1)))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(leaf),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: leaf, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(n1))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: leaf, index: 1, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(n2))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        make.blocks[mb_leaf as usize].term = Term::Return(Some(Operand::Copy(Place::Local(leaf))));
+        make.blocks[mb_rec as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(d_sub),
+                    RValue::Binary(BinOp::Sub, Operand::Copy(Place::Local(p_d)), Operand::Const(Const::Int(1))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(left_ch),
+                    RValue::Call { func: Callee::Static("make".into()), args: vec![Operand::Copy(Place::Local(d_sub))] },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(right_ch),
+                    RValue::Call { func: Callee::Static("make".into()), args: vec![Operand::Copy(Place::Local(d_sub))] },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(internal),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: internal, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(left_ch))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: internal, index: 1, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(right_ch))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        make.blocks[mb_rec as usize].term = Term::Return(Some(Operand::Copy(Place::Local(internal))));
+
+        // Negative case: `make_param(ext: Node | null) -> Node` stores an external parameter.
+        let mut make_param = Body::new("make_param".into(), (node_ty.clone(), Repr::F64));
+        let p_ext = make_param.new_local(opt_node.clone(), Repr::F64, None);
+        let p_null = make_param.new_local(opt_node.clone(), Repr::F64, None);
+        let p_node = make_param.new_local(node_ty.clone(), Repr::F64, None);
+        make_param.params.push(p_ext);
+        let pb0 = make_param.new_block();
+        make_param.blocks[pb0 as usize].stmts.extend([
+            Stmt::new(StmtKind::Assign(Place::Local(p_null), RValue::Use(Operand::Const(Const::Null))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(p_node),
+                    RValue::New { class: "Node".into(), args: Vec::new(), on_stack: false, ctor: false },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: p_node, index: 0, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(p_ext))),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field { base: p_node, index: 1, owner: FieldOwner::Class("Node".into()) },
+                    RValue::Use(Operand::Copy(Place::Local(p_null))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        make_param.blocks[pb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(p_node))));
+
+        // Caller driving `regions()` to synthesize `make.region` and `make_param.region`.
+        let mut caller = Body::new("driver".into(), (Ty::Void, Repr::Int));
+        let t1 = caller.new_local(node_ty.clone(), Repr::F64, None);
+        let t2 = caller.new_local(node_ty, Repr::F64, None);
+        let g = caller.new_local(opt_node, Repr::F64, None);
+        let cb0 = caller.new_block();
+        caller.blocks[cb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(t1),
+                    RValue::Call { func: Callee::Static("make".into()), args: vec![Operand::Const(Const::Int(4))] },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(t1)))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(g), RValue::Load(Place::Global("ext_node".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(t2),
+                    RValue::Call {
+                        func: Callee::Static("make_param".into()),
+                        args: vec![Operand::Copy(Place::Local(g))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(t2)))), Span::default()),
+        ]);
+        caller.blocks[cb0 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![make, make_param, caller];
+        let mut witnesses = BTreeMap::new();
+        let mut recasts = crate::mir::Recasts::default();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
+
+        let find_new_local = |b: &Body, blk_idx: usize| -> LocalId {
+            b.blocks[blk_idx]
+                .stmts
+                .iter()
+                .find_map(|s| match &s.kind {
+                    StmtKind::Assign(Place::Local(l), RValue::New { .. }) => Some(*l),
+                    _ => None,
+                })
+                .expect("expected RValue::New local")
+        };
+
+        let make_reg = bodies.iter().find(|b| b.name == "make.region").expect("expected make.region");
+        let reg_leaf = find_new_local(make_reg, mb_leaf as usize);
+        let reg_internal = find_new_local(make_reg, mb_rec as usize);
+        assert!(make_reg.locals[reg_leaf as usize].region.is_some(), "leaf node must be placed in region");
+        assert!(make_reg.locals[reg_leaf as usize].closed, "null-only leaf node must seal as closed = true");
+        assert!(make_reg.locals[reg_internal as usize].closed, "internal tree node must seal as closed = true");
+
+        let param_reg = bodies.iter().find(|b| b.name == "make_param.region").expect("expected make_param.region");
+        let reg_p_node = find_new_local(param_reg, pb0 as usize);
+        assert!(param_reg.locals[reg_p_node as usize].region.is_some(), "param node must be placed in region");
+        assert!(!param_reg.locals[reg_p_node as usize].closed, "node holding external parameter must stay unsealed");
+    }
+
+    #[test]
+    fn reset_regions_runs_on_entry_loop_and_skips_global_escape() {
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Nullish;
+        use std::sync::Arc;
+
+        let el_ty = Ty::Class("El".into());
+        let opt_el = Ty::Opt(Arc::new(el_ty.clone()), Nullish::NULL);
+        let el_arr = Ty::Array(Arc::new(el_ty.clone()));
+
+        let mut analysis = Analysis::default();
+        analysis.classes.insert(
+            "El".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: false,
+                index_value: None,
+                name: "El".into(),
+                base: None,
+                fields: vec![
+                    Field { optional: false, name: "parent".into(), ty: opt_el, repr: Repr::F64 },
+                    Field { optional: false, name: "children".into(), ty: el_arr.clone(), repr: Repr::F64 },
+                ],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 16,
+                native: None,
+            },
+        );
+        analysis.class_order.push("El".into());
+
+        let build_entry = |name: &str, escape_global: bool| -> Body {
+            let mut main = Body::new(name.into(), (Ty::Void, Repr::Int));
+            main.is_entry = true;
+            let i = main.new_local(Ty::Num, Repr::Int, None);
+            let sum = main.new_local(Ty::Num, Repr::Int, None);
+            let cond = main.new_local(Ty::Bool, Repr::Int, None);
+            let root = main.new_local(el_ty.clone(), Repr::F64, None);
+            let arr = main.new_local(el_arr.clone(), Repr::F64, None);
+            let child = main.new_local(el_ty.clone(), Repr::F64, None);
+            let slot = main.new_local(el_ty.clone(), Repr::F64, None);
+            main.locals[slot as usize].cell = true;
+            let len = main.new_local(Ty::Num, Repr::Int, None);
+            let b_entry = main.new_block();
+            let b_hdr = main.new_block();
+            let b_loop = main.new_block();
+            let b_exit = main.new_block();
+            main.blocks[b_entry as usize].stmts.extend([
+                Stmt::new(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(0)))), Span::default()),
+                Stmt::new(StmtKind::Assign(Place::Local(sum), RValue::Use(Operand::Const(Const::Int(0)))), Span::default()),
+            ]);
+            main.blocks[b_entry as usize].term = Term::Goto(b_hdr);
+            main.blocks[b_hdr as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cond),
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(100))),
+                ),
+                Span::default(),
+            ));
+            main.blocks[b_hdr as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: b_loop,
+                else_: b_exit,
+            };
+            let stmts = &mut main.blocks[b_loop as usize].stmts;
+            stmts.extend([
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(root),
+                        RValue::New { class: "El".into(), args: Vec::new(), on_stack: false, ctor: false },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(arr),
+                        RValue::Array { elem: el_ty.clone(), elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field { base: root, index: 1, owner: FieldOwner::Class("El".into()) },
+                        RValue::Use(Operand::Copy(Place::Local(arr))),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(child),
+                        RValue::New { class: "El".into(), args: Vec::new(), on_stack: false, ctor: false },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Field { base: child, index: 0, owner: FieldOwner::Class("El".into()) },
+                        RValue::Use(Operand::Copy(Place::Local(root))),
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(slot),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_array_push_slot"),
+                            args: vec![Operand::Copy(Place::Local(arr))],
+                        },
+                    ),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Cell(slot), RValue::Use(Operand::Copy(Place::Local(child)))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(Place::Local(len), RValue::Len(Operand::Copy(Place::Local(arr)))),
+                    Span::default(),
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(sum),
+                        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(sum)), Operand::Copy(Place::Local(len))),
+                    ),
+                    Span::default(),
+                ),
+            ]);
+            if escape_global {
+                stmts.push(Stmt::new(
+                    StmtKind::Assign(Place::Global("leaked_root".into()), RValue::Use(Operand::Copy(Place::Local(root)))),
+                    Span::default(),
+                ));
+            }
+            stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(i),
+                    RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+                ),
+                Span::default(),
+            ));
+            main.blocks[b_loop as usize].term = Term::Goto(b_hdr);
+            main.blocks[b_exit as usize].term = Term::Return(None);
+            main
+        };
+
+        let has_rt = |b: &Body, name: &str| {
+            b.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|s| {
+                    matches!(
+                        &s.kind,
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Runtime(n), .. })
+                            | StmtKind::Eval(RValue::Call { func: Callee::Runtime(n), .. })
+                            if *n == name
+                    )
+                })
+            })
+        };
+
+        let mut bodies = vec![build_entry("main_ok", false), build_entry("main_escape", true)];
+        let mut witnesses = BTreeMap::new();
+        let mut recasts = crate::mir::Recasts::default();
+        run(&mut bodies, &analysis, &mut witnesses, &mut recasts);
+
+        for b in &bodies {
+            assert!(crate::verify::verify(b).is_ok(), "verify failed on {}", b.name);
+        }
+
+        let ok = &bodies[0];
+        assert!(has_rt(ok, "ts_region_new"), "entry loop must create a resettable region");
+        assert!(has_rt(ok, "ts_region_reset"), "entry loop must emit ts_region_reset");
+
+        let esc = &bodies[1];
+        assert!(!has_rt(esc, "ts_region_reset"), "entry loop escaping to global must NOT use a reset region");
+        assert!(!has_rt(esc, "ts_region_new"), "entry loop escaping to global must NOT create a region");
+
+        // Verify `own::count` frees the resettable region on exit in `is_entry` and passes MIR verification.
+        let program = crate::own::count::Program::new(
+            &analysis,
+            &[],
+            &[],
+            &[],
+            &bodies,
+            &witnesses,
+            HashSet::default(),
+        );
+        let mut counted_ok = bodies[0].clone();
+        crate::own::count::count(&mut counted_ok, &program);
+        assert!(crate::verify::verify(&counted_ok).is_ok(), "verify failed after own::count on main_ok");
+        let drops_region = counted_ok.blocks.iter().any(|blk| {
+            blk.stmts.iter().any(|s| {
+                matches!(
+                    &s.kind,
+                    StmtKind::Drop(o) if o.local().is_some_and(|l| matches!(counted_ok.locals[l as usize].ty, Ty::Region))
+                )
+            })
+        });
+        assert!(drops_region, "own::count must emit Drop (ts_region_free) for entry resettable region");
     }
 }

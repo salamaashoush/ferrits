@@ -160,7 +160,7 @@ const startup = [
           Perry targets iOS, Android, watchOS, and native OS UI widgets (AppKit, UIKit, Win32, GTK4). scriptc can drop
           into an embedded QuickJS engine for arbitrary dynamic JS. Porffor compiles unannotated JavaScript. Node
           <code>v27.0.0-alpha.0.4.0</code> and Bun <code>1.5.0</code> run 100% of dynamic JS including <code>eval</code>
-          and runtime prototype patching, and Bun 1.5.0 also delivers very strong native JSON parse/stringify throughput.
+          and runtime prototype patching, while Bun 1.5.0's tracing nursery GC still retires fewer instructions on cyclic parent-pointer graphs.
         </p>
       </div>
       <div class="ccard">

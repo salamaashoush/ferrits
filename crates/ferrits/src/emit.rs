@@ -3706,8 +3706,10 @@ impl<'a> Emitter<'a> {
             (true, false) => ("#1", ""),
             (true, true) => ("#1", personality),
         };
-        let attrs = match (b.cold, b.noinline) {
-            (true, _) => format!("cold {group}"),
+        let is_dynamic_call_fallback = is_dynamic_call_fallback(bare_name);
+        let attrs = match (b.cold || is_dynamic_call_fallback, b.noinline || is_dynamic_call_fallback) {
+            (true, true) => format!("cold noinline {group}"),
+            (true, false) => format!("cold {group}"),
             (false, true) => format!("noinline {group}"),
             (false, false) => group.to_string(),
         };
@@ -3732,6 +3734,7 @@ impl<'a> Emitter<'a> {
         };
         let inline_hint = !b.cold
             && !b.noinline
+            && !is_dynamic_call_fallback
             && !b.small
             && ((bare_name.starts_with("ts.desc.get.") && b.blocks.len() <= 32)
                 || (small_view_unbox && b.blocks.len() <= 24)
@@ -3767,7 +3770,8 @@ impl<'a> Emitter<'a> {
             && ((bare_name.starts_with("ts.init.")
                 && bare_name != "ts.init.file.0"
                 && !bare_name.starts_with("ts.init.file.0."))
-                || (bare_name.starts_with("ts.fnadapt.") && b.small));
+                || (bare_name.starts_with("ts.fnadapt.") && b.small)
+                || is_dynamic_call_fallback);
         let sec = if is_cold_section {
             self.cold_section()
         } else {
@@ -7585,6 +7589,27 @@ impl<'a> Emitter<'a> {
         if self.layout_to_desc.is_empty() {
             return "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %read\nread:\n  %id = load i64, ptr %bare\n  ret i64 %id\nnone:\n  ret i64 -1\n}\n".into();
         }
+        let unbox = format!(
+            "\ndefine internal ptr @ts.desc.unbox(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %ret_null, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %ret_bare, label %boxed\nret_bare:\n  ret ptr %bare\nboxed:\n  %slot = getelementptr inbounds i8, ptr %bare, i64 8\n  %val = load ptr, ptr %slot\n  ret ptr %val\nret_null:\n  ret ptr null\n}}\n"
+        );
+        let active: Vec<(u32, i64)> = self
+            .layout_to_desc
+            .iter()
+            .enumerate()
+            .filter(|&(_, &did)| did != -1)
+            .map(|(lid, &did)| (lid as u32, did))
+            .collect();
+        if let &[(only_lid, only_did)] = active.as_slice() {
+            let kind_key = TS_OBJ_PLAIN | ((only_lid & 524287) << 8);
+            let hit_blk = if only_did == -2 {
+                "hit:\n  %sp = getelementptr inbounds %TsClosure, ptr %bare, i32 0, i32 6\n  %sd = load i32, ptr %sp\n  %sd64 = sext i32 %sd to i64\n  ret i64 %sd64\n".to_string()
+            } else {
+                format!("hit:\n  ret i64 {only_did}\n")
+            };
+            return format!(
+                "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %key = and i32 %kind, 134217727\n  %is_hit = icmp eq i32 %key, {kind_key}\n  br i1 %is_hit, label %hit, label %not_hit\n{hit_blk}not_hit:\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %none, label %boxed\nboxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n{unbox}"
+            );
+        }
         let n = self.layout_to_desc.len();
         let lookup_tail = if self.closure_inline_lid.is_some() {
             "  %is_clo = icmp eq i64 %did, -2\n  br i1 %is_clo, label %clo, label %ret_did\nclo:\n  %sp = getelementptr inbounds %TsClosure, ptr %bare, i32 0, i32 6\n  %sd = load i32, ptr %sp\n  %sd64 = sext i32 %sd to i64\n  ret i64 %sd64\nret_did:\n  ret i64 %did\n"
@@ -7592,7 +7617,7 @@ impl<'a> Emitter<'a> {
             "  ret i64 %did\n"
         };
         format!(
-            "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %inline, label %boxed\ninline:\n  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %ok = icmp ult i32 %lid, {n}\n  br i1 %ok, label %lookup, label %none\nlookup:\n  %idx = zext i32 %lid to i64\n  %slot = getelementptr inbounds [{n} x i64], ptr @tsi_layout_to_desc, i64 0, i64 %idx\n  %did = load i64, ptr %slot\n{lookup_tail}boxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n\ndefine internal ptr @ts.desc.unbox(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %ret_null, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %ret_bare, label %boxed\nret_bare:\n  ret ptr %bare\nboxed:\n  %slot = getelementptr inbounds i8, ptr %bare, i64 8\n  %val = load ptr, ptr %slot\n  ret ptr %val\nret_null:\n  ret ptr null\n}}\n"
+            "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline memory(read) nounwind willreturn #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %inline, label %boxed\ninline:\n  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %ok = icmp ult i32 %lid, {n}\n  br i1 %ok, label %lookup, label %none\nlookup:\n  %idx = zext i32 %lid to i64\n  %slot = getelementptr inbounds [{n} x i64], ptr @tsi_layout_to_desc, i64 0, i64 %idx\n  %did = load i64, ptr %slot\n{lookup_tail}boxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n{unbox}"
         )
     }
 
@@ -7809,22 +7834,33 @@ impl<'a> Emitter<'a> {
                 )
             } else if plain_lids.is_empty() {
                 if let Some((clid, clo_tbl, clo_blk, cy)) = clo_sig_check {
+                    let clo_key = TS_OBJ_PLAIN | ((clid & 524287) << 8);
                     (
                         clo_tbl,
-                        Some(format!(
-                            "  %csh = lshr i32 %kind, 8\n  %clid = and i32 %csh, 524287\n  %is_clo = icmp eq i32 %clid, {clid}\n  br i1 %is_clo, label %check_clo, label %no\n{clo_blk}"
-                        )),
-                        String::new(),
+                        None,
+                        format!(
+                            "  %key = and i32 %kind, 134217727\n  %is_clo = icmp eq i32 %key, {clo_key}\n  br i1 %is_clo, label %check_clo, label %no\n{clo_blk}"
+                        ),
                         cy,
                     )
                 } else {
                     (String::new(), None, String::new(), false)
                 }
+            } else if plain_lids.len() == 1 && clo_sig_check.is_none() {
+                let kind_key = TS_OBJ_PLAIN | ((plain_lids[0] & 524287) << 8);
+                (
+                    String::new(),
+                    None,
+                    format!(
+                        "  %key = and i32 %kind, 134217727\n  %hit = icmp eq i32 %key, {kind_key}\n  ret i1 %hit\n"
+                    ),
+                    false,
+                )
             } else {
                 let mut plain_arms: Vec<String> = plain_lids
                     .iter()
                     .map(|&lid| {
-                        let kind_key = TS_OBJ_PLAIN | (lid << 8);
+                        let kind_key = TS_OBJ_PLAIN | ((lid & 524287) << 8);
                         format!("i32 {kind_key}, label %yes")
                     })
                     .collect();
@@ -7832,7 +7868,7 @@ impl<'a> Emitter<'a> {
                 let mut clo_tail = String::new();
                 let mut needs_yes = !plain_lids.is_empty();
                 if let Some((clid, clo_tbl, clo_blk, cy)) = clo_sig_check {
-                    let clo_key = TS_OBJ_PLAIN | (clid << 8);
+                    let clo_key = TS_OBJ_PLAIN | ((clid & 524287) << 8);
                     plain_arms.push(format!("i32 {clo_key}, label %check_clo"));
                     tbl_def.push_str(&clo_tbl);
                     clo_tail = clo_blk;
@@ -12428,7 +12464,15 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.line_fmt(format_args!("store {ll} {v}, ptr {p}{tag}"));
                 }
+                let base_local = &b.locals[*base as usize];
+                let non_counted_base = !base_local.boxed
+                    && (base_local.region.is_some() || base_local.on_stack)
+                    && !matches!(
+                        owner,
+                        FieldOwner::Class(c) if crate::infer::Infer::native_of(self.a, c).is_some()
+                    );
                 if ll == "ptr"
+                    && !non_counted_base
                     && let Some(fty) = self.field_ty(owner, *index)
                     && let Some(child) = self.cyclic.store_guard_child(&self.representative(owner), *index, &fty)
                 {
@@ -16704,12 +16748,16 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
+                let call_attr = if is_dynamic_call_fallback(sym) { " cold" } else { "" };
                 if ret_ll == "void" {
-                    self.call_line("", &format!("void @{sym}({})", parts.join(", ")));
+                    self.call_line("", &format!("void @{sym}({}){call_attr}", parts.join(", ")));
                     return (String::new(), "void".into());
                 }
                 let t = self.t();
-                self.call_line(&format!("{t} = "), &format!("{ret_ll} @{sym}({})", parts.join(", ")));
+                self.call_line(
+                    &format!("{t} = "),
+                    &format!("{ret_ll} @{sym}({}){call_attr}", parts.join(", ")),
+                );
                 (t, ret_ll.into())
             }
             Callee::Virtual { recv, class, slot } => {
@@ -17303,7 +17351,7 @@ impl<'a> Emitter<'a> {
             Term::If { cond, then, else_ } => {
                 let (v, ll) = self.operand(b, cond);
                 let v = self.coerce(&v, &ll, "i1");
-                let weights = match (b.blocks[*then as usize].unlikely, b.blocks[*else_ as usize].unlikely) {
+                let weights = match (block_is_cold_target(b, *then), block_is_cold_target(b, *else_)) {
                     (true, false) => format!(", !prof !{MD_COLD}"),
                     (false, true) => format!(", !prof !{MD_WARM}"),
                     _ => String::new(),
@@ -23192,6 +23240,42 @@ fn rec_match_inline_thunk(n: usize) -> String {
     let _ = writeln!(s, "  ret i64 -1");
     let _ = writeln!(s, "}}");
     s
+}
+
+fn is_dynamic_call_fallback(name: &str) -> bool {
+    let bare = name.trim_start_matches('@');
+    bare.starts_with("ts.dynamic.call.") && bare.ends_with(".fallback")
+}
+
+fn block_is_cold_target(b: &Body, mut id: BlockId) -> bool {
+    let is_cold_callee = |func: &Callee| match func {
+        Callee::Static(name) => is_dynamic_call_fallback(name),
+        Callee::Runtime(name) => matches!(*name, "ts_not_a_function" | "ts_unknown_cast"),
+        _ => false,
+    };
+    for _ in 0..3 {
+        let blk = &b.blocks[id as usize];
+        if blk.unlikely {
+            return true;
+        }
+        let mut saw_other_call = false;
+        for st in &blk.stmts {
+            if let StmtKind::Assign(_, RValue::Call { func, .. })
+            | StmtKind::Eval(RValue::Call { func, .. }) = &st.kind
+            {
+                if is_cold_callee(func) {
+                    return true;
+                }
+                saw_other_call = true;
+            }
+        }
+        match &blk.term {
+            Term::Call { func, .. } if is_cold_callee(func) => return true,
+            Term::Goto(next) if !saw_other_call && *next != id => id = *next,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {

@@ -2169,6 +2169,7 @@ impl<'a> Builder<'a> {
             let (rv, ty, repr) = self.checked_narrow(rv, Ty::Unknown, Repr::F64, &input.ret)?;
             let mut body = self.finish_adapter_body(rv, ty, repr, &input.ret);
             body.cold = true;
+            body.noinline = true;
             return Ok(body);
         }
         let arguments = super::lambda::AdapterInput { sig: input, taken: &taken, count };
@@ -2185,6 +2186,7 @@ impl<'a> Builder<'a> {
         let (rv, ty, repr) = self.checked_narrow(rv, Ty::Unknown, Repr::F64, &input.ret)?;
         let mut body = self.finish_adapter_body(rv, ty, repr, &input.ret);
         body.cold = true;
+        body.noinline = true;
         Ok(body)
     }
 

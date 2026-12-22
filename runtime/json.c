@@ -1289,7 +1289,7 @@ typedef struct JsonShape {
   TsMap *tmpl;
   int32_t nkeys;
   int32_t hits;
-  const JsonInternedKey *keys[JSON_SHAPE_MAX_KEYS];
+  JsonInternedKey *keys[JSON_SHAPE_MAX_KEYS];
 } JsonShape;
 
 typedef struct {
@@ -1322,7 +1322,7 @@ typedef struct {
   int32_t shapes_hi;
   JsonShape *shapes;
   void *(*shape_vals)[JSON_SHAPE_MAX_KEYS];
-  const JsonInternedKey *(*rec_keys)[JSON_SHAPE_MAX_KEYS];
+  JsonInternedKey *(*rec_keys)[JSON_SHAPE_MAX_KEYS];
   // Where to go instead of throwing, for the caller that has to answer rather
   // than raise: `res.json()` rejects where `JSON.parse` throws, and the two are
   // the same walk over the same bytes. Null for the throwing entry, which is
@@ -2430,9 +2430,9 @@ __attribute__((noinline)) static TsMap *json_materialize_shape(const JsonShape *
   int32_t n = sh->nkeys;
   for (int32_t i = 0; i < n; i++) {
 #if defined(TS_STATS)
-    ts_str_dup((TsString *)&sh->keys[i]->s);
+    ts_str_dup(&sh->keys[i]->s);
 #endif
-    tsi_map_put_entry(m, i, (void *)&sh->keys[i]->s, vals[i]);
+    tsi_map_put_entry(m, i, &sh->keys[i]->s, vals[i]);
   }
   return m;
 }
@@ -2441,14 +2441,14 @@ __attribute__((noinline, cold)) static TsMap *json_deopt_shape(const JsonShape *
                                                                void *const *vals, int32_t k) {
   TsMap *m = ts_map_new(1, NULL, tsi_unknown_ops);
   for (int32_t i = 0; i < k; i++) {
-    uint64_t *slot = ts_map_insert(m, 0, (TsString *)&sh->keys[i]->s);
+    uint64_t *slot = ts_map_insert(m, 0, &sh->keys[i]->s);
     memcpy(slot, &vals[i], sizeof(void *));
   }
   return m;
 }
 
 __attribute__((noinline)) static void json_record_shape_close(JsonR *r, int64_t depth,
-                                                              const JsonInternedKey *const *rec,
+                                                              JsonInternedKey *const *rec,
                                                               int32_t n) {
   while (r->shapes_hi <= depth) {
     r->shapes[r->shapes_hi].tmpl = NULL;
@@ -2469,7 +2469,7 @@ __attribute__((noinline)) static void json_record_shape_close(JsonR *r, int64_t 
       if (!sh->tmpl) {
         TsMap *tmpl = ts_map_new(1, NULL, tsi_unknown_ops);
         for (int32_t i = 0; i < n; i++) {
-          uint64_t *slot = ts_map_insert(tmpl, 0, (TsString *)&sh->keys[i]->s);
+          uint64_t *slot = ts_map_insert(tmpl, 0, &sh->keys[i]->s);
           *slot = 0;
         }
         sh->tmpl = tmpl;
@@ -2881,7 +2881,8 @@ static void *json_value(JsonR *rr) {
       uint64_t *slot = ts_map_insert(f->box, 0, kstr);
       memcpy(slot, &value, sizeof value);
       if (f->field >= 0) {
-        const JsonInternedKey *ik = json_interned_key(kstr);
+        JsonInternedKey *ik =
+            __builtin_expect((kstr->pad_ & JSON_KEY_INTERNED) != 0, 1) ? (JsonInternedKey *)kstr : NULL;
         if (ik && ik->qmask != 0 && f->field < JSON_SHAPE_MAX_KEYS
             && tsi_map_slots(f->box) == (int64_t)(f->field + 1)) {
           rr->rec_keys[rr->n - 1][f->field++] = ik;
@@ -2940,7 +2941,7 @@ static void *json_parse_with(TsString *text, jmp_buf *bail, char *err,
   JsonR r;
   JsonShape shapes[JSON_SHAPE_MAX_DEPTH];
   void *shape_vals[JSON_SHAPE_MAX_DEPTH][JSON_SHAPE_MAX_KEYS];
-  const JsonInternedKey *rec_keys[JSON_SHAPE_MAX_DEPTH][JSON_SHAPE_MAX_KEYS];
+  JsonInternedKey *rec_keys[JSON_SHAPE_MAX_DEPTH][JSON_SHAPE_MAX_KEYS];
   r.base = tsi_bytes(text);
   r.p = r.base;
   r.end = r.base + text->len;

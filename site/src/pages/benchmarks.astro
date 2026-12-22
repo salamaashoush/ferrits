@@ -121,10 +121,10 @@ const suite = [
 ] as const;
 
 const json = [
-  { label: 'ferrits (write_unknown)', value: 58, display: '58 ms', us: true },
-  { label: 'bun 1.5.0', value: 63, display: '63 ms' },
-  { label: 'serde_json', value: 126, display: '126 ms' },
-  { label: 'node 27', value: 153, display: '153 ms' },
+  { label: 'ferrits (roundtrip)', value: 181, display: '181 ms', us: true },
+  { label: 'bun 1.5.0', value: 213, display: '213 ms' },
+  { label: 'node 27', value: 487, display: '487 ms' },
+  { label: 'serde_json', value: 623, display: '623 ms' },
 ];
 const threads = [
   { label: 'rust + rayon', value: 20, display: '20 ms' },
@@ -458,8 +458,8 @@ const sections = [
           <p class="sub">Matches hand-written C (16 ms vs 17 ms) and runs up to 2× faster than Bun 1.5.0 across the SQLite suite.</p>
         </div>
         <div class="bcard">
-          <Chart items={json} caption="JSON write_unknown · Linux x86_64 (ms)" badge="2.17× faster than serde_json" lower />
-          <p class="sub">Fresh Linux x86_64 run: <code>ferrits</code> beats Bun 1.5.0 on <code>write_unknown</code> (58 vs 63 ms), <code>parse_typed</code> (128 vs 143 ms), <code>parse_text</code> (146 vs 184 ms), and <code>parse_num</code> (489 vs 512 ms), and runs 2.63× faster than <code>serde_json</code> on roundtrip (237 vs 623 ms).</p>
+          <Chart items={json} caption="JSON roundtrip · Linux x86_64 (ms)" badge="6/6 sweep vs Bun 1.5.0 · 3.44× serde_json" lower />
+          <p class="sub">Fresh Linux x86_64 sweep: <code>ferrits</code> beats Bun 1.5.0, Node 27, and <code>serde_json</code> on all 6 JSON benchmarks — <code>parse_api</code> (110 vs 144 ms), <code>parse_typed</code> (131 vs 143 ms), <code>parse_text</code> (106 vs 190 ms), <code>parse_num</code> (483 vs 512 ms), <code>write_unknown</code> (60 vs 63 ms), and <code>roundtrip</code> (181 vs 213 vs 623 ms).</p>
         </div>
         <div class="bcard">
           <Chart items={threads} caption="8-core parallel map · ms" badge="Matches Rayon" lower />
@@ -501,10 +501,11 @@ const sections = [
         <div class="bcard">
           <h3>Where Bun 1.5.0 shines</h3>
           <p>
-            Honest benchmarking means naming where other runtimes excel: Bun 1.5.0 still edges ahead on untyped
-            <code>parse_api</code> (143 vs 169 ms) and JSON <code>roundtrip</code> (213 vs 237 ms), and its
-            <code>--compile --aot --trim</code> mode cuts its own compiled binary from 161.1 MB down to 19.4 MB
-            and cold start to 0.94 ms.
+            Honest benchmarking means naming where other runtimes excel: Bun 1.5.0's <code>--compile --aot --trim</code>
+            mode cuts its own compiled binary from 161.1 MB down to 19.4 MB and cold start to 0.94 ms, and a tracing
+            nursery GC still retires fewer instructions on allocation-heavy cyclic parent-pointer graphs (<code>heap/parents</code>:
+            79.6M vs 350.6M instr), whereas <code>ferrits</code> beats Bun 1.5.0 across all 16/16 <code>core/*</code>
+            benchmarks (up to 5.81×), all 6/6 <code>json/*</code> benchmarks, and <code>heap/trees</code> (141.0M vs 165.8M instr at 4.4× less RAM).
           </p>
         </div>
       </div>
